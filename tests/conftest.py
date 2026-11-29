@@ -1,3 +1,4 @@
+import contextlib
 import multiprocessing
 import os
 import signal
@@ -48,10 +49,6 @@ def _use_preloaded_forkserver() -> None:
 _use_preloaded_forkserver()
 
 
-# Fork servers ``fresh_forkserver_per_test`` let go of and has not reaped yet.
-_released_forkservers: list[int] = []
-
-
 @pytest.fixture(autouse=True)
 def fresh_forkserver_per_test():
     """Stop the fork server after each test, so the next test's workers come from a new one.
@@ -64,9 +61,11 @@ def fresh_forkserver_per_test():
     claim to. The server starts lazily with the first worker, so a test must set its environment before it
     starts workers, exactly as with ``spawn``, and tests that start no workers pay nothing.
 
-    The server is let go rather than stopped with ``ForkServer._stop()``: that waits for the server to exit,
-    and the server only exits once every worker it started is gone, so a test that leaves workers behind
-    (an iterator it did not exhaust, persistent workers) would block the teardown.
+    The server is killed rather than stopped with ``ForkServer._stop()``: that waits for the server to exit on
+    its own, and it only does so once everything holding its "alive" pipe is gone. A test that leaves workers
+    behind (an iterator it did not exhaust, persistent workers) would block the teardown, and on macOS
+    ``torch_shm_manager`` inherits the pipe and outlives the workers, so the servers would never exit and one
+    more copy of torch would stay in memory after every test.
     """
     yield
     if multiprocessing.get_start_method(allow_none=True) != "forkserver":
@@ -75,22 +74,21 @@ def fresh_forkserver_per_test():
 
     server = forkserver._forkserver
     with server._lock:
-        if server._forkserver_pid is not None:
-            # Closing our end of the "alive" pipe tells the server to exit once its last worker has.
-            os.close(server._forkserver_alive_fd)
-            _released_forkservers.append(server._forkserver_pid)
-            # With these cleared, ``ensure_running`` starts a new server for the next worker.
-            server._forkserver_alive_fd = None
-            server._forkserver_pid = None
-            server._forkserver_address = None
-    # Reap the servers that have exited by now, so they do not pile up as zombies.
-    for pid in list(_released_forkservers):
-        try:
-            exited = os.waitpid(pid, os.WNOHANG)[0] != 0
-        except ChildProcessError:
-            exited = True
-        if exited:
-            _released_forkservers.remove(pid)
+        pid, address = server._forkserver_pid, server._forkserver_address
+        if pid is None:
+            return
+        os.close(server._forkserver_alive_fd)
+        # With these cleared, ``ensure_running`` starts a new server for the next worker.
+        server._forkserver_alive_fd = None
+        server._forkserver_pid = None
+        server._forkserver_address = None
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    with contextlib.suppress(ChildProcessError):
+        os.waitpid(pid, 0)
+    if isinstance(address, str) and not address.startswith("\0"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(address)  # the server's socket; abstract ones (Linux) have no file
 
 
 @pytest.fixture(autouse=True, scope="session")
