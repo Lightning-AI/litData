@@ -68,8 +68,10 @@ def fresh_forkserver_per_test():
     more copy of torch would stay in memory after every test.
     """
     yield
-    if multiprocessing.get_start_method(allow_none=True) != "forkserver":
-        return
+    if sys.platform == "win32":
+        return  # no fork server
+    # Deliberately not conditional on the current start method: ``optimize()`` switches it to ``spawn``, and
+    # whether that is undone by now depends on the teardown order of the autouse fixtures.
     from multiprocessing import forkserver
 
     server = forkserver._forkserver
