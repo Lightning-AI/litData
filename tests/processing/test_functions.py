@@ -23,7 +23,7 @@ from litdata import StreamingDataLoader, StreamingDataset, index_parquet_dataset
 from litdata.processing.data_processor import ALL_DONE
 from litdata.processing.functions import _get_input_dir, _resolve_dir
 from litdata.streaming.cache import Cache
-from litdata.streaming.item_loader import ParquetLoader
+from litdata.streaming.item_loader import ParquetLoader, PyTreeLoader
 from litdata.utilities.encryption import FernetEncryption, RSAEncryption
 
 
@@ -193,9 +193,18 @@ def test_optimize_align_chunking_creates_expected_chunks(tmp_path, chunk_size, n
     assert actual_files == expected_files
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="too slow")
 def test_optimize_append_overwrite(tmpdir):
     output_dir = str(tmpdir / "output_dir")
+
+    def assert_contents(expected):
+        loader = PyTreeLoader()
+        dataset = StreamingDataset(output_dir, item_loader=loader)
+        try:
+            assert len(dataset) == len(expected)
+            assert dataset[:] == expected
+        finally:
+            # Windows requires the final chunk to be closed before the next overwrite.
+            loader.close(len(dataset.subsampled_files) - 1)
 
     optimize(
         fn=compress,
@@ -205,10 +214,7 @@ def test_optimize_append_overwrite(tmpdir):
         chunk_bytes="64MB",
     )
 
-    ds = StreamingDataset(output_dir)
-
-    assert len(ds) == 5
-    assert ds[:] == [(i, i**2) for i in range(5)]
+    assert_contents([(i, i**2) for i in range(5)])
 
     with pytest.raises(RuntimeError, match="HINT: If you want to append/overwrite to the existing dataset"):
         optimize(
@@ -239,25 +245,19 @@ def test_optimize_append_overwrite(tmpdir):
         keep_data_ordered=True,
     )
 
-    ds = StreamingDataset(output_dir)
-
-    assert len(ds) == 5
-    assert ds[:] == [(i, i**2) for i in range(5, 10)]
+    assert_contents([(i, i**2) for i in range(5, 10)])
 
     optimize(
         fn=compress,
         inputs=list(range(10, 15)),
-        num_workers=os.cpu_count(),
+        num_workers=1,
         output_dir=output_dir,
         chunk_bytes="64MB",
         mode="append",
         keep_data_ordered=True,
     )
 
-    ds = StreamingDataset(output_dir)
-
-    assert len(ds) == 10
-    assert ds[:] == [(i, i**2) for i in range(5, 15)]
+    assert_contents([(i, i**2) for i in range(5, 15)])
 
     optimize(
         fn=compress,
@@ -269,10 +269,7 @@ def test_optimize_append_overwrite(tmpdir):
         keep_data_ordered=True,
     )
 
-    ds = StreamingDataset(output_dir)
-
-    assert len(ds) == 15
-    assert ds[:] == [(i, i**2) for i in range(5, 20)]
+    assert_contents([(i, i**2) for i in range(5, 20)])
 
     with pytest.raises(Exception, match="The config isn't consistent between chunks"):
         optimize(
@@ -293,10 +290,7 @@ def test_optimize_append_overwrite(tmpdir):
         mode="overwrite",
     )
 
-    ds = StreamingDataset(output_dir)
-
-    assert len(ds) == 5
-    assert ds[:] == [(i, i**2, i**3) for i in range(0, 5)]
+    assert_contents([(i, i**2, i**3) for i in range(0, 5)])
 
 
 @pytest.mark.skipif(sys.version_info >= (3, 12), reason="Multiprocessing issues on Python 3.12+")
