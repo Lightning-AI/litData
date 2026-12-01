@@ -356,7 +356,7 @@ def test_graph_serializer_packs_coo_tensors():
     data, name = GraphSerializer().serialize(graph)
     assert name == "graph"
     assert data.startswith(b"LDGR")
-    out = GraphSerializer().deserialize(data)
+    out = GraphSerializer(allow_pickle=True).deserialize(data)
     assert out.x.shape == (4, 3)
     assert out.edge_index.tolist() == [[0, 1, 2], [1, 2, 3]]
     assert out.y.tolist() == [7]
@@ -370,7 +370,7 @@ def test_graph_serializer_packs_extra_keys_and_meta():
     )
     data, name = GraphSerializer().serialize(graph)
     assert name == "graph"
-    out = GraphSerializer().deserialize(data)
+    out = GraphSerializer(allow_pickle=True).deserialize(data)
     assert out.x.shape == (2, 1)
     if hasattr(out, "train_mask"):
         mask, num_nodes = out.train_mask, out.num_nodes
@@ -398,7 +398,7 @@ def test_graph_reconstruct_uses_pyg_from_dict(monkeypatch):
 
     graph = Graph(x=torch.ones(2, 1), edge_index=torch.tensor([[0], [1]], dtype=torch.long))
     packed, _ = GraphSerializer().serialize(graph)
-    out = GraphSerializer().deserialize(packed)
+    out = GraphSerializer(allow_pickle=True).deserialize(packed)
     assert isinstance(out, FakeData)
     assert out.mapping["x"].shape == (2, 1)
 
@@ -418,7 +418,7 @@ def test_pyg_heterodata_roundtrip_and_loader(tmpdir):
 
     packed, name = GraphSerializer().serialize(data)
     assert name == "graph"
-    out = GraphSerializer().deserialize(packed)
+    out = GraphSerializer(allow_pickle=True).deserialize(packed)
     assert type(out).__name__ == "HeteroData"
     assert out["paper"].x.shape == (4, 3)
     assert out["author"].x.shape == (2, 5)
@@ -436,7 +436,7 @@ def test_pyg_heterodata_roundtrip_and_loader(tmpdir):
     cache.done()
     cache.merge()
 
-    ds = StreamingDataset(str(tmpdir))
+    ds = StreamingDataset(str(tmpdir), allow_pickle=True)
     assert type(ds[0]).__name__ == "HeteroData"
     batch = next(iter(StreamingDataLoader(ds, batch_size=4, num_workers=0, shuffle=False)))
     assert isinstance(batch, Batch)
@@ -464,7 +464,7 @@ def test_pyg_data_roundtrip_and_loader(tmpdir):
     cache.done()
     cache.merge()
 
-    ds = StreamingDataset(str(tmpdir))
+    ds = StreamingDataset(str(tmpdir), allow_pickle=True)
     assert type(ds[0]).__name__ == "Data"
     loader = StreamingDataLoader(ds, batch_size=4, num_workers=0, shuffle=False)
     batch = next(iter(loader))
@@ -485,7 +485,12 @@ def test_graph_pickle_fallback_for_opaque_data():
     graph = Graph(data={"nodes": [1, 2], "edges": [(0, 1)]})
     data, name = GraphSerializer().serialize(graph)
     assert name == "graph:pickle"
-    serializer = GraphSerializer()
+    blocked = GraphSerializer()
+    blocked.setup(name)
+    with pytest.raises(ValueError, match="allow_pickle=True"):
+        blocked.deserialize(data)
+
+    serializer = GraphSerializer(allow_pickle=True)
     serializer.setup(name)
     out = serializer.deserialize(data)
     assert out.data == {"nodes": [1, 2], "edges": [(0, 1)]}
@@ -520,7 +525,7 @@ def test_graph_packs_nested_dict_meta_and_non_ascii_name():
     )
     data, name = GraphSerializer().serialize(graph)
     assert name == "graph"
-    out = GraphSerializer().deserialize(data)
+    out = GraphSerializer(allow_pickle=True).deserialize(data)
     assert out.x.shape == (2, 1)
     extra = out["特征"] if not isinstance(out, Graph) else out.data["特征"]
     assert extra.shape == (2, 1)

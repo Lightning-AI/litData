@@ -28,7 +28,7 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from litdata import optimize, train_test_split
+from litdata import Graph, optimize, train_test_split
 from litdata.constants import _ZSTD_AVAILABLE
 from litdata.processing import functions
 from litdata.streaming import Cache
@@ -44,6 +44,7 @@ from litdata.streaming.dataset import (
 )
 from litdata.streaming.item_loader import TokensLoader
 from litdata.streaming.reader import BinaryReader
+from litdata.streaming.serializers import PickleSerializer
 from litdata.streaming.shuffle import FullShuffle, NoShuffle
 from litdata.utilities import dataset_utilities as dataset_utilities_module
 from litdata.utilities.dataset_utilities import load_index_file
@@ -56,6 +57,58 @@ def seed_everything(random_seed):
     random.seed(random_seed)
     np.random.seed(random_seed)
     torch.manual_seed(random_seed)
+
+
+@pytest.mark.parametrize("batch_decode", [0, "all"])
+@pytest.mark.parametrize(
+    ("data_format", "packed_graph"),
+    [
+        ("pickle", False),
+        ("alias:pickle", False),
+        ("pickle:alias", False),
+        ("graph:pickle", False),
+        ("graph", False),  # Legacy graph without a pack header.
+        ("graph", True),
+    ],
+)
+def test_streaming_dataset_requires_pickle_opt_in(tmp_path, batch_decode, data_format, packed_graph):
+    sample = Graph(x=torch.ones(2, 1)) if packed_graph else complex(1, 2)
+    cache = Cache(str(tmp_path), chunk_size=1)
+    cache[0] = sample
+    cache.done()
+    cache.merge()
+
+    index_path = tmp_path / _INDEX_FILENAME
+    index = json.loads(index_path.read_text())
+    index["config"]["data_format"] = [data_format]
+    index_path.write_text(json.dumps(index))
+
+    with patch("litdata.streaming.serializers.pickle") as pickle_module:
+        with pytest.raises(ValueError, match="allow_pickle=True"):
+            next(iter(StreamingDataset(str(tmp_path), batch_decode=batch_decode)))
+        pickle_module.loads.assert_not_called()
+
+    restored = StreamingDataset(str(tmp_path), batch_decode=batch_decode, allow_pickle=True)[0]
+    if packed_graph:
+        torch.testing.assert_close(restored.x, sample.x)
+    elif data_format == "graph":
+        assert restored.data == sample
+    else:
+        assert restored == sample
+
+
+def test_cache_pickle_opt_in_is_scoped_to_the_reader(tmp_path):
+    sample = complex(1, 2)
+    serializers = {"custom": PickleSerializer()}
+    trusted = Cache(str(tmp_path), chunk_size=1, serializers=serializers, allow_pickle=True)
+    trusted[0] = sample
+    trusted.done()
+    trusted.merge()
+
+    assert trusted[0] == sample
+    with pytest.raises(ValueError, match="allow_pickle=True"):
+        Cache(str(tmp_path), chunk_size=1, serializers=serializers)[0]
+    assert trusted[0] == sample
 
 
 def test_item_shuffle_window_on_dataset(tmpdir, monkeypatch):

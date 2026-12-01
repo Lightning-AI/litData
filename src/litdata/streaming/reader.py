@@ -788,6 +788,8 @@ class BinaryReader:
         session_options: dict | None = None,
         max_pre_download: int = 2,
         on_demand_bytes: bool = False,
+        *,
+        allow_pickle: bool = False,
     ) -> None:
         """The BinaryReader enables to read chunked dataset in an efficient way.
 
@@ -806,6 +808,7 @@ class BinaryReader:
             session_options: Additional options for the S3 session.
             max_pre_download: Maximum number of chunks that can be pre-downloaded by the reader.
             on_demand_bytes: If True, fetch only the requested sample's bytes instead of downloading the entire chunk.
+            allow_pickle: Enable pickle deserialization for trusted datasets only.
 
         """
         super().__init__()
@@ -820,7 +823,7 @@ class BinaryReader:
         self._intervals: list[str] | None = None
         self.subsampled_files = subsampled_files
         self.region_of_interest = region_of_interest
-        self._serializers: dict[str, Serializer] = _get_serializers(serializers)
+        self._serializers: dict[str, Serializer] = _get_serializers(serializers, allow_pickle=allow_pickle)
         self._distributed_env = _DistributedEnv.detect()
         self._rank: int | None = None
         self._config: ChunksConfig | None = None
