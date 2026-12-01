@@ -1119,7 +1119,8 @@ On **Vast / NFS / local disk**, POSIX-fast is on by default (`LITDATA_POSIX_FAST
 | Argument | Description |
 |----------|-------------|
 | All usual `torch.utils.data.DataLoader` kwargs | `batch_size`, `num_workers`, `collate_fn`, `pin_memory`, … |
-| `shuffle` / `drop_last` | Forwarded to the streaming dataset |
+| `shuffle` | Overrides the streaming dataset's shuffle setting |
+| `drop_last` | Overrides the dataset setting. With `True`, each worker also drops its final incomplete batch from a combined stream. |
 | `profile_batches` | `int` / `True` / `False` — viztracer worker trace (see [Profile data loading](#profile-loading)) |
 | `profile_cprofile` | `True` — stdlib cProfile of the main process + worker 0 (see [Profile data loading](#profile-loading)) |
 | `profile_skip_batches` / `profile_dir` | Warm-up skip count; output dir for viztracer / cProfile files |
