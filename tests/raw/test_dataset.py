@@ -40,6 +40,15 @@ def test_get_local_path(tmp_path):
     assert local_path.startswith(manager.cache_dir)
 
 
+@pytest.mark.parametrize("relative_path", ["../file.bin", "/file.bin", "C:file.bin", r"subdir\..\file.bin"])
+def test_get_local_path_rejects_invalid_remote_paths(tmp_path, relative_path):
+    input_dir = "s3://bucket/dataset"
+    manager = CacheManager(input_dir=input_dir, cache_dir=str(tmp_path), cache_files=True)
+
+    with pytest.raises(ValueError, match="raw file path"):
+        manager.get_local_path(f"{input_dir}/{relative_path}")
+
+
 @pytest.mark.skipif(condition=sys.platform == "win32", reason="Not supported on windows")
 def test_streaming_raw_dataset_default_max_prefetch(tmp_path):
     """Default max_prefetch is a positive look-ahead (16)."""

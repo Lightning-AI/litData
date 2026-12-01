@@ -14,6 +14,7 @@ from litdata.constants import _DEFAULT_CACHE_DIR, _DEFAULT_LIGHTNING_CACHE_DIR, 
 from litdata.streaming.downloader import get_downloader
 from litdata.streaming.item_loader import BaseItemLoader, TokensLoader
 from litdata.streaming.resolver import Dir, _resolve_dir
+from litdata.utilities.path_safety import _join_within_root, _validate_relative_path
 from litdata.utilities.subsample import shuffle_lists_together, subsample_filenames_and_roi
 
 
@@ -89,7 +90,7 @@ def subsample_streaming_dataset(
 
     assert input_dir.path is not None
 
-    cache_index_filepath = os.path.join(input_dir.path, _INDEX_FILENAME)
+    cache_index_filepath = _join_within_root(input_dir.path, _INDEX_FILENAME, "index path")
 
     # Check if `index.json` file exists in cache path.
     # Honor a custom ``index_path`` for both remote and local ``input_dir`` values;
@@ -335,9 +336,9 @@ def _try_create_cache_dir(
     # Determine the cache directory, preferring user-provided cache_dir if given
     cache_dir = cache_dir if cache_dir is not None else get_default_cache_dir()
 
-    input_dir_hash_path = os.path.join(cache_dir, dir_url_hash)
+    input_dir_hash_path = _join_within_root(cache_dir, dir_url_hash, "dataset cache directory")
+    cache_dir = _join_within_root(input_dir_hash_path, updated_at, "index updated_at", single_component=True)
     _clear_cache_dir_if_updated(input_dir_hash_path, updated_at)
-    cache_dir = os.path.join(input_dir_hash_path, updated_at)
     os.makedirs(cache_dir, exist_ok=True)
     return cache_dir
 
@@ -373,14 +374,19 @@ def load_index_file(input_dir: str) -> dict[str, Any]:
         FileNotFoundError: If the index file does not exist in the input directory.
 
     """
-    index_filepath = os.path.join(input_dir, _INDEX_FILENAME)
+    index_filepath = _join_within_root(input_dir, _INDEX_FILENAME, "index path")
     try:
         with open(index_filepath) as f:
             data = json.load(f)
 
         if "chunks" not in data and "shards" in data:
             # load mds shard-based index file and adapt to chunks format
-            return adapt_mds_shards_to_chunks(data)
+            data = adapt_mds_shards_to_chunks(data)
+
+        if "updated_at" in data:
+            _validate_relative_path(data["updated_at"], "index updated_at", single_component=True)
+        for chunk in data.get("chunks") or []:
+            _validate_relative_path(chunk["filename"], "chunk filename")
 
         return data
     except FileNotFoundError:

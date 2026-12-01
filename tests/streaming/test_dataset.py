@@ -59,6 +59,25 @@ def seed_everything(random_seed):
     torch.manual_seed(random_seed)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires symlink creation")
+def test_streaming_dataset_rejects_chunk_symlink_outside_dataset(tmp_path):
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    cache = Cache(str(dataset), chunk_size=1)
+    cache[0] = 7
+    cache.done()
+    cache.merge()
+
+    chunk = next(dataset.glob("*.bin"))
+    outside = tmp_path / "chunk.bin"
+    chunk.rename(outside)
+    chunk.symlink_to(outside)
+
+    with pytest.raises(ValueError, match="chunk filename"):
+        StreamingDataset(str(dataset))[0]
+    assert outside.is_file()
+
+
 @pytest.mark.parametrize("batch_decode", [0, "all"])
 @pytest.mark.parametrize(
     ("data_format", "packed_graph"),
