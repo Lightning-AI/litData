@@ -8,9 +8,17 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [unreleased] - YYYY-MM-DD
 
+## [0.2.77] - 2026-12-01
+
+### Security
+
+- Disable pickle deserialization by default, including for pickle-backed graphs. Pass `allow_pickle=True` only for trusted datasets. ([#979](https://github.com/Lightning-AI/litData/pull/979))
+- Keep index and raw-file paths within their local dataset or cache directory. ([#980](https://github.com/Lightning-AI/litData/pull/980))
+
 ### Fixed
 
 - Fix `len(StreamingDataLoader)` undercounting per-worker partial batches with whole-chunk window shuffling. ([#939](https://github.com/Lightning-AI/litData/pull/939))
+- Include requirement files in source distributions so wheels built from them provide `litdata[extras]`. ([#951](https://github.com/Lightning-AI/litData/pull/951))
 
 ## [0.2.76] - 2026-09-30
 
