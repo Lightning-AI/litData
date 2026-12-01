@@ -772,6 +772,11 @@ Ready-made ImageNet optimize/stream scripts: `benchmarks/litdata/` (`--write_mod
 
 LitData serializes each **pytree leaf** with a pluggable registry. Built-ins (tried in order) include: `str`, `bool`, `int`, `float`, `video`, `audio`, `image`, `nifti`, `mesh`, `pdf`, `tifffile`, `file`, `pil`, `jpeg`, `jpeg_array`, `bytes`, `numpy` / `tensor` (and no-header variants), `graph`, and `pickle` (fallback).
 
+Pickle deserialization is disabled by default. To read a pickle-backed dataset, pass
+`allow_pickle=True` to `StreamingDataset` or `Cache` only if you trust the dataset and its producer.
+Pickle can execute arbitrary code during decoding. This also applies to graphs with pickled
+metadata and graphs stored entirely as pickle.
+
 Prefer [typed media wrappers](#media-types) (`Audio`, `Video`, `Image`, `Graph`, …) so a filepath is not confused with a caption. For images, `Image(..., quality=95, format="jpeg")` or a `JpegImageFile` stores JPEG; a plain `PIL.Image` selects **`pil`** (raw pixels). See [Optimize images as JPEG](#optimize-jpeg).
 
 Pass custom serializers when **streaming** (and when using the lower-level `Cache` writer):
@@ -806,7 +811,7 @@ Keys you pass are tried before the defaults (so they win over `pickle`). `optimi
   <summary> ✅ Stream PyG graphs <a id="pyg-graphs" href="#pyg-graphs">🔗</a> </summary>
 &nbsp;
 
-Store [PyTorch Geometric](https://pytorch-geometric.readthedocs.io/) `Data` / `HeteroData` as packed tensors (`to_dict()`), not `torch.save` / pickle. On read, LitData reconstructs with `from_dict` when `torch-geometric` is installed. `optimize` needs a **top-level** function (spawn).
+Store [PyTorch Geometric](https://pytorch-geometric.readthedocs.io/) `Data` / `HeteroData` as packed tensors with pickled metadata. On read, LitData reconstructs with `from_dict` when `torch-geometric` is installed. Use `allow_pickle=True` only for trusted datasets. `optimize` needs a **top-level** function (spawn).
 
 `StreamingDataLoader` uses `litdata_collate` by default: graph samples become a `DataBatch` (`Batch.from_data_list`); everything else uses PyTorch `default_collate`. For `follow_batch` / `exclude_keys`, use `torch_geometric.loader.DataLoader`. Without PyG, graph batches stay a list of `Graph`.
 
@@ -836,7 +841,7 @@ def make_graph(i: int) -> Data:
 
 optimize(make_graph, inputs=list(range(1024)), output_dir="graphs", chunk_size=64)
 
-dataset = StreamingDataset("graphs")
+dataset = StreamingDataset("graphs", allow_pickle=True)
 sample = dataset[0]  # Data when PyG is installed, else Graph
 loader = StreamingDataLoader(dataset, batch_size=32, shuffle=True)
 batch = next(iter(loader))  # DataBatch
@@ -894,7 +899,7 @@ def make_hetero(i: int) -> HeteroData:
 
 optimize(make_hetero, inputs=list(range(512)), output_dir="hetero", chunk_size=32)
 
-dataset = StreamingDataset("hetero")
+dataset = StreamingDataset("hetero", allow_pickle=True)
 sample = dataset[0]  # HeteroData
 print(sample["paper"].x.shape, sample["author", "writes", "paper"].edge_index.shape)
 
@@ -911,7 +916,7 @@ def make_row(i: int) -> dict:
 
 
 optimize(make_row, inputs=list(range(1024)), output_dir="rows")
-loader = StreamingDataLoader(StreamingDataset("rows"), batch_size=8)
+loader = StreamingDataLoader(StreamingDataset("rows", allow_pickle=True), batch_size=8)
 batch = next(iter(loader))
 # batch["id"] is a tensor; batch["graph"] is a DataBatch
 ```
@@ -1197,7 +1202,7 @@ Stream data during long training, if interrupted, pick up right where you left o
 
 LitData provides a stateful `Streaming DataLoader` e.g. you can `pause` and `resume` your training whenever you want.
 
-Info: The `Streaming DataLoader` was used by [Lit-GPT](https://github.com/Lightning-AI/litgpt/blob/main/tutorials/pretrain_tinyllama.md) to pretrain LLMs. Restarting from an older checkpoint was critical to get to pretrain the full model due to several failures (network, CUDA Errors, etc..).
+Info: The `Streaming DataLoader` was used by [Lit-GPT](https://raw.githubusercontent.com/Lightning-AI/litgpt/main/tutorials/pretrain_tinyllama.md) to pretrain LLMs. Restarting from an older checkpoint was critical to get to pretrain the full model due to several failures (network, CUDA Errors, etc..).
 
 ```python
 import os
@@ -3088,7 +3093,7 @@ Offline streaming what-if (not the Python package): [simulator/](simulator/) (li
 LitData is a community project accepting contributions -  Let's make the world's most advanced AI data processing framework.
 
 💬 [Get help on Discord](https://discord.com/invite/XncpTy7DSt)    
-📋 [License: Apache 2.0](https://github.com/Lightning-AI/litdata/blob/main/LICENSE)
+📋 [License: Apache 2.0](LICENSE)
 
 
 ----
@@ -3131,7 +3136,7 @@ Papers that train or stream with LitData (`optimize` / `StreamingDataset`). Scho
 ## Emeritus Maintainers
 
 * Luca Antiga ([lantiga](https://github.com/lantiga))
-* Justus Schock ([justusschock](https://github.com/justusschock))
+* Justus Schock
 * Jirka Borda ([Borda](https://github.com/Borda))
 
 <details>
