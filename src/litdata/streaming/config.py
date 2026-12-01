@@ -17,6 +17,7 @@ import os
 import threading
 from collections import defaultdict
 from contextlib import suppress
+from pathlib import Path
 from time import time
 from typing import Any, Optional
 
@@ -33,6 +34,7 @@ from litdata.streaming.sampler import ChunkedIndex
 from litdata.streaming.serializers import Serializer
 from litdata.utilities._pytree import tree_unflatten, treespec_loads
 from litdata.utilities.dataset_utilities import load_index_file
+from litdata.utilities.path_safety import _join_within_root
 
 logger = logging.getLogger("litdata.streaming.config")
 
@@ -141,7 +143,7 @@ class ChunksConfig:
         self.filename_to_size_map: dict[str, int] = {}
         for cnk in _original_chunks:
             # since files downloaded while reading will be decompressed, we need to store the name without compression
-            filename_without_compression = cnk["filename"].replace(f".{self._compressor_name}", "")
+            filename_without_compression = self._decompressed_filename(cnk["filename"])
             self.filename_to_size_map[filename_without_compression] = cnk["chunk_bytes"]
 
     def can_delete(self, chunk_index: int) -> bool:
@@ -153,6 +155,12 @@ class ChunksConfig:
         """The (decompressed) local chunk path whose ``.cnt``/``.lock`` files hold the refcount."""
         chunk_filepath, _, _ = self[ChunkedIndex(index=-1, chunk_index=chunk_index)]
         return chunk_filepath
+
+    def _decompressed_filename(self, filename: str) -> str:
+        if self._compressor is None:
+            return filename
+        parent, separator, basename = filename.rpartition("/")
+        return parent + separator + basename.replace(f".{self._compressor_name}", "")
 
     def remaining_locks(self, chunk_index: int) -> int:
         """Return the current reference count held on a chunk (0 if none)."""
@@ -223,10 +231,7 @@ class ChunksConfig:
         if getattr(self._item_loader, "uses_direct_remote", False) is True:
             return
 
-        assert self._chunks is not None
-        chunk_filename = self._chunks[chunk_index]["filename"]
-
-        local_chunkpath = os.path.join(self._cache_dir, chunk_filename)
+        local_chunkpath = self.download_filepath(chunk_index)
 
         # Shared chunks are reference-counted eagerly by the reader (before any reading), so their
         # download-time increment is skipped here to avoid double-counting. Non-shared chunks keep
@@ -239,28 +244,21 @@ class ChunksConfig:
             if self._downloader is not None and not skip_lock and lazily_ref_counted:
                 # We don't want to redownload the base, but we should mark
                 # it as having been requested by something
-                self._downloader._increment_local_lock(
-                    local_chunkpath.replace(f".{self._compressor_name}", ""), chunk_index
-                )
+                self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
             return
 
         if self._downloader is None:
             return
 
         if not skip_lock and lazily_ref_counted:
-            self._downloader._increment_local_lock(
-                local_chunkpath.replace(f".{self._compressor_name}", ""), chunk_index
-            )
+            self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
 
         self._downloader.download_chunk_from_index(chunk_index)
 
         self.try_decompress(local_chunkpath)
 
     def download_chunk_bytes_from_index(self, chunk_index: int, offset: int, length: int) -> bytes:
-        assert self._chunks is not None
-        chunk_filename = self._chunks[chunk_index]["filename"]
-
-        local_chunkpath = os.path.join(self._cache_dir, chunk_filename)
+        local_chunkpath = self.download_filepath(chunk_index)
 
         if os.path.exists(local_chunkpath):
             with open(local_chunkpath, "rb") as f:
@@ -311,7 +309,9 @@ class ChunksConfig:
         if self._compressor is None:
             return
 
-        target_local_chunkpath = local_chunkpath.replace(f".{self._compressor_name}", "")
+        relative_path = Path(local_chunkpath).relative_to(self._cache_dir).as_posix()
+        filename = self._decompressed_filename(relative_path)
+        target_local_chunkpath = _join_within_root(self._cache_dir, filename, "decompressed chunk filename")
 
         if os.path.exists(target_local_chunkpath):
             self._remove_compressed_source(local_chunkpath, target_local_chunkpath)
@@ -330,7 +330,7 @@ class ChunksConfig:
             self._remove_compressed_source(local_chunkpath, target_local_chunkpath)
             return
 
-        decompress_lock = target_local_chunkpath + ".decompress.lock"
+        decompress_lock = _join_within_root(self._cache_dir, filename + ".decompress.lock", "decompression lock")
         try:
             with FileLock(decompress_lock, timeout=_MAX_WAIT_TIME):
                 if os.path.exists(target_local_chunkpath):
@@ -338,10 +338,11 @@ class ChunksConfig:
                     return
 
                 assert self._chunks is not None
-                filename = os.path.basename(local_chunkpath)
-                chunk_index = self._get_chunk_index_from_filename(filename)
+                chunk_index = self._get_chunk_index_from_filename(relative_path)
                 expected_bytes = int(self._chunks[chunk_index]["chunk_bytes"])
-                tmp_path = f"{target_local_chunkpath}.tmp.{os.getpid()}"
+                tmp_path = _join_within_root(
+                    self._cache_dir, f"{filename}.tmp.{os.getpid()}", "decompression temporary file"
+                )
                 try:
                     self._compressor.decompress_file(local_chunkpath, tmp_path)
                     if os.stat(tmp_path).st_size < expected_bytes:
@@ -442,10 +443,8 @@ class ChunksConfig:
         assert self._chunks is not None
         chunk = self._chunks[index.chunk_index]
 
-        local_chunkpath = os.path.join(self._cache_dir, chunk["filename"])
-
-        if self._compressor is not None:
-            local_chunkpath = local_chunkpath.replace(f".{self._compressor_name}", "")
+        filename = self._decompressed_filename(chunk["filename"])
+        local_chunkpath = _join_within_root(self._cache_dir, filename, "chunk filename")
 
         begin = self._intervals[index.chunk_index][0]
 
@@ -458,7 +457,7 @@ class ChunksConfig:
     def download_filepath(self, chunk_index: int) -> str:
         """The raw on-disk path that the chunk is downloaded to before any decompression."""
         assert self._chunks is not None
-        return os.path.join(self._cache_dir, self._chunks[chunk_index]["filename"])
+        return _join_within_root(self._cache_dir, self._chunks[chunk_index]["filename"], "chunk filename")
 
     def _get_chunk_index_from_filename(self, chunk_filename: str) -> int:
         """Retrieves the associated chunk_index for a given chunk filename."""
