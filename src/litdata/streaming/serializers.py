@@ -474,6 +474,19 @@ class NoHeaderTensorSerializer(Serializer):
         return isinstance(item, torch.Tensor) and len(item.shape) == 1
 
 
+_RAW_NUMPY_DTYPES = frozenset(dtype for dtype in _NUMPY_DTYPES_MAPPING.values() if dtype.kind in "biufc")
+
+
+def _is_raw_numpy_dtype(dtype: np.dtype) -> bool:
+    """Whether an array of this dtype can be stored as its raw bytes and read back.
+
+    Object arrays hold pointers, and string, bytes or void arrays have no entry in ``_NUMPY_DTYPES_MAPPING`` for
+    their size, so those are left to the later serializers.
+
+    """
+    return dtype in _RAW_NUMPY_DTYPES
+
+
 class NumpySerializer(Serializer):
     """The NumpySerializer serialize and deserialize numpy to and from bytes."""
 
@@ -507,7 +520,7 @@ class NumpySerializer(Serializer):
         return np.reshape(tensor, shape)
 
     def can_serialize(self, item: np.ndarray) -> bool:
-        return isinstance(item, np.ndarray) and len(item.shape) > 1
+        return isinstance(item, np.ndarray) and len(item.shape) > 1 and _is_raw_numpy_dtype(item.dtype)
 
 
 class NoHeaderNumpySerializer(Serializer):
@@ -530,7 +543,7 @@ class NoHeaderNumpySerializer(Serializer):
         return np.frombuffer(data, dtype=self._dtype).copy()
 
     def can_serialize(self, item: np.ndarray) -> bool:
-        return isinstance(item, np.ndarray) and len(item.shape) == 1
+        return isinstance(item, np.ndarray) and len(item.shape) == 1 and _is_raw_numpy_dtype(item.dtype)
 
 
 _GRAPH_MAGIC = b"LDGR"
