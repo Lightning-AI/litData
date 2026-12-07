@@ -130,6 +130,38 @@ def test_cache_pickle_opt_in_is_scoped_to_the_reader(tmp_path):
     assert trusted[0] == sample
 
 
+def _numpy_scalar_optimize_fn(index):
+    # e.g. the values of a pandas row
+    return {
+        "label": np.int64(index),
+        "score": np.float32(index / 2),
+        "flag": np.bool_(index % 2),
+        "weight": np.array(index, dtype=np.float16),
+    }
+
+
+def test_optimize_numpy_scalars_read_without_pickle(tmpdir, monkeypatch):
+    data_dir = str(tmpdir / "optimized")
+    monkeypatch.setenv("DATA_OPTIMIZER_CACHE_FOLDER", str(tmpdir / "chunks"))
+    monkeypatch.setenv("DATA_OPTIMIZER_DATA_CACHE_FOLDER", str(tmpdir / "data"))
+
+    optimize(
+        fn=_numpy_scalar_optimize_fn, inputs=list(range(4)), output_dir=data_dir, num_workers=1, chunk_bytes="64MB"
+    )
+
+    with open(os.path.join(data_dir, _INDEX_FILENAME)) as f:
+        assert "pickle" not in json.load(f)["config"]["data_format"]
+
+    ds = StreamingDataset(input_dir=data_dir)
+    for index in range(4):
+        sample = ds[index]
+        expected = _numpy_scalar_optimize_fn(index)
+        for key, value in expected.items():
+            assert type(sample[key]) is type(value)
+            assert sample[key].dtype == value.dtype
+            assert sample[key] == value
+
+
 def test_item_shuffle_window_on_dataset(tmpdir, monkeypatch):
     monkeypatch.delenv("LITDATA_ITEM_SHUFFLE_WINDOW", raising=False)
     monkeypatch.setenv("LITDATA_POSIX_FAST", "0")

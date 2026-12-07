@@ -507,7 +507,27 @@ class NumpySerializer(Serializer):
         return np.reshape(tensor, shape)
 
     def can_serialize(self, item: np.ndarray) -> bool:
-        return isinstance(item, np.ndarray) and len(item.shape) > 1
+        # 1-D arrays go to ``NoHeaderNumpySerializer``; this one takes 0-D and N-D arrays.
+        return isinstance(item, np.ndarray) and len(item.shape) != 1
+
+
+class NumpyScalarSerializer(Serializer):
+    """Serialize NumPy scalars such as ``np.int64(3)`` or ``np.float32(0.5)``, keeping their dtype."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._dtype_to_indices = {v: k for k, v in _NUMPY_DTYPES_MAPPING.items()}
+
+    def serialize(self, item: np.generic) -> tuple[bytes, str | None]:
+        dtype_indice = self._dtype_to_indices[item.dtype]
+        return np.uint32(dtype_indice).tobytes() + item.tobytes(), None
+
+    def deserialize(self, data: bytes) -> np.generic:
+        dtype = _NUMPY_DTYPES_MAPPING[np.frombuffer(data[0:4], np.uint32).item()]
+        return np.frombuffer(data[4:], dtype=dtype)[0]
+
+    def can_serialize(self, item: Any) -> bool:
+        return isinstance(item, (np.number, np.bool_)) and item.dtype in self._dtype_to_indices
 
 
 class NoHeaderNumpySerializer(Serializer):
@@ -2222,6 +2242,7 @@ _SERIALIZERS = OrderedDict(
         "bytes": BytesSerializer(),
         "no_header_numpy": NoHeaderNumpySerializer(),
         "numpy": NumpySerializer(),
+        "numpy_scalar": NumpyScalarSerializer(),
         "no_header_tensor": NoHeaderTensorSerializer(),
         "tensor": TensorSerializer(),
         "json": JsonSerializer(),
