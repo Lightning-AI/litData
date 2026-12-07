@@ -299,6 +299,10 @@ def test_numpy_serializer_zero_dim_array():
     assert restored.dtype == np.float32
     assert restored == array
 
+    assert not serializer.can_serialize(np.array("abc"))
+    assert not serializer.can_serialize(np.array(None, dtype=object))
+    assert not serializer.can_serialize(np.array(1, dtype=">i4"))
+
 
 def test_numpy_scalar_serializer():
     serializer = NumpyScalarSerializer()

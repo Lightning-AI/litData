@@ -507,8 +507,13 @@ class NumpySerializer(Serializer):
         return np.reshape(tensor, shape)
 
     def can_serialize(self, item: np.ndarray) -> bool:
-        # 1-D arrays go to ``NoHeaderNumpySerializer``; this one takes 0-D and N-D arrays.
-        return isinstance(item, np.ndarray) and len(item.shape) != 1
+        if not isinstance(item, np.ndarray):
+            return False
+        # 1-D arrays go to ``NoHeaderNumpySerializer``. Of the 0-D arrays, only numeric and
+        # bool ones are taken; the rest keep falling back to later serializers.
+        if len(item.shape) == 0:
+            return item.dtype.kind in "biufc" and item.dtype in self._dtype_to_indices
+        return len(item.shape) > 1
 
 
 class NumpyScalarSerializer(Serializer):
