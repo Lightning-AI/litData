@@ -1,0 +1,822 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Token-aware, scheduled, and live-dynamic lane mixture primitives for ``litdata.pipeline``."""
+
+from __future__ import annotations
+
+import math
+import threading
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from typing import Any, Generic, Literal, TypeVar
+
+from litdata.pipeline.lanes import DatasetLaneSource
+from litdata.pipeline.types import FlushSentinel, LaneEndSentinel, PipelineRecord
+from litdata.streaming.combined import (
+    DEFAULT_FALLBACK_TOKENS_PER_BYTE,
+    ExhaustionPolicy,
+    TokenCalibration,
+    WeightMode,
+    WeightSchedule,
+    _avg_bytes_from_chunks_config,
+    _normalize_weights,
+    _token_to_sample_weights,
+    estimate_tokens_per_byte,
+)
+from litdata.streaming.elastic import ChunkAssignmentPolicy
+
+__all__ = [
+    "DEFAULT_FALLBACK_TOKENS_PER_BYTE",
+    "DynamicMixtureController",
+    "ExhaustionPolicy",
+    "MixtureLaneSource",
+    "SmoothWeightedRoundRobin",
+    "TokenCalibration",
+    "WeightMode",
+    "WeightSchedule",
+    "estimate_tokens_per_byte",
+]
+
+K = TypeVar("K")
+
+
+class SmoothWeightedRoundRobin(Generic[K]):
+    """Deterministic deficit-tracking Smooth Weighted Round Robin (SWRR) selector.
+
+    Supports both sample weighting (``weight=1.0``) and variable token weighting,
+    multi-component packed records via :meth:`record_multi`, live target updates,
+    and O(M) checkpoint serialization.
+    """
+
+    def __init__(self, target: Mapping[K, float], order: Sequence[K] | None = None) -> None:
+        keys = list(order) if order is not None else list(target.keys())
+        pos = {k: float(target[k]) for k in keys if k in target and float(target[k]) > 0.0}
+        total = sum(pos.values())
+        if total <= 0.0:
+            self._target: dict[K, float] = {}
+            self._order: list[K] = []
+            self._index: dict[K, int] = {}
+        else:
+            self._target = {k: v / total for k, v in pos.items()}
+            self._order = [k for k in keys if k in self._target]
+            self._index = {k: i for i, k in enumerate(self._order)}
+        self._emitted: dict[K, float] = defaultdict(float)
+        self._total: float = 0.0
+
+    @property
+    def target_ratios(self) -> dict[K, float]:
+        return dict(self._target)
+
+    @property
+    def total_emitted(self) -> float:
+        return self._total
+
+    def get_deficits(self) -> dict[K, float]:
+        on_target_total = sum(self._emitted.get(k, 0.0) for k in self._target)
+        effective_total = max(1.0, on_target_total)
+        return {k: self._target[k] * effective_total - self._emitted.get(k, 0.0) for k in self._target}
+
+    def peek(self) -> K | None:
+        active = [k for k in self._order if k in self._target]
+        if not active:
+            return None
+        deficits = self.get_deficits()
+        return max(active, key=lambda k: (deficits[k], -self._index[k]))
+
+    def select(self, available: set[K]) -> K | None:
+        active = [k for k in self._order if k in available and k in self._target]
+        if not active:
+            return None
+        if len(active) == 1:
+            return active[0]
+        deficits = self.get_deficits()
+        return max(active, key=lambda k: (deficits[k], -self._index[k]))
+
+    def record(self, component: K, weight: float = 1.0) -> None:
+        w = float(weight)
+        self._emitted[component] += w
+        self._total += w
+
+    def record_multi(self, contributions: Mapping[K, float]) -> None:
+        for component, weight in contributions.items():
+            w = float(weight)
+            self._emitted[component] += w
+            self._total += w
+
+    def update_target(self, new_target: Mapping[K, float], *, forget_history: bool = False) -> None:
+        pos = {k: float(v) for k, v in new_target.items() if float(v) > 0.0}
+        total = sum(pos.values())
+        if total <= 0.0:
+            self._target = {}
+            return
+        self._target = {k: v / total for k, v in pos.items()}
+        for k in self._target:
+            if k not in self._index:
+                self._index[k] = len(self._order)
+                self._order.append(k)
+        if forget_history:
+            self._emitted.clear()
+            self._total = 0.0
+
+    def actual_ratios(self) -> dict[K, float]:
+        if self._total <= 0.0:
+            return {}
+        return {k: v / self._total for k, v in self._emitted.items() if v > 0.0}
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "target": list(self._target.items()),
+            "order": list(self._order),
+            "emitted": list(self._emitted.items()),
+            "total": float(self._total),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        self._target = {k: float(v) for k, v in state.get("target", [])}
+        self._order = list(state.get("order", []))
+        self._index = {k: i for i, k in enumerate(self._order)}
+        self._emitted = defaultdict(float, ((k, float(v)) for k, v in state.get("emitted", [])))
+        self._total = float(state.get("total", 0.0))
+
+
+class DynamicMixtureController:
+    """Thread-safe controller for live adaptive mixture weights (e.g., RL curricula).
+
+    Can be shared between training/rollout threads and the data pipeline without
+    restarting workers. Safe under Python 3.14t free-threading.
+    """
+
+    def __init__(
+        self,
+        initial_weights: Sequence[float] | Mapping[str, float],
+        *,
+        source_names: Sequence[str] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        if isinstance(initial_weights, Mapping):
+            self._names: tuple[str, ...] = tuple(initial_weights.keys())
+            weights = [float(initial_weights[n]) for n in self._names]
+        else:
+            weights = [float(w) for w in initial_weights]
+            if source_names is not None:
+                if len(source_names) != len(weights):
+                    raise ValueError(
+                        f"source_names length ({len(source_names)}) must match weights ({len(weights)})"
+                    )
+                self._names = tuple(str(n) for n in source_names)
+            else:
+                self._names = tuple(f"source_{i}" for i in range(len(weights)))
+
+        self._weights: list[float] = _normalize_weights(weights)
+        self._version: int = 0
+        self._live_override: bool = False
+        self._reward_ema: dict[str, float] = {}
+
+    @property
+    def source_names(self) -> tuple[str, ...]:
+        return self._names
+
+    def __getstate__(self) -> dict[str, Any]:
+        with self._lock:
+            state = self.__dict__.copy()
+            state.pop("_lock", None)
+            return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+
+    @property
+    def version(self) -> int:
+        return self._version
+
+    @property
+    def is_live_override(self) -> bool:
+        return self._live_override
+
+    def mark_live_override(self, active: bool = True) -> None:
+        with self._lock:
+            self._live_override = bool(active)
+
+    def bind_source_names(self, names: Sequence[str]) -> None:
+        with self._lock:
+            if len(names) != len(self._weights):
+                raise ValueError(
+                    f"DynamicMixtureController has {len(self._weights)} weights, "
+                    f"but mixture has {len(names)} sources ({list(names)})."
+                )
+            self._names = tuple(str(n) for n in names)
+
+    def get_weights(self) -> list[float]:
+        with self._lock:
+            return list(self._weights)
+
+    def set_weights(self, new_weights: Sequence[float] | Mapping[str | int, float]) -> list[float]:
+        """Atomically update target mixture weights from a sequence or ``{name_or_idx: weight}`` mapping."""
+        with self._lock:
+            if isinstance(new_weights, Mapping):
+                resolved = list(self._weights)
+                name_to_idx = {name: i for i, name in enumerate(self._names)}
+                for k, v in new_weights.items():
+                    if isinstance(k, int):
+                        idx = k
+                    elif k in name_to_idx:
+                        idx = name_to_idx[k]
+                    else:
+                        raise KeyError(f"Unknown mixture source {k!r}; valid names: {self._names}")
+                    resolved[idx] = float(v)
+                normed = _normalize_weights(resolved)
+            else:
+                if len(new_weights) != len(self._weights):
+                    raise ValueError(f"Expected {len(self._weights)} weights, got {len(new_weights)}.")
+                normed = _normalize_weights(new_weights)
+            self._weights = normed
+            self._live_override = True
+            self._version += 1
+            return list(self._weights)
+
+    def update_from_rewards(
+        self,
+        source_rewards: Mapping[str | int, float],
+        *,
+        temperature: float = 1.0,
+        min_weight: float = 0.05,
+        mode: Literal["inverse_reward", "boltzmann", "learning_progress"] = "inverse_reward",
+        ema_alpha: float = 0.3,
+    ) -> list[float]:
+        """Update RL curriculum weights from per-source rollout reward statistics.
+
+        - ``"inverse_reward"``: upsamples harder/lower-reward sources via ``softmax(-reward / temperature)``.
+        - ``"boltzmann"``: upsamples higher-reward sources via ``softmax(+reward / temperature)``.
+        - ``"learning_progress"``: upsamples sources with highest absolute reward delta vs EMA.
+        """
+        if temperature <= 0.0 or not math.isfinite(temperature):
+            raise ValueError(f"temperature must be finite and > 0, got {temperature}")
+        if not (0.0 <= min_weight < 1.0 / max(1, len(self._weights))):
+            min_weight = min(max(0.0, min_weight), 0.5 / max(1, len(self._weights)))
+
+        with self._lock:
+            name_to_idx = {name: i for i, name in enumerate(self._names)}
+            scores = [0.0 for _ in self._weights]
+            provided = set()
+            for key, raw_r in source_rewards.items():
+                idx = key if isinstance(key, int) else name_to_idx[str(key)]
+                r = float(raw_r)
+                name = self._names[idx]
+                prev = self._reward_ema.get(name, r)
+                self._reward_ema[name] = (1.0 - ema_alpha) * prev + ema_alpha * r
+                provided.add(idx)
+                if mode == "inverse_reward":
+                    scores[idx] = -r / temperature
+                elif mode == "boltzmann":
+                    scores[idx] = r / temperature
+                elif mode == "learning_progress":
+                    scores[idx] = abs(r - prev) / temperature
+                else:
+                    raise ValueError(f"Unknown reward update mode: {mode!r}")
+
+            if not provided:
+                return list(self._weights)
+
+            max_s = max(scores[i] for i in provided)
+            exp_scores = [
+                math.exp(scores[i] - max_s) if i in provided else self._weights[i]
+                for i in range(len(self._weights))
+            ]
+            raw_normed = _normalize_weights(exp_scores)
+            n = len(raw_normed)
+            floor_total = min_weight * n
+            adjusted = [min_weight + (1.0 - floor_total) * w for w in raw_normed]
+            self._weights = _normalize_weights(adjusted)
+            self._live_override = True
+            self._version += 1
+            return list(self._weights)
+
+    def state_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "names": list(self._names),
+                "weights": list(self._weights),
+                "version": int(self._version),
+                "live_override": bool(self._live_override),
+                "reward_ema": dict(self._reward_ema),
+            }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        with self._lock:
+            if "names" in state:
+                self._names = tuple(str(n) for n in state["names"])
+            if "weights" in state:
+                self._weights = _normalize_weights(state["weights"])
+            self._version = int(state.get("version", self._version + 1))
+            self._live_override = bool(state.get("live_override", self._live_override))
+            self._reward_ema = {str(k): float(v) for k, v in state.get("reward_ema", {}).items()}
+
+
+class MixtureLaneSource:
+    """Lane-independent multi-source mixture with token-aware weights, schedules, live steering, and O(L*M) checkpoints.
+
+    Every logical lane ``l`` maintains its own component cursors, SWRR deficit tracker,
+    repeat counts, exhaustion mask, and flush counter — making lane ``l``'s emitted record
+    stream 100% invariant to ``world_size`` and ``num_workers``.
+    """
+
+    def __init__(
+        self,
+        sources: Sequence[Any] | Mapping[str, Any],
+        *,
+        weights: Sequence[float] | Mapping[str, float] | None = None,
+        schedule: WeightSchedule | None = None,
+        controller: DynamicMixtureController | None = None,
+        weight_mode: WeightMode = "samples",
+        tokens_per_byte: Sequence[float] | float | None = None,
+        tokens_per_sample: Sequence[float] | None = None,
+        tokenizer: Any | None = None,
+        calibration_samples: int = 256,
+        exhaustion_policy: ExhaustionPolicy | Sequence[ExhaustionPolicy] | Mapping[str, ExhaustionPolicy] = "stop",
+        max_repeats: int | Sequence[int | None] | Mapping[str, int | None] | None = None,
+        num_lanes: int = 64,
+        seed: int = 42,
+        epoch: int = 0,
+        shuffle: bool = True,
+        chunk_assignment: ChunkAssignmentPolicy = "interleaved",
+        flush_every_k_chunks: int = 8,
+    ) -> None:
+        if isinstance(sources, Mapping):
+            names = [str(k) for k in sources]
+            raw_sources = list(sources.values())
+        else:
+            raw_sources = list(sources)
+            names = [f"source_{i}" for i in range(len(raw_sources))]
+
+        if not raw_sources:
+            raise ValueError("MixtureLaneSource requires at least one source")
+
+        if weight_mode not in ("samples", "tokens"):
+            raise ValueError(f"weight_mode must be 'samples' or 'tokens', got {weight_mode!r}")
+
+        self.num_lanes = int(num_lanes)
+        self.seed = int(seed)
+        self.epoch = int(epoch)
+        self.shuffle = bool(shuffle)
+        self.weight_mode: WeightMode = weight_mode
+        self.flush_every_k_chunks = max(0, int(flush_every_k_chunks))
+        self.schedule: WeightSchedule | None = schedule
+        self._source_names: tuple[str, ...] = tuple(names)
+        self._name_to_id: dict[str, int] = {n: i for i, n in enumerate(names)}
+
+        # Build child lane sources (with flush disabled at child level; mixture owns lane flush rounds)
+        self._children: list[DatasetLaneSource] = [
+            DatasetLaneSource(
+                src,
+                name=name,
+                source_id=idx,
+                num_lanes=self.num_lanes,
+                seed=self.seed + idx * 1009,
+                epoch=self.epoch,
+                shuffle=self.shuffle,
+                chunk_assignment=chunk_assignment,
+                flush_every_k_chunks=0,
+            )
+            for idx, (name, src) in enumerate(zip(names, raw_sources))
+        ]
+
+        n = len(self._children)
+
+        # Resolve exhaustion policy per source
+        self._exhaustion_policies = self._parse_per_source_policy(exhaustion_policy, names)
+        self._max_repeats = self._parse_per_source_repeats(max_repeats, names)
+
+        # Resolve weights / controller
+        if controller is not None:
+            controller.bind_source_names(names)
+            controller.mark_live_override(True)
+            self._controller = controller
+            base_weights = controller.get_weights()
+        else:
+            if schedule is not None:
+                if schedule.num_components != n:
+                    raise ValueError(f"schedule has {schedule.num_components} components, expected {n}")
+                base_weights = schedule.weights_at(0.0)
+            elif weights is None:
+                lengths = [max(1, c.total_items) for c in self._children]
+                base_weights = _normalize_weights(lengths)
+            elif isinstance(weights, Mapping):
+                base_weights = _normalize_weights([float(weights[name]) for name in names])
+            else:
+                if len(weights) != n:
+                    raise ValueError(f"weights length ({len(weights)}) must match sources ({n})")
+                base_weights = _normalize_weights(weights)
+            self._controller = DynamicMixtureController(base_weights, source_names=names)
+
+        # Resolve token calibration if weight_mode == "tokens" or token schedule
+        self._tokens_per_sample: list[float] = [1.0 for _ in range(n)]
+        self._token_calibrations: list[TokenCalibration] | None = None
+        if weight_mode == "tokens" or (schedule is not None and schedule.unit == "tokens"):
+            self._tokens_per_sample, self._token_calibrations = self._calibrate_sources(
+                [c.dataset for c in self._children],
+                tokens_per_byte=tokens_per_byte,
+                tokens_per_sample=tokens_per_sample,
+                tokenizer=tokenizer,
+                calibration_samples=calibration_samples,
+                seed=self.seed,
+            )
+
+        # Per-lane mixture state (created lazily on demand)
+        self._lane_state_map: dict[int, dict[str, Any]] = {}
+
+    @staticmethod
+    def _parse_per_source_policy(
+        policy: ExhaustionPolicy | Sequence[ExhaustionPolicy] | Mapping[str, ExhaustionPolicy],
+        names: Sequence[str],
+    ) -> list[ExhaustionPolicy]:
+        valid = {"stop", "repeat", "reshuffle_on_repeat", "redistribute"}
+        if isinstance(policy, str):
+            if policy not in valid:
+                raise ValueError(f"Invalid exhaustion_policy: {policy!r}")
+            return [policy for _ in names]  # type: ignore[misc]
+        if isinstance(policy, Mapping):
+            out: list[ExhaustionPolicy] = []
+            for name in names:
+                p = policy.get(name, "stop")
+                if p not in valid:
+                    raise ValueError(f"Invalid exhaustion_policy for {name!r}: {p!r}")
+                out.append(p)
+            return out
+        if len(policy) != len(names):
+            raise ValueError(f"exhaustion_policy length ({len(policy)}) must match sources ({len(names)})")
+        for p in policy:
+            if p not in valid:
+                raise ValueError(f"Invalid exhaustion_policy: {p!r}")
+        return list(policy)
+
+    @staticmethod
+    def _parse_per_source_repeats(
+        max_repeats: int | Sequence[int | None] | Mapping[str, int | None] | None,
+        names: Sequence[str],
+    ) -> list[int | None]:
+        if max_repeats is None:
+            return [None for _ in names]
+        if isinstance(max_repeats, int):
+            return [max_repeats for _ in names]
+        if isinstance(max_repeats, Mapping):
+            return [None if max_repeats.get(n) is None else int(max_repeats[n]) for n in names]  # type: ignore[arg-type]
+        if len(max_repeats) != len(names):
+            raise ValueError(f"max_repeats length ({len(max_repeats)}) must match sources ({len(names)})")
+        return [None if r is None else int(r) for r in max_repeats]
+
+    @staticmethod
+    def _calibrate_sources(
+        datasets: Sequence[Any],
+        *,
+        tokens_per_byte: Sequence[float] | float | None,
+        tokens_per_sample: Sequence[float] | None,
+        tokenizer: Any | None,
+        calibration_samples: int,
+        seed: int,
+    ) -> tuple[list[float], list[TokenCalibration]]:
+        n = len(datasets)
+        if tokens_per_sample is not None:
+            if len(tokens_per_sample) != n:
+                raise ValueError(f"tokens_per_sample length ({len(tokens_per_sample)}) must match sources ({n})")
+            costs = [float(x) for x in tokens_per_sample]
+            calibs = [
+                TokenCalibration(
+                    tokens_per_byte=DEFAULT_FALLBACK_TOKENS_PER_BYTE,
+                    avg_bytes_per_sample=c / DEFAULT_FALLBACK_TOKENS_PER_BYTE,
+                    avg_tokens_per_sample=c,
+                    samples_measured=0,
+                    source="metadata",
+                )
+                for c in costs
+            ]
+            return costs, calibs
+
+        tpb_list: list[float] | None = None
+        if isinstance(tokens_per_byte, (int, float)):
+            tpb_list = [float(tokens_per_byte) for _ in range(n)]
+        elif tokens_per_byte is not None:
+            if len(tokens_per_byte) != n:
+                raise ValueError(f"tokens_per_byte length ({len(tokens_per_byte)}) must match sources ({n})")
+            tpb_list = [float(x) for x in tokens_per_byte]
+
+        calibs = []
+        costs = []
+        for idx, ds in enumerate(datasets):
+            if tpb_list is not None:
+                tpb = tpb_list[idx]
+                meta_bytes = _avg_bytes_from_chunks_config(ds)
+                if meta_bytes is None:
+                    est = estimate_tokens_per_byte(
+                        ds,
+                        tokenizer=None,
+                        num_samples=calibration_samples,
+                        seed=seed + idx,
+                        fallback_tokens_per_byte=tpb,
+                    )
+                    avg_bytes = est.avg_bytes_per_sample
+                else:
+                    avg_bytes = meta_bytes
+                cal = TokenCalibration(
+                    tokens_per_byte=tpb,
+                    avg_bytes_per_sample=avg_bytes,
+                    avg_tokens_per_sample=max(1.0, avg_bytes * tpb),
+                    samples_measured=0,
+                    source="metadata",
+                )
+            else:
+                cal = estimate_tokens_per_byte(
+                    ds,
+                    tokenizer=tokenizer,
+                    num_samples=calibration_samples,
+                    seed=seed + idx,
+                )
+            calibs.append(cal)
+            costs.append(max(1e-9, cal.avg_tokens_per_sample))
+        return costs, calibs
+
+    @property
+    def source_names(self) -> tuple[str, ...]:
+        return self._source_names
+
+    @property
+    def name_to_id(self) -> dict[str, int]:
+        return dict(self._name_to_id)
+
+    @property
+    def controller(self) -> DynamicMixtureController:
+        return self._controller
+
+    @property
+    def tokens_per_sample(self) -> list[float]:
+        return list(self._tokens_per_sample)
+
+    @property
+    def token_calibrations(self) -> list[TokenCalibration] | None:
+        return self._token_calibrations
+
+    def set_controller(self, controller: DynamicMixtureController) -> None:
+        controller.bind_source_names(self._source_names)
+        self._controller = controller
+        controller.mark_live_override(True)
+
+    def set_weights(self, new_weights: Sequence[float] | Mapping[str | int, float]) -> list[float]:
+        return self._controller.set_weights(new_weights)
+
+    def get_weights(self) -> list[float]:
+        return self._controller.get_weights()
+
+    def set_flush_every_k_chunks(self, k: int) -> None:
+        self.flush_every_k_chunks = max(0, int(k))
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        for child in self._children:
+            child.set_epoch(self.epoch)
+        self._lane_state_map.clear()
+
+    def clone_fresh(self) -> MixtureLaneSource:
+        clone = MixtureLaneSource.__new__(MixtureLaneSource)
+        clone.num_lanes = self.num_lanes
+        clone.seed = self.seed
+        clone.epoch = self.epoch
+        clone.shuffle = self.shuffle
+        clone.weight_mode = self.weight_mode
+        clone.flush_every_k_chunks = self.flush_every_k_chunks
+        clone.schedule = self.schedule
+        clone._source_names = self._source_names
+        clone._name_to_id = dict(self._name_to_id)
+        clone._children = [c.clone_fresh() for c in self._children]
+        clone._exhaustion_policies = list(self._exhaustion_policies)
+        clone._max_repeats = list(self._max_repeats)
+        clone._controller = self._controller  # Share live controller intentionally!
+        clone._tokens_per_sample = list(self._tokens_per_sample)
+        clone._token_calibrations = self._token_calibrations
+        clone._lane_state_map = {}
+        return clone
+
+    def _effective_sample_weights(self, lane_step: int, lane_tokens: float) -> list[float]:
+        if self._controller.is_live_override or self.schedule is None:
+            target = self._controller.get_weights()
+        else:
+            pos = lane_tokens if self.schedule.unit == "tokens" else float(lane_step)
+            target = self.schedule.weights_at(pos)
+        if self.weight_mode == "tokens":
+            return _token_to_sample_weights(target, self._tokens_per_sample)
+        return target
+
+    def _ensure_lane(self, lane_id: int) -> dict[str, Any]:
+        st = self._lane_state_map.get(lane_id)
+        if st is not None:
+            return st
+        n = len(self._children)
+        eff = self._effective_sample_weights(0, 0.0)
+        swrr: SmoothWeightedRoundRobin[int] = SmoothWeightedRoundRobin(
+            {i: eff[i] for i in range(n)},
+            order=list(range(n)),
+        )
+        # Keep per-lane clones of child epoch plans if reshuffling on repeat
+        st = {
+            "swrr": swrr,
+            "seq_id": 0,
+            "step": 0,
+            "tokens_yielded": 0.0,
+            "exhausted": [False for _ in range(n)],
+            "repeat_counts": [0 for _ in range(n)],
+            "done": False,
+            "last_chunk": {},
+            "chunks_seen": 0,
+            "flush_round": 0,
+            "pending_flush": False,
+            "last_weights": list(eff),
+            "last_controller_version": self._controller.version,
+            "child_sources": [c.clone_fresh() for c in self._children],
+        }
+        self._lane_state_map[lane_id] = st
+        return st
+
+    def lane_state(self, lane_id: int) -> dict[str, Any]:
+        st = self._ensure_lane(lane_id)
+        return {
+            "swrr": st["swrr"].state_dict(),
+            "seq_id": int(st["seq_id"]),
+            "step": int(st["step"]),
+            "tokens_yielded": float(st["tokens_yielded"]),
+            "exhausted": list(st["exhausted"]),
+            "repeat_counts": list(st["repeat_counts"]),
+            "done": bool(st["done"]),
+            "last_chunk": {str(k): int(v) for k, v in st["last_chunk"].items()},
+            "chunks_seen": int(st["chunks_seen"]),
+            "flush_round": int(st["flush_round"]),
+            "pending_flush": bool(st["pending_flush"]),
+            "last_weights": list(st["last_weights"]),
+            "children": [child.lane_state(lane_id) for child in st["child_sources"]],
+            "controller": self._controller.state_dict() if self._controller.is_live_override else None,
+        }
+
+    def restore_lane_state(self, lane_id: int, state: Mapping[str, Any]) -> None:
+        st = self._ensure_lane(lane_id)
+        st["swrr"].load_state_dict(state["swrr"])
+        st["seq_id"] = int(state.get("seq_id", 0))
+        st["step"] = int(state.get("step", 0))
+        st["tokens_yielded"] = float(state.get("tokens_yielded", 0.0))
+        st["exhausted"] = [bool(x) for x in state.get("exhausted", st["exhausted"])]
+        st["repeat_counts"] = [int(x) for x in state.get("repeat_counts", st["repeat_counts"])]
+        st["done"] = bool(state.get("done", False))
+        st["last_chunk"] = {int(k): int(v) for k, v in state.get("last_chunk", {}).items()}
+        st["chunks_seen"] = int(state.get("chunks_seen", 0))
+        st["flush_round"] = int(state.get("flush_round", 0))
+        st["pending_flush"] = bool(state.get("pending_flush", False))
+        st["last_weights"] = [float(x) for x in state.get("last_weights", st["last_weights"])]
+        for child, child_st in zip(st["child_sources"], state.get("children", [])):
+            child.restore_lane_state(lane_id, child_st)
+        if state.get("controller") is not None and (self._controller.is_live_override or state["controller"].get("live_override")):
+            self._controller.load_state_dict(state["controller"])
+            st["last_controller_version"] = self._controller.version
+
+    def _sync_lane_weights(self, st: dict[str, Any]) -> None:
+        live = self._controller.is_live_override
+        if not live and self.schedule is None:
+            return
+        if live and st["last_controller_version"] == self._controller.version:
+            return
+        eff = self._effective_sample_weights(st["step"], st["tokens_yielded"])
+        st["last_controller_version"] = self._controller.version
+        if any(abs(a - b) > 1e-12 for a, b in zip(eff, st["last_weights"])):
+            st["last_weights"] = list(eff)
+            active_target = {
+                i: eff[i] for i in range(len(eff)) if not st["exhausted"][i] and eff[i] > 0.0
+            }
+            # Forget stale emission history on scheduled/live weight shifts so new weights apply immediately!
+            st["swrr"].update_target(active_target, forget_history=True)
+
+    def next_event_for_lane(self, lane_id: int) -> PipelineRecord | FlushSentinel | LaneEndSentinel:
+        """Pull the next mixed record, flush sentinel, or end sentinel for ``lane_id``."""
+        st = self._ensure_lane(lane_id)
+
+        if st["pending_flush"]:
+            st["pending_flush"] = False
+            st["flush_round"] += 1
+            return FlushSentinel(
+                lane_id=lane_id,
+                chunk_round=st["flush_round"],
+                reason="periodic",
+                source_cursor_after=self.lane_state(lane_id),
+            )
+
+        if st["done"]:
+            return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
+
+        swrr: SmoothWeightedRoundRobin[int] = st["swrr"]
+        n = len(self._children)
+
+        while True:
+            self._sync_lane_weights(st)
+            available = {i for i in range(n) if not st["exhausted"][i]}
+            if not available:
+                st["done"] = True
+                return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
+
+            chosen = swrr.select(available)
+            if chosen is None:
+                st["done"] = True
+                return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
+
+            child: DatasetLaneSource = st["child_sources"][chosen]
+            ev = child.next_event_for_lane(lane_id)
+            if isinstance(ev, PipelineRecord):
+                swrr.record(chosen, 1.0)
+                seq_id = st["seq_id"]
+                st["seq_id"] = seq_id + 1
+                st["step"] += 1
+                st["tokens_yielded"] += self._tokens_per_sample[chosen]
+
+                # Track chunk transitions across the lane for periodic flush_every_k_chunks
+                prev_chunk = st["last_chunk"].get(chosen)
+                if prev_chunk is not None and prev_chunk != ev.chunk_id and self.flush_every_k_chunks > 0:
+                    st["chunks_seen"] += 1
+                    if st["chunks_seen"] >= self.flush_every_k_chunks:
+                        st["chunks_seen"] = 0
+                        st["pending_flush"] = True
+                st["last_chunk"][chosen] = ev.chunk_id
+
+                return PipelineRecord(
+                    payload=ev.payload,
+                    lane_id=lane_id,
+                    seq_id=seq_id,
+                    source_id=chosen,
+                    source_name=self._source_names[chosen],
+                    chunk_id=ev.chunk_id,
+                    item_id=ev.item_id,
+                    source_cursor_after=self.lane_state(lane_id),
+                )
+
+            # Child lane ended -> apply exhaustion policy
+            policy = self._exhaustion_policies[chosen]
+            if policy == "stop":
+                st["done"] = True
+                return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
+
+            if policy in ("repeat", "reshuffle_on_repeat"):
+                limit = self._max_repeats[chosen]
+                if limit is None or st["repeat_counts"][chosen] < limit:
+                    st["repeat_counts"][chosen] += 1
+                    new_epoch = self.epoch + (
+                        st["repeat_counts"][chosen] * 10_000 if policy == "reshuffle_on_repeat" else 0
+                    )
+                    child.set_epoch(new_epoch)
+                    ev2 = child.next_event_for_lane(lane_id)
+                    if isinstance(ev2, PipelineRecord):
+                        swrr.record(chosen, 1.0)
+                        seq_id = st["seq_id"]
+                        st["seq_id"] = seq_id + 1
+                        st["step"] += 1
+                        st["tokens_yielded"] += self._tokens_per_sample[chosen]
+                        st["last_chunk"][chosen] = ev2.chunk_id
+                        return PipelineRecord(
+                            payload=ev2.payload,
+                            lane_id=lane_id,
+                            seq_id=seq_id,
+                            source_id=chosen,
+                            source_name=self._source_names[chosen],
+                            chunk_id=ev2.chunk_id,
+                            item_id=ev2.item_id,
+                            source_cursor_after=self.lane_state(lane_id),
+                        )
+
+            # Exhausted -> redistribute or finish if no remaining active sources
+            st["exhausted"][chosen] = True
+            remaining_target = {
+                i: st["last_weights"][i]
+                for i in range(n)
+                if not st["exhausted"][i] and st["last_weights"][i] > 0.0
+            }
+            if not remaining_target:
+                st["done"] = True
+                return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
+            swrr.update_target(remaining_target, forget_history=False)
+
+    def describe(self) -> str:
+        weights_str = ", ".join(f"{n}={w:.3f}" for n, w in zip(self._source_names, self.get_weights()))
+        sched_str = (
+            f", schedule={self.schedule.interpolation}({self.schedule.unit})" if self.schedule is not None else ""
+        )
+        return (
+            f"MixtureLaneSource(sources=[{weights_str}], weight_mode={self.weight_mode!r}, "
+            f"lanes={self.num_lanes}, exhaustion={self._exhaustion_policies}{sched_str})"
+        )
+
+    def estimated_memory_bytes(self, num_owned_lanes: int) -> int:
+        return sum(c.estimated_memory_bytes(num_owned_lanes) for c in self._children) + num_owned_lanes * 1024
