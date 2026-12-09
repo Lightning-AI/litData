@@ -16,6 +16,7 @@ from typing import Any
 from litdata.__about__ import *  # noqa: F403
 from litdata.constants import _LIGHTNING_SDK_AVAILABLE
 from litdata.exceptions import ChunkWaitTimeoutError
+from litdata.pipeline import Pipeline
 from litdata.processing.complete import complete_dataset, is_complete_dataset
 from litdata.processing.functions import map, merge_datasets, optimize, walk
 from litdata.processing.media_folder import iter_webdataset_tar, list_media_folder
@@ -64,6 +65,7 @@ __all__ = [
     "TokensLoader",
     "TemporalArrayLoader",
     "ParallelStreamingDataset",
+    "Pipeline",
     "WeightSchedule",
     "WeightScheduler",
     "LambdaWeightScheduler",
