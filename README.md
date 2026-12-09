@@ -1,33 +1,44 @@
 <div align="center">
 <h1>
-  Speed up model training by fixing data loading
-</h1>  
+  High-throughput data streaming, elastic mixtures &amp; distributed preprocessing for PyTorch
+</h1>
 <img src="https://pl-flash-data.s3.amazonaws.com/lit_data_logo.webp" alt="LitData" width="800px"/>
 
-&nbsp;
 &nbsp;
 
 <table>
 <tr>
 <td valign="top" align="left">
 
-**Transform**
+**Stream &amp; Scale**
 
-✅ Parallelize data processing  
-✅ Create vector embeddings  
-✅ Run distributed inference  
-✅ Scrape websites at scale
+✅ Stream raw cloud files with zero prep  
+✅ Up to 20× faster chunked streaming  
+✅ Native threaded loader &amp; Python 3.14t  
+✅ Zero-copy SHM &amp; optional `iceoryx2` IPC  
+✅ S3, GCS, Azure, R2, HF Hub &amp; POSIX-fast
 
 </td>
 <td valign="top" align="left">
 
-**Optimize / Stream**
+**Mix, Pack &amp; Resume**
 
-✅ Stream raw files with no prep  
-✅ Stream large cloud datasets  
-✅ Accelerate training by 20x  
-✅ Pause and resume data streaming  
-✅ Use remote data without local loading
+✅ Composable `Pipeline` (tokenize, pack, RL)  
+✅ PyTorch-style `WeightScheduler` curricula  
+✅ O(L) elastic resume across rank resizes  
+✅ Live `set_weights()` &amp; 50+ source mixtures  
+✅ Keyed lookup &amp; in-place `dataset_update`
+
+</td>
+<td valign="top" align="left">
+
+**Transform &amp; Optimize**
+
+✅ Distributed `optimize()` &amp; `map()`  
+✅ 14 typed multimodal wrappers  
+✅ Parquet, MDS, WebDataset &amp; HF Hub  
+✅ Zstd compression &amp; AES/RSA encryption  
+✅ Built-in tracing (`Litracer` / Perfetto)
 
 </td>
 </tr>
@@ -43,15 +54,14 @@
 <p align="center">
   <a href="https://lightning.ai/">Lightning AI</a> •
   <a href="#quick-start">Quick start</a> •
-  <a href="#litdata-vs-torchdata">vs torchdata</a> •
-  <a href="#speed-up-model-training">Optimize data</a> •
-  <a href="#transform-datasets">Transform data</a> •
-  <a href="#modality">Modality</a> •
-  <a href="#huggingface-datasets">Hugging Face Datasets</a> •
-  <a href="#key-features">Features</a> •
-  <a href="#stream-raw">Stream raw files</a> •
-  <a href="#resolve-paths">Paths & cloud URLs</a> •
   <a href="#benchmarks">Benchmarks</a> •
+  <a href="#litdata-vs-torchdata">vs torchdata</a> •
+  <a href="#speed-up-model-training">Stream &amp; Pipeline</a> •
+  <a href="#transform-datasets">Transform</a> •
+  <a href="#modality">Modality</a> •
+  <a href="#huggingface-datasets">Hugging Face</a> •
+  <a href="#key-features">Features</a> •
+  <a href="#resolve-paths">Cloud URLs</a> •
   <a href="#start-from-a-template">Templates</a> •
   <a href="#used-by">Used by</a> •
   <a href="#skills">Skills</a> •
@@ -69,27 +79,41 @@
 &nbsp;
 
 # Why LitData?
-Speeding up model training involves more than kernel tuning. Data loading frequently slows down training, because datasets are too large to fit on disk, consist of millions of small files, or stream slowly from the cloud. 
 
-LitData provides tools to preprocess and optimize datasets into a format that streams efficiently from any cloud or local source. It also includes a map operator for distributed data processing before optimization. This makes data pipelines faster, cloud-agnostic, and can improve training throughput by up to 20×.
+Modern training clusters stall on data long before they stall on kernels: datasets don't fit on local disk, buckets contain millions of small files, mixtures shift mid-run, and preemption forces elastic cluster resizes.
+
+**LitData** is a pure-PyTorch data engine that covers the full lifecycle — from **zero-prep raw streaming** (`StreamingRawDataset`) and **distributed preprocessing** (`optimize()` / `map()`) to **multi-GiB/s chunk streaming** (`StreamingDataset` + `StreamingDataLoader`) and **elastically resumable pretraining &amp; RL DAGs** (`Pipeline` + `WeightScheduler`).
+
+### Performance at a glance
+
+| Workload | Setup | Sustained throughput |
+| --- | --- | --- |
+| **LLM 4096-token blocks** (warm cache, DOP=16) | Python 3.14t, `backend="thread"` | **5.63 GTok/s** (`21.5 GiB/s`, `32 ms` TTFB) |
+| **VLM image+text PyTrees** (~222 KiB, DOP=16) | Python 3.14t, `backend="thread"` | **47.9 GiB/s** (`226.5k samp/s`, `38 ms` TTFB) |
+| **VLM PyTrees on GIL Python 3.13** (process IPC) | `ipc_backend="iceoryx2"` | **7.7–11.9 GiB/s** (`37–57k samp/s`) |
+| **Multi-node Cloudflare R2** (4 nodes, 32 ranks) | Python 3.14t + live resize `8→16→32→24` | **2.70 GiB/s** VLM · **2.02 GiB/s** text · **0 dupes / 0 skips** |
+| **Hugging Face Hub** (15 datasets) | `optimize_hf` vs HF `datasets` streaming | **12/15** fastest optimized · **all 15** beat HF streaming |
+
+Full tables &amp; methodology → [Benchmarks](#benchmarks).
 
 &nbsp;
 
 ## LitData vs torchdata <a id="litdata-vs-torchdata"></a>
 
-Different layers, not competitors: **LitData is a streaming layer with its own on-disk format, plus a no-conversion path for files you already have; [torchdata](https://github.com/meta-pytorch/data) is a toolkit of dataloading primitives with no format of its own.**
+Different layers, not competitors: **LitData is an end-to-end streaming and preprocessing engine with its own chunked format, elastic mixtures, and a zero-prep raw path; [torchdata](https://github.com/meta-pytorch/data) is a toolkit of composable dataloading primitives with no storage format of its own.**
 
 | | LitData | torchdata |
 |--|--|--|
-| Storage format | Own chunked binary format via [`optimize()`](#option-2-optimize-for-maximum-performance-); also reads Parquet, MDS, [raw files](#stream-raw) | None. Bring your own |
-| Remote data | Chunk-level streaming from S3, GCS, Azure, R2, HF Hub. Async batched downloads, prefetch, local cache, retries | Per-file reads (`FileLister` / `FileReader`, fsspec + smart_open). No chunk cache or prefetch pipeline |
-| Main API | `StreamingDataset` / `StreamingDataLoader`, `CombinedStreamingDataset` | `torchdata.nodes` iterators you chain yourself, `StatefulDataLoader` |
-| Mid-epoch resume | `StreamingDataLoader.state_dict()` / `load_state_dict()` | `StatefulDataLoader.state_dict()` / `load_state_dict()` |
-| Transforms | [`map()`](#transform-datasets) / `optimize()`. Preprocessing jobs that run before training and write a new dataset, distributed across machines | `ParallelMapper`. Transforms samples in the live pipeline, re-run every epoch |
+| Storage format | Own chunked binary format via [`optimize()`](#option-2-optimize-for-maximum-performance-); also reads Parquet, MDS, HF Hub, [raw files](#stream-raw) | None. Bring your own |
+| Remote data | Chunk-level streaming from S3, GCS, Azure, R2, HF Hub; async prefetch, local cache eviction, POSIX-fast mmap, retries | Per-file reads (`FileLister` / `FileReader`, fsspec + smart_open). No chunk cache or prefetch pipeline |
+| Execution &amp; IPC | `StreamingDataLoader` with `backend="process" \| "thread" \| "auto"` (Python 3.14t), SHM coalescing &amp; optional `iceoryx2` zero-copy IPC | Standard PyTorch process workers / `torchdata.nodes` |
+| Mixtures &amp; curricula | `CombinedStreamingDataset`, PyTorch-style `WeightScheduler`, live `set_weights()`, `Pipeline` (`.tokenize`, `.pack`, `.group_repeat`, `.mix_replay`) | Compose manually with `torchdata.nodes` |
+| Elastic resume | `state_dict()` / `load_state_dict()` with **O(L) logical lanes** — resize ranks or workers mid-run with 0 duplicates and 0 skips | `StatefulDataLoader.state_dict()` (per-worker state) |
+| Preprocessing | [`map()`](#transform-datasets) / `optimize()` distributed across machines; keyed lookup &amp; local `dataset_update()` | `ParallelMapper` (transforms live per epoch) |
 
-**Rule of thumb:** reach for **LitData** in most cases. It handles the streaming, caching, shuffling and resume for you. Reach for **torchdata** when you only want bare-bones primitives and are happy to build the loading pipeline yourself.
+**Rule of thumb:** reach for **LitData** when you want cloud-native throughput, elastic checkpointing, dynamic mixtures, or multimodal chunking out of the box. Reach for **torchdata** when you want low-level iterator building blocks and prefer to assemble your own loading stack.
 
-The two compose rather than compete: a `StreamingDataset` is an `IterableDataset`, so `torchdata.nodes.IterableWrapper` can pull straight from it.
+The two compose cleanly: `StreamingDataset` is an `IterableDataset`, so `torchdata.nodes.IterableWrapper` can pull straight from it.
 
 &nbsp;
 
@@ -116,27 +140,31 @@ requires **PyTorch 2.4 or newer**. CI exercises all three. Those versions are de
 
 Choose your workflow:
 
-🚀 [Speed up model training](#speed-up-model-training)    
-🚀 [Transform datasets](#transform-datasets)
+1. 🚀 [Stream existing files with zero prep (`StreamingRawDataset`)](#option-1-stream-existing-files-as-is---streamingrawdataset)
+2. ⚡ [Optimize once &amp; stream at peak speed (`optimize` → `StreamingDataset`)](#option-2-optimize-for-maximum-performance-)
+3. 🧬 [Build elastic pretraining &amp; RL mixtures (`Pipeline` + `WeightScheduler`)](#option-3-composable-pretraining--rl-pipelines---pipeline--weightscheduler)
+4. 🏭 [Parallelize preprocessing across machines (`map`)](#transform-datasets)
 
 &nbsp;
 
 <details>
   <summary>Advanced install</summary>
 
-Install all the extras
+Install all optional extras (cloud filesystems, compression, Parquet/Polars, Hugging Face, profiling):
+
 ```bash
 pip install 'litdata[extras]'
 ```
 
-On Linux/macOS, `[extras]` includes optional `uvloop` for a faster asyncio event loop used by `StreamingRawDataset` (stdlib asyncio is the fallback when it is not installed).
+- **Zero-copy process IPC (optional):** `pip install iceoryx2 msgpack` enables `StreamingDataLoader(..., ipc_backend="iceoryx2")` on Linux/macOS.
+- **Fast asyncio loop:** on Linux/macOS, `[extras]` includes optional `uvloop` for `StreamingRawDataset` (stdlib `asyncio` is used otherwise).
 
 </details>
 
 <details>
   <summary>AI agent skill (Cursor, Claude Code, …)</summary>
 
-Install the LitData expert skill so coding agents know the full API, path resolver, optimize/stream recipes, and internals. Full file map → [Skills](#skills).
+Install the LitData expert skill so coding agents know the full API, path resolver, `Pipeline` / `WeightScheduler` recipes, and internals. Full file map → [Skills](#skills).
 
 ```bash
 npx skills add Lightning-AI/litData
@@ -151,7 +179,7 @@ Source: [`.claude/skills/litdata/`](.claude/skills/litdata/) in this repository 
 ----
 
 # Speed up model training
-Stream datasets directly from cloud storage without local downloads. Choose the approach that fits your workflow:
+Stream datasets directly from cloud or local storage without full downloads. Pick the level of structure your workload needs:
 
 ## Option 1: Stream existing files as-is ⚡⚡ — `StreamingRawDataset`
 
@@ -160,10 +188,10 @@ Stream datasets directly from cloud storage without local downloads. Choose the 
 Details → [Stream raw files](#stream-raw).
 
 ```python
-from litdata import StreamingRawDataset
-from torch.utils.data import DataLoader
-from PIL import Image
 import io
+from PIL import Image
+from torch.utils.data import DataLoader
+from litdata import StreamingRawDataset
 
 dataset = StreamingRawDataset(
     "s3://my-bucket/raw-images/",  # or gs://, azure://, /teamspace/s3_connections/..., local path
@@ -187,12 +215,9 @@ for batch in loader:
 ✅ **Upgrade path:**        When I/O becomes the bottleneck, `optimize` → `StreamingDataset` for max throughput.    
 
 ## Option 2: Optimize for maximum performance ⚡⚡⚡  
-Accelerate model training (20x faster) by optimizing datasets for streaming directly from cloud storage. Work with remote data without local downloads with features like loading data subsets, accessing individual samples, and resumable streaming.
+Accelerate model training (up to 20× faster) by optimizing datasets into chunked binary format for streaming directly from cloud or local storage.
 
 **Step 1: Optimize your data (one-time setup)**
-
-Transform raw data into optimized chunks for maximum streaming speed.
-This step formats the dataset for fast loading by writing data in an efficient chunked binary format.
 
 ```python
 import numpy as np
@@ -212,26 +237,23 @@ def random_images(index):
 
 
 if __name__ == "__main__":
-    # Exactly one of chunk_bytes or chunk_size
+    # Pass exactly one of chunk_bytes or chunk_size
     ld.optimize(
-        fn=random_images,  # the function applied to each input
-        inputs=list(range(1000)),  # the inputs to the function (here it's a list of numbers)
-        output_dir="fast_data",  # optimized data is stored here
-        num_workers=4,  # the number of workers on the same machine
+        fn=random_images,
+        inputs=list(range(1000)),
+        output_dir="fast_data",
+        num_workers=4,
         chunk_bytes="64MB",  # default; see FAQ for larger samples
     )
 ```
 
-**Step 2: Put the data on the cloud**
+**Step 2: Upload to cloud storage (optional — local/NFS paths stream in-place via POSIX-fast)**
 
-Upload the data to a [Lightning Studio](https://lightning.ai) (backed by S3) or your own S3 bucket:
 ```bash
 aws s3 cp --recursive fast_data s3://my-bucket/fast_data
 ```
 
 **Step 3: Stream the data during training**
-
-Load the data by replacing the PyTorch Dataset and DataLoader with the StreamingDataset and StreamingDataLoader.
 
 ```python
 import litdata as ld
@@ -243,88 +265,124 @@ dataset = ld.StreamingDataset(
     seed=42,
 )
 
-
-# Custom collate function to handle the batch (optional)
-def collate_fn(batch):
-    return {
-        "image": [sample["image"] for sample in batch],
-        "class": [sample["class"] for sample in batch],
-    }
-
-
-dataloader = ld.StreamingDataLoader(dataset, batch_size=64, collate_fn=collate_fn)
-for sample in dataloader:
-    img, cls = sample["image"], sample["class"]
+# backend="auto" picks native threads on free-threaded Python 3.13t/3.14t and SHM-coalesced processes otherwise
+dataloader = ld.StreamingDataLoader(dataset, batch_size=64, num_workers=4, backend="auto")
+for batch in dataloader:
+    img, cls = batch["image"], batch["class"]
 ```
 
-**Keyed lookup and in-place patches** (needs `polars` and `optimize(..., key_fn=...)` or `build_keys_index`):
+**Keyed lookup and in-place patches** (requires `polars` and `optimize(..., key_fn=...)` or `build_keys_index`):
 
 ```python
 ld.optimize(fn=fn, inputs=inputs, output_dir="fast_data", chunk_bytes="64MB", key_fn=lambda s: s["id"])
 
 ds = ld.StreamingDataset("fast_data")
 sample = ds["entity-id"]  # str keys
-sample = ds.get_by_key(42)  # int entity keys; ds[42] is still positional
+sample = ds.get_by_key(42)  # int entity keys; ds[42] stays positional
 
 with ld.dataset_update("fast_data") as update:  # local directory only
     update["entity-id"] = {"id": "entity-id", "x": 1}
     update.commit()
 ```
 
-`mode="append"` continues chunk numbering. `use_checkpoint=True` tries to resume an interrupted optimize. They are not the same.
+> `mode="append"` continues chunk numbering; `use_checkpoint=True` resumes an interrupted `optimize`. They are not the same.
 
-**Key benefits:**
+## Option 3: Composable pretraining &amp; RL pipelines ⚡⚡⚡ — `Pipeline` &amp; `WeightScheduler`
 
-✅ **Accelerate training:**       Optimized datasets load 20x faster.      
-✅ **Stream cloud datasets:**     Work with cloud data without downloading it.    
-✅ **PyTorch-first:**             Works with PyTorch libraries like PyTorch Lightning, Lightning Fabric, Hugging Face.    
-✅ **Easy collaboration:**        Share and access datasets in the cloud, streamlining team projects.     
-✅ **Scale across GPUs:**         Streamed data automatically scales to all GPUs.      
-✅ **Flexible storage:**          Use S3, GCS, Azure, or your own cloud account for data storage.    
-✅ **Compression:**               Reduce your data footprint by using advanced compression algorithms.  
-✅ **Run local or cloud:**        Run on your own machines or auto-scale to 1000s of cloud GPUs with Lightning Studios.         
-✅ **Enterprise security:**       Self host or process data on your cloud account with Lightning Studios.  
+Mix 50+ datasets, schedule dynamic curricula (mid-training cooldowns or loss-adaptive mixing), tokenize &amp; pack sequences with FlashAttention `cu_seqlens`, expand GRPO prompt groups, or resize your cluster mid-run with **O(L) checkpoints (~KB)** and **0 duplicates / 0 skips**.
+
+Details → [Threaded backend, elastic lanes &amp; Pipeline](#pipeline-and-threads).
+
+```python
+from litdata import (
+    CombinedStreamingDataset,
+    MultiStepWeightScheduler,
+    Pipeline,
+    StreamingDataLoader,
+    StreamingDataset,
+    WeightSchedule,
+)
+
+# A) Named elastic mixture + PyTorch lr_scheduler-style WeightScheduler (auto-saved in state_dict)
+mix = CombinedStreamingDataset(
+    {"web": ds_web, "code": ds_code, "math": ds_math},
+    weights={"web": 0.7, "code": 0.2, "math": 0.1},
+    num_lanes=64,
+    rng_mode="counter",
+    exhaustion_policy="repeat",
+)
+loader = StreamingDataLoader(mix, batch_size=64, num_workers=8, backend="auto")
+scheduler = MultiStepWeightScheduler(
+    loader,
+    milestones={
+        0: {"web": 0.7, "code": 0.2, "math": 0.1},
+        50_000: {"web": 0.2, "code": 0.4, "math": 0.4},
+    },
+    interpolation="cosine",
+)
+for batch in loader:
+    train_step(batch)
+    scheduler.step()
+ckpt = loader.state_dict()  # includes O(L) elastic lane cursors + scheduler state
+
+# B) Composable stateful pretraining pipeline with online tokenization & sequence packing
+pipe = (
+    Pipeline.from_mixture(  # alias: Pipeline.mix(...)
+        {"web": ds_web, "code": ds_code},
+        schedule=WeightSchedule.cooldown(
+            {"web": 0.7, "code": 0.3},
+            {"web": 0.3, "code": 0.7},
+            start_at=80_000,
+            end_at=100_000,
+            interpolation="cosine",
+        ),
+        num_lanes=64,
+    )
+    .tokenize(tokenizer, field="text", output_field="input_ids")
+    .pack(seq_len=4096, flat=True)  # emits input_ids, position_ids, cu_seqlens, attention_mask
+    .batch(batch_size=8)
+    .with_runtime(runner="thread", num_workers=4)
+)
+```
 
 &nbsp;
 
 ----
 
 # Transform datasets
-Accelerate data processing tasks (data scraping, image resizing, embedding creation, distributed inference) by parallelizing (map) the work across many machines at once.
-
-Here's an example that resizes and crops a large image dataset:
+Accelerate data processing tasks (scraping, image resizing, embedding creation, distributed inference) by parallelizing `map()` across workers and machines.
 
 ```python
+import os
 from PIL import Image
 import litdata as ld
 
-# use a local or S3 folder
+# Use a local or cloud folder
 input_dir = "my_large_images"  # or "s3://my-bucket/my_large_images"
 output_dir = "my_resized_images"  # or "s3://my-bucket/my_resized_images"
 
 inputs = [os.path.join(input_dir, f) for f in os.listdir(input_dir)]
 
 
-# resize the input image
-def resize_image(image_path, output_dir):
-    output_image_path = os.path.join(output_dir, os.path.basename(image_path))
+def resize_image(image_path, out_dir):
+    output_image_path = os.path.join(out_dir, os.path.basename(image_path))
     Image.open(image_path).resize((224, 224)).save(output_image_path)
 
 
-ld.map(
-    fn=resize_image,
-    inputs=inputs,
-    output_dir="output_dir",
-)
+if __name__ == "__main__":
+    ld.map(
+        fn=resize_image,
+        inputs=inputs,
+        output_dir=output_dir,
+    )
 ```
 
 **Key benefits:**
 
-✅ Parallelize processing:    Reduce processing time by transforming data across multiple machines simultaneously.    
-✅ Scale to large data:       Increase the size of datasets you can efficiently handle.    
-✅ Flexible usecases:         Resize images, create embeddings, scrape the internet, etc...    
-✅ Run local or cloud:        Run on your own machines or auto-scale to 1000s of cloud GPUs with Lightning Studios.         
-✅ Enterprise security:       Self host or process data on your cloud account with Lightning Studios.  
+✅ **Parallelize processing:** Reduce wall-clock time by transforming data across cores and machines simultaneously.    
+✅ **Scale to large data:**    Stream remote inputs and outputs without staging entire datasets on local disk.    
+✅ **Flexible workloads:**     Resize images, generate embeddings, tokenize corpora, run batch inference.    
+✅ **Local or cloud:**         Run on your own workstation or auto-scale to cloud machines on Lightning Studios.    
 
 &nbsp;
 
@@ -527,26 +585,26 @@ Your own parquet on disk or S3 → [Stream parquet datasets](#stream-parquet).
 
 # Key Features
 
-## Features for optimizing and streaming datasets for model training
+## Execution, Throughput & Elastic Resume
 
 <details>
-  <summary> ⚡ High-throughput threaded backend, elastic logical lanes & composable Pipeline <a id="pipeline-and-threads" href="#pipeline-and-threads">🔗</a> </summary>
+  <summary> ⚡ High-throughput threaded backend, elastic logical lanes &amp; composable Pipeline <a id="pipeline-and-threads" href="#pipeline-and-threads">🔗</a> </summary>
   &nbsp;
 
-- **Threaded & auto-free-threaded `StreamingDataLoader`:** Pass `backend="thread"` (or `backend="auto"` to pick threads automatically when `sys._is_gil_enabled() is False` on Python 3.13t/3.14t) for sub-50 ms TTFB, shared chunk mmaps, zero pickling overhead, and fork-free `ParquetLoader` workers.
-- **Zero-copy process IPC:** Process workers automatically coalesce large multi-leaf batches into a single `/dev/shm` segment (`shm_coalesce=True`). For multi-GiB/s IPC on GIL Python 3.13, install `iceoryx2` + `msgpack` and pass `ipc_backend="iceoryx2"`.
-- **O(L) elastic logical lanes, named mixtures & 50+ source scaling:** `CombinedStreamingDataset({"web": ds_web, "code": ds_code}, weights={"web": 0.7, "code": 0.3}, num_lanes=64, rng_mode="counter")` auto-detects distributed rank/world size, supports arbitrary rank/worker resizing with ~KB checkpoints, scales cleanly to 50+ sources (parallel startup, shared `max_cache_size`, lazy activation for `weight == 0` sources), and supports live `set_weights()` across both thread and process workers (lock-free POSIX SHM).
+- **Threaded &amp; auto-free-threaded `StreamingDataLoader`:** Pass `backend="thread"` (or `backend="auto"` to pick threads automatically when `sys._is_gil_enabled() is False` on Python 3.13t/3.14t) for sub-50 ms TTFB, shared chunk mmaps, zero pickling overhead, and fork-free `ParquetLoader` workers.
+- **Zero-copy process IPC:** Process workers automatically coalesce large multi-leaf batches into a single `/dev/shm` segment (`shm_coalesce="auto"` by default, threshold 64 KiB). For multi-GiB/s IPC on GIL Python 3.13, install `iceoryx2` + `msgpack` and pass `ipc_backend="iceoryx2"` (optionally `iceoryx2_zero_copy=True`).
+- **O(L) elastic logical lanes, named mixtures &amp; 50+ source scaling:** `CombinedStreamingDataset({"web": ds_web, "code": ds_code}, weights={"web": 0.7, "code": 0.3}, num_lanes=64, rng_mode="counter")` auto-detects distributed rank/world size, supports arbitrary rank/worker resizing with ~KB checkpoints, scales cleanly to 50+ sources (parallel startup, shared `max_cache_size`, lazy activation for `weight == 0` sources), and supports live `set_weights()` across both thread and process workers (lock-free POSIX SHM).
 - **Fault-tolerant `WeightScheduler` (PyTorch `lr_scheduler`-style):** Drive multi-phase curricula, linear/cosine anneals, mid-training cooldowns, or online loss-adaptive mixing with `MultiStepWeightScheduler`, `LinearWeightScheduler`, `CosineAnnealingWeightScheduler`, `CooldownWeightScheduler`, `LambdaWeightScheduler`, `SequentialWeightScheduler`, or `LossAdaptiveWeightScheduler`. Scheduler state is automatically embedded in and restored from `StreamingDataLoader`, `CombinedStreamingDataset`, and `Pipeline` checkpoints (including across elastic resizes).
-- **Composable `litdata.pipeline.Pipeline`:** Chain `.tokenize()` (auto-accelerating `fastokens`, `tuetoken`, `tiktoken`, HuggingFace `tokenizers`), `.pack(seq_len=4096, flat=True)` (with FlashAttention `cu_seqlens`), `.ensure_mixture()`, `.batch()`, and `Pipeline.from_queue()` for RL rollouts with exact cross-topology checkpoint/resume.
+- **Composable `litdata.Pipeline`:** Chain `.tokenize()` (auto-accelerating `fastokens`, `tuetoken`, `tiktoken`, HuggingFace `tokenizers`), `.pack(seq_len=4096, flat=True)` (with FlashAttention `cu_seqlens`), `.ensure_mixture()`, `.batch()`, `.group_repeat()` (GRPO/RLOO), and `.mix_replay(ReplayBuffer(...))` with exact cross-topology O(L) checkpoint/resume (`Pipeline.merge_state_dicts`).
 
 ```python
 from litdata import (
     CombinedStreamingDataset,
     MultiStepWeightScheduler,
+    Pipeline,
     StreamingDataLoader,
     StreamingDataset,
 )
-from litdata.pipeline import Pipeline
 
 # 1. Native threaded StreamingDataLoader (or auto on Python 3.13t/3.14t)
 loader = StreamingDataLoader(StreamingDataset("s3://my-bucket/data"), batch_size=64, num_workers=8, backend="auto")
@@ -556,6 +614,7 @@ mix = CombinedStreamingDataset(
     {"web": ds_web, "code": ds_code, "math": ds_math},
     weights={"web": 0.7, "code": 0.2, "math": 0.1},
     num_lanes=64,
+    rng_mode="counter",
     exhaustion_policy="repeat",
 )
 mix_loader = StreamingDataLoader(mix, batch_size=64, num_workers=8, backend="auto")
@@ -574,8 +633,8 @@ ckpt = mix_loader.state_dict()  # includes elastic lane cursors + weight_schedul
 
 # 3. Composable stateful pretraining pipeline with elastic O(L) checkpointing
 pipe = (
-    Pipeline.mix({"web": ds_web, "code": ds_code}, weights={"web": 0.7, "code": 0.3}, num_lanes=64)
-    .tokenize(tokenizer, text_key="text", batch_input=True)
+    Pipeline.from_mixture({"web": ds_web, "code": ds_code}, weights={"web": 0.7, "code": 0.3}, num_lanes=64)
+    .tokenize(tokenizer, field="text", output_field="input_ids")
     .pack(seq_len=4096, flat=True)
     .batch(batch_size=8)
     .with_runtime(runner="thread", num_workers=4)
@@ -583,6 +642,635 @@ pipe = (
 ```
 
 </details>
+
+<details>
+  <summary> ✅ Streams on multi-GPU, multi-node <a id="multi-gpu" href="#multi-gpu">🔗</a> </summary>
+
+&nbsp;
+
+Data optimized and loaded with Lightning automatically streams efficiently in distributed training across GPUs or multi-node.
+
+The `StreamingDataset` and `StreamingDataLoader` automatically make sure each rank receives the same quantity of varied batches of data, so it works out of the box with your favorite frameworks ([PyTorch Lightning](https://lightning.ai/docs/pytorch/stable/), [Lightning Fabric](https://lightning.ai/docs/fabric/stable/), or [PyTorch](https://pytorch.org/docs/stable/index.html)) to do distributed training.
+
+Here you can see an illustration showing how the Streaming Dataset works with multi node / multi gpu under the hood.
+
+```python
+from litdata import StreamingDataset, StreamingDataLoader
+
+# For the training dataset, don't forget to enable shuffle and drop_last !!!
+train_dataset = StreamingDataset("s3://my-bucket/my-train-data", shuffle=True, drop_last=True)
+train_dataloader = StreamingDataLoader(train_dataset, batch_size=64)
+
+for batch in train_dataloader:
+    process(batch)  # Replace with your data processing logic
+
+val_dataset = StreamingDataset("s3://my-bucket/my-val-data", shuffle=False, drop_last=False)
+val_dataloader = StreamingDataLoader(val_dataset, batch_size=64)
+
+for batch in val_dataloader:
+    process(batch)  # Replace with your data processing logic
+```
+
+![An illustration showing how the Streaming Dataset works with multi node.](https://pl-flash-data.s3.amazonaws.com/streaming_dataset.gif)
+
+</details>
+
+<details>
+  <summary> ✅ GPU-local CPU and NUMA memory affinity <a id="gpu-local-cpu-and-numa-memory-affinity" href="#gpu-local-cpu-and-numa-memory-affinity">🔗</a> </summary>
+&nbsp;
+
+On Linux, opt in to placing each training rank and its DataLoader workers on the CPUs and RAM local to its GPU:
+
+```python
+import os
+
+from litdata import StreamingDataLoader, StreamingDataset
+from litdata import get_gpu_affinity
+
+
+def main():
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    affinity = get_gpu_affinity(local_rank, bind_memory=True)
+    affinity.bind()
+
+    dataset = StreamingDataset("/path/to/optimized/data")
+    loader = StreamingDataLoader(
+        dataset,
+        batch_size=32,
+        num_workers=4,
+        worker_init_fn=affinity,
+        multiprocessing_context="spawn",
+        persistent_workers=True,
+        pin_memory=True,
+    )
+    for batch in loader:
+        train_step(batch)  # Your training step.
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Launch this example with `torchrun --nproc_per_node=8 train.py`, adjusting the GPU count. `get_gpu_affinity` uses PyTorch's **logical CUDA device** and its PCI NUMA topology, so CUDA visibility and device reordering are respected. It initializes CUDA in the rank process. The returned `NumaAffinity` object contains only the node, CPU IDs and memory-binding option; it can be pickled and applied in workers without querying CUDA. It also works with `torch.utils.data.DataLoader`.
+
+- Bind the rank before creating its reader threads, model and loader. Also pass the plan as `worker_init_fn`, particularly with spawned workers. To run an existing worker initializer, call `affinity(worker_id)` first in a top-level picklable callable, then run the existing initializer.
+- CPU selection intersects the GPU-local CPUs with the calling thread's current affinity mask. An empty intersection or unknown topology raises an error; it does not select a remote node. Multiple GPUs can share one NUMA node; these helpers do not reserve or divide CPUs between GPUs.
+- `bind_memory=True` uses `libnuma.so.1` (the `libnuma1` system package) to request and verify `MPOL_BIND`. CPU-only placement, `bind_memory=False`, does not require libnuma. Kernel or container restrictions on memory binding produce an error.
+- Binding affects the **calling thread and future child threads/processes**. Existing sibling threads retain their policies, and pages already allocated are not migrated. Call the helper early; `pin_memory=True` alone does not select a NUMA node. A strict binding limits allocations to that node's available memory.
+- This is optional and does not change existing loaders. Locality does not guarantee a throughput gain; compare the same workload with and without memory binding.
+
+If the GPU topology is known already, use `get_numa_affinity(numa_node, bind_memory=True)` to build a plan without initializing CUDA. This also supports older PyTorch builds that do not expose PCI identifiers in CUDA device properties. GPU discovery requires those properties (available in PyTorch 2.8). Create plans before narrowing a parent process's CPU mask; a child resolving a different GPU after inheriting that narrowed mask will raise rather than silently expand it. Apply a previously resolved plan to that child instead.
+
+See the [Linux NUMA policy documentation](https://docs.kernel.org/admin-guide/mm/numa_memory_policy.html) for policy inheritance and allocation semantics.
+
+</details>
+
+<details>
+  <summary> ✅ Shuffle, seed, and drop_last <a id="shuffle" href="#shuffle">🔗</a> </summary>
+&nbsp;
+
+Shuffling is **deterministic** and designed for distributed training:
+
+1. Chunks are assigned (and possibly split) across ranks/workers.
+2. Items inside each chunk are permuted.
+
+The permutation depends on `seed`, the epoch, and chunk metadata — the same settings always yield the same order (required for resumable `state_dict`).
+
+**Object storage (`s3://`, `gs://`, …)** globally permutes chunks (`FullShuffle`). Random chunk order is cheap once files are already copied into the local cache. Items *inside* a chunk are shuffled as aligned ``batch_decode`` windows. Pass ``item_shuffle_window=256`` (default / ``"auto"``) so blocks are shuffled, then the items inside each block — training still reuses the decode cache. ``item_shuffle_window=0`` (or ``"full"``) restores a full in-chunk permutation. ``LITDATA_ITEM_SHUFFLE_WINDOW`` applies only when the argument is omitted.
+
+**POSIX-fast** (automatic for any local path) mmaps chunks in place. **Vast / NFS / Lustre / GPFS** (and `LITDATA_POSIX_FAST=1`) use `WindowShuffle`: each worker gets **whole chunks** in a sequential stripe, then shuffles chunk order inside a sliding window (default **16**, `LITDATA_POSIX_SHUFFLE_WINDOW`). In-chunk items still use ``item_shuffle_window``. Local disks (ext4/xfs) keep global `FullShuffle`. Object URLs stay on `FullShuffle`. `LITDATA_POSIX_FAST=0` disables in-place mmap.
+
+```python
+from litdata import StreamingDataset, StreamingDataLoader
+
+train = StreamingDataset(
+    "s3://my-bucket/train",
+    shuffle=True,
+    drop_last=True,  # keep every rank/worker at the same length (default True under DDP)
+    seed=42,  # default is 42; keep stable when resuming
+    item_shuffle_window=256,  # 0 / "full" = permute every item in the chunk
+)
+loader = StreamingDataLoader(train, batch_size=64, num_workers=8)
+
+# shuffle=/drop_last= on the loader override the dataset
+loader = StreamingDataLoader(train, batch_size=64, shuffle=True, drop_last=True)
+```
+
+**Notes**
+
+- Val/test: usually `shuffle=False`, `drop_last=False`.
+- If `drop_last=False` under multi-GPU, LitData warns — collectives can hang when ranks see different lengths.
+- Resume with `loader.state_dict()` / `load_state_dict()`. To deliberately ignore checkpointed shuffle settings, set `force_override_state_dict=True` on the dataset.
+
+</details>
+
+<details>
+  <summary> ✅ Pause, resume data streaming <a id="pause-resume" href="#pause-resume">🔗</a> </summary>
+&nbsp;
+
+Stream data during long training, if interrupted, pick up right where you left off without any issues.
+
+LitData provides a stateful `Streaming DataLoader` e.g. you can `pause` and `resume` your training whenever you want.
+
+Info: The `Streaming DataLoader` was used by [Lit-GPT](https://raw.githubusercontent.com/Lightning-AI/litgpt/main/tutorials/pretrain_tinyllama.md) to pretrain LLMs. Restarting from an older checkpoint was critical to get to pretrain the full model due to several failures (network, CUDA Errors, etc..).
+
+```python
+import os
+import torch
+from litdata import StreamingDataset, StreamingDataLoader
+
+dataset = StreamingDataset("s3://my-bucket/my-data", shuffle=True)
+dataloader = StreamingDataLoader(dataset, num_workers=os.cpu_count(), batch_size=64)
+
+# Restore the dataLoader state if it exists
+if os.path.isfile("dataloader_state.pt"):
+    state_dict = torch.load("dataloader_state.pt")
+    dataloader.load_state_dict(state_dict)
+
+# Iterate over the data
+for batch_idx, batch in enumerate(dataloader):
+    # Store the state every 1000 batches
+    if batch_idx % 1000 == 0:
+        torch.save(dataloader.state_dict(), "dataloader_state.pt")
+```
+
+Same `seed` and `shuffle` are required. For **`StreamingDataset`**, **`num_workers` and `world_size` may change**: LitData drops a global `sample_in_epoch` prefix and restripes the rest (never duplicates remaining IDs). For a matching loss curve keep **global batch size** (`world_size * batch_size`) constant and DDP ranks in lockstep. `num_canonical_nodes` (default: first-run `world_size`) is frozen in the checkpoint. POSIX `WindowShuffle` resumes whole remaining chunks.
+
+For **`CombinedStreamingDataset(..., num_lanes=64, rng_mode="counter")`** and **`Pipeline`**, arbitrary rank/worker resizes are also supported with **O(L) lane checkpoints** (`merge_elastic_state_dicts` / `Pipeline.merge_state_dicts`, 0 duplicates and 0 skips — see [Threaded backend, elastic lanes &amp; Pipeline](#pipeline-and-threads)). Legacy `CombinedStreamingDataset` (without `num_lanes`) and `ParallelStreamingDataset` require the same `world_size`, `num_workers`, and `batch_size`.
+
+```python
+dataset = StreamingDataset("s3://my-bucket/my-data", shuffle=True, num_canonical_nodes=8)
+```
+
+</details>
+
+<details>
+  <summary> ✅ FAQ: chunk size &amp; shuffle before optimize <a id="faq-chunk-shuffle" href="#faq-chunk-shuffle">🔗</a> </summary>
+&nbsp;
+
+### What `chunk_bytes` should I use?
+
+Default is **64MB** — a good starting point for typical small/medium samples.
+
+When each datapoint is large (e.g. a few MB), prefer a **larger chunk** (practical range often **256–512MB**) so each chunk holds more samples and **intra-chunk batch randomization** has a bigger pool. Tradeoff: larger chunks take **longer to download** before they can be used.
+
+This is expert guidance (recommended-range mindset), not a published chunk-size sweep.
+
+### Is StreamingDataset shuffle enough if my source data is ordered?
+
+**Not always.** LitData handles **distributed sampling** and **bucket sampling within chunks** automatically (`shuffle=True` randomizes chunk order and item order inside each chunk). That is **not** a substitute for a fully shuffled file-level DataLoader when the source has strong structure (same subject/set contiguous, class blocks, etc.).
+
+If ordered data would make chunked sampling problematic and you cannot embed the grouping as the sample unit:
+
+- Shuffle the list of samples **before** `optimize` so chunks mix well, **or**
+- Use [`StreamingRawDataset`](#stream-raw) (per-file random access via a standard PyTorch `DataLoader` with `shuffle=True`) instead of optimize → `StreamingDataset`.
+
+### FUSE vs LitData (Lightning Studios)
+
+`/teamspace/s3_connections` (and related mounts) are **FUSE** — fine for browsing, not for training I/O. Under load they are very slow and can crash. Pass the same path into LitData (`StreamingRawDataset` / `StreamingDataset` / `optimize`): LitData resolves it and talks **directly** to the bucket ([Resolve any path](#resolve-paths)).
+
+Rough ImageNet order-of-magnitude on a Studio (not hard guarantees; right tuning for raw): FUSE hand-read ~**600** images/s · [`StreamingRawDataset`](#stream-raw) ~**6–7k** · optimized [`StreamingDataset`](#speed-up-model-training) (64MB chunks) ~**11k**.
+
+</details>
+
+<details>
+  <summary> ✅ StreamingDataset & StreamingDataLoader knobs <a id="streaming-kwargs" href="#streaming-kwargs">🔗</a> </summary>
+&nbsp;
+
+**`StreamingDataset`**
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `input_dir` | required | Local path, cloud URI, `Dir`, or parquet path (basename wildcards OK) |
+| `cache_dir` | `LITDATA_CACHE_DIR` or `~/.lightning/chunks` | Where chunks are cached |
+| `item_loader` | from index | `TokensLoader`, `ParquetLoader`, … |
+| `shuffle` | `False` | Deterministic shuffle (see [Shuffle](#shuffle)) |
+| `drop_last` | `True` if distributed else `False` | Equal length across ranks |
+| `seed` | `42` | Shuffle / subsample RNG |
+| `serializers` | built-ins | Custom serialize/deserialize map |
+| `max_cache_size` | `None` | Evict consumed chunks beyond this size. Default: 75% of free disk, leaving ≥50GB when possible. Pin with `"100G"` / `"50GB"`, a fraction (`0.90`), or `MAX_CACHE_SIZE`. |
+| `max_pre_download` | `2` | Chunks each worker may prefetch (raise for throughput; watch disk / RAM) |
+| `subsample` | `1.0` | Fraction of data (`0.01`) or upsample (`2.5`) |
+| `encryption` | `None` | `FernetEncryption` / `RSAEncryption` / custom |
+| `storage_options` | `{}` | Cloud client options |
+| `session_options` | `{}` | boto3 session options (S3) |
+| `index_path` | `None` | Parquet/HF `index.json` file or directory |
+| `force_override_state_dict` | `False` | Local ctor args override loaded checkpoint |
+| `transform` | `None` | Callable or list of callables per sample |
+| `batch_decode` | `"auto"` | Items decoded together (`"auto"` / `0` / `N` / `"all"`). Pairs with `item_shuffle_window` |
+| `item_shuffle_window` | `None` (`"auto"` → 256) | In-chunk shuffle block size (`0` / `"full"` = full permutation) |
+| `window_direct_io` | `False` | Linux NFS `O_DIRECT` window reads (`read_window`/`aread_window` only) |
+| `allow_pickle` | `False` (kw-only) | Enable pickle deserialization for trusted datasets only (including pickle-backed graph metadata) |
+
+Peak disk ≈ `num_workers × max_pre_download × mean_chunk_size`.
+
+On **Vast / NFS / local disk**, POSIX-fast is on by default (`LITDATA_POSIX_FAST=0` to disable). `WILLNEED` prefetch and `num_workers` are capped when they would exceed about half of `MemAvailable`. Idle **hugepages** (common on GPU nodes) do not count as available RAM — drop unused `nr_hugepages` if `MemAvailable` looks tiny next to `MemTotal`.
+
+**`StreamingDataLoader`**
+
+| Argument | Description |
+|----------|-------------|
+| All usual `torch.utils.data.DataLoader` kwargs | `batch_size`, `num_workers`, `collate_fn`, `pin_memory`, … |
+| `shuffle` / `drop_last` | Forwarded to the streaming dataset |
+| `backend` | `"process"` (default), `"thread"` (shared mmaps, zero pickling, fork-free Parquet), or `"auto"` (`"thread"` on free-threaded Python 3.13t/3.14t) |
+| `shm_coalesce` | `"auto"` (default) packs large multi-leaf process batches into a single `/dev/shm` segment (`shm_coalesce_threshold_bytes=64 KiB`) |
+| `ipc_backend` | `"auto"`, `"shm"`, `"iceoryx2"` (`pip install iceoryx2 msgpack`, optional `iceoryx2_zero_copy=True`), or `"pickle"` |
+| `profile_batches` | `int` / `True` / `False` — viztracer worker trace (see [Profile data loading](#profile-loading)) |
+| `profile_cprofile` | `True` — stdlib cProfile of the main process + worker 0 (see [Profile data loading](#profile-loading)) |
+| `profile_skip_batches` / `profile_dir` | Warm-up skip count; output dir for viztracer / cProfile files |
+| `multiprocessing_context` | Use **`"spawn"`** (or `"forkserver"`) with `ParquetLoader` + `num_workers>0` under `backend="process"` on Linux |
+
+Prefer `StreamingDataLoader` over a plain PyTorch `DataLoader` for optimized / combined / parallel datasets (resume + correct batch metadata).
+
+</details>
+
+## Mixtures, Curricula & Pretraining / RL
+
+<details>
+  <summary> ✅ LLM Pre-training <a id="llm-training" href="#llm-training">🔗</a> </summary>
+&nbsp;
+
+LitData is highly optimized for LLM pre-training. First, we need to tokenize the entire dataset and then we can consume it.
+
+```python
+import json
+from pathlib import Path
+import zstandard as zstd
+from litdata import optimize, TokensLoader
+from tokenizer import Tokenizer
+from functools import partial
+
+
+# 1. Define a function to convert the text within the jsonl files into tokens
+def tokenize_fn(filepath, tokenizer=None):
+    with zstd.open(open(filepath, "rb"), "rt", encoding="utf-8") as f:
+        for row in f:
+            text = json.loads(row)["text"]
+            if json.loads(row)["meta"]["redpajama_set_name"] == "RedPajamaGithub":
+                continue  # exclude the GitHub data since it overlaps with starcoder
+            text_ids = tokenizer.encode(text, bos=False, eos=True)
+            yield text_ids
+
+
+if __name__ == "__main__":
+    # 2. Generate the inputs (we are going to optimize all the compressed json files from SlimPajama dataset )
+    input_dir = "./slimpajama-raw"
+    inputs = [str(file) for file in Path(f"{input_dir}/SlimPajama-627B/train").rglob("*.zst")]
+
+    # 3. Store the optimized data wherever you want under "/teamspace/datasets" or "/teamspace/s3_connections"
+    outputs = optimize(
+        fn=partial(
+            tokenize_fn, tokenizer=Tokenizer(f"{input_dir}/checkpoints/Llama-2-7b-hf")
+        ),  # Note: You can use HF tokenizer or any others
+        inputs=inputs,
+        output_dir="./slimpajama-optimized",
+        chunk_size=(2049 * 8012),
+        # This is important to inform LitData that we are encoding contiguous 1D array (tokens).
+        # LitData skips storing metadata for each sample e.g all the tokens are concatenated to form one large tensor.
+        item_loader=TokensLoader(),
+    )
+```
+
+```python
+import os
+from litdata import StreamingDataset, StreamingDataLoader, TokensLoader
+from tqdm import tqdm
+
+# Increase by one because we need the next word as well
+dataset = StreamingDataset(
+    input_dir=f"./slimpajama-optimized/train",
+    item_loader=TokensLoader(block_size=2048 + 1),
+    shuffle=True,
+    drop_last=True,
+)
+
+train_dataloader = StreamingDataLoader(dataset, batch_size=8, pin_memory=True, num_workers=os.cpu_count())
+
+# Iterate over the SlimPajama dataset
+for batch in tqdm(train_dataloader):
+    pass
+```
+
+</details>
+
+<details>
+  <summary> ✅ Combine datasets <a id="combine-datasets" href="#combine-datasets">🔗</a> </summary>
+&nbsp;
+
+Mix and match different sets of data to experiment and create better models.
+
+Combine datasets with `CombinedStreamingDataset`.  As an example, this mixture of [Slimpajama](https://www.cerebras.ai/blog/slimpajama-a-627b-token-cleaned-and-deduplicated-version-of-redpajama) & [StarCoder](https://huggingface.co/datasets/bigcode/starcoderdata) was used in the [TinyLLAMA](https://github.com/jzhang38/TinyLlama) project to pretrain a 1.1B Llama model on 3 trillion tokens.
+
+```python
+from litdata import StreamingDataset, CombinedStreamingDataset, StreamingDataLoader, TokensLoader
+from tqdm import tqdm
+import os
+
+train_datasets = [
+    StreamingDataset(
+        input_dir="s3://tinyllama-template/slimpajama/train/",
+        item_loader=TokensLoader(block_size=2048 + 1),  # Optimized loader for tokens used by LLMs
+        shuffle=True,
+        drop_last=True,
+    ),
+    StreamingDataset(
+        input_dir="s3://tinyllama-template/starcoder/",
+        item_loader=TokensLoader(block_size=2048 + 1),  # Optimized loader for tokens used by LLMs
+        shuffle=True,
+        drop_last=True,
+    ),
+]
+
+# Mix SlimPajama data and Starcoder data with these proportions:
+weights = (0.693584, 0.306416)
+combined_dataset = CombinedStreamingDataset(
+    datasets=train_datasets,
+    seed=42,
+    weights=weights,
+    iterate_over_all=False,  # required when passing weights (see below)
+)
+
+train_dataloader = StreamingDataLoader(combined_dataset, batch_size=8, pin_memory=True, num_workers=os.cpu_count())
+
+# Iterate over the combined datasets
+for batch in tqdm(train_dataloader):
+    pass
+```
+
+**`iterate_over_all` vs `weights` (important)**
+
+| Mode | Behavior |
+|------|----------|
+| `iterate_over_all=True` (default) | Iterate until **all** datasets are exhausted. Do **not** pass `weights` — LitData derives them from dataset lengths (raises `ValueError` if you pass both). |
+| `iterate_over_all=False` | Stop when **any** dataset is exhausted. Pass explicit `weights` for your mixture (e.g. TinyLlama). Length may be `None` (variable). |
+
+**Batching Methods** (`batching_method`)
+
+**Stratified** (default): each batch mixes samples from multiple datasets according to the weights.
+
+```python
+combined_dataset = CombinedStreamingDataset(
+    datasets=[dataset1, dataset2],
+    batching_method="stratified",  # default
+)
+```
+
+**Per-stream**: each batch comes from only one randomly selected dataset (useful when shapes/dtypes differ).
+
+```python
+combined_dataset = CombinedStreamingDataset(
+    datasets=[dataset1, dataset2],
+    batching_method="per_stream",
+)
+```
+
+Other knobs: `seed` (default `42`), `force_override_state_dict=True`, named `dict[str, StreamingDataset]` inputs, `weight_mode="tokens"`, `WeightSchedule` / `WeightScheduler`, live `set_weights()`, `exhaustion_policy` (`"stop" | "repeat" | "reshuffle_on_repeat" | "redistribute"`), `max_repeats`, `num_lanes`, `rng_mode="counter"`, and shared `max_cache_size` for 50+ datasets — see [Threaded backend, elastic lanes &amp; Pipeline](#pipeline-and-threads).
+</details>
+
+<details>
+  <summary> ✅ Parallel streaming <a id="parallel-streaming" href="#parallel-streaming">🔗</a> </summary>
+&nbsp;
+
+While `CombinedDataset` allows to fetch a sample from one of the datasets it wraps at each iteration, `ParallelStreamingDataset` can be used to fetch a sample from all the wrapped datasets at each iteration:
+
+```python
+from litdata import StreamingDataset, ParallelStreamingDataset, StreamingDataLoader
+from tqdm import tqdm
+
+parallel_dataset = ParallelStreamingDataset(
+    [
+        StreamingDataset(input_dir="input_dir_1"),
+        StreamingDataset(input_dir="input_dir_2"),
+    ],
+)
+
+dataloader = StreamingDataLoader(parallel_dataset)
+
+for batch_1, batch_2 in tqdm(dataloader):
+    pass
+```
+
+This is useful to generate new data on-the-fly using a sample from each dataset. To do so, provide a ``transform`` function to `ParallelStreamingDataset`:
+
+```python
+def transform(samples: Tuple[Any]):
+    sample_1, sample_2 = samples  # as many samples as wrapped datasets
+    return sample_1 + sample_2  # example transformation
+
+
+parallel_dataset = ParallelStreamingDataset([dset_1, dset_2], transform=transform)
+
+dataloader = StreamingDataLoader(parallel_dataset)
+
+for transformed_batch in tqdm(dataloader):
+    pass
+```
+
+If the transformation requires random number generation, internal random number generators provided by `ParallelStreamingDataset` can be used. These are seeded using the current dataset state at the beginning of each epoch, which allows for reproducible and resumable data transformation. To use them, define a ``transform`` which takes a dictionary of random number generators as its second argument:
+
+```python
+def transform(samples: Tuple[Any], rngs: Dict[str, Any]):
+    sample_1, sample_2 = samples  # as many samples as wrapped datasets
+    rng = rngs["random"]  # "random", "numpy" and "torch" keys available
+    return rng.random() * sample_1 + rng.random() * sample_2  # example transformation
+
+
+parallel_dataset = ParallelStreamingDataset([dset_1, dset_2], transform=transform)
+```
+</details>
+
+<details>
+  <summary> ✅ Cycle datasets <a id="cycle-datasets" href="#cycle-datasets">🔗</a> </summary>
+&nbsp;
+
+`ParallelStreamingDataset` can also be used to cycle a `StreamingDataset`. This allows to dissociate the epoch length from the number of samples in the dataset.
+
+To do so, set the `length` option to the desired number of samples to yield per epoch. If ``length`` is greater than the number of samples in the dataset, the dataset is cycled. At the beginning of a new epoch, the dataset resumes from where it left off at the end of the previous epoch.
+
+```python
+from litdata import StreamingDataset, ParallelStreamingDataset, StreamingDataLoader
+from tqdm import tqdm
+
+dataset = StreamingDataset(input_dir="input_dir")
+
+cycled_dataset = ParallelStreamingDataset([dataset], length=100)
+
+print(len(cycled_dataset))  # 100
+
+dataloader = StreamingDataLoader(cycled_dataset)
+
+for batch, in tqdm(dataloader):
+    pass
+```
+
+You can even set `length` to `float("inf")` for an infinite dataset!
+</details>
+
+<details>
+  <summary> ✅ Split datasets for train, val, test <a id="split-datasets" href="#split-datasets">🔗</a> </summary>
+
+&nbsp;
+
+Split a dataset into train, val, test splits with `train_test_split`.
+
+```python
+from litdata import StreamingDataset, train_test_split
+
+dataset = StreamingDataset("s3://my-bucket/my-data")  # data are stored in the cloud
+
+print(len(dataset))  # display the length of your data
+# out: 100,000
+
+train_dataset, val_dataset, test_dataset = train_test_split(dataset, splits=[0.3, 0.2, 0.5])
+
+print(train_dataset)
+# out: 30,000
+
+print(val_dataset)
+# out: 20,000
+
+print(test_dataset)
+# out: 50,000
+```
+
+Or pick exact indices with `StreamingDataset.subset`:
+
+```python
+train = dataset.subset(range(0, 30_000))
+# dataset.subset(slice(0, 1000))
+```
+
+</details>
+
+<details>
+  <summary> ✅ Load a subset of the remote dataset <a id="load-subset" href="#load-subset">🔗</a> </summary>
+
+&nbsp;
+Work on a smaller, manageable portion of your data to save time and resources.
+
+
+```python
+from litdata import StreamingDataset, train_test_split
+
+dataset = StreamingDataset("s3://my-bucket/my-data", subsample=0.01)  # data are stored in the cloud
+
+print(len(dataset))  # display the length of your data
+# out: 1000
+
+# or a list / slice of global indices
+small = dataset.subset([0, 10, 20])
+```
+
+</details>
+
+<details>
+  <summary> ✅ Upsample from your source datasets <a id="upsample-datasets" href="#upsample-datasets">🔗</a> </summary>
+
+&nbsp;
+Use to control the size of one iteration of a StreamingDataset using repeats. Contains `floor(N)` possibly shuffled copies of the source data, then a subsampling of the remainder.
+
+
+```python
+from litdata import StreamingDataset
+
+dataset = StreamingDataset("s3://my-bucket/my-data", subsample=2.5, shuffle=True)
+
+print(len(dataset))  # display the length of your data
+# out: 250000
+```
+
+</details>
+
+<details>
+  <summary> ✅ Transform datasets while Streaming <a id="transform-streaming" href="#transform-streaming">🔗</a> </summary>
+&nbsp;
+
+Transform datasets on-the-fly while streaming them, allowing for efficient data processing without the need to store intermediate results.
+
+- You can use the `transform` argument in `StreamingDataset` to apply a `transformation function` or `a list of transformation functions` to each sample as it is streamed.
+
+```python
+# Define a simple transform function
+torch_transform = transforms.Compose(
+    [
+        transforms.Resize((256, 256)),  # Resize to 256x256
+        transforms.ToTensor(),  # Convert to PyTorch tensor (C x H x W)
+        transforms.Normalize(  # Normalize using ImageNet stats
+            mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+        ),
+    ]
+)
+
+
+def transform_fn(x, *args, **kwargs):
+    """Define your transform function."""
+    return torch_transform(x)  # Apply the transform to the input image
+
+
+# Create dataset with appropriate configuration
+dataset = StreamingDataset(data_dir, cache_dir=str(cache_dir), shuffle=shuffle, transform=[transform_fn])
+```
+
+Or, you can create a subclass of `StreamingDataset` and override its `transform` method to apply custom transformations to each sample.
+
+```python
+class StreamingDatasetWithTransform(StreamingDataset):
+    """A custom dataset class that inherits from StreamingDataset and applies a transform."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        self.torch_transform = transforms.Compose(
+            [
+                transforms.Resize((256, 256)),  # Resize to 256x256
+                transforms.ToTensor(),  # Convert to PyTorch tensor (C x H x W)
+                transforms.Normalize(  # Normalize using ImageNet stats
+                    mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+                ),
+            ]
+        )
+
+    # Define your transform method
+    def transform(self, x, *args, **kwargs):
+        """A simple transform function."""
+        return self.torch_transform(x)
+
+
+dataset = StreamingDatasetWithTransform(data_dir, cache_dir=str(cache_dir), shuffle=shuffle)
+```
+
+</details>
+
+<details>
+  <summary> ✅ Use any data transforms <a id="data-transforms" href="#data-transforms">🔗</a> </summary>
+&nbsp;
+
+Customize how your data is processed to better fit your needs.
+
+Subclass the `StreamingDataset` and override its `__getitem__` method to add any extra data transformations.
+
+```python
+from litdata import StreamingDataset, StreamingDataLoader
+import torchvision.transforms.v2.functional as F
+
+
+class ImagenetStreamingDataset(StreamingDataset):
+    def __getitem__(self, index):
+        image = super().__getitem__(index)
+        return F.resize(image, (224, 224))
+
+
+dataset = ImagenetStreamingDataset(...)
+dataloader = StreamingDataLoader(dataset, batch_size=4)
+
+for batch in dataloader:
+    print(batch.shape)
+    # Out: (4, 3, 224, 224)
+```
+
+</details>
+
+## Formats, Raw Files & Modalities
 
 <details>
   <summary> ✅ Stream raw files as-is (no optimize) — StreamingRawDataset <a id="stream-raw" href="#stream-raw">🔗</a> </summary>
@@ -787,6 +1475,170 @@ dataset = StreamingDataset("s3://my-bucket/my-data", cache_dir="/path/to/cache")
 ```
 
 Any local path, `s3://` / `gs://` / `r2://` / `azure://` / `hf://`, `local:` network drive, or Lightning `/teamspace/...` connection works — see [Resolve any path or cloud URL](#resolve-paths).
+
+</details>
+
+<details>
+  <summary> ✅ Stream parquet datasets <a id="stream-parquet" href="#stream-parquet">🔗</a> </summary>
+&nbsp;
+
+Stream existing Parquet files with LitData **without** converting them to LitData chunks — or convert them when you need LitData’s optimized binary format. Hugging Face Hub datasets are covered in [Hugging Face Datasets](#huggingface-datasets).
+
+### Stream vs optimize vs map
+
+| Goal | Use |
+|------|-----|
+| Train on parquet as-is (no conversion) | `index_parquet_dataset` → `StreamingDataset` + `ParquetLoader` |
+| Faster I/O / tokenize / custom sample shape | `optimize(fn)` that `yield`s rows from parquet ([reduce memory](#reduce-memory)) |
+| Reshard huge parquet files while mapping | `map(..., reader=ParquetReader(cache_folder, num_rows=...))` |
+
+Each sample from `ParquetLoader` is a **`dict`** (column name → value).
+
+### Prerequisites
+
+```bash
+pip install 'litdata[extras]'   # includes polars + pyarrow
+# Cloud listing/index extras as needed:
+pip install s3fs    # s3://
+pip install gcsfs   # gs://
+```
+
+### Index a parquet directory
+
+```python
+import litdata as ld
+
+ld.index_parquet_dataset(
+    "s3://my-bucket/my-parquet-data",  # local path, s3://, gs://, or hf://
+    cache_dir=None,  # see table below
+    storage_options={},  # cloud credentials / endpoints
+    num_workers=4,  # parallel metadata reads
+)
+```
+
+| Scheme | Where `index.json` is written |
+|--------|-------------------------------|
+| Local directory | Next to the files, or under `cache_dir` if set |
+| `s3://` / `gs://` | **Uploaded to the bucket** at `{url}/index.json` (needs write access) |
+| `hf://` | **Local** `cache_dir` (required for HF indexing via this helper) |
+
+**Indexing notes**
+
+- Lists **top-level** `.parquet` files only (not recursive subfolders).
+- All files must share the same schema.
+- Supported for indexing today: local, `s3://`, `gs://`, `hf://` (not `r2://` / `azure://` yet).
+- For Hub datasets, use `StreamingDataset("hf://...")` — see [Hugging Face Datasets](#huggingface-datasets).
+
+### Stream with `ParquetLoader`
+
+If the folder looks like parquet and has no `index.json`, `StreamingDataset` now **builds the index automatically**. You still need `ParquetLoader` for local/S3/GCS (it must match `index.json`). `hf://` already auto-indexes and selects the loader.
+
+```python
+import litdata as ld
+from litdata.streaming.item_loader import ParquetLoader
+
+uri = "s3://my-bucket/my-parquet-data"
+dataset = ld.StreamingDataset(
+    uri,
+    item_loader=ParquetLoader(low_memory=True),  # default: row-group streaming
+    # index_path="/path/to/index.json",         # optional if index lives elsewhere
+)
+
+# Basename wildcards when the path ends with .parquet:
+# dataset = ld.StreamingDataset("s3://bucket/data/train-*.parquet", item_loader=ParquetLoader())
+
+print(dataset[0])  # dict of columns
+
+# Linux + num_workers>0: use spawn (Polars + fork deadlocks)
+dataloader = ld.StreamingDataLoader(
+    dataset,
+    batch_size=4,
+    num_workers=4,
+    multiprocessing_context="spawn",
+)
+for batch in dataloader:
+    pass
+```
+
+### `ParquetLoader` knobs
+
+| Arg | Default | Meaning |
+|-----|---------|---------|
+| `low_memory` | `True` | Stream by row group (lower RAM). `False` loads each whole file into memory (warns). |
+| `pre_load_chunk` | `False` | Prefetch full DataFrame — **only effective when `low_memory=False`**. |
+
+Import: `from litdata.streaming.item_loader import ParquetLoader` (not re-exported at `litdata` top level).
+
+### Reshard parquet for `map` / `optimize`
+
+```python
+from litdata import map
+from litdata.processing.readers import ParquetReader
+
+
+def process(pq_file, output_dir):
+    # pq_file is a pyarrow.parquet.ParquetFile
+    ...
+
+
+map(
+    fn=process,
+    inputs=list_of_parquet_paths,
+    output_dir="s3://bucket/out",
+    reader=ParquetReader(cache_folder="/tmp/pq-shards", num_rows=65536),
+)
+```
+
+`ParquetReader` splits inputs that exceed `num_rows` into smaller cached files before your `fn` runs.
+
+</details>
+
+<details>
+  <summary> ✅ Stream MosaicML MDS datasets <a id="stream-mds" href="#stream-mds">🔗</a> </summary>
+&nbsp;
+
+If you already have datasets written in [MosaicML Streaming](https://github.com/mosaicml/streaming) MDS (Mosaic Data Shard) format, you can stream them directly with LitData—no re-optimization or conversion required!
+
+LitData's default `PyTreeLoader` natively understands the MDS binary layout, so you can read existing MDS shards using the familiar `StreamingDataset` and `StreamingDataLoader` APIs.
+
+**Assumption:**
+
+Your dataset directory contains MDS shard files (e.g. `shard.00000.mds`, ...) along with an `index.json` describing the shards and their `column_sizes`/`column_names`.
+
+**Stream the MDS dataset:**
+
+```python
+import litdata as ld
+
+# point to your MDS dataset stored locally or in the cloud
+
+mds_dataset_uri = "s3://my-bucket/my-mds-data"  # or a local path
+
+# LitData automatically detects and deserializes the MDS format
+
+dataset = ld.StreamingDataset(mds_dataset_uri)
+
+print("Sample", dataset[0])
+
+dataloader = ld.StreamingDataLoader(dataset, batch_size=4)
+for sample in dataloader:
+    pass
+```
+
+**How it works:**
+
+- LitData reads the `format` field from the dataset config. When it's set to `"mds"`, the item loader uses MDS-aware deserialization (`mds_deserialize`) that respects the per-column sizes stored in each shard.
+- Fixed-size columns are read directly, while variable-size columns are prefixed with a `uint32` length header—exactly as in the MosaicML MDS spec.
+- Each sample is reconstructed into its original Python structure via LitData's `data_spec`.
+
+**Key benefits:**
+
+✅ **Zero conversion:**       Reuse existing MDS shards as-is.    
+✅ **Drop-in APIs:**          Use the same `StreamingDataset` / `StreamingDataLoader` you already know.    
+✅ **Cloud-native:**          Stream MDS shards directly from S3, GCS, or Azure.    
+✅ **Easy migration:**        Move from MosaicML Streaming to LitData without re-optimizing.    
+
+> **Note:** Encrypted data loading is not currently supported for the MDS format.
 
 </details>
 
@@ -997,197 +1849,61 @@ NetworkX (or any non-tensor object) uses `Graph(data=nx_graph)` → `graph:pickl
 </details>
 
 <details>
-  <summary> ✅ Stream MosaicML MDS datasets <a id="stream-mds" href="#stream-mds">🔗</a> </summary>
+  <summary> ✅ Use compression <a id="compression" href="#compression">🔗</a> </summary>
 &nbsp;
 
-If you already have datasets written in [MosaicML Streaming](https://github.com/mosaicml/streaming) MDS (Mosaic Data Shard) format, you can stream them directly with LitData—no re-optimization or conversion required!
-
-LitData's default `PyTreeLoader` natively understands the MDS binary layout, so you can read existing MDS shards using the familiar `StreamingDataset` and `StreamingDataLoader` APIs.
-
-**Assumption:**
-
-Your dataset directory contains MDS shard files (e.g. `shard.00000.mds`, ...) along with an `index.json` describing the shards and their `column_sizes`/`column_names`.
-
-**Stream the MDS dataset:**
+Reduce your data footprint by using advanced compression algorithms.
 
 ```python
 import litdata as ld
 
-# point to your MDS dataset stored locally or in the cloud
 
-mds_dataset_uri = "s3://my-bucket/my-mds-data"  # or a local path
+def compress(index):
+    return index, index**2
 
-# LitData automatically detects and deserializes the MDS format
 
-dataset = ld.StreamingDataset(mds_dataset_uri)
-
-print("Sample", dataset[0])
-
-dataloader = ld.StreamingDataLoader(dataset, batch_size=4)
-for sample in dataloader:
-    pass
+if __name__ == "__main__":
+    # Add some data
+    ld.optimize(
+        fn=compress,
+        inputs=list(range(100)),
+        output_dir="./my_optimized_dataset",
+        chunk_bytes="64MB",
+        num_workers=1,
+        compression="zstd",
+    )
 ```
 
-**How it works:**
+Using [zstd](https://github.com/facebook/zstd), you can achieve high compression ratio like 4.34x for this simple example.
 
-- LitData reads the `format` field from the dataset config. When it's set to `"mds"`, the item loader uses MDS-aware deserialization (`mds_deserialize`) that respects the per-column sizes stored in each shard.
-- Fixed-size columns are read directly, while variable-size columns are prefixed with a `uint32` length header—exactly as in the MosaicML MDS spec.
-- Each sample is reconstructed into its original Python structure via LitData's `data_spec`.
+| Without | With |
+| -------- | -------- | 
+| 2.8kb | 646b |
 
-**Key benefits:**
+`compression="zstd"` (default `compression_level="batch"`, `compression_batch_size=256`) keeps a `.bin` with an uncompressed directory plus zstd frames of 256 items — the same window as Arrow IPC record batches and aligned decode. `compression_level="chunk"` wraps each pytree chunk as one whole-file `.zstd.bin`. `compression_level="sample"` zstd-compresses each item between the pytree offsets. Numeric zstd levels are `compression="zstd:4"`, not `compression_level`. Nested JSON / Hub Arrow IPC still uses Arrow’s own per-batch zstd when you pass `"zstd"`.
 
-✅ **Zero conversion:**       Reuse existing MDS shards as-is.    
-✅ **Drop-in APIs:**          Use the same `StreamingDataset` / `StreamingDataLoader` you already know.    
-✅ **Cloud-native:**          Stream MDS shards directly from S3, GCS, or Azure.    
-✅ **Easy migration:**        Move from MosaicML Streaming to LitData without re-optimizing.    
-
-> **Note:** Encrypted data loading is not currently supported for the MDS format.
 
 </details>
 
 <details>
-  <summary> ✅ Streams on multi-GPU, multi-node <a id="multi-gpu" href="#multi-gpu">🔗</a> </summary>
-
+  <summary> ✅ Access samples without full data download <a id="access-samples" href="#access-samples">🔗</a> </summary>
 &nbsp;
 
-Data optimized and loaded with Lightning automatically streams efficiently in distributed training across GPUs or multi-node.
-
-The `StreamingDataset` and `StreamingDataLoader` automatically make sure each rank receives the same quantity of varied batches of data, so it works out of the box with your favorite frameworks ([PyTorch Lightning](https://lightning.ai/docs/pytorch/stable/), [Lightning Fabric](https://lightning.ai/docs/fabric/stable/), or [PyTorch](https://pytorch.org/docs/stable/index.html)) to do distributed training.
-
-Here you can see an illustration showing how the Streaming Dataset works with multi node / multi gpu under the hood.
+Look at specific parts of a large dataset without downloading the whole thing or loading it on a local machine.
 
 ```python
-from litdata import StreamingDataset, StreamingDataLoader
+from litdata import StreamingDataset
 
-# For the training dataset, don't forget to enable shuffle and drop_last !!!
-train_dataset = StreamingDataset("s3://my-bucket/my-train-data", shuffle=True, drop_last=True)
-train_dataloader = StreamingDataLoader(train_dataset, batch_size=64)
+dataset = StreamingDataset("s3://my-bucket/my-data")  # data are stored in the cloud
 
-for batch in train_dataloader:
-    process(batch)  # Replace with your data processing logic
+print(len(dataset))  # display the length of your data
 
-val_dataset = StreamingDataset("s3://my-bucket/my-val-data", shuffle=False, drop_last=False)
-val_dataloader = StreamingDataLoader(val_dataset, batch_size=64)
-
-for batch in val_dataloader:
-    process(batch)  # Replace with your data processing logic
+print(dataset[42])  # show the 42th element of the dataset
 ```
 
-![An illustration showing how the Streaming Dataset works with multi node.](https://pl-flash-data.s3.amazonaws.com/streaming_dataset.gif)
-
 </details>
 
-<details>
-  <summary> ✅ Shuffle, seed, and drop_last <a id="shuffle" href="#shuffle">🔗</a> </summary>
-&nbsp;
-
-Shuffling is **deterministic** and designed for distributed training:
-
-1. Chunks are assigned (and possibly split) across ranks/workers.
-2. Items inside each chunk are permuted.
-
-The permutation depends on `seed`, the epoch, and chunk metadata — the same settings always yield the same order (required for resumable `state_dict`).
-
-**Object storage (`s3://`, `gs://`, …)** globally permutes chunks (`FullShuffle`). Random chunk order is cheap once files are already copied into the local cache. Items *inside* a chunk are shuffled as aligned ``batch_decode`` windows. Pass ``item_shuffle_window=256`` (default / ``"auto"``) so blocks are shuffled, then the items inside each block — training still reuses the decode cache. ``item_shuffle_window=0`` (or ``"full"``) restores a full in-chunk permutation. ``LITDATA_ITEM_SHUFFLE_WINDOW`` applies only when the argument is omitted.
-
-**POSIX-fast** (automatic for any local path) mmaps chunks in place. **Vast / NFS / Lustre / GPFS** (and `LITDATA_POSIX_FAST=1`) use `WindowShuffle`: each worker gets **whole chunks** in a sequential stripe, then shuffles chunk order inside a sliding window (default **16**, `LITDATA_POSIX_SHUFFLE_WINDOW`). In-chunk items still use ``item_shuffle_window``. Local disks (ext4/xfs) keep global `FullShuffle`. Object URLs stay on `FullShuffle`. `LITDATA_POSIX_FAST=0` disables in-place mmap.
-
-```python
-from litdata import StreamingDataset, StreamingDataLoader
-
-train = StreamingDataset(
-    "s3://my-bucket/train",
-    shuffle=True,
-    drop_last=True,  # keep every rank/worker at the same length (default True under DDP)
-    seed=42,  # default is 42; keep stable when resuming
-    item_shuffle_window=256,  # 0 / "full" = permute every item in the chunk
-)
-loader = StreamingDataLoader(train, batch_size=64, num_workers=8)
-
-# shuffle=/drop_last= on the loader override the dataset
-loader = StreamingDataLoader(train, batch_size=64, shuffle=True, drop_last=True)
-```
-
-**Notes**
-
-- Val/test: usually `shuffle=False`, `drop_last=False`.
-- If `drop_last=False` under multi-GPU, LitData warns — collectives can hang when ranks see different lengths.
-- Resume with `loader.state_dict()` / `load_state_dict()`. To deliberately ignore checkpointed shuffle settings, set `force_override_state_dict=True` on the dataset.
-
-</details>
-
-<details>
-  <summary> ✅ FAQ: chunk size &amp; shuffle before optimize <a id="faq-chunk-shuffle" href="#faq-chunk-shuffle">🔗</a> </summary>
-&nbsp;
-
-### What `chunk_bytes` should I use?
-
-Default is **64MB** — a good starting point for typical small/medium samples.
-
-When each datapoint is large (e.g. a few MB), prefer a **larger chunk** (practical range often **256–512MB**) so each chunk holds more samples and **intra-chunk batch randomization** has a bigger pool. Tradeoff: larger chunks take **longer to download** before they can be used.
-
-This is expert guidance (recommended-range mindset), not a published chunk-size sweep.
-
-### Is StreamingDataset shuffle enough if my source data is ordered?
-
-**Not always.** LitData handles **distributed sampling** and **bucket sampling within chunks** automatically (`shuffle=True` randomizes chunk order and item order inside each chunk). That is **not** a substitute for a fully shuffled file-level DataLoader when the source has strong structure (same subject/set contiguous, class blocks, etc.).
-
-If ordered data would make chunked sampling problematic and you cannot embed the grouping as the sample unit:
-
-- Shuffle the list of samples **before** `optimize` so chunks mix well, **or**
-- Use [`StreamingRawDataset`](#stream-raw) (per-file random access via a standard PyTorch `DataLoader` with `shuffle=True`) instead of optimize → `StreamingDataset`.
-
-### FUSE vs LitData (Lightning Studios)
-
-`/teamspace/s3_connections` (and related mounts) are **FUSE** — fine for browsing, not for training I/O. Under load they are very slow and can crash. Pass the same path into LitData (`StreamingRawDataset` / `StreamingDataset` / `optimize`): LitData resolves it and talks **directly** to the bucket ([Resolve any path](#resolve-paths)).
-
-Rough ImageNet order-of-magnitude on a Studio (not hard guarantees; right tuning for raw): FUSE hand-read ~**600** images/s · [`StreamingRawDataset`](#stream-raw) ~**6–7k** · optimized [`StreamingDataset`](#speed-up-model-training) (64MB chunks) ~**11k**.
-
-</details>
-
-<details>
-  <summary> ✅ StreamingDataset & StreamingDataLoader knobs <a id="streaming-kwargs" href="#streaming-kwargs">🔗</a> </summary>
-&nbsp;
-
-**`StreamingDataset`**
-
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `input_dir` | required | Local path, cloud URI, `Dir`, or parquet path (basename wildcards OK) |
-| `cache_dir` | `LITDATA_CACHE_DIR` or `~/.lightning/chunks` | Where chunks are cached |
-| `item_loader` | from index | `TokensLoader`, `ParquetLoader`, … |
-| `shuffle` | `False` | Deterministic shuffle (see [Shuffle](#shuffle)) |
-| `drop_last` | `True` if distributed else `False` | Equal length across ranks |
-| `seed` | `42` | Shuffle / subsample RNG |
-| `serializers` | built-ins | Custom serialize/deserialize map |
-| `max_cache_size` | `None` | Evict consumed chunks beyond this size. Default: 75% of free disk, leaving ≥50GB when possible. Pin with `"100G"` / `"50GB"`, a fraction (`0.90`), or `MAX_CACHE_SIZE`. |
-| `max_pre_download` | `2` | Chunks each worker may prefetch (raise for throughput; watch disk / RAM) |
-| `subsample` | `1.0` | Fraction of data (`0.01`) or upsample (`2.5`) |
-| `encryption` | `None` | `FernetEncryption` / `RSAEncryption` / custom |
-| `storage_options` | `{}` | Cloud client options |
-| `session_options` | `{}` | boto3 session options (S3) |
-| `index_path` | `None` | Parquet/HF `index.json` file or directory |
-| `force_override_state_dict` | `False` | Local ctor args override loaded checkpoint |
-| `transform` | `None` | Callable or list of callables per sample |
-
-Peak disk ≈ `num_workers × max_pre_download × mean_chunk_size`.
-
-On **Vast / NFS / local disk**, POSIX-fast is on by default (`LITDATA_POSIX_FAST=0` to disable). `WILLNEED` prefetch and `num_workers` are capped when they would exceed about half of `MemAvailable`. Idle **hugepages** (common on GPU nodes) do not count as available RAM — drop unused `nr_hugepages` if `MemAvailable` looks tiny next to `MemTotal`.
-
-**`StreamingDataLoader`**
-
-| Argument | Description |
-|----------|-------------|
-| All usual `torch.utils.data.DataLoader` kwargs | `batch_size`, `num_workers`, `collate_fn`, `pin_memory`, … |
-| `shuffle` / `drop_last` | Forwarded to the streaming dataset |
-| `profile_batches` | `int` / `True` / `False` — viztracer worker trace (see [Profile data loading](#profile-loading)) |
-| `profile_cprofile` | `True` — stdlib cProfile of the main process + worker 0 (see [Profile data loading](#profile-loading)) |
-| `profile_skip_batches` / `profile_dir` | Warm-up skip count; output dir for viztracer / cProfile files |
-| `multiprocessing_context` | Use **`"spawn"`** (or `"forkserver"`) with `ParquetLoader` + `num_workers>0` on Linux |
-
-Prefer `StreamingDataLoader` over a plain PyTorch `DataLoader` for optimized / combined / parallel datasets (resume + correct batch metadata).
-
-</details>
+## Cloud Storage, Caching & POSIX-Fast
 
 <details>
   <summary> ✅ Stream from multiple cloud providers <a id="cloud-providers" href="#cloud-providers">🔗</a> </summary>
@@ -1247,1001 +1963,121 @@ azure_storage_options = {
 dataset = ld.StreamingDataset("azure://my-bucket/my-data", storage_options=azure_storage_options)
 ```
 
-</details>  
-
-<details>
-  <summary> ✅ Pause, resume data streaming <a id="pause-resume" href="#pause-resume">🔗</a> </summary>
-&nbsp;
-
-Stream data during long training, if interrupted, pick up right where you left off without any issues.
-
-LitData provides a stateful `Streaming DataLoader` e.g. you can `pause` and `resume` your training whenever you want.
-
-Info: The `Streaming DataLoader` was used by [Lit-GPT](https://raw.githubusercontent.com/Lightning-AI/litgpt/main/tutorials/pretrain_tinyllama.md) to pretrain LLMs. Restarting from an older checkpoint was critical to get to pretrain the full model due to several failures (network, CUDA Errors, etc..).
-
-```python
-import os
-import torch
-from litdata import StreamingDataset, StreamingDataLoader
-
-dataset = StreamingDataset("s3://my-bucket/my-data", shuffle=True)
-dataloader = StreamingDataLoader(dataset, num_workers=os.cpu_count(), batch_size=64)
-
-# Restore the dataLoader state if it exists
-if os.path.isfile("dataloader_state.pt"):
-    state_dict = torch.load("dataloader_state.pt")
-    dataloader.load_state_dict(state_dict)
-
-# Iterate over the data
-for batch_idx, batch in enumerate(dataloader):
-    # Store the state every 1000 batches
-    if batch_idx % 1000 == 0:
-        torch.save(dataloader.state_dict(), "dataloader_state.pt")
-```
-
-Same `seed` and `shuffle` are required. For a **`StreamingDataset`**, **`num_workers` and `world_size` may change**: LitData drops a global `sample_in_epoch` prefix and restripes the rest (never duplicates remaining IDs). For a matching loss curve keep **global batch size** (`world_size * batch_size`) constant and DDP ranks in lockstep. `num_canonical_nodes` (default: first-run `world_size`) is frozen in the checkpoint. POSIX `WindowShuffle` resumes whole remaining chunks. **`CombinedStreamingDataset` and `ParallelStreamingDataset` resume only with the same `world_size`, `num_workers`, and `batch_size`.**
-
-```python
-dataset = StreamingDataset("s3://my-bucket/my-data", shuffle=True, num_canonical_nodes=8)
-```
-
 </details>
 
-
 <details>
-  <summary> ✅ Use shared queue for Optimizing <a id="shared-queue" href="#shared-queue">🔗</a> </summary>
+  <summary> ✅ Resolve any path or cloud URL (local, S3, GCS, R2, Azure, HF, Studio) <a id="resolve-paths" href="#resolve-paths">🔗</a> </summary>
+
 &nbsp;
 
-`optimize` / `map` default to a **shared per-node queue** (`keep_data_ordered=False`). Work is packed per node, then every worker on that node pulls the next item, so a slow worker does not leave others idle. Set `keep_data_ordered=True` to keep a static per-worker slice (required for `use_checkpoint` and `align_chunking`).
+LitData **resolves** every dataset path you pass to `StreamingDataset`, `StreamingRawDataset`, `optimize`, `map`, and related APIs. You write one path string; LitData figures out whether to read locally, download from object storage, or (inside [Lightning Studios](https://lightning.ai/)) talk **directly to the bucket** behind a `/teamspace/...` mount instead of going through slow FUSE I/O.
 
-Local `output_dir` writes chunks in place. Remote inputs and outputs use the streaming downloader (`adownload_file` / `aupload_file`, obstore when available).
+### Supported URI schemes
+
+| Scheme | Example | Use when |
+|--------|---------|----------|
+| Local path | `./data` or `/data/imagenet` | Files on disk |
+| `s3://` | `s3://my-bucket/optimized` | AWS S3 |
+| `gs://` | `gs://my-bucket/optimized` | Google Cloud Storage |
+| `r2://` | `r2://my-bucket/optimized` | Cloudflare R2 |
+| `azure://` | `azure://container/optimized` | Azure Blob Storage |
+| `hf://` | `hf://datasets/org/name/data` | Hugging Face datasets (parquet) |
+| `local:` | `local:/mnt/nfs/dataset` | Network / shared drive (LitData still caches chunks locally to reduce NAS load) |
 
 ```python
-import numpy as np
-import litdata as ld
+from litdata import StreamingDataset, optimize
 
-
-def random_images(index):
-    array = np.random.randint(0, 256, (32, 32, 3), dtype=np.uint8)
-    return {
-        "index": index,
-        "image": ld.Image(array=array, quality=95, format="jpeg"),
-        "class": np.random.randint(10),
-    }
-
-
-if __name__ == "__main__":
-    # The optimize function writes data in an optimized format.
-    ld.optimize(
-        fn=random_images,  # the function applied to each input
-        inputs=list(range(1000)),  # the inputs to the function (here it's a list of numbers)
-        output_dir="fast_data",  # optimized data is stored here
-        num_workers=4,  # The number of workers on the same machine
-        chunk_bytes="64MB",  # size of each chunk
-        keep_data_ordered=False,  # default: shared queue (set True to keep input order)
-    )
+# Same APIs — only the path changes
+StreamingDataset("s3://my-bucket/fast_data", shuffle=True, drop_last=True)
+StreamingDataset("gs://my-bucket/fast_data")
+StreamingDataset("r2://my-bucket/fast_data", storage_options={...})
+StreamingDataset("azure://my-container/fast_data", storage_options={...})
+StreamingDataset("hf://datasets/org/name/data")
+StreamingDataset("local:/data/shared-drive/some-data")
+StreamingDataset("/var/data/fast_data")  # plain local directory
 ```
 
+Pass cloud credentials with `storage_options` (and optional `session_options` for boto3 profiles/regions). See [Stream from multiple cloud providers](#cloud-providers).
 
-### Shared queue vs ordered (skewed local files)
+### Cache directory vs remote URL
 
-`scripts/bench/bench_node_queue.py --files 4000 --workers 8` (first 500 files are 1 MiB). On `main`, unordered optimize sat on a 200s empty-queue timeout after work finished.
-
-| Tree | Mode | Time | Throughput |
-|------|------|-----:|-----------:|
-| `main` (old default) | `keep_data_ordered=True` | 23.7s | 169 files/s |
-| `main` | `keep_data_ordered=False` | 223.6s | 18 files/s |
-| this tree | `keep_data_ordered=True` | 22.9s | 175 files/s |
-| this tree (**new default**) | `keep_data_ordered=False` | **18.8s** | 213 files/s |
-
-Shared-queue **before → after: ~12×**. New default vs old ordered default: **1.22×**.
-
-### Local / remote input × output
-
-`python scripts/bench/bench_node_queue.py --files 200 --workers 4 --io-matrix` (first 50 files are 1 MiB).
-
-| Topology | Ordered | Shared | Speedup |
-|----------|--------:|-------:|--------:|
-| local → local | 6.55s | **2.96s** | 2.21× |
-| remote → local | 7.44s | **3.48s** | 2.14× |
-| local → remote | 10.98s | **6.51s** | 1.69× |
-| remote → remote | 11.48s | **8.55s** | 1.34× |
-
-Shared queue balances uneven workers. It does not change later `StreamingDataset` throughput.
-
-</details>
-
-
-<details>
-  <summary> ✅ Use a <code>Queue</code> as input for optimizing data <a id="queue-input" href="#queue-input">🔗</a> </summary>
-&nbsp;
-
-Sometimes you don’t have a static list of inputs to optimize — instead, you have a stream of data coming in over time. In such cases, you can use a multiprocessing.Queue to feed data into the optimize() function.
-
-- This is especially useful when you're collecting data from a remote source like a web scraper, socket, or API.
-
-- You can also use this setup to store `replay buffer` data during reinforcement learning and later stream it back for training.
+By default LitData caches downloaded chunks under `~/.lightning/chunks` (override with `cache_dir=` or `LITDATA_CACHE_DIR`). When the cache location and the dataset URL must differ, use `Dir`:
 
 ```python
-from multiprocessing import Process, Queue
-from litdata.processing.data_processor import ALL_DONE
-import litdata as ld
-import time
+from litdata import StreamingDataset
+from litdata.streaming.resolver import Dir
 
-
-def yield_numbers():
-    for i in range(1000):
-        time.sleep(0.01)
-        yield (i, i**2)
-
-
-def data_producer(q: Queue):
-    for item in yield_numbers():
-        q.put(item)
-
-    q.put(ALL_DONE)  # Sentinel value to signal completion
-
-
-def fn(index):
-    return index  # Identity function for demo
-
-
-if __name__ == "__main__":
-    q = Queue(maxsize=100)
-
-    producer = Process(target=data_producer, args=(q,))
-    producer.start()
-
-    ld.optimize(
-        fn=fn,  # Function to process each item
-        queue=q,  # 👈 Stream data from this queue
-        output_dir="fast_data",  # Where to store optimized data
-        num_workers=2,
-        chunk_size=100,
-        mode="overwrite",
-    )
-
-    producer.join()
+dataset = StreamingDataset(Dir(path="/fast-ssd/cache/run-1", url="s3://my-bucket/fast_data"))
+# Equivalent:
+dataset = StreamingDataset("s3://my-bucket/fast_data", cache_dir="/fast-ssd/cache/run-1")
 ```
 
-📌 Note: Using queues to optimize your dataset impacts optimization time, not streaming speed.
-
-> Irrespective of number of workers, you only need to put one sentinel value to signal completion.
->
-> It'll be handled internally by LitData.
-
-</details>
-
-
-<details>
-  <summary> ✅ LLM Pre-training <a id="llm-training" href="#llm-training">🔗</a> </summary>
-&nbsp;
-
-LitData is highly optimized for LLM pre-training. First, we need to tokenize the entire dataset and then we can consume it.
-
-```python
-import json
-from pathlib import Path
-import zstandard as zstd
-from litdata import optimize, TokensLoader
-from tokenizer import Tokenizer
-from functools import partial
-
-
-# 1. Define a function to convert the text within the jsonl files into tokens
-def tokenize_fn(filepath, tokenizer=None):
-    with zstd.open(open(filepath, "rb"), "rt", encoding="utf-8") as f:
-        for row in f:
-            text = json.loads(row)["text"]
-            if json.loads(row)["meta"]["redpajama_set_name"] == "RedPajamaGithub":
-                continue  # exclude the GitHub data since it overlaps with starcoder
-            text_ids = tokenizer.encode(text, bos=False, eos=True)
-            yield text_ids
-
-
-if __name__ == "__main__":
-    # 2. Generate the inputs (we are going to optimize all the compressed json files from SlimPajama dataset )
-    input_dir = "./slimpajama-raw"
-    inputs = [str(file) for file in Path(f"{input_dir}/SlimPajama-627B/train").rglob("*.zst")]
-
-    # 3. Store the optimized data wherever you want under "/teamspace/datasets" or "/teamspace/s3_connections"
-    outputs = optimize(
-        fn=partial(
-            tokenize_fn, tokenizer=Tokenizer(f"{input_dir}/checkpoints/Llama-2-7b-hf")
-        ),  # Note: You can use HF tokenizer or any others
-        inputs=inputs,
-        output_dir="./slimpajama-optimized",
-        chunk_size=(2049 * 8012),
-        # This is important to inform LitData that we are encoding contiguous 1D array (tokens).
-        # LitData skips storing metadata for each sample e.g all the tokens are concatenated to form one large tensor.
-        item_loader=TokensLoader(),
-    )
+```bash
+export LITDATA_CACHE_DIR=/fast-ssd/cache
+litdata cache path    # show active cache directory
+litdata cache clear   # wipe cached chunks
 ```
 
-```python
-import os
-from litdata import StreamingDataset, StreamingDataLoader, TokensLoader
-from tqdm import tqdm
+### Date/time path templates
 
-# Increase by one because we need the next word as well
-dataset = StreamingDataset(
-    input_dir=f"./slimpajama-optimized/train",
-    item_loader=TokensLoader(block_size=2048 + 1),
-    shuffle=True,
-    drop_last=True,
+Embed a `strftime` pattern in `{...}` and LitData expands it to the current time (useful for versioned `output_dir`s):
+
+```python
+# e.g. on 2025-05-05 → ".../run_2025-05-05"
+optimize(
+    fn=fn,
+    inputs=inputs,
+    output_dir="s3://my-bucket/datasets/run_{%Y-%m-%d}",
+    chunk_bytes="64MB",
 )
-
-train_dataloader = StreamingDataLoader(dataset, batch_size=8, pin_memory=True, num_workers=os.cpu_count())
-
-# Iterate over the SlimPajama dataset
-for batch in tqdm(train_dataloader):
-    pass
 ```
 
-</details>
+### Lightning Studio `/teamspace/...` paths
 
-<details>
-  <summary> ✅ Filter illegal data <a id="filter-data" href="#filter-data">🔗</a> </summary>
-&nbsp;
+In Lightning Studios, data connections appear under `/teamspace/...`. **Prefer these paths in LitData**: object-store connections use their backing URL and temporary credentials when needed. Mounted Lightning Storage filesystems are read and written in place, without redirecting the dataset to a download cache.
 
-Sometimes, you have bad data that you don't want to include in the optimized dataset. With LitData, yield only the good data sample to include. 
-
+| Path prefix | What LitData does |
+|-------------|-------------------|
+| `/teamspace/studios/this_studio/...` | Local Studio workspace disk (not a cloud URL) |
+| `/teamspace/studios/<other_studio>/...` | Resolves to that Studio’s content bucket (`s3://` or `gs://`) |
+| `/teamspace/s3_connections/<name>/...` | Direct S3 to the connection’s bucket |
+| `/teamspace/gcs_connections/<name>/...` | Direct GCS |
+| `/teamspace/s3_folders/<name>/...` | S3 folder connection |
+| `/teamspace/gcs_folders/<name>/...` | GCS folder connection |
+| `/teamspace/lightning_storage/<name>/...` | Direct R2 for object-store connections; in-place file access for mounted filesystems |
+| `/teamspace/datasets/...` | Teamspace datasets mount → project datasets bucket |
 
 ```python
-from litdata import optimize, StreamingDataset
+from litdata import StreamingDataset, StreamingRawDataset, optimize
+
+# Stream optimized data from an attached S3 connection (direct bucket download)
+dataset = StreamingDataset("/teamspace/s3_connections/my-data-1/fast_data", shuffle=True, drop_last=True)
+
+# Stream raw files from a connection
+raw = StreamingRawDataset("/teamspace/s3_connections/my-bucket-1/raw")
 
 
-def should_keep(index) -> bool:
-    # Replace with your own logic
-    return index % 2 == 0
-
-
-def fn(data):
-    if should_keep(data):
+# Optimize *into* a connection — chunks upload straight to the bucket
+def should_keep(data):
+    if data % 2 == 0:
         yield data
 
 
 if __name__ == "__main__":
-    optimize(fn=fn, inputs=list(range(1000)), output_dir="only_even_index_optimized", chunk_bytes="64MB", num_workers=1)
-
-    dataset = StreamingDataset("only_even_index_optimized")
-    data = list(dataset)
-    print(data)
-    # [0, 2, 4, 6, 8, 10, ..., 992, 994, 996, 998]
-```
-
-You can even use try/expect.  
-
-```python
-from litdata import optimize, StreamingDataset
-
-
-def fn(data):
-    try:
-        yield 1 / data
-    except:
-        pass
-
-
-if __name__ == "__main__":
     optimize(
-        fn=fn,
-        inputs=[0, 0, 0, 1, 2, 4, 0],
-        output_dir="only_defined_ratio_optimized",
+        fn=should_keep,
+        inputs=list(range(1000)),
+        output_dir="/teamspace/s3_connections/my-data-1/output",
         chunk_bytes="64MB",
         num_workers=1,
     )
-
-    dataset = StreamingDataset("only_defined_ratio_optimized")
-    data = list(dataset)
-    # The 0 are filtered out as they raise a division by zero
-    print(data)
-    # [1.0, 0.5, 0.25]
-```
-</details>
-
-<details>
-  <summary> ✅ Combine datasets <a id="combine-datasets" href="#combine-datasets">🔗</a> </summary>
-&nbsp;
-
-Mix and match different sets of data to experiment and create better models.
-
-Combine datasets with `CombinedStreamingDataset`.  As an example, this mixture of [Slimpajama](https://www.cerebras.ai/blog/slimpajama-a-627b-token-cleaned-and-deduplicated-version-of-redpajama) & [StarCoder](https://huggingface.co/datasets/bigcode/starcoderdata) was used in the [TinyLLAMA](https://github.com/jzhang38/TinyLlama) project to pretrain a 1.1B Llama model on 3 trillion tokens.
-
-```python
-from litdata import StreamingDataset, CombinedStreamingDataset, StreamingDataLoader, TokensLoader
-from tqdm import tqdm
-import os
-
-train_datasets = [
-    StreamingDataset(
-        input_dir="s3://tinyllama-template/slimpajama/train/",
-        item_loader=TokensLoader(block_size=2048 + 1),  # Optimized loader for tokens used by LLMs
-        shuffle=True,
-        drop_last=True,
-    ),
-    StreamingDataset(
-        input_dir="s3://tinyllama-template/starcoder/",
-        item_loader=TokensLoader(block_size=2048 + 1),  # Optimized loader for tokens used by LLMs
-        shuffle=True,
-        drop_last=True,
-    ),
-]
-
-# Mix SlimPajama data and Starcoder data with these proportions:
-weights = (0.693584, 0.306416)
-combined_dataset = CombinedStreamingDataset(
-    datasets=train_datasets,
-    seed=42,
-    weights=weights,
-    iterate_over_all=False,  # required when passing weights (see below)
-)
-
-train_dataloader = StreamingDataLoader(combined_dataset, batch_size=8, pin_memory=True, num_workers=os.cpu_count())
-
-# Iterate over the combined datasets
-for batch in tqdm(train_dataloader):
-    pass
 ```
 
-**`iterate_over_all` vs `weights` (important)**
-
-| Mode | Behavior |
-|------|----------|
-| `iterate_over_all=True` (default) | Iterate until **all** datasets are exhausted. Do **not** pass `weights` — LitData derives them from dataset lengths (raises `ValueError` if you pass both). |
-| `iterate_over_all=False` | Stop when **any** dataset is exhausted. Pass explicit `weights` for your mixture (e.g. TinyLlama). Length may be `None` (variable). |
-
-**Batching Methods** (`batching_method`)
-
-**Stratified** (default): each batch mixes samples from multiple datasets according to the weights.
-
-```python
-combined_dataset = CombinedStreamingDataset(
-    datasets=[dataset1, dataset2],
-    batching_method="stratified",  # default
-)
-```
-
-**Per-stream**: each batch comes from only one randomly selected dataset (useful when shapes/dtypes differ).
-
-```python
-combined_dataset = CombinedStreamingDataset(
-    datasets=[dataset1, dataset2],
-    batching_method="per_stream",
-)
-```
-
-Other knobs: `seed` (default `42`), `force_override_state_dict=True` to let local ctor args override a loaded checkpoint.
-</details>
-
-<details>
-  <summary> ✅ Parallel streaming <a id="parallel-streaming" href="#parallel-streaming">🔗</a> </summary>
-&nbsp;
-
-While `CombinedDataset` allows to fetch a sample from one of the datasets it wraps at each iteration, `ParallelStreamingDataset` can be used to fetch a sample from all the wrapped datasets at each iteration:
-
-```python
-from litdata import StreamingDataset, ParallelStreamingDataset, StreamingDataLoader
-from tqdm import tqdm
-
-parallel_dataset = ParallelStreamingDataset(
-    [
-        StreamingDataset(input_dir="input_dir_1"),
-        StreamingDataset(input_dir="input_dir_2"),
-    ],
-)
-
-dataloader = StreamingDataLoader(parallel_dataset)
-
-for batch_1, batch_2 in tqdm(dataloader):
-    pass
-```
-
-This is useful to generate new data on-the-fly using a sample from each dataset. To do so, provide a ``transform`` function to `ParallelStreamingDataset`:
-
-```python
-def transform(samples: Tuple[Any]):
-    sample_1, sample_2 = samples  # as many samples as wrapped datasets
-    return sample_1 + sample_2  # example transformation
-
-
-parallel_dataset = ParallelStreamingDataset([dset_1, dset_2], transform=transform)
-
-dataloader = StreamingDataLoader(parallel_dataset)
-
-for transformed_batch in tqdm(dataloader):
-    pass
-```
-
-If the transformation requires random number generation, internal random number generators provided by `ParallelStreamingDataset` can be used. These are seeded using the current dataset state at the beginning of each epoch, which allows for reproducible and resumable data transformation. To use them, define a ``transform`` which takes a dictionary of random number generators as its second argument:
-
-```python
-def transform(samples: Tuple[Any], rngs: Dict[str, Any]):
-    sample_1, sample_2 = samples  # as many samples as wrapped datasets
-    rng = rngs["random"]  # "random", "numpy" and "torch" keys available
-    return rng.random() * sample_1 + rng.random() * sample_2  # example transformation
-
-
-parallel_dataset = ParallelStreamingDataset([dset_1, dset_2], transform=transform)
-```
-</details>
-
-<details>
-  <summary> ✅ Cycle datasets <a id="cycle-datasets" href="#cycle-datasets">🔗</a> </summary>
-&nbsp;
-
-`ParallelStreamingDataset` can also be used to cycle a `StreamingDataset`. This allows to dissociate the epoch length from the number of samples in the dataset.
-
-To do so, set the `length` option to the desired number of samples to yield per epoch. If ``length`` is greater than the number of samples in the dataset, the dataset is cycled. At the beginning of a new epoch, the dataset resumes from where it left off at the end of the previous epoch.
-
-```python
-from litdata import StreamingDataset, ParallelStreamingDataset, StreamingDataLoader
-from tqdm import tqdm
-
-dataset = StreamingDataset(input_dir="input_dir")
-
-cycled_dataset = ParallelStreamingDataset([dataset], length=100)
-
-print(len(cycled_dataset)))  # 100
-
-dataloader = StreamingDataLoader(cycled_dataset)
-
-for batch, in tqdm(dataloader):
-    pass
-```
-
-You can even set `length` to `float("inf")` for an infinite dataset!
-</details>
-
-<details>
-  <summary> ✅ Merge datasets <a id="merge-datasets" href="#merge-datasets">🔗</a> </summary>
-&nbsp;
-
-Merge multiple optimized datasets into one.
-
-```python
-import numpy as np
-
-from litdata import Image, StreamingDataset, merge_datasets, optimize
-
-
-def random_images(index):
-    array = np.random.randint(0, 256, (32, 32, 3), dtype=np.uint8)
-    return {
-        "index": index,
-        "image": Image(array=array, quality=95, format="jpeg"),
-        "class": np.random.randint(10),
-    }
-
-
-if __name__ == "__main__":
-    out_dirs = ["fast_data_1", "fast_data_2", "fast_data_3", "fast_data_4"]  # or ["s3://my-bucket/fast_data_1", etc.]"
-    for out_dir in out_dirs:
-        optimize(fn=random_images, inputs=list(range(250)), output_dir=out_dir, num_workers=4, chunk_bytes="64MB")
-
-    merged_out_dir = "merged_fast_data"  # or "s3://my-bucket/merged_fast_data"
-    merge_datasets(input_dirs=out_dirs, output_dir=merged_out_dir)
-
-    dataset = StreamingDataset(merged_out_dir)
-    print(len(dataset))
-    # out: 1000
-```
-
-If you wrote chunks yourself (`Cache` / `BinaryWriter`) and only have `{rank}.index.json` shards, finish the dataset:
-
-```python
-from litdata import complete_dataset, StreamingDataset
-
-complete_dataset("my_chunks")  # no-op if index.json already exists
-StreamingDataset("my_chunks")  # also tries this automatically
-```
-
-</details>
-
-<details>
-  <summary> ✅ Transform datasets while Streaming <a id="transform-streaming" href="#transform-streaming">🔗</a> </summary>
-&nbsp;
-
-Transform datasets on-the-fly while streaming them, allowing for efficient data processing without the need to store intermediate results.
-
-- You can use the `transform` argument in `StreamingDataset` to apply a `transformation function` or `a list of transformation functions` to each sample as it is streamed.
-
-```python
-# Define a simple transform function
-torch_transform = transforms.Compose(
-    [
-        transforms.Resize((256, 256)),  # Resize to 256x256
-        transforms.ToTensor(),  # Convert to PyTorch tensor (C x H x W)
-        transforms.Normalize(  # Normalize using ImageNet stats
-            mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
-        ),
-    ]
-)
-
-
-def transform_fn(x, *args, **kwargs):
-    """Define your transform function."""
-    return torch_transform(x)  # Apply the transform to the input image
-
-
-# Create dataset with appropriate configuration
-dataset = StreamingDataset(data_dir, cache_dir=str(cache_dir), shuffle=shuffle, transform=[transform_fn])
-```
-
-Or, you can create a subclass of `StreamingDataset` and override its `transform` method to apply custom transformations to each sample.
-
-```python
-class StreamingDatasetWithTransform(StreamingDataset):
-    """A custom dataset class that inherits from StreamingDataset and applies a transform."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        self.torch_transform = transforms.Compose(
-            [
-                transforms.Resize((256, 256)),  # Resize to 256x256
-                transforms.ToTensor(),  # Convert to PyTorch tensor (C x H x W)
-                transforms.Normalize(  # Normalize using ImageNet stats
-                    mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
-                ),
-            ]
-        )
-
-    # Define your transform method
-    def transform(self, x, *args, **kwargs):
-        """A simple transform function."""
-        return self.torch_transform(x)
-
-
-dataset = StreamingDatasetWithTransform(data_dir, cache_dir=str(cache_dir), shuffle=shuffle)
-```
-
-</details>
-
-<details>
-  <summary> ✅ Split datasets for train, val, test <a id="split-datasets" href="#split-datasets">🔗</a> </summary>
-
-&nbsp;
-
-Split a dataset into train, val, test splits with `train_test_split`.
-
-```python
-from litdata import StreamingDataset, train_test_split
-
-dataset = StreamingDataset("s3://my-bucket/my-data")  # data are stored in the cloud
-
-print(len(dataset))  # display the length of your data
-# out: 100,000
-
-train_dataset, val_dataset, test_dataset = train_test_split(dataset, splits=[0.3, 0.2, 0.5])
-
-print(train_dataset)
-# out: 30,000
-
-print(val_dataset)
-# out: 20,000
-
-print(test_dataset)
-# out: 50,000
-```
-
-Or pick exact indices with `StreamingDataset.subset`:
-
-```python
-train = dataset.subset(range(0, 30_000))
-# dataset.subset(slice(0, 1000))
-```
-
-</details>
-
-<details>
-  <summary> ✅ Load a subset of the remote dataset <a id="load-subset" href="#load-subset">🔗</a> </summary>
-
-&nbsp;
-Work on a smaller, manageable portion of your data to save time and resources.
-
-
-```python
-from litdata import StreamingDataset, train_test_split
-
-dataset = StreamingDataset("s3://my-bucket/my-data", subsample=0.01)  # data are stored in the cloud
-
-print(len(dataset))  # display the length of your data
-# out: 1000
-
-# or a list / slice of global indices
-small = dataset.subset([0, 10, 20])
-```
-
-</details>
-
-<details>
-  <summary> ✅ Upsample from your source datasets <a id="upsample-datasets" href="#upsample-datasets">🔗</a> </summary>
-
-&nbsp;
-Use to control the size of one iteration of a StreamingDataset using repeats. Contains `floor(N)` possibly shuffled copies of the source data, then a subsampling of the remainder.
-
-
-```python
-from litdata import StreamingDataset
-
-dataset = StreamingDataset("s3://my-bucket/my-data", subsample=2.5, shuffle=True)
-
-print(len(dataset))  # display the length of your data
-# out: 250000
-```
-
-</details>
-
-<details>
-  <summary> ✅ Easily modify optimized cloud datasets <a id="modify-datasets" href="#modify-datasets">🔗</a> </summary>
-&nbsp;
-
-Add new data to an existing dataset or start fresh if needed, providing flexibility in data management.
-
-LitData optimized datasets are assumed to be immutable. However, you can make the decision to modify them by changing the mode to either `append` or `overwrite`.
-
-```python
-from litdata import optimize, StreamingDataset
-
-
-def compress(index):
-    return index, index**2
-
-
-if __name__ == "__main__":
-    # Add some data
-    optimize(
-        fn=compress,
-        inputs=list(range(100)),
-        output_dir="./my_optimized_dataset",
-        chunk_bytes="64MB",
-    )
-
-    # Later on, you add more data
-    optimize(
-        fn=compress,
-        inputs=list(range(100, 200)),
-        output_dir="./my_optimized_dataset",
-        chunk_bytes="64MB",
-        mode="append",
-    )
-
-    ds = StreamingDataset("./my_optimized_dataset")
-    assert len(ds) == 200
-    assert ds[:] == [(i, i**2) for i in range(200)]
-```
-
-The `overwrite` mode will delete the existing data and start from fresh.
-
-</details>
-
-<details>
-  <summary> ✅ Stream parquet datasets <a id="stream-parquet" href="#stream-parquet">🔗</a> </summary>
-&nbsp;
-
-Stream existing Parquet files with LitData **without** converting them to LitData chunks — or convert them when you need LitData’s optimized binary format. Hugging Face Hub datasets are covered in [Hugging Face Datasets](#huggingface-datasets).
-
-### Stream vs optimize vs map
-
-| Goal | Use |
-|------|-----|
-| Train on parquet as-is (no conversion) | `index_parquet_dataset` → `StreamingDataset` + `ParquetLoader` |
-| Faster I/O / tokenize / custom sample shape | `optimize(fn)` that `yield`s rows from parquet ([reduce memory](#reduce-memory)) |
-| Reshard huge parquet files while mapping | `map(..., reader=ParquetReader(cache_folder, num_rows=...))` |
-
-Each sample from `ParquetLoader` is a **`dict`** (column name → value).
-
-### Prerequisites
-
-```bash
-pip install 'litdata[extras]'   # includes polars + pyarrow
-# Cloud listing/index extras as needed:
-pip install s3fs    # s3://
-pip install gcsfs   # gs://
-```
-
-### Index a parquet directory
-
-```python
-import litdata as ld
-
-ld.index_parquet_dataset(
-    "s3://my-bucket/my-parquet-data",  # local path, s3://, gs://, or hf://
-    cache_dir=None,  # see table below
-    storage_options={},  # cloud credentials / endpoints
-    num_workers=4,  # parallel metadata reads
-)
-```
-
-| Scheme | Where `index.json` is written |
-|--------|-------------------------------|
-| Local directory | Next to the files, or under `cache_dir` if set |
-| `s3://` / `gs://` | **Uploaded to the bucket** at `{url}/index.json` (needs write access) |
-| `hf://` | **Local** `cache_dir` (required for HF indexing via this helper) |
-
-**Indexing notes**
-
-- Lists **top-level** `.parquet` files only (not recursive subfolders).
-- All files must share the same schema.
-- Supported for indexing today: local, `s3://`, `gs://`, `hf://` (not `r2://` / `azure://` yet).
-- For Hub datasets, use `StreamingDataset("hf://...")` — see [Hugging Face Datasets](#huggingface-datasets).
-
-### Stream with `ParquetLoader`
-
-If the folder looks like parquet and has no `index.json`, `StreamingDataset` now **builds the index automatically**. You still need `ParquetLoader` for local/S3/GCS (it must match `index.json`). `hf://` already auto-indexes and selects the loader.
-
-```python
-import litdata as ld
-from litdata.streaming.item_loader import ParquetLoader
-
-uri = "s3://my-bucket/my-parquet-data"
-dataset = ld.StreamingDataset(
-    uri,
-    item_loader=ParquetLoader(low_memory=True),  # default: row-group streaming
-    # index_path="/path/to/index.json",         # optional if index lives elsewhere
-)
-
-# Basename wildcards when the path ends with .parquet:
-# dataset = ld.StreamingDataset("s3://bucket/data/train-*.parquet", item_loader=ParquetLoader())
-
-print(dataset[0])  # dict of columns
-
-# Linux + num_workers>0: use spawn (Polars + fork deadlocks)
-dataloader = ld.StreamingDataLoader(
-    dataset,
-    batch_size=4,
-    num_workers=4,
-    multiprocessing_context="spawn",
-)
-for batch in dataloader:
-    pass
-```
-
-### `ParquetLoader` knobs
-
-| Arg | Default | Meaning |
-|-----|---------|---------|
-| `low_memory` | `True` | Stream by row group (lower RAM). `False` loads each whole file into memory (warns). |
-| `pre_load_chunk` | `False` | Prefetch full DataFrame — **only effective when `low_memory=False`**. |
-
-Import: `from litdata.streaming.item_loader import ParquetLoader` (not re-exported at `litdata` top level).
-
-### Reshard parquet for `map` / `optimize`
-
-```python
-from litdata import map
-from litdata.processing.readers import ParquetReader
-
-
-def process(pq_file, output_dir):
-    # pq_file is a pyarrow.parquet.ParquetFile
-    ...
-
-
-map(
-    fn=process,
-    inputs=list_of_parquet_paths,
-    output_dir="s3://bucket/out",
-    reader=ParquetReader(cache_folder="/tmp/pq-shards", num_rows=65536),
-)
-```
-
-`ParquetReader` splits inputs that exceed `num_rows` into smaller cached files before your `fn` runs.
-
-</details>
-
-<details>
-  <summary> ✅ Use compression <a id="compression" href="#compression">🔗</a> </summary>
-&nbsp;
-
-Reduce your data footprint by using advanced compression algorithms.
-
-```python
-import litdata as ld
-
-
-def compress(index):
-    return index, index**2
-
-
-if __name__ == "__main__":
-    # Add some data
-    ld.optimize(
-        fn=compress,
-        inputs=list(range(100)),
-        output_dir="./my_optimized_dataset",
-        chunk_bytes="64MB",
-        num_workers=1,
-        compression="zstd",
-    )
-```
-
-Using [zstd](https://github.com/facebook/zstd), you can achieve high compression ratio like 4.34x for this simple example.
-
-| Without | With |
-| -------- | -------- | 
-| 2.8kb | 646b |
-
-`compression="zstd"` (default `compression_level="batch"`, `compression_batch_size=256`) keeps a `.bin` with an uncompressed directory plus zstd frames of 256 items — the same window as Arrow IPC record batches and aligned decode. `compression_level="chunk"` wraps each pytree chunk as one whole-file `.zstd.bin`. `compression_level="sample"` zstd-compresses each item between the pytree offsets. Numeric zstd levels are `compression="zstd:4"`, not `compression_level`. Nested JSON / Hub Arrow IPC still uses Arrow’s own per-batch zstd when you pass `"zstd"`.
-
-
-</details>
-
-<details>
-  <summary> ✅ Access samples without full data download <a id="access-samples" href="#access-samples">🔗</a> </summary>
-&nbsp;
-
-Look at specific parts of a large dataset without downloading the whole thing or loading it on a local machine.
-
-```python
-from litdata import StreamingDataset
-
-dataset = StreamingDataset("s3://my-bucket/my-data")  # data are stored in the cloud
-
-print(len(dataset))  # display the length of your data
-
-print(dataset[42])  # show the 42th element of the dataset
-```
-
-</details>
-
-<details>
-  <summary> ✅ Use any data transforms <a id="data-transforms" href="#data-transforms">🔗</a> </summary>
-&nbsp;
-
-Customize how your data is processed to better fit your needs.
-
-Subclass the `StreamingDataset` and override its `__getitem__` method to add any extra data transformations.
-
-```python
-from litdata import StreamingDataset, StreamingDataLoader
-import torchvision.transforms.v2.functional as F
-
-
-class ImagenetStreamingDataset(StreamingDataset):
-    def __getitem__(self, index):
-        image = super().__getitem__(index)
-        return F.resize(image, (224, 224))
-
-
-dataset = ImagenetStreamingDataset(...)
-dataloader = StreamingDataLoader(dataset, batch_size=4)
-
-for batch in dataloader:
-    print(batch.shape)
-    # Out: (4, 3, 224, 224)
-```
-
-</details>
-
-<details>
-  <summary> ✅ Profile data loading speed <a id="profile-loading" href="#profile-loading">🔗</a> </summary>
-&nbsp;
-
-`StreamingDataLoader` can record a **viztracer** Chrome trace of the DataLoader worker loop so you can see where time goes (fetch, deserialize, collate, IPC).
-
-### Prerequisites
-
-```bash
-pip install viztracer
-```
-
-Profiling requires **`num_workers >= 1`** (raises otherwise). On multi-GPU, only **global rank 0** installs the worker profiler.
-
-### Usage
-
-```python
-from litdata import StreamingDataset, StreamingDataLoader
-
-dataset = StreamingDataset("s3://my-bucket/my-data", shuffle=True, drop_last=True)
-
-loader = StreamingDataLoader(
-    dataset,
-    batch_size=64,
-    num_workers=4,
-    profile_batches=20,  # record this many batches (int), or True for the whole run
-    profile_skip_batches=5,  # warm up / skip cold-start batches before recording
-    profile_dir="./profiles",  # where to write result.json (default: cwd)
-)
-
-for batch in loader:
-    train_step(batch)
-    # after profile_batches (+ skip) complete, worker 0 saves the trace and prints the path
-```
-
-| Arg | Default | Meaning |
-|-----|---------|---------|
-| `profile_batches` | `False` | `int` → stop after that many **recorded** batches; `True` → profile until the iterator ends; `False` → off |
-| `profile_skip_batches` | `0` | Batches to skip before the tracer starts (useful to skip cache cold-start) |
-| `profile_dir` | current working directory | Directory for `result.json` (overwrites an existing file) |
-
-Only **worker 0** is instrumented. When an `int` is used, the tracer wraps `fetcher.fetch` and stops after `profile_skip_batches + profile_batches` fetch calls. When `True`, tracing runs for the lifetime of that worker loop.
-
-### View the trace
-
-```bash
-# Option A — Chrome
-# open chrome://tracing and load profiles/result.json
-
-# Option B — Perfetto (often better for large traces)
-# open https://ui.perfetto.dev and load the same file
-```
-
-### Tips
-
-- Delete or change `profile_dir` between runs — LitData removes an existing `result.json` before starting.
-- Pair with a wiped chunk cache if you care about **cold** epoch behavior (`litdata cache clear`).
-### cProfile (main + worker 0)
-
-Stdlib statistical profile of **the parent process** (queue wait, unpickle, collate handoff) and **worker 0** (fetch, decode, transforms). No extra package.
-
-```python
-loader = StreamingDataLoader(
-    dataset,
-    batch_size=64,
-    num_workers=4,
-    profile_cprofile=True,
-    profile_dir="./profiles",
-)
-
-for batch in loader:
-    train_step(batch)
-# writes profiles/cprofile_main.prof + cprofile_worker0.prof (and .txt summaries)
-```
-
-```bash
-python -m pstats profiles/cprofile_worker0.prof
-# then: sort tottime   stats 30
-```
-
-Do not set `profile_cprofile` and `profile_batches` together — both install a `sys.setprofile` hook. With `num_workers=0` only the main file is written. The parent profiler starts **after** workers spawn so fork does not inherit an active cProfile.
-
-- For deeper LitData internals (download / read / delete timeline), use `enable_tracer()` + [Litracer](https://github.com/Lightning-AI/litracer) instead — see [Debug & Profile LitData](#debug-profile). That path is complementary: viztracer = DataLoader worker CPU timeline; cProfile = function self/cum time; Litracer = LitData pipeline events.
-
-</details>
-
-<details>
-  <summary> ✅ Reduce memory use for large files <a id="reduce-memory" href="#reduce-memory">🔗</a> </summary>
-&nbsp;
-
-Handle large data files efficiently without using too much of your computer's memory.
-
-**Optimize from parquet** (convert into LitData chunks) when you need tokenization or LitData’s binary format. To **stream parquet without converting**, see [Stream parquet datasets](#stream-parquet).
-
-When processing large parquet files, `yield` one item at a time to keep memory low:
-
-```python
-from pathlib import Path
-import pyarrow.parquet as pq
-from litdata import optimize
-from tokenizer import Tokenizer
-from functools import partial
-
-
-# 1. Define a function to convert the text within the parquet files into tokens
-def tokenize_fn(filepath, tokenizer=None):
-    parquet_file = pq.ParquetFile(filepath)
-    # Process per batch to reduce RAM usage
-    for batch in parquet_file.iter_batches(batch_size=8192, columns=["content"]):
-        for text in batch.to_pandas()["content"]:
-            yield tokenizer.encode(text, bos=False, eos=True)
-
-
-# 2. Generate the inputs
-input_dir = "/teamspace/s3_connections/tinyllama-template"
-inputs = [str(file) for file in Path(f"{input_dir}/starcoderdata").rglob("*.parquet")]
-
-# 3. Store the optimized data wherever you want under "/teamspace/datasets" or "/teamspace/s3_connections"
-outputs = optimize(
-    fn=partial(
-        tokenize_fn, tokenizer=Tokenizer(f"{input_dir}/checkpoints/Llama-2-7b-hf")
-    ),  # Note: Use HF tokenizer or any others
-    inputs=inputs,
-    output_dir="/teamspace/datasets/starcoderdata",
-    chunk_size=(2049 * 8012),  # Number of tokens to store by chunks. This is roughly 64MB of tokens per chunk.
-)
-```
+**Tips**
+
+- Version remote outputs (`.../v2`, `.../run_{%Y-%m-%d}`). Optimized datasets are immutable unless you pass `mode="append"` or `mode="overwrite"`.
+- Outside Studio, use `s3://` / `gs://` / … with your own credentials — `/teamspace/...` resolution needs Lightning Studio environment variables.
+- `optimize` / `map` with `num_nodes` launch a Studio **job** (not local multi-process). Prefer a connection / cloud `output_dir`; local / `this_studio` optimize outputs go to job artifacts (UI may show `/teamspace/jobs/...`). Details: [distributed optimization](#distributed-optimization).
 
 </details>
 
@@ -2455,353 +2291,7 @@ interpreting cache-bypass or throughput results. No speedup is guaranteed.
 
 </details>
 
-<details>
-  <summary> ✅ Optimize / map across multiple machines (Lightning Studios) <a id="distributed-optimization" href="#distributed-optimization">🔗</a> </summary>
-&nbsp;
-
-On [Lightning Studios](https://lightning.ai/), `num_nodes` and `machine` scale `optimize` / `map` across many machines. This is **not** the same as `num_workers` (processes on one machine).
-
-**How it works**
-
-1. You call `optimize(..., num_nodes=N, machine=...)` (or `map`) inside a Studio.
-2. LitData starts a **data-prep job** that re-runs your script on **N** machines.
-3. Each machine processes a shard of the inputs (`num_nodes × num_workers` total workers). The last node merges chunk indexes into a single `index.json`.
-4. Your local call blocks until the job finishes; open the printed Runs URL to monitor.
-
-Outside Studio, passing `num_nodes` / `machine` raises an error (create a Studio account to use multi-node).
-
-```python
-from litdata import optimize, Machine
-
-
-def compress(index):
-    return (index, index**2)
-
-
-if __name__ == "__main__":
-    optimize(
-        fn=compress,
-        inputs=list(range(100)),
-        num_workers=8,  # processes per machine
-        output_dir="/teamspace/s3_connections/my-data/optimized-v1",  # durable bucket (recommended)
-        chunk_bytes="64MB",
-        num_nodes=32,  # machines in the job
-        machine=Machine.DATA_PREP,  # or omit to use the current Studio machine type
-    )
-```
-
-**Where outputs land**
-
-| `output_dir` | Result |
-|--------------|--------|
-| `/teamspace/s3_connections/...`, `/teamspace/datasets/...`, `s3://...`, `gs://...` | Written directly to that store (**recommended**) |
-| Local or `/teamspace/studios/this_studio/...` | Remapped to the job’s **artifacts** storage; the Studio UI may also expose it under `/teamspace/jobs/<job>/...` |
-
-```python
-from litdata import StreamingDataset
-
-# Prefer the same connection / cloud URL you wrote to:
-dataset = StreamingDataset("/teamspace/s3_connections/my-data/optimized-v1")
-```
-
-The same `num_nodes` / `machine` pattern works with `map`. See also [Parallelize transforms and data optimization](#parallelize-transforms-and-data-optimization-on-cloud-machines).
-
-</details>
-
-<details>
-  <summary> ✅ Encrypt, decrypt data at chunk/sample level <a id="encrypt-decrypt" href="#encrypt-decrypt">🔗</a> </summary>
-&nbsp;
-
-Encrypt optimized data at **sample** or **chunk** level. Built-ins: `FernetEncryption` and `RSAEncryption` (`litdata.utilities.encryption`). Requires the `cryptography` package. **Not supported for Mosaic MDS.**
-
-| `level` | Meaning |
-|---------|---------|
-| `"sample"` (default) | Encrypt each sample independently |
-| `"chunk"` | Encrypt whole chunks |
-
-**Fernet (symmetric)**
-
-```python
-from litdata import optimize, StreamingDataset
-from litdata.utilities.encryption import FernetEncryption
-
-fernet = FernetEncryption(password="your_secure_password", level="sample")  # or level="chunk"
-data_dir = "s3://my-bucket/optimized_data"
-
-
-def fn(index):
-    return {"index": index, "value": index**2}
-
-
-if __name__ == "__main__":
-    optimize(
-        fn=fn,
-        inputs=list(range(5)),
-        num_workers=1,
-        output_dir=data_dir,
-        chunk_bytes="64MB",
-        encryption=fernet,
-    )
-    fernet.save("fernet.pem")  # persist salt/level; keep the password safe
-
-# Later — load key material with the same password
-fernet = FernetEncryption.load("fernet.pem", password="your_secure_password")
-ds = StreamingDataset(input_dir=data_dir, encryption=fernet)
-```
-
-**RSA (asymmetric)**
-
-```python
-from litdata.utilities.encryption import RSAEncryption
-
-rsa = RSAEncryption(password="your_secure_password", level="sample")  # or "chunk"
-optimize(fn=fn, inputs=list(range(5)), output_dir=data_dir, chunk_bytes="64MB", encryption=rsa)
-rsa.save("rsa.pem")
-
-rsa = RSAEncryption.load("rsa.pem", password="your_secure_password")
-ds = StreamingDataset(input_dir=data_dir, encryption=rsa)
-```
-
-**Custom algorithm** — subclass `Encryption` and implement `encrypt` / `decrypt` / `save` / `load` / `state_dict` / `algorithm`.
-
-</details>
-
-<details>
-  <summary> ✅ Debug & Profile LitData with logs & Litracer <a id="debug-profile" href="#debug-profile">🔗</a> </summary>
-
-&nbsp;
-
-`enable_tracer()` records the streaming pipeline (download vs read vs delete vs batch) as one-line events. [Litracer](https://github.com/Lightning-AI/litracer) converts that log into a Chrome / [Perfetto](https://ui.perfetto.dev) trace.
-
-This is complementary to [`profile_batches`](#profile-loading) (viztracer = DataLoader worker **CPU**; Litracer = LitData **pipeline** events).
-
-<img width="1439" alt="431247797-0e955e71-2f9a-4aad-b7c1-a8218fed2e2e" src="https://github.com/user-attachments/assets/4e40676c-ba0b-49af-acac-975977173669" />
-
-```python
-import litdata as ld
-from litdata.debugger import enable_tracer
-
-# Call once per process, before the DataLoader. Delete an existing log before re-tracing (append).
-enable_tracer(level="chunk", log_file="litdata_debug.log")
-# level="batch" | "chunk" (default) | "sample" | "debug" | "off"
-# enable_tracer(categories=["download", "read", "delete"])
-
-if __name__ == "__main__":
-    dataset = ld.StreamingDataset("s3://my-bucket/my-data", shuffle=True)
-    for batch in ld.StreamingDataLoader(dataset, batch_size=64, num_workers=8):
-        ...
-```
-
-| Level | Events |
-| ----- | ------ |
-| `batch` | Epoch + per-batch spans, plus crashes |
-| `chunk` (default) | + `download`, `read`, `delete`, `decompress`, `prefetch` |
-| `sample` | + per-item `__getitem__` (high volume) |
-| `debug` | + `.cnt` lock refcount spans |
-| `off` | Disable |
-
-Event **names** are stable (`download`, `read`, `delete`, `batch`, `sample`, `crash`). Chunk / sample indexes live in args so Perfetto groups all downloads together. Each line is `key: value;` pairs with Chrome **microsecond** timestamps. Crashes are a one-line instant (`ph: I`, `name: crash`); the Python traceback is printed to **stderr**, not the log file (a multi-line `logger.exception` would break Litracer).
-
-Env overrides: `LITDATA_LOG_FILE`, `LITDATA_TRACE_LEVEL`, `LITDATA_TRACE_CATEGORIES` (comma-separated). Tracer calls are no-ops when tracing is off.
-
-1. Generate the log:
-
-    ```bash
-    python train.py   # writes litdata_debug.log
-    ```
-
-2. Install [Litracer](https://github.com/Lightning-AI/litracer) (Go 1.23+):
-
-    ```bash
-    git clone https://github.com/Lightning-AI/litracer.git
-    cd litracer && go build -o litracer .
-    ```
-
-    Or `go install github.com/deependujha/litracer@latest` (published Go module path). Until `go.mod` is renamed, `go install github.com/Lightning-AI/litracer@latest` does not work. Release binaries: [GitHub Releases](https://github.com/Lightning-AI/litracer/releases).
-
-3. Convert and open in Perfetto:
-
-    ```bash
-    litracer --quiet --validate -o litdata_trace.json.gz litdata_debug.log
-    litracer --quiet --cat download,read,delete -o io.json.gz litdata_debug.log
-    # open the .json.gz at https://ui.perfetto.dev (preferred) or chrome://tracing
-    ```
-
-    `--quiet` prints a one-line summary (per-category durations, unmatched B/E, crashes). `--cat` keeps only those categories. Matched B/E pairs become complete (`ph: X`) spans unless `--no-complete`. Default output is gzip Chrome JSON (`.json.gz`) — both Perfetto and `chrome://tracing` open it; pass `-o file.json` for uncompressed.
-
-- For trace files `> 2GB`, see [Perfetto large traces](https://perfetto.dev/docs/visualization/large-traces).
-- If you connect Perfetto to the RPC server, prefer Chrome over Brave (Brave often does not autodetect the RPC server).
-
-**Multi-worker `s3://` `FileNotFoundError` after ~120s:** `num_workers=0` working while `num_workers>0` fails usually means the DataLoader parent started obstore (tokio) before fork and worker GETs hung. Current LitData fetches `index.json` with boto3 so workers can lazy-init obstore; they fall back to boto3 if the parent already started the runtime. On Studio R2 / `lightning_storage`, the same symptom can be a prefetch-thread crash (`data_connection_id` / `endpoint_url` into `boto3.Session`) — look for `[litdata] PrepareChunksThread CRASHED` on stderr and a `crash` instant in the trace.
-
-</details>
-
-<details>
-  <summary> ✅ Resolve any path or cloud URL (local, S3, GCS, R2, Azure, HF, Studio) <a id="resolve-paths" href="#resolve-paths">🔗</a> </summary>
-
-&nbsp;
-
-LitData **resolves** every dataset path you pass to `StreamingDataset`, `StreamingRawDataset`, `optimize`, `map`, and related APIs. You write one path string; LitData figures out whether to read locally, download from object storage, or (inside [Lightning Studios](https://lightning.ai/)) talk **directly to the bucket** behind a `/teamspace/...` mount instead of going through slow FUSE I/O.
-
-### Supported URI schemes
-
-| Scheme | Example | Use when |
-|--------|---------|----------|
-| Local path | `./data` or `/data/imagenet` | Files on disk |
-| `s3://` | `s3://my-bucket/optimized` | AWS S3 |
-| `gs://` | `gs://my-bucket/optimized` | Google Cloud Storage |
-| `r2://` | `r2://my-bucket/optimized` | Cloudflare R2 |
-| `azure://` | `azure://container/optimized` | Azure Blob Storage |
-| `hf://` | `hf://datasets/org/name/data` | Hugging Face datasets (parquet) |
-| `local:` | `local:/mnt/nfs/dataset` | Network / shared drive (LitData still caches chunks locally to reduce NAS load) |
-
-```python
-from litdata import StreamingDataset, optimize
-
-# Same APIs — only the path changes
-StreamingDataset("s3://my-bucket/fast_data", shuffle=True, drop_last=True)
-StreamingDataset("gs://my-bucket/fast_data")
-StreamingDataset("r2://my-bucket/fast_data", storage_options={...})
-StreamingDataset("azure://my-container/fast_data", storage_options={...})
-StreamingDataset("hf://datasets/org/name/data")
-StreamingDataset("local:/data/shared-drive/some-data")
-StreamingDataset("/var/data/fast_data")  # plain local directory
-```
-
-Pass cloud credentials with `storage_options` (and optional `session_options` for boto3 profiles/regions). See [Stream from multiple cloud providers](#cloud-providers).
-
-### Cache directory vs remote URL
-
-By default LitData caches downloaded chunks under `~/.lightning/chunks` (override with `cache_dir=` or `LITDATA_CACHE_DIR`). When the cache location and the dataset URL must differ, use `Dir`:
-
-```python
-from litdata import StreamingDataset
-from litdata.streaming.resolver import Dir
-
-dataset = StreamingDataset(Dir(path="/fast-ssd/cache/run-1", url="s3://my-bucket/fast_data"))
-# Equivalent:
-dataset = StreamingDataset("s3://my-bucket/fast_data", cache_dir="/fast-ssd/cache/run-1")
-```
-
-```bash
-export LITDATA_CACHE_DIR=/fast-ssd/cache
-litdata cache path    # show active cache directory
-litdata cache clear   # wipe cached chunks
-```
-
-### Date/time path templates
-
-Embed a `strftime` pattern in `{...}` and LitData expands it to the current time (useful for versioned `output_dir`s):
-
-```python
-# e.g. on 2025-05-05 → ".../run_2025-05-05"
-optimize(
-    fn=fn,
-    inputs=inputs,
-    output_dir="s3://my-bucket/datasets/run_{%Y-%m-%d}",
-    chunk_bytes="64MB",
-)
-```
-
-### Lightning Studio `/teamspace/...` paths
-
-In Lightning Studios, data connections appear under `/teamspace/...`. **Prefer these paths in LitData**: object-store connections use their backing URL and temporary credentials when needed. Mounted Lightning Storage filesystems are read and written in place, without redirecting the dataset to a download cache.
-
-| Path prefix | What LitData does |
-|-------------|-------------------|
-| `/teamspace/studios/this_studio/...` | Local Studio workspace disk (not a cloud URL) |
-| `/teamspace/studios/<other_studio>/...` | Resolves to that Studio’s content bucket (`s3://` or `gs://`) |
-| `/teamspace/s3_connections/<name>/...` | Direct S3 to the connection’s bucket |
-| `/teamspace/gcs_connections/<name>/...` | Direct GCS |
-| `/teamspace/s3_folders/<name>/...` | S3 folder connection |
-| `/teamspace/gcs_folders/<name>/...` | GCS folder connection |
-| `/teamspace/lightning_storage/<name>/...` | Direct R2 for object-store connections; in-place file access for mounted filesystems |
-| `/teamspace/datasets/...` | Teamspace datasets mount → project datasets bucket |
-
-```python
-from litdata import StreamingDataset, StreamingRawDataset, optimize
-
-# Stream optimized data from an attached S3 connection (direct bucket download)
-dataset = StreamingDataset("/teamspace/s3_connections/my-data-1/fast_data", shuffle=True, drop_last=True)
-
-# Stream raw files from a connection
-raw = StreamingRawDataset("/teamspace/s3_connections/my-bucket-1/raw")
-
-
-# Optimize *into* a connection — chunks upload straight to the bucket
-def should_keep(data):
-    if data % 2 == 0:
-        yield data
-
-
-if __name__ == "__main__":
-    optimize(
-        fn=should_keep,
-        inputs=list(range(1000)),
-        output_dir="/teamspace/s3_connections/my-data-1/output",
-        chunk_bytes="64MB",
-        num_workers=1,
-    )
-```
-
-**Tips**
-
-- Version remote outputs (`.../v2`, `.../run_{%Y-%m-%d}`). Optimized datasets are immutable unless you pass `mode="append"` or `mode="overwrite"`.
-- Outside Studio, use `s3://` / `gs://` / … with your own credentials — `/teamspace/...` resolution needs Lightning Studio environment variables.
-- `optimize` / `map` with `num_nodes` launch a Studio **job** (not local multi-process). Prefer a connection / cloud `output_dir`; local / `this_studio` optimize outputs go to job artifacts (UI may show `/teamspace/jobs/...`). Details: [distributed optimization](#distributed-optimization).
-
-</details>
-
-&nbsp;
-
-
-### GPU-local CPU and NUMA memory affinity
-
-On Linux, opt in to placing each training rank and its DataLoader workers on the CPUs and RAM local to its GPU:
-
-```python
-import os
-
-from litdata import StreamingDataLoader, StreamingDataset
-from litdata import get_gpu_affinity
-
-
-def main():
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    affinity = get_gpu_affinity(local_rank, bind_memory=True)
-    affinity.bind()
-
-    dataset = StreamingDataset("/path/to/optimized/data")
-    loader = StreamingDataLoader(
-        dataset,
-        batch_size=32,
-        num_workers=4,
-        worker_init_fn=affinity,
-        multiprocessing_context="spawn",
-        persistent_workers=True,
-        pin_memory=True,
-    )
-    for batch in loader:
-        train_step(batch)  # Your training step.
-
-
-if __name__ == "__main__":
-    main()
-```
-
-Launch this example with `torchrun --nproc_per_node=8 train.py`, adjusting the GPU count. `get_gpu_affinity` uses PyTorch's **logical CUDA device** and its PCI NUMA topology, so CUDA visibility and device reordering are respected. It initializes CUDA in the rank process. The returned `NumaAffinity` object contains only the node, CPU IDs and memory-binding option; it can be pickled and applied in workers without querying CUDA. It also works with `torch.utils.data.DataLoader`.
-
-- Bind the rank before creating its reader threads, model and loader. Also pass the plan as `worker_init_fn`, particularly with spawned workers. To run an existing worker initializer, call `affinity(worker_id)` first in a top-level picklable callable, then run the existing initializer.
-- CPU selection intersects the GPU-local CPUs with the calling thread's current affinity mask. An empty intersection or unknown topology raises an error; it does not select a remote node. Multiple GPUs can share one NUMA node; these helpers do not reserve or divide CPUs between GPUs.
-- `bind_memory=True` uses `libnuma.so.1` (the `libnuma1` system package) to request and verify `MPOL_BIND`. CPU-only placement, `bind_memory=False`, does not require libnuma. Kernel or container restrictions on memory binding produce an error.
-- Binding affects the **calling thread and future child threads/processes**. Existing sibling threads retain their policies, and pages already allocated are not migrated. Call the helper early; `pin_memory=True` alone does not select a NUMA node. A strict binding limits allocations to that node's available memory.
-- This is optional and does not change existing loaders. Locality does not guarantee a throughput gain; compare the same workload with and without memory binding.
-
-If the GPU topology is known already, use `get_numa_affinity(numa_node, bind_memory=True)` to build a plan without initializing CUDA. This also supports older PyTorch builds that do not expose PCI identifiers in CUDA device properties. GPU discovery requires those properties (available in PyTorch 2.8). Create plans before narrowing a parent process's CPU mask; a child resolving a different GPU after inheriting that narrowed mask will raise rather than silently expand it. Apply a previously resolved plan to that child instead.
-
-See the [Linux NUMA policy documentation](https://docs.kernel.org/admin-guide/mm/numa_memory_policy.html) for policy inheritance and allocation semantics.
-
-## Features for transforming datasets
+## Preprocessing, Updating & Multi-Node Jobs
 
 <details>
   <summary> ✅ Parallelize data transformations (map) <a id="map" href="#map">🔗</a> </summary>
@@ -2922,16 +2412,614 @@ Prints a warning outside Lightning Studio — it is optimized for that environme
 
 </details>
 
+<details>
+  <summary> ✅ Use shared queue for Optimizing <a id="shared-queue" href="#shared-queue">🔗</a> </summary>
+&nbsp;
+
+`optimize` / `map` default to a **shared per-node queue** (`keep_data_ordered=False`). Work is packed per node, then every worker on that node pulls the next item, so a slow worker does not leave others idle. Set `keep_data_ordered=True` to keep a static per-worker slice (required for `use_checkpoint` and `align_chunking`).
+
+Local `output_dir` writes chunks in place. Remote inputs and outputs use the streaming downloader (`adownload_file` / `aupload_file`, obstore when available).
+
+```python
+import numpy as np
+import litdata as ld
+
+
+def random_images(index):
+    array = np.random.randint(0, 256, (32, 32, 3), dtype=np.uint8)
+    return {
+        "index": index,
+        "image": ld.Image(array=array, quality=95, format="jpeg"),
+        "class": np.random.randint(10),
+    }
+
+
+if __name__ == "__main__":
+    # The optimize function writes data in an optimized format.
+    ld.optimize(
+        fn=random_images,  # the function applied to each input
+        inputs=list(range(1000)),  # the inputs to the function (here it's a list of numbers)
+        output_dir="fast_data",  # optimized data is stored here
+        num_workers=4,  # The number of workers on the same machine
+        chunk_bytes="64MB",  # size of each chunk
+        keep_data_ordered=False,  # default: shared queue (set True to keep input order)
+    )
+```
+
+
+### Shared queue vs ordered (skewed local files)
+
+`scripts/bench/bench_node_queue.py --files 4000 --workers 8` (first 500 files are 1 MiB). On `main`, unordered optimize sat on a 200s empty-queue timeout after work finished.
+
+| Tree | Mode | Time | Throughput |
+|------|------|-----:|-----------:|
+| `main` (old default) | `keep_data_ordered=True` | 23.7s | 169 files/s |
+| `main` | `keep_data_ordered=False` | 223.6s | 18 files/s |
+| this tree | `keep_data_ordered=True` | 22.9s | 175 files/s |
+| this tree (**new default**) | `keep_data_ordered=False` | **18.8s** | 213 files/s |
+
+Shared-queue **before → after: ~12×**. New default vs old ordered default: **1.22×**.
+
+### Local / remote input × output
+
+`python scripts/bench/bench_node_queue.py --files 200 --workers 4 --io-matrix` (first 50 files are 1 MiB).
+
+| Topology | Ordered | Shared | Speedup |
+|----------|--------:|-------:|--------:|
+| local → local | 6.55s | **2.96s** | 2.21× |
+| remote → local | 7.44s | **3.48s** | 2.14× |
+| local → remote | 10.98s | **6.51s** | 1.69× |
+| remote → remote | 11.48s | **8.55s** | 1.34× |
+
+Shared queue balances uneven workers. It does not change later `StreamingDataset` throughput.
+
+</details>
+
+<details>
+  <summary> ✅ Use a <code>Queue</code> as input for optimizing data <a id="queue-input" href="#queue-input">🔗</a> </summary>
+&nbsp;
+
+Sometimes you don’t have a static list of inputs to optimize — instead, you have a stream of data coming in over time. In such cases, you can use a multiprocessing.Queue to feed data into the optimize() function.
+
+- This is especially useful when you're collecting data from a remote source like a web scraper, socket, or API.
+
+- You can also use this setup to store `replay buffer` data during reinforcement learning and later stream it back for training.
+
+```python
+from multiprocessing import Process, Queue
+from litdata.processing.data_processor import ALL_DONE
+import litdata as ld
+import time
+
+
+def yield_numbers():
+    for i in range(1000):
+        time.sleep(0.01)
+        yield (i, i**2)
+
+
+def data_producer(q: Queue):
+    for item in yield_numbers():
+        q.put(item)
+
+    q.put(ALL_DONE)  # Sentinel value to signal completion
+
+
+def fn(index):
+    return index  # Identity function for demo
+
+
+if __name__ == "__main__":
+    q = Queue(maxsize=100)
+
+    producer = Process(target=data_producer, args=(q,))
+    producer.start()
+
+    ld.optimize(
+        fn=fn,  # Function to process each item
+        queue=q,  # 👈 Stream data from this queue
+        output_dir="fast_data",  # Where to store optimized data
+        num_workers=2,
+        chunk_size=100,
+        mode="overwrite",
+    )
+
+    producer.join()
+```
+
+📌 Note: Using queues to optimize your dataset impacts optimization time, not streaming speed.
+
+> Irrespective of number of workers, you only need to put one sentinel value to signal completion.
+>
+> It'll be handled internally by LitData.
+
+</details>
+
+<details>
+  <summary> ✅ Merge datasets <a id="merge-datasets" href="#merge-datasets">🔗</a> </summary>
+&nbsp;
+
+Merge multiple optimized datasets into one.
+
+```python
+import numpy as np
+
+from litdata import Image, StreamingDataset, merge_datasets, optimize
+
+
+def random_images(index):
+    array = np.random.randint(0, 256, (32, 32, 3), dtype=np.uint8)
+    return {
+        "index": index,
+        "image": Image(array=array, quality=95, format="jpeg"),
+        "class": np.random.randint(10),
+    }
+
+
+if __name__ == "__main__":
+    out_dirs = ["fast_data_1", "fast_data_2", "fast_data_3", "fast_data_4"]  # or ["s3://my-bucket/fast_data_1", etc.]"
+    for out_dir in out_dirs:
+        optimize(fn=random_images, inputs=list(range(250)), output_dir=out_dir, num_workers=4, chunk_bytes="64MB")
+
+    merged_out_dir = "merged_fast_data"  # or "s3://my-bucket/merged_fast_data"
+    merge_datasets(input_dirs=out_dirs, output_dir=merged_out_dir)
+
+    dataset = StreamingDataset(merged_out_dir)
+    print(len(dataset))
+    # out: 1000
+```
+
+If you wrote chunks yourself (`Cache` / `BinaryWriter`) and only have `{rank}.index.json` shards, finish the dataset:
+
+```python
+from litdata import complete_dataset, StreamingDataset
+
+complete_dataset("my_chunks")  # no-op if index.json already exists
+StreamingDataset("my_chunks")  # also tries this automatically
+```
+
+</details>
+
+<details>
+  <summary> ✅ Easily modify optimized cloud datasets <a id="modify-datasets" href="#modify-datasets">🔗</a> </summary>
+&nbsp;
+
+Add new data to an existing dataset or start fresh if needed, providing flexibility in data management.
+
+LitData optimized datasets are assumed to be immutable. However, you can make the decision to modify them by changing the mode to either `append` or `overwrite`.
+
+```python
+from litdata import optimize, StreamingDataset
+
+
+def compress(index):
+    return index, index**2
+
+
+if __name__ == "__main__":
+    # Add some data
+    optimize(
+        fn=compress,
+        inputs=list(range(100)),
+        output_dir="./my_optimized_dataset",
+        chunk_bytes="64MB",
+    )
+
+    # Later on, you add more data
+    optimize(
+        fn=compress,
+        inputs=list(range(100, 200)),
+        output_dir="./my_optimized_dataset",
+        chunk_bytes="64MB",
+        mode="append",
+    )
+
+    ds = StreamingDataset("./my_optimized_dataset")
+    assert len(ds) == 200
+    assert ds[:] == [(i, i**2) for i in range(200)]
+```
+
+The `overwrite` mode will delete the existing data and start from fresh.
+
+</details>
+
+<details>
+  <summary> ✅ Filter illegal data <a id="filter-data" href="#filter-data">🔗</a> </summary>
+&nbsp;
+
+Sometimes, you have bad data that you don't want to include in the optimized dataset. With LitData, yield only the good data sample to include. 
+
+
+```python
+from litdata import optimize, StreamingDataset
+
+
+def should_keep(index) -> bool:
+    # Replace with your own logic
+    return index % 2 == 0
+
+
+def fn(data):
+    if should_keep(data):
+        yield data
+
+
+if __name__ == "__main__":
+    optimize(fn=fn, inputs=list(range(1000)), output_dir="only_even_index_optimized", chunk_bytes="64MB", num_workers=1)
+
+    dataset = StreamingDataset("only_even_index_optimized")
+    data = list(dataset)
+    print(data)
+    # [0, 2, 4, 6, 8, 10, ..., 992, 994, 996, 998]
+```
+
+You can even use try/expect.  
+
+```python
+from litdata import optimize, StreamingDataset
+
+
+def fn(data):
+    try:
+        yield 1 / data
+    except:
+        pass
+
+
+if __name__ == "__main__":
+    optimize(
+        fn=fn,
+        inputs=[0, 0, 0, 1, 2, 4, 0],
+        output_dir="only_defined_ratio_optimized",
+        chunk_bytes="64MB",
+        num_workers=1,
+    )
+
+    dataset = StreamingDataset("only_defined_ratio_optimized")
+    data = list(dataset)
+    # The 0 are filtered out as they raise a division by zero
+    print(data)
+    # [1.0, 0.5, 0.25]
+```
+</details>
+
+<details>
+  <summary> ✅ Reduce memory use for large files <a id="reduce-memory" href="#reduce-memory">🔗</a> </summary>
+&nbsp;
+
+Handle large data files efficiently without using too much of your computer's memory.
+
+**Optimize from parquet** (convert into LitData chunks) when you need tokenization or LitData’s binary format. To **stream parquet without converting**, see [Stream parquet datasets](#stream-parquet).
+
+When processing large parquet files, `yield` one item at a time to keep memory low:
+
+```python
+from pathlib import Path
+import pyarrow.parquet as pq
+from litdata import optimize
+from tokenizer import Tokenizer
+from functools import partial
+
+
+# 1. Define a function to convert the text within the parquet files into tokens
+def tokenize_fn(filepath, tokenizer=None):
+    parquet_file = pq.ParquetFile(filepath)
+    # Process per batch to reduce RAM usage
+    for batch in parquet_file.iter_batches(batch_size=8192, columns=["content"]):
+        for text in batch.to_pandas()["content"]:
+            yield tokenizer.encode(text, bos=False, eos=True)
+
+
+# 2. Generate the inputs
+input_dir = "/teamspace/s3_connections/tinyllama-template"
+inputs = [str(file) for file in Path(f"{input_dir}/starcoderdata").rglob("*.parquet")]
+
+# 3. Store the optimized data wherever you want under "/teamspace/datasets" or "/teamspace/s3_connections"
+outputs = optimize(
+    fn=partial(
+        tokenize_fn, tokenizer=Tokenizer(f"{input_dir}/checkpoints/Llama-2-7b-hf")
+    ),  # Note: Use HF tokenizer or any others
+    inputs=inputs,
+    output_dir="/teamspace/datasets/starcoderdata",
+    chunk_size=(2049 * 8012),  # Number of tokens to store by chunks. This is roughly 64MB of tokens per chunk.
+)
+```
+
+</details>
+
+<details>
+  <summary> ✅ Optimize / map across multiple machines (Lightning Studios) <a id="distributed-optimization" href="#distributed-optimization">🔗</a> </summary>
+&nbsp;
+
+On [Lightning Studios](https://lightning.ai/), `num_nodes` and `machine` scale `optimize` / `map` across many machines. This is **not** the same as `num_workers` (processes on one machine).
+
+**How it works**
+
+1. You call `optimize(..., num_nodes=N, machine=...)` (or `map`) inside a Studio.
+2. LitData starts a **data-prep job** that re-runs your script on **N** machines.
+3. Each machine processes a shard of the inputs (`num_nodes × num_workers` total workers). The last node merges chunk indexes into a single `index.json`.
+4. Your local call blocks until the job finishes; open the printed Runs URL to monitor.
+
+Outside Studio, passing `num_nodes` / `machine` raises an error (create a Studio account to use multi-node).
+
+```python
+from litdata import optimize, Machine
+
+
+def compress(index):
+    return (index, index**2)
+
+
+if __name__ == "__main__":
+    optimize(
+        fn=compress,
+        inputs=list(range(100)),
+        num_workers=8,  # processes per machine
+        output_dir="/teamspace/s3_connections/my-data/optimized-v1",  # durable bucket (recommended)
+        chunk_bytes="64MB",
+        num_nodes=32,  # machines in the job
+        machine=Machine.DATA_PREP,  # or omit to use the current Studio machine type
+    )
+```
+
+**Where outputs land**
+
+| `output_dir` | Result |
+|--------------|--------|
+| `/teamspace/s3_connections/...`, `/teamspace/datasets/...`, `s3://...`, `gs://...` | Written directly to that store (**recommended**) |
+| Local or `/teamspace/studios/this_studio/...` | Remapped to the job’s **artifacts** storage; the Studio UI may also expose it under `/teamspace/jobs/<job>/...` |
+
+```python
+from litdata import StreamingDataset
+
+# Prefer the same connection / cloud URL you wrote to:
+dataset = StreamingDataset("/teamspace/s3_connections/my-data/optimized-v1")
+```
+
+The same `num_nodes` / `machine` pattern works with `map`. See also [Parallelize transforms and data optimization](#parallelize-transforms-and-data-optimization-on-cloud-machines).
+
+</details>
+
+## Security, Debugging & Profiling
+
+<details>
+  <summary> ✅ Encrypt, decrypt data at chunk/sample level <a id="encrypt-decrypt" href="#encrypt-decrypt">🔗</a> </summary>
+&nbsp;
+
+Encrypt optimized data at **sample** or **chunk** level. Built-ins: `FernetEncryption` and `RSAEncryption` (`litdata.utilities.encryption`). Requires the `cryptography` package. **Not supported for Mosaic MDS.**
+
+| `level` | Meaning |
+|---------|---------|
+| `"sample"` (default) | Encrypt each sample independently |
+| `"chunk"` | Encrypt whole chunks |
+
+**Fernet (symmetric)**
+
+```python
+from litdata import optimize, StreamingDataset
+from litdata.utilities.encryption import FernetEncryption
+
+fernet = FernetEncryption(password="your_secure_password", level="sample")  # or level="chunk"
+data_dir = "s3://my-bucket/optimized_data"
+
+
+def fn(index):
+    return {"index": index, "value": index**2}
+
+
+if __name__ == "__main__":
+    optimize(
+        fn=fn,
+        inputs=list(range(5)),
+        num_workers=1,
+        output_dir=data_dir,
+        chunk_bytes="64MB",
+        encryption=fernet,
+    )
+    fernet.save("fernet.pem")  # persist salt/level; keep the password safe
+
+# Later — load key material with the same password
+fernet = FernetEncryption.load("fernet.pem", password="your_secure_password")
+ds = StreamingDataset(input_dir=data_dir, encryption=fernet)
+```
+
+**RSA (asymmetric)**
+
+```python
+from litdata.utilities.encryption import RSAEncryption
+
+rsa = RSAEncryption(password="your_secure_password", level="sample")  # or "chunk"
+optimize(fn=fn, inputs=list(range(5)), output_dir=data_dir, chunk_bytes="64MB", encryption=rsa)
+rsa.save("rsa.pem")
+
+rsa = RSAEncryption.load("rsa.pem", password="your_secure_password")
+ds = StreamingDataset(input_dir=data_dir, encryption=rsa)
+```
+
+**Custom algorithm** — subclass `Encryption` and implement `encrypt` / `decrypt` / `save` / `load` / `state_dict` / `algorithm`.
+
+</details>
+
+<details>
+  <summary> ✅ Profile data loading speed <a id="profile-loading" href="#profile-loading">🔗</a> </summary>
+&nbsp;
+
+`StreamingDataLoader` can record a **viztracer** Chrome trace of the DataLoader worker loop so you can see where time goes (fetch, deserialize, collate, IPC).
+
+### Prerequisites
+
+```bash
+pip install viztracer
+```
+
+Profiling requires **`num_workers >= 1`** (raises otherwise). On multi-GPU, only **global rank 0** installs the worker profiler.
+
+### Usage
+
+```python
+from litdata import StreamingDataset, StreamingDataLoader
+
+dataset = StreamingDataset("s3://my-bucket/my-data", shuffle=True, drop_last=True)
+
+loader = StreamingDataLoader(
+    dataset,
+    batch_size=64,
+    num_workers=4,
+    profile_batches=20,  # record this many batches (int), or True for the whole run
+    profile_skip_batches=5,  # warm up / skip cold-start batches before recording
+    profile_dir="./profiles",  # where to write result.json (default: cwd)
+)
+
+for batch in loader:
+    train_step(batch)
+    # after profile_batches (+ skip) complete, worker 0 saves the trace and prints the path
+```
+
+| Arg | Default | Meaning |
+|-----|---------|---------|
+| `profile_batches` | `False` | `int` → stop after that many **recorded** batches; `True` → profile until the iterator ends; `False` → off |
+| `profile_skip_batches` | `0` | Batches to skip before the tracer starts (useful to skip cache cold-start) |
+| `profile_dir` | current working directory | Directory for `result.json` (overwrites an existing file) |
+
+Only **worker 0** is instrumented. When an `int` is used, the tracer wraps `fetcher.fetch` and stops after `profile_skip_batches + profile_batches` fetch calls. When `True`, tracing runs for the lifetime of that worker loop.
+
+### View the trace
+
+```bash
+# Option A — Chrome
+# open chrome://tracing and load profiles/result.json
+
+# Option B — Perfetto (often better for large traces)
+# open https://ui.perfetto.dev and load the same file
+```
+
+### Tips
+
+- Delete or change `profile_dir` between runs — LitData removes an existing `result.json` before starting.
+- Pair with a wiped chunk cache if you care about **cold** epoch behavior (`litdata cache clear`).
+### cProfile (main + worker 0)
+
+Stdlib statistical profile of **the parent process** (queue wait, unpickle, collate handoff) and **worker 0** (fetch, decode, transforms). No extra package.
+
+```python
+loader = StreamingDataLoader(
+    dataset,
+    batch_size=64,
+    num_workers=4,
+    profile_cprofile=True,
+    profile_dir="./profiles",
+)
+
+for batch in loader:
+    train_step(batch)
+# writes profiles/cprofile_main.prof + cprofile_worker0.prof (and .txt summaries)
+```
+
+```bash
+python -m pstats profiles/cprofile_worker0.prof
+# then: sort tottime   stats 30
+```
+
+Do not set `profile_cprofile` and `profile_batches` together — both install a `sys.setprofile` hook. With `num_workers=0` only the main file is written. The parent profiler starts **after** workers spawn so fork does not inherit an active cProfile.
+
+- For deeper LitData internals (download / read / delete timeline), use `enable_tracer()` + [Litracer](https://github.com/Lightning-AI/litracer) instead — see [Debug & Profile LitData](#debug-profile). That path is complementary: viztracer = DataLoader worker CPU timeline; cProfile = function self/cum time; Litracer = LitData pipeline events.
+
+</details>
+
+<details>
+  <summary> ✅ Debug & Profile LitData with logs & Litracer <a id="debug-profile" href="#debug-profile">🔗</a> </summary>
+
+&nbsp;
+
+`enable_tracer()` records the streaming pipeline (download vs read vs delete vs batch) as one-line events. [Litracer](https://github.com/Lightning-AI/litracer) converts that log into a Chrome / [Perfetto](https://ui.perfetto.dev) trace.
+
+This is complementary to [`profile_batches`](#profile-loading) (viztracer = DataLoader worker **CPU**; Litracer = LitData **pipeline** events).
+
+<img width="1439" alt="431247797-0e955e71-2f9a-4aad-b7c1-a8218fed2e2e" src="https://github.com/user-attachments/assets/4e40676c-ba0b-49af-acac-975977173669" />
+
+```python
+import litdata as ld
+from litdata.debugger import enable_tracer
+
+# Call once per process, before the DataLoader. Delete an existing log before re-tracing (append).
+enable_tracer(level="chunk", log_file="litdata_debug.log")
+# level="batch" | "chunk" (default) | "sample" | "debug" | "off"
+# enable_tracer(categories=["download", "read", "delete"])
+
+if __name__ == "__main__":
+    dataset = ld.StreamingDataset("s3://my-bucket/my-data", shuffle=True)
+    for batch in ld.StreamingDataLoader(dataset, batch_size=64, num_workers=8):
+        ...
+```
+
+| Level | Events |
+| ----- | ------ |
+| `batch` | Epoch + per-batch spans, plus crashes |
+| `chunk` (default) | + `download`, `read`, `delete`, `decompress`, `prefetch` |
+| `sample` | + per-item `__getitem__` (high volume) |
+| `debug` | + `.cnt` lock refcount spans |
+| `off` | Disable |
+
+Event **names** are stable (`download`, `read`, `delete`, `batch`, `sample`, `crash`). Chunk / sample indexes live in args so Perfetto groups all downloads together. Each line is `key: value;` pairs with Chrome **microsecond** timestamps. Crashes are a one-line instant (`ph: I`, `name: crash`); the Python traceback is printed to **stderr**, not the log file (a multi-line `logger.exception` would break Litracer).
+
+Env overrides: `LITDATA_LOG_FILE`, `LITDATA_TRACE_LEVEL`, `LITDATA_TRACE_CATEGORIES` (comma-separated). Tracer calls are no-ops when tracing is off.
+
+1. Generate the log:
+
+    ```bash
+    python train.py   # writes litdata_debug.log
+    ```
+
+2. Install [Litracer](https://github.com/Lightning-AI/litracer) (Go 1.23+):
+
+    ```bash
+    git clone https://github.com/Lightning-AI/litracer.git
+    cd litracer && go build -o litracer .
+    ```
+
+    Or `go install github.com/deependujha/litracer@latest` (published Go module path). Until `go.mod` is renamed, `go install github.com/Lightning-AI/litracer@latest` does not work. Release binaries: [GitHub Releases](https://github.com/Lightning-AI/litracer/releases).
+
+3. Convert and open in Perfetto:
+
+    ```bash
+    litracer --quiet --validate -o litdata_trace.json.gz litdata_debug.log
+    litracer --quiet --cat download,read,delete -o io.json.gz litdata_debug.log
+    # open the .json.gz at https://ui.perfetto.dev (preferred) or chrome://tracing
+    ```
+
+    `--quiet` prints a one-line summary (per-category durations, unmatched B/E, crashes). `--cat` keeps only those categories. Matched B/E pairs become complete (`ph: X`) spans unless `--no-complete`. Default output is gzip Chrome JSON (`.json.gz`) — both Perfetto and `chrome://tracing` open it; pass `-o file.json` for uncompressed.
+
+- For trace files `> 2GB`, see [Perfetto large traces](https://perfetto.dev/docs/visualization/large-traces).
+- If you connect Perfetto to the RPC server, prefer Chrome over Brave (Brave often does not autodetect the RPC server).
+
+**Multi-worker `s3://` `FileNotFoundError` after ~120s:** `num_workers=0` working while `num_workers>0` fails usually means the DataLoader parent started obstore (tokio) before fork and worker GETs hung. Current LitData fetches `index.json` with boto3 so workers can lazy-init obstore; they fall back to boto3 if the parent already started the runtime. On Studio R2 / `lightning_storage`, the same symptom can be a prefetch-thread crash (`data_connection_id` / `endpoint_url` into `boto3.Session`) — look for `[litdata] PrepareChunksThread CRASHED` on stderr and a `crash` instant in the trace.
+
+</details>
+
 &nbsp;
 
 ----
 
 # Benchmarks
-In this section we show benchmarks for speed to optimize a dataset and the resulting streaming speed ([Reproduce the benchmark](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries)).
+In this section we show sustained throughput benchmarks across local/free-threaded execution, multi-node cloud streaming, raw datasets, and optimization speed ([Reproduce the S3 benchmark](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries)).
 
-## Streaming speed 
+## Threaded Backend, Free-Threaded Python 3.14t, SHM Coalescing &amp; `iceoryx2`
+
+`StreamingDataLoader` supports `backend="thread"` (or `backend="auto"`, which enables threads automatically on free-threaded Python 3.13t/3.14t), single-segment `/dev/shm` batch coalescing (`shm_coalesce="auto"`, on by default for process workers), and an optional zero-copy `ipc_backend="iceoryx2"` transport (`pip install iceoryx2 msgpack`).
+
+Measured on an 8× H200 / 192-vCPU Lightning Studio (warm cache, DOP=16):
+
+| Workload | Python 3.13 (`process`, SHM) | Python 3.13 (`iceoryx2`, zero-copy) | Python 3.14t (`backend="thread"`, `GIL=False`) |
+| --- | ---: | ---: | ---: |
+| Text 4096-token blocks (`bs=64`) | **170.2k** samp/s (`697 MTok/s`) | **693–743k** samp/s (`2.84–3.04 GTok/s`) | **1,375.3k** samp/s (`5.63 GTok/s`, `21.5 GiB/s`, `32ms` TTFB) |
+| VLM image+text PyTree (~222 KiB, `bs=16`) | **20.0k** samp/s (`4.23 GiB/s`, `thread`) | **37.2–57.5k** samp/s (`7.68–11.88 GiB/s`) | **226.5k** samp/s (`47.9 GiB/s`, `38ms` TTFB) |
+| 3-source RL prompts (`bs=32`) | **75.1k** samp/s (`1.54 GiB/s`) | — | **314.1k** samp/s (`6.45 GiB/s`) |
+
+On Cloudflare R2 across 4 physical nodes (32 ranks, `backend="thread"` on Python 3.14t), sustained throughput scales to **2.02 GiB/s (`542.5 MTok/s`)** for 4096-token text and **2.70 GiB/s** for VLM PyTrees, with live elastic cluster resize (`8 → 16 → 32 → 24` ranks) preserving **0 duplicates and 0 skips** via O(L) logical-lane checkpoints (~42 KB).
+
+## Streaming speed
 ### LitData Chunks
-Data optimized and streamed with LitData achieves a 20x speed up over non optimized data and 2x speed up over other streaming solutions.
+Data optimized and streamed with LitData achieves up to a 20× speed up over non-optimized data and 2× speed up over other streaming solutions.
 
 Speed to stream Imagenet 1.2M from AWS S3:
 
@@ -2963,20 +3051,6 @@ Speed to stream a synthetic ImageNet-scale set from **Vast NFS** with POSIX-fast
 |---|---|
 | 48 | **18.2k** |
 | 208 | **35.8k** |
-
-### Threaded Backend, Free-Threaded Python 3.14t, SHM Coalescing & `iceoryx2`
-
-`StreamingDataLoader` supports `backend="thread"` (or `backend="auto"`, which enables threads automatically on free-threaded Python 3.13t/3.14t), single-segment `/dev/shm` batch coalescing (`shm_coalesce=True`, on by default for process workers), and an optional zero-copy `ipc_backend="iceoryx2"` transport (`pip install iceoryx2 msgpack`).
-
-Measured on an 8× H200 / 192-vCPU Lightning Studio (warm cache, DOP=16):
-
-| Workload | Python 3.13 (`process`, SHM) | Python 3.13 (`iceoryx2`, zero-copy) | Python 3.14t (`backend="thread"`, `GIL=False`) |
-| --- | ---: | ---: | ---: |
-| Text 4096-token blocks (`bs=64`) | **170.2k** samp/s (`697 MTok/s`) | **693–743k** samp/s (`2.84–3.04 GTok/s`) | **1,375.3k** samp/s (`5.63 GTok/s`, `21.5 GiB/s`, `32ms` TTFB) |
-| VLM image+text PyTree (~222 KiB, `bs=16`) | **20.0k** samp/s (`4.23 GiB/s`, `thread`) | **37.2–57.5k** samp/s (`7.68–11.88 GiB/s`) | **226.5k** samp/s (`47.9 GiB/s`, `38ms` TTFB) |
-| 3-source RL prompts (`bs=32`) | **75.1k** samp/s (`1.54 GiB/s`) | — | **314.1k** samp/s (`6.45 GiB/s`) |
-
-On Cloudflare R2 across 4 physical nodes (32 ranks, `backend="thread"` on Python 3.14t), sustained throughput scales to **2.02 GiB/s (`542.5 MTok/s`)** for 4096-token text and **2.70 GiB/s** for VLM PyTrees, with live elastic cluster resize (`8 → 16 → 32 → 24` ranks) preserving **0 duplicates and 0 skips** via O(L) logical-lane checkpoints (~42 KB).
 
 ### Raw Dataset
 
@@ -3133,30 +3207,31 @@ Coding agents (Cursor, Claude Code, and others) should load the LitData skill in
 npx skills add Lightning-AI/litData
 ```
 
-Useful options: `-g` (user-global), `-a cursor` (Cursor only), `-y` (non-interactive). In this repo the skill already lives at [`.claude/skills/litdata/`](.claude/skills/litdata/). Installer: [skills CLI](https://github.com/vercel-labs/skills).
+Useful options: `-g` (user-global), `-a cursor` (Cursor only), `-y` (non-interactive). In this repo the skill lives at [`.claude/skills/litdata/`](.claude/skills/litdata/), alongside contributor instructions ([`CLAUDE.md`](CLAUDE.md)), path-scoped rules ([`.claude/rules/`](.claude/rules/)), the manual `/release` skill ([`.claude/skills/release/SKILL.md`](.claude/skills/release/SKILL.md)), and the read-only reviewer subagent ([`.claude/agents/reviewer.md`](.claude/agents/reviewer.md)). Installer: [skills CLI](https://github.com/vercel-labs/skills).
 
-Start at [`SKILL.md`](.claude/skills/litdata/SKILL.md), then load [`reference/using-litdata.md`](.claude/skills/litdata/reference/using-litdata.md) before writing examples.
+Start at [`SKILL.md`](.claude/skills/litdata/SKILL.md), then load [`reference/using-litdata.md`](.claude/skills/litdata/reference/using-litdata.md) (and [`reference/pipeline.md`](.claude/skills/litdata/reference/pipeline.md) for `Pipeline` / `WeightScheduler` / elastic lanes) before writing examples.
 
 | File | When to load |
 | --- | --- |
 | [SKILL.md](.claude/skills/litdata/SKILL.md) | Triggers, public API, traps |
 | [using-litdata.md](.claude/skills/litdata/reference/using-litdata.md) | Optimize / stream / raw / modality cookbook |
-| [streaming.md](.claude/skills/litdata/reference/streaming.md) | Read path, shuffle, resume, serializers |
-| [processing.md](.claude/skills/litdata/reference/processing.md) | optimize / map orchestration |
+| [pipeline.md](.claude/skills/litdata/reference/pipeline.md) | Composable `Pipeline`, `WeightScheduler`, O(L) elastic lanes, RL |
+| [streaming.md](.claude/skills/litdata/reference/streaming.md) | Read path, shuffle, resume, threaded / SHM / `iceoryx2` backends |
+| [processing.md](.claude/skills/litdata/reference/processing.md) | `optimize` / `map` orchestration |
 | [data-movement.md](.claude/skills/litdata/reference/data-movement.md) | Download / upload / FUSE vs direct I/O |
-| [multi-node.md](.claude/skills/litdata/reference/multi-node.md) | Studio num_nodes jobs |
+| [multi-node.md](.claude/skills/litdata/reference/multi-node.md) | Studio `num_nodes` jobs |
 | [resolver.md](.claude/skills/litdata/reference/resolver.md) | Paths, URLs, Studio mounts |
 | [storage-format.md](.claude/skills/litdata/reference/storage-format.md) | Chunks, `index.json`, writer / reader |
 | [cache-and-chunk-lifecycle.md](.claude/skills/litdata/reference/cache-and-chunk-lifecycle.md) | Prefetch and eviction |
-| [env-vars.md](.claude/skills/litdata/reference/env-vars.md) | LITDATA_* and DATA_OPTIMIZER_* |
-| [keyed-lookup.md](.claude/skills/litdata/reference/keyed-lookup.md) | key_fn, dataset_update |
-| [debugging.md](.claude/skills/litdata/reference/debugging.md) | enable_tracer, Litracer |
+| [env-vars.md](.claude/skills/litdata/reference/env-vars.md) | `LITDATA_*` and `DATA_OPTIMIZER_*` |
+| [keyed-lookup.md](.claude/skills/litdata/reference/keyed-lookup.md) | `key_fn`, `dataset_update` |
+| [debugging.md](.claude/skills/litdata/reference/debugging.md) | `enable_tracer`, Litracer |
 | [benchmarking.md](.claude/skills/litdata/reference/benchmarking.md) | Fair benches |
 | [lightning-studio.md](.claude/skills/litdata/reference/lightning-studio.md) | Studio env and credentials |
 | [testing.md](.claude/skills/litdata/reference/testing.md) | Pytest / CI |
 | [contributing.md](.claude/skills/litdata/reference/contributing.md) | PR / lint path |
 
-Offline streaming what-if (not the Python package): [simulator/](simulator/) (litsim).
+Offline streaming what-if (not the Python package): [simulator/](simulator/) (`litsim`).
 
 # Community
 LitData is a community project accepting contributions -  Let's make the world's most advanced AI data processing framework.

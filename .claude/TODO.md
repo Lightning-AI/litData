@@ -22,7 +22,7 @@ From the Aug 2026 codebase review. Check items off as they land. Skills live in 
 - [x] Honest `walk()` docstring (threaded `os.listdir`, Studio-oriented — not cloud `os.walk`)
 - [x] README keyed lookup (`key_fn`, `build_keys_index`, `dataset_update`, `get_by_key`)
 - [ ] Gate Studio upsell `print` on `verbose` / env
-- [ ] Elastic resume (`num_workers` / ranks change) or explicit error
+- [x] Elastic resume (`num_workers` / ranks change) on `StreamingDataset`, `CombinedStreamingDataset` (`num_lanes`), and `Pipeline`
 
 ## P3 — Tests & coverage
 
