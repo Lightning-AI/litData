@@ -795,6 +795,18 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                 self._epoch_datasets[w] = loader.dataset._make_thread_worker_dataset(
                     w, self._num_workers, shared_reader=self._shared_reader
                 )
+        elif isinstance(loader.dataset, CombinedStreamingDataset):
+            shared_readers = [
+                ds.prepare_shared_plan(self._num_workers, self._batch_size, keep_reader=True)
+                if isinstance(ds, StreamingDataset)
+                else None
+                for ds in loader.dataset._datasets
+            ]
+            self._shared_reader = shared_readers
+            for w in range(self._num_workers):
+                self._epoch_datasets[w] = loader.dataset._make_thread_worker_dataset(
+                    w, self._num_workers, shared_readers=shared_readers
+                )
         else:
             for w in range(self._num_workers):
                 self._epoch_datasets[w] = deepcopy(loader.dataset)
@@ -873,7 +885,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                     if not self._stop_event.is_set():
                         self._put_item(q, _THREAD_WORKER_DONE, must_deliver=True)
                 finally:
-                    if isinstance(worker_ds, StreamingDataset):
+                    if hasattr(worker_ds, "_close_reader"):
                         worker_ds._close_reader()
                     done_ev.set()
 
@@ -1220,7 +1232,9 @@ class StreamingDataLoader(DataLoader):
         if backend == "auto":
             gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
             resolved_backend: Literal["process", "thread"] = (
-                "thread" if (not gil_enabled and isinstance(dataset, StreamingDataset)) else "process"
+                "thread"
+                if (not gil_enabled and isinstance(dataset, (StreamingDataset, CombinedStreamingDataset)))
+                else "process"
             )
         else:
             resolved_backend = backend
@@ -1457,6 +1471,14 @@ class StreamingDataLoader(DataLoader):
             }
 
         if isinstance(self.dataset, CombinedStreamingDataset):
+            if getattr(self.dataset, "_num_lanes", None) is not None:
+                assert self.batch_size
+                return {
+                    "dataset": self.dataset.elastic_state_dict(self.num_workers, self.batch_size),
+                    "current_epoch": self.current_epoch,
+                    "latest_worker_idx": self._latest_worker_idx,
+                    "num_samples_yielded": deepcopy(self._num_samples_yielded_wrapper),
+                }
             # initialize a list to track the number of samples yielded for each dataset
             num_samples_yielded = [0 for _ in range(len(self.dataset._datasets))]
 
@@ -1500,7 +1522,15 @@ class StreamingDataLoader(DataLoader):
         world_size = _DistributedEnv.detect().world_size
         num_workers = self.num_workers or 1
         batch_size = int(self.batch_size or 1)
-        if isinstance(self.dataset, (CombinedStreamingDataset, ParallelStreamingDataset)):
+        combined_elastic = (
+            isinstance(self.dataset, CombinedStreamingDataset)
+            and (
+                (isinstance(obj.get("dataset"), dict) and obj["dataset"].get("format") == "litdata.combined.elastic.v1")
+                or obj.get("format") == "litdata.combined.elastic.v1"
+                or getattr(self.dataset, "_num_lanes", None) is not None
+            )
+        )
+        if isinstance(self.dataset, (CombinedStreamingDataset, ParallelStreamingDataset)) and not combined_elastic:
             children = obj.get("dataset")
             if isinstance(children, dict):
                 for child in children.values():
@@ -1514,10 +1544,10 @@ class StreamingDataLoader(DataLoader):
                         raise ValueError(
                             "CombinedStreamingDataset and ParallelStreamingDataset support resume only "
                             "when world_size, num_workers, and batch_size match the checkpoint. "
-                            "Elastic restripe is implemented for StreamingDataset."
+                            "Elastic restripe is implemented for StreamingDataset (and CombinedStreamingDataset with num_lanes)."
                         )
 
-        elastic = False
+        elastic = combined_elastic
         if isinstance(self.dataset, StreamingDataset):
             ds_state = obj["dataset"]
             elastic = ds_state.get("resume_mode") == "elastic" or topology_changed(
@@ -1560,7 +1590,13 @@ class StreamingDataLoader(DataLoader):
 
         if isinstance(self.dataset, CombinedStreamingDataset):
             self.dataset._set_use_streaming_dataloader(True)
-            self.dataset.load_state_dict(obj)
+            if combined_elastic:
+                ds_payload = obj.get("dataset") if isinstance(obj.get("dataset"), dict) else obj
+                self.dataset.load_elastic_state_dict(ds_payload)
+                self._num_samples_yielded_wrapper = {}
+                self.restore = True
+            else:
+                self.dataset.load_state_dict(obj)
 
             total_samples_yielded = sum([sum(samples) for samples in self._num_samples_yielded_wrapper.values()])
 

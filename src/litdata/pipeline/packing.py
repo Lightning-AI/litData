@@ -54,7 +54,7 @@ def _extract_token_array(payload: Any, token_field: str) -> np.ndarray:
 class _PackSegment:
     """One document slice or whole document placed inside an open packing bin."""
 
-    tokens: list[int]
+    tokens: np.ndarray
     source_id: int
     payload: Any = None
 
@@ -168,6 +168,7 @@ class PackOp(Operator):
         # Keyed by lane_id -> domain -> list[_OpenBin]
         # For strategy == "wrap", each (lane_id, domain) holds at most 1 open bin.
         self._bins: dict[int, dict[Any, list[_OpenBin]]] = defaultdict(lambda: defaultdict(list))
+        self._pos_template = np.arange(self.seq_len, dtype=np.int64)
 
     def _domain_key(self, record: PipelineRecord) -> Any:
         return int(record.source_id) if self.homogeneity == "full" else None
@@ -192,7 +193,7 @@ class PackOp(Operator):
                 seg_len = len(seg.tokens)
                 end = offset + seg_len
                 input_ids[offset:end] = seg.tokens
-                position_ids[offset:end] = np.arange(seg_len, dtype=np.int64)
+                position_ids[offset:end] = self._pos_template[:seg_len]
                 attention_mask[offset:end] = True
                 offset = end
                 cu_seqlens[idx + 1] = offset
@@ -227,8 +228,8 @@ class PackOp(Operator):
             source_cursor_after=last.source_cursor_after,
         )
 
-    def _process_wrap(self, record: PipelineRecord, tokens: list[int], domain: Any) -> list[PipelineRecord]:
-        if not tokens:
+    def _process_wrap(self, record: PipelineRecord, tokens: np.ndarray, domain: Any) -> list[PipelineRecord]:
+        if len(tokens) == 0:
             return []
         lane_id = record.lane_id
         domain_bins = self._bins[lane_id][domain]
@@ -258,7 +259,7 @@ class PackOp(Operator):
             domain_bins.clear()
         return emitted
 
-    def _process_bin_fit(self, record: PipelineRecord, tokens: list[int], domain: Any) -> list[PipelineRecord]:
+    def _process_bin_fit(self, record: PipelineRecord, tokens: np.ndarray, domain: Any) -> list[PipelineRecord]:
         n = len(tokens)
         if n == 0:
             return []
@@ -313,8 +314,7 @@ class PackOp(Operator):
         return emitted
 
     def process(self, record: PipelineRecord) -> Iterable[PipelineRecord]:
-        arr = _extract_token_array(record.payload, self.field)
-        tokens = arr.tolist()
+        tokens = _extract_token_array(record.payload, self.field)
         domain = self._domain_key(record)
         if self.strategy == "wrap":
             return self._process_wrap(record, tokens, domain)

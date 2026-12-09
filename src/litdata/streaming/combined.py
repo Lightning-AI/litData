@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import random
 import threading
@@ -782,9 +783,14 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
             self._weights = list(target_weights)
 
         # Thread-safe live weight override state (for RL adaptive curricula)
+        # Shared mutable container so thread-worker clones observe parent.set_weights() live.
         self._weights_lock = threading.RLock()
-        self._live_target_weights: list[float] | None = None
-        self._weights_version: int = 0
+        self._live_state: dict[str, Any] = {
+            "live_target_weights": None,
+            "target_weights": list(target_weights),
+            "weights": list(self._weights),
+            "version": 0,
+        }
 
         self._iterator: _CombinedDatasetIterator | None = None
         self._use_streaming_dataloader = False
@@ -795,6 +801,36 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
         self.num_workers = 1
         self.batch_size: int | Sequence[int] = 1
         self._batching_method: BatchingMethodType = batching_method
+
+    def _make_thread_worker_dataset(
+        self,
+        worker_id: int,
+        num_workers: int,
+        shared_readers: list[Any] | None = None,
+    ) -> "CombinedStreamingDataset":
+        """Create an isolated per-thread combined dataset view sharing read-only child plans and live weights."""
+        worker_ds = copy.copy(self)
+        # Share the live-weight lock/reference across threads so set_weights() propagates live
+        worker_ds._datasets = [
+            ds._make_thread_worker_dataset(
+                worker_id,
+                num_workers,
+                shared_reader=shared_readers[i] if shared_readers is not None else None,
+            )
+            if hasattr(ds, "_make_thread_worker_dataset")
+            else copy.deepcopy(ds)
+            for i, ds in enumerate(self._datasets)
+        ]
+        worker_ds._forced_worker_env = _WorkerEnv(world_size=num_workers, rank=worker_id)
+        worker_ds._iterator = None
+        return worker_ds
+
+    def _close_reader(self) -> None:
+        """Release readers held by child StreamingDataset instances."""
+        for ds in self._datasets:
+            closer = getattr(ds, "_close_reader", None)
+            if closer is not None:
+                closer()
 
     def __getstate__(self) -> dict[str, Any]:
         with self._weights_lock:
@@ -897,6 +933,22 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
         return costs, calibrations
 
     @property
+    def _live_target_weights(self) -> list[float] | None:
+        return self._live_state["live_target_weights"]
+
+    @_live_target_weights.setter
+    def _live_target_weights(self, value: list[float] | None) -> None:
+        self._live_state["live_target_weights"] = value
+
+    @property
+    def _weights_version(self) -> int:
+        return int(self._live_state["version"])
+
+    @_weights_version.setter
+    def _weights_version(self, value: int) -> None:
+        self._live_state["version"] = int(value)
+
+    @property
     def _uses_extended_mixer(self) -> bool:
         return (
             self._weight_mode == "tokens"
@@ -924,7 +976,7 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
     @property
     def effective_sample_weights(self) -> list[float]:
         with self._weights_lock:
-            return list(self._weights)
+            return list(self._live_state["weights"])
 
     def set_weights(self, new_weights: Sequence[float]) -> None:
         """Thread-safely update mixture weights mid-epoch (e.g., for RL adaptive curricula).
@@ -943,10 +995,12 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
             else list(normed)
         )
         with self._weights_lock:
-            self._live_target_weights = normed
+            self._live_state["live_target_weights"] = normed
+            self._live_state["target_weights"] = list(normed)
+            self._live_state["weights"] = sample_weights
+            self._live_state["version"] += 1
             self._target_weights = list(normed)
             self._weights = sample_weights
-            self._weights_version += 1
 
     def clear_live_weights(self) -> None:
         """Clear a live ``set_weights`` override and return to the static or scheduled weights."""
@@ -957,17 +1011,18 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
     def get_weights(self) -> list[float]:
         """Return the current effective sample-selection weights (thread-safe)."""
         with self._weights_lock:
-            return list(self._weights)
+            return list(self._live_state["weights"])
 
     def _resolve_weights_for_position(self, step: int, tokens_yielded: float) -> list[float]:
         with self._weights_lock:
-            if self._live_target_weights is not None:
-                target = list(self._live_target_weights)
+            live = self._live_state["live_target_weights"]
+            if live is not None:
+                target = list(live)
             elif self._weight_schedule is not None:
                 pos = tokens_yielded if self._weight_schedule.unit == "tokens" else float(step)
                 target = self._weight_schedule.weights_at(pos)
             else:
-                return list(self._weights)
+                return list(self._live_state["weights"])
 
         if self._weight_mode == "tokens":
             return _token_to_sample_weights(target, self._tokens_per_sample)
@@ -1006,7 +1061,10 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
     def __iter__(self) -> Iterator[Any]:
         assert self._weights
 
-        worker_env = _WorkerEnv.detect()
+        from litdata.streaming.dataset import get_thread_worker_env
+
+        forced_worker_env = getattr(self, "_forced_worker_env", None) or get_thread_worker_env()
+        worker_env = forced_worker_env if forced_worker_env is not None else _WorkerEnv.detect()
 
         num_samples_yielded = None
         if self._num_samples_yielded is not None and worker_env.rank in self._num_samples_yielded:

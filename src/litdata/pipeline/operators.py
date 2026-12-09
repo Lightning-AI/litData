@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import random
+import threading
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -203,20 +204,77 @@ class FilterOp(Operator):
         return f"{self.name}()"
 
 
+def _get_thread_local_tokenizer(tokenizer: Any) -> Any:
+    return tokenizer
+
+
+def _extract_ids(res: Any) -> list[int]:
+    if hasattr(res, "ids"):
+        res = res.ids
+    elif isinstance(res, Mapping) and "input_ids" in res:
+        res = res["input_ids"]
+    return list(res)
+
+
 def _encode_text_with_tokenizer(tokenizer: Any, text: str) -> list[int]:
-    if hasattr(tokenizer, "encode"):
-        if hasattr(tokenizer, "eot_token"):
-            return list(tokenizer.encode(text, disallowed_special=()))
+    tok = _get_thread_local_tokenizer(tokenizer)
+    if hasattr(tok, "encode_ordinary") and hasattr(tok, "eot_token"):
+        return list(tok.encode_ordinary(text))
+    if hasattr(tok, "encode"):
+        if hasattr(tok, "eot_token"):
+            return _extract_ids(tok.encode(text, disallowed_special=()))
         try:
-            return list(tokenizer.encode(text, add_special_tokens=False))
+            return _extract_ids(tok.encode(text, add_special_tokens=False))
         except TypeError:
-            return list(tokenizer.encode(text))
-    if callable(tokenizer):
-        res = tokenizer(text)
-        if isinstance(res, Mapping) and "input_ids" in res:
-            res = res["input_ids"]
-        return list(res)
-    raise TypeError(f"Unsupported tokenizer type: {type(tokenizer).__name__}")
+            return _extract_ids(tok.encode(text))
+    if callable(tok):
+        return _extract_ids(tok(text))
+    raise TypeError(f"Unsupported tokenizer type: {type(tok).__name__}")
+
+
+def _encode_batch_with_tokenizer(tokenizer: Any, texts: list[str]) -> list[np.ndarray] | list[list[int]]:
+    """Fast-path batch tokenization for fastokens, tuetoken, HuggingFace tokenizers, and tiktoken."""
+    if not texts:
+        return []
+    tok = _get_thread_local_tokenizer(tokenizer)
+
+    # 1. fastokens: encode_batch_flat returns (uint32_bytes, uint64_offsets) with zero Python list allocs
+    if hasattr(tok, "encode_batch_flat") and len(texts) > 1:
+        try:
+            buf, offsets = tok.encode_batch_flat(texts)
+            flat_ids = np.frombuffer(buf, dtype=np.uint32)
+            off_arr = (
+                np.frombuffer(offsets, dtype=np.uint64)
+                if isinstance(offsets, (bytes, bytearray, memoryview))
+                else np.asarray(offsets, dtype=np.int64)
+            )
+            return [flat_ids[int(off_arr[i]) : int(off_arr[i + 1])] for i in range(len(texts))]
+        except Exception:
+            pass
+
+    # 2. tuetoken: _core.encode_ordinary_batch runs parallel Rust BPE directly
+    core = getattr(tok, "_core", None)
+    if core is not None and hasattr(core, "encode_ordinary_batch") and len(texts) > 1:
+        try:
+            return [list(x) for x in core.encode_ordinary_batch(texts)]
+        except Exception:
+            pass
+
+    # 3. HuggingFace tokenizers.Tokenizer: encode_batch(texts, add_special_tokens=False)
+    if hasattr(tok, "encode_batch") and len(texts) > 1:
+        try:
+            res = tok.encode_batch(texts, add_special_tokens=False)
+            return [_extract_ids(r) for r in res]
+        except TypeError:
+            try:
+                res = tok.encode_batch(texts)
+                return [_extract_ids(r) for r in res]
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    return [_encode_text_with_tokenizer(tok, t) for t in texts]
 
 
 def _infer_eos_token_id(tokenizer: Any, explicit_eos: int | None) -> int | None:
@@ -230,7 +288,7 @@ def _infer_eos_token_id(tokenizer: Any, explicit_eos: int | None) -> int | None:
 
 
 class TokenizeOp(Operator):
-    """High-throughput tokenization operator supporting tiktoken, HuggingFace, and callable tokenizers."""
+    """High-throughput tokenization operator supporting tiktoken, fastokens, tuetoken, tiktoken-fast, HuggingFace, and callable tokenizers."""
 
     def __init__(
         self,
@@ -243,6 +301,7 @@ class TokenizeOp(Operator):
         eos_token_id: int | None = None,
         parallelism: int = 1,
         preserve_fields: bool = False,
+        dtype: Any = np.int64,
     ) -> None:
         if parallelism < 1:
             raise ValueError(f"parallelism must be >= 1, got {parallelism}")
@@ -259,39 +318,65 @@ class TokenizeOp(Operator):
         self.ordered = True
         self.is_stateless = True
         self.preserve_fields = bool(preserve_fields)
+        self.dtype = np.dtype(dtype)
         self.name = "tokenize"
 
-    def apply_payload(self, payload: Any) -> Any:
+    def _extract_text(self, payload: Any) -> str:
         if isinstance(payload, Mapping):
             if self.field not in payload:
                 raise KeyError(f"tokenize: field {self.field!r} not in record keys {list(payload.keys())}")
             raw = payload[self.field]
         else:
             raw = payload
-
         if isinstance(raw, bytes):
-            text = raw.decode("utf-8", errors="replace")
-        elif isinstance(raw, str):
-            text = raw
-        else:
-            text = str(raw)
+            return raw.decode("utf-8", errors="replace")
+        if isinstance(raw, str):
+            return raw
+        return str(raw)
 
-        ids = _encode_text_with_tokenizer(self.tokenizer, text)
-
+    def _finalize_ids(self, ids: Any, payload: Any) -> Any:
         append_eos = self.add_eos and self.eos_token_id is not None
-        if self.max_length is not None:
-            cap = self.max_length - (1 if append_eos else 0)
-            if len(ids) > cap:
-                ids = ids[: max(0, cap)]
-        if append_eos and self.eos_token_id is not None:
-            ids.append(self.eos_token_id)
+        if isinstance(ids, np.ndarray):
+            arr = ids
+            if self.max_length is not None:
+                cap = self.max_length - (1 if append_eos else 0)
+                if arr.shape[0] > cap:
+                    arr = arr[: max(0, cap)]
+            if append_eos and self.eos_token_id is not None:
+                out_arr = np.empty(arr.shape[0] + 1, dtype=self.dtype)
+                if arr.shape[0]:
+                    out_arr[:-1] = arr
+                out_arr[-1] = self.eos_token_id
+                arr = out_arr
+            elif arr.dtype != self.dtype:
+                arr = arr.astype(self.dtype, copy=False)
+            else:
+                arr = arr.copy()
+        else:
+            seq = list(ids)
+            if self.max_length is not None:
+                cap = self.max_length - (1 if append_eos else 0)
+                if len(seq) > cap:
+                    seq = seq[: max(0, cap)]
+            if append_eos and self.eos_token_id is not None:
+                seq.append(self.eos_token_id)
+            arr = np.asarray(seq, dtype=self.dtype)
 
-        arr = np.asarray(ids, dtype=np.int64)
         if self.preserve_fields and isinstance(payload, Mapping):
             out = dict(payload)
             out[self.output_field] = arr
             return out
         return {self.output_field: arr}
+
+    def apply_payload(self, payload: Any) -> Any:
+        text = self._extract_text(payload)
+        ids = _encode_text_with_tokenizer(self.tokenizer, text)
+        return self._finalize_ids(ids, payload)
+
+    def apply_batch_payloads(self, payloads: Sequence[Any]) -> list[Any]:
+        texts = [self._extract_text(p) for p in payloads]
+        encoded = _encode_batch_with_tokenizer(self.tokenizer, texts)
+        return [self._finalize_ids(ids, p) for ids, p in zip(encoded, payloads)]
 
     def process(self, record: PipelineRecord) -> Iterable[PipelineRecord]:
         return (record.replace_payload(self.apply_payload(record.payload)),)

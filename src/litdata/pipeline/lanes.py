@@ -214,8 +214,17 @@ class DatasetLaneSource:
         clone._item_loader = self._item_loader
         clone._dataset_kwargs = dict(self._dataset_kwargs)
         clone.plan = self.plan
-        clone._reader = self._reader
-        clone.dataset = self.dataset
+        if isinstance(self.dataset, StreamingDataset) and hasattr(self.dataset, "_make_thread_worker_dataset"):
+            # Thread-private StreamingDataset clone shares immutable ChunksConfig & index but owns
+            # an independent Cache/ItemLoader/mmap state (zero cross-thread lock contention).
+            w_ds = self.dataset._make_thread_worker_dataset(worker_id=0, num_workers=1)
+            clone.dataset = w_ds
+            clone._reader = lambda chunk_index, item_index, _ds=w_ds: _ds[
+                ChunkedIndex(index=item_index, chunk_index=chunk_index)
+            ]
+        else:
+            clone.dataset = self.dataset
+            clone._reader = self._reader
         clone._cursors = {}
         clone._chunk_items_cache = {}
         clone._seq_ids = {}

@@ -18,6 +18,9 @@ from __future__ import annotations
 import concurrent.futures
 import multiprocessing
 import pickle
+import sys
+
+import numpy as np
 import queue
 import threading
 from collections import deque
@@ -62,6 +65,16 @@ RunnerMode = Literal["inline", "thread", "process"]
 _LaneSource = DatasetLaneSource | MixtureLaneSource
 
 
+
+def _json_safe_state(obj: Any) -> Any:
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, dict):
+        return {k: _json_safe_state(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_json_safe_state(v) for v in obj]
+    return obj
+
 def _format_bytes(nbytes: int) -> str:
     if nbytes < 1024:
         return f"{nbytes} B"
@@ -102,7 +115,7 @@ def _run_stateless_op_parallel(
     if not records:
         return []
 
-    if isinstance(op, MapOp) and op.batch_input:
+    if (isinstance(op, MapOp) and op.batch_input) or isinstance(op, TokenizeOp):
         # Split into microbatches of size ceil(len / parallelism)
         n = len(records)
         chunks = max(1, min(op.parallelism, n))
@@ -192,11 +205,13 @@ class _LaneExecutor:
         return self._exhausted
 
     def snapshot_state(self) -> dict[str, Any]:
+        # _committed_source_cursor is a freshly constructed dict per step (not mutated in-place),
+        # and ready_payloads is almost always empty on steady-state pull_next().
         return {
             "lane_id": self.lane_id,
-            "source": deepcopy(self._committed_source_cursor),
+            "source": self._committed_source_cursor,
             "ops": [op.lane_state(self.lane_id) for op in self.ops],
-            "ready_payloads": deepcopy(list(self._ready_payloads)),
+            "ready_payloads": list(self._ready_payloads) if self._ready_payloads else [],
             "outputs_yielded": int(self._outputs_yielded),
             "source_ended": bool(self._source_ended),
             "exhausted": bool(self._exhausted),
@@ -224,7 +239,13 @@ class _LaneExecutor:
 
         prefix_ops = self.ops[: self._first_stateful]
         use_parallel = self._max_prefix_parallelism > 1 and self.stage_executor is not None
-        window_size = max(self._max_prefix_parallelism * 4, 8) if use_parallel else 1
+        has_batch_tok = any(isinstance(op, TokenizeOp) for op in prefix_ops)
+        if use_parallel:
+            window_size = max(self._max_prefix_parallelism * 4, 32 if has_batch_tok else 8)
+        elif has_batch_tok:
+            window_size = 64
+        else:
+            window_size = 1
 
         records: list[PipelineRecord] = []
         trailing_sentinel: FlushSentinel | LaneEndSentinel | None = None
@@ -251,6 +272,9 @@ class _LaneExecutor:
                 and op.parallelism > 1
             ):
                 current = _run_stateless_op_parallel(op, current, self.stage_executor)
+            elif isinstance(op, TokenizeOp) and len(current) > 1:
+                mapped = op.apply_batch_payloads([r.payload for r in current])
+                current = [rec.replace_payload(p) for rec, p in zip(current, mapped)]
             else:
                 nxt: list[PipelineRecord] = []
                 for rec in current:
@@ -667,8 +691,9 @@ class Pipeline:
         eos_token_id: int | None = None,
         parallelism: int = 1,
         preserve_fields: bool = False,
+        dtype: Any = np.int64,
     ) -> Pipeline:
-        """Tokenize text payloads using tiktoken, HuggingFace tokenizers, or any callable."""
+        """Tokenize text payloads using tiktoken, fastokens, tuetoken, tiktoken-fast, HuggingFace, or any callable."""
         return self._clone_with(
             extra_op=TokenizeOp(
                 tokenizer,
@@ -679,6 +704,7 @@ class Pipeline:
                 eos_token_id=eos_token_id,
                 parallelism=parallelism,
                 preserve_fields=preserve_fields,
+                dtype=dtype,
             )
         )
 
@@ -1163,7 +1189,11 @@ class Pipeline:
                     self._active_rr_pos = mux.rr_pos
         finally:
             stop_event.set()
-            for t in threads:
-                t.join(timeout=5.0)
+            if not sys.is_finalizing():
+                for t in threads:
+                    try:
+                        t.join(timeout=5.0)
+                    except Exception:
+                        pass
             if stage_executor is not None:
                 stage_executor.shutdown(wait=True)
