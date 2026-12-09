@@ -883,45 +883,67 @@ def test_threaded_backend_pin_memory_persistent_and_subclass_iter(tmp_path):
 
 
 def test_shm_coalesce_edge_cases_and_validation(tmp_path):
-    """shm_coalesce handles one_shot+ndarray, 0-d ndarray, conj/neg tensors, rejects structured dtypes & int flags."""
+    """shm_coalesce handles one_shot+ndarray, 0-d ndarray, neg-view tensors, rejects structured dtypes & int flags."""
     import pickle
 
-    from litdata.streaming.shm_coalesce import _WORKER_POOL, _ShmCoalescedBatch, maybe_coalesce_batch
+    from litdata.streaming.shm_coalesce import (
+        _WORKER_POOL,
+        _is_coalescable_tensor,
+        _ShmCoalescedBatch,
+        cleanup_receiver_shm,
+        cleanup_worker_shm,
+        maybe_coalesce_batch,
+    )
 
-    # 1. Both pooled AND one_shot + ndarray + 0-d ndarray + conj/neg CPU tensors round-trip cleanly without BufferError.
+    # 1. Complex tensors are intentionally excluded from raw uint8 SHM copies (safe fallback).
     base_c = torch.tensor([1.0 + 2.0j, 3.0 - 4.0j], dtype=torch.complex64)
+    assert not _is_coalescable_tensor(base_c.conj())
+
+    # 2. Pooled & one_shot (POSIX) + ndarray + 0-d ndarray + lazy neg-view CPU tensor round-trip without BufferError.
     base_n = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float32)
+    neg_view = torch._neg_view(base_n) if hasattr(torch, "_neg_view") else base_n.neg()
     payload = {
         "arr": np.arange(512, dtype=np.int32),
         "scalar0d": np.array(42, dtype=np.int64),
-        "conj": base_c.conj(),
-        "neg": base_n.neg(),
+        "neg": neg_view,
         "blob": b"\xab" * 4096,
     }
-    # Force one_shot=True by holding all pool slots busy temporarily (exercises creator shm.close() after ndarray copy).
-    orig_num_slots = _WORKER_POOL._num_slots
-    _WORKER_POOL._num_slots = 0
     try:
-        packed = maybe_coalesce_batch(payload, threshold_bytes=64)
-    finally:
-        _WORKER_POOL._num_slots = orig_num_slots
-    assert isinstance(packed, _ShmCoalescedBatch)
-    assert packed._args[4] is True  # one_shot
-    out = pickle.loads(pickle.dumps(packed))  # noqa: S301
-    assert np.array_equal(out["arr"], payload["arr"])
-    assert out["scalar0d"].shape == ()
-    assert int(out["scalar0d"]) == 42
-    assert torch.equal(out["conj"], payload["conj"].resolve_conj())
-    assert torch.equal(out["neg"], payload["neg"].resolve_neg())
-    assert out["blob"] == payload["blob"]
+        # Force one_shot=True by temporarily disabling pool slots (exercises creator shm.close() after ndarray copy).
+        orig_num_slots = _WORKER_POOL._num_slots
+        _WORKER_POOL._num_slots = 0
+        try:
+            packed = maybe_coalesce_batch(payload, threshold_bytes=64)
+        finally:
+            _WORKER_POOL._num_slots = orig_num_slots
 
-    # 2. Structured numpy dtypes cannot be shared as raw bytes and safely fall back to uncoalesced payload.
+        if sys.platform == "win32":
+            # Windows deletes named SHM when the last handle closes, so one-shot intentionally falls back.
+            assert packed is payload
+            packed = maybe_coalesce_batch(payload, threshold_bytes=64)
+            assert isinstance(packed, _ShmCoalescedBatch)
+            assert packed._args[4] is False
+        else:
+            assert isinstance(packed, _ShmCoalescedBatch)
+            assert packed._args[4] is True  # one_shot
+
+        out = pickle.loads(pickle.dumps(packed))  # noqa: S301
+        assert np.array_equal(out["arr"], payload["arr"])
+        assert out["scalar0d"].shape == ()
+        assert int(out["scalar0d"]) == 42
+        assert torch.equal(out["neg"], payload["neg"].resolve_neg())
+        assert out["blob"] == payload["blob"]
+    finally:
+        cleanup_receiver_shm()
+        cleanup_worker_shm()
+
+    # 3. Structured numpy dtypes cannot be shared as raw bytes and safely fall back to uncoalesced payload.
     struct_arr = np.zeros(128, dtype=[("x", "i4"), ("y", "f4")])
     res = maybe_coalesce_batch({"s": struct_arr}, threshold_bytes=64)
     assert isinstance(res, dict)
     assert np.array_equal(res["s"], struct_arr)
 
-    # 3. Non-bool int (e.g. shm_coalesce=0) must raise ValueError instead of silently falling through.
+    # 4. Non-bool int (e.g. shm_coalesce=0) must raise ValueError instead of silently falling through.
     data_dir = str(tmp_path / "shm_val")
     _write_int_dataset(data_dir, num_items=16, chunk_size=8)
     ds = StreamingDataset(data_dir, shuffle=False)
