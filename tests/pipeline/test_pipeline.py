@@ -1,0 +1,606 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from collections import Counter, defaultdict
+
+import numpy as np
+import pytest
+import tiktoken
+
+from litdata.pipeline import (
+    DynamicMixtureController,
+    Pipeline,
+    ReorderBuffer,
+    ReplayBuffer,
+    WeightSchedule,
+)
+from litdata.streaming.cache import Cache
+
+
+# Top-level picklable functions for process-runner testing
+def _double_text_fn(rec: dict) -> dict:
+    return {**rec, "text": rec["text"] + " " + rec["text"]}
+
+
+def _whitespace_tok_fn(text: str) -> list[int]:
+    import zlib
+
+    return [zlib.crc32(w.encode("utf-8")) % 1000 + 1 for w in text.split()]
+
+
+def _assert_valid_flat_pack(pack: dict, seq_len: int, pad_token_id: int = 0) -> None:
+    input_ids = pack["input_ids"]
+    pos_ids = pack["position_ids"]
+    cu_seqlens = pack["cu_seqlens"]
+    mask = pack["attention_mask"]
+    num_docs = pack["num_docs"]
+
+    assert isinstance(input_ids, np.ndarray) and input_ids.dtype == np.int64 and input_ids.shape == (seq_len,)
+    assert isinstance(pos_ids, np.ndarray) and pos_ids.dtype == np.int64 and pos_ids.shape == (seq_len,)
+    assert isinstance(cu_seqlens, np.ndarray) and cu_seqlens.dtype == np.int32
+    assert isinstance(mask, np.ndarray) and mask.dtype == np.bool_ and mask.shape == (seq_len,)
+    assert num_docs >= 1
+    assert len(cu_seqlens) == num_docs + 1
+    assert int(cu_seqlens[0]) == 0
+    assert int(cu_seqlens[-1]) == int(mask.sum())
+    assert int(cu_seqlens[-1]) <= seq_len
+    assert np.all(np.diff(cu_seqlens) > 0)
+
+    # Verify position_ids resets to 0 at every document boundary!
+    for i in range(num_docs):
+        s, e = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+        expected_pos = np.arange(e - s, dtype=np.int64)
+        np.testing.assert_array_equal(pos_ids[s:e], expected_pos)
+        assert np.all(mask[s:e])
+
+    # Verify pad region
+    pad_start = int(cu_seqlens[-1])
+    if pad_start < seq_len:
+        assert np.all(~mask[pad_start:])
+        assert np.all(input_ids[pad_start:] == pad_token_id)
+        assert np.all(pos_ids[pad_start:] == 0)
+
+
+# ---------------------------------------------------------------------------
+# ReorderBuffer unit test
+# ---------------------------------------------------------------------------
+
+
+def test_reorder_buffer_out_of_order_completions():
+    rb = ReorderBuffer(start_seq=0, max_buffered=16)
+    assert rb.put(2, "c") == []
+    assert rb.put(1, "b") == []
+    assert rb.put(0, "a") == ["a", "b", "c"]
+    assert rb.next_seq == 3
+    assert rb.put(4, "e") == []
+    assert rb.put(3, "d") == ["d", "e"]
+
+
+# ---------------------------------------------------------------------------
+# Pretraining pipeline: from_path, map, filter, tokenize, pack, batch, explain
+# ---------------------------------------------------------------------------
+
+
+def test_pretraining_pipeline_from_path_with_tiktoken_pack_and_batch(tmpdir):
+    data_dir = os.path.join(tmpdir, "pretrain_ds")
+    os.makedirs(data_dir)
+    cache = Cache(input_dir=data_dir, chunk_size=8)
+    for i in range(64):
+        cache[i] = {
+            "id": i,
+            "text": f"Document {i}: distributed ML data pipelines with fixed logical lanes " * (1 + (i % 4)),
+            "quality": 0.9 if i % 5 != 0 else 0.1,
+        }
+    cache.done()
+    cache.merge()
+
+    enc = tiktoken.get_encoding("cl100k_base")
+    seq_len = 48
+
+    pipe = (
+        Pipeline.from_path(data_dir, num_lanes=4, seed=42, shuffle=True)
+        .filter(lambda r: r["quality"] >= 0.5)
+        .map(lambda r: {**r, "text": r["text"].strip()}, parallelism=4, ordered=True)
+        .tokenize(enc, field="text", output_field="input_ids", add_eos=True, parallelism=4)
+        .pack(seq_len=seq_len, strategy="wrap", flat=True, pad_token_id=0, flush_every_k_chunks=2)
+        .batch(batch_size=4, drop_last=False)
+    )
+
+    plan_str = pipe.explain()
+    assert "LitData Pipeline Plan" in plan_str
+    assert "num_lanes=4" in plan_str
+    assert "tokenize" in plan_str
+    assert "pack(seq_len=48" in plan_str
+    assert "batch(batch_size=4" in plan_str
+    assert "Estimated memory footprint" in plan_str
+
+    batches = list(pipe)
+    assert len(batches) > 0
+    for b in batches:
+        bsz = b["input_ids"].shape[0]
+        assert 1 <= bsz <= 4
+        assert b["input_ids"].shape == (bsz, seq_len)
+        assert b["position_ids"].shape == (bsz, seq_len)
+        assert b["attention_mask"].shape == (bsz, seq_len)
+        assert isinstance(b["cu_seqlens"], list) and len(b["cu_seqlens"]) == bsz
+        assert b["num_docs"].shape == (bsz,)
+        for i in range(bsz):
+            _assert_valid_flat_pack(
+                {
+                    "input_ids": b["input_ids"][i],
+                    "position_ids": b["position_ids"][i],
+                    "cu_seqlens": b["cu_seqlens"][i],
+                    "attention_mask": b["attention_mask"][i],
+                    "num_docs": int(b["num_docs"][i]),
+                },
+                seq_len=seq_len,
+                pad_token_id=0,
+            )
+
+
+@pytest.mark.parametrize("strategy", ["wrap", "first_fit", "best_fit"])
+@pytest.mark.parametrize("flat", [True, False])
+def test_packing_strategies_and_flashattention_invariants(strategy, flat):
+    # Variable-length token sequences of lengths 3..14
+    docs = [{"input_ids": np.arange(i * 100 + 1, i * 100 + 1 + (3 + (i % 12)), dtype=np.int64)} for i in range(60)]
+    seq_len = 24
+    pipe = Pipeline.from_dataset(docs, num_lanes=4, seed=7, shuffle=False, virtual_chunk_size=5).pack(
+        seq_len=seq_len,
+        strategy=strategy,
+        flat=flat,
+        pad_token_id=999,
+        flush_every_k_chunks=2,
+        num_bins=8,
+    )
+    packed = list(pipe)
+    assert len(packed) > 0
+
+    total_real_tokens = 0
+    for p in packed:
+        if flat:
+            _assert_valid_flat_pack(p, seq_len=seq_len, pad_token_id=999)
+            total_real_tokens += int(p["attention_mask"].sum())
+        else:
+            assert p["num_docs"] == len(p["packed_samples"]) == len(p["lengths"])
+            assert sum(p["lengths"]) <= seq_len
+            total_real_tokens += sum(p["lengths"])
+
+    # Every single input token must be accounted for (no drop_remainder, all lengths <= seq_len)
+    expected_total_tokens = sum(len(d["input_ids"]) for d in docs)
+    assert total_real_tokens == expected_total_tokens
+
+
+def test_best_fit_packs_tighter_than_first_fit_on_constructed_case():
+    # Bin0 has 6/10 (rem=4), Bin1 has 8/10 (rem=2). Next doc has len=2:
+    # best_fit places len=2 into Bin1 (exact fit 10/10, emitted immediately!),
+    # while first_fit places len=2 into Bin0 (8/10, not emitted yet).
+    docs = [
+        {"input_ids": np.arange(1, 7, dtype=np.int64)},   # len 6 -> bin 0
+        {"input_ids": np.arange(10, 18, dtype=np.int64)},  # len 8 -> bin 1
+        {"input_ids": np.arange(20, 22, dtype=np.int64)},  # len 2
+        {"input_ids": np.arange(30, 34, dtype=np.int64)},  # len 4
+    ]
+    bf = list(
+        Pipeline.from_dataset(docs, num_lanes=1, shuffle=False, virtual_chunk_size=10).pack(
+            seq_len=10, strategy="best_fit", flat=True, num_bins=4
+        )
+    )
+    ff = list(
+        Pipeline.from_dataset(docs, num_lanes=1, shuffle=False, virtual_chunk_size=10).pack(
+            seq_len=10, strategy="first_fit", flat=True, num_bins=4
+        )
+    )
+    # best_fit achieves 2 perfectly full bins (10+10 = 20 tokens, 0 padding!)
+    assert len(bf) == 2
+    assert all(int(p["attention_mask"].sum()) == 10 for p in bf)
+    # first_fit splits into 3 bins (8, 8, 4)
+    assert len(ff) == 3
+
+
+def test_parallel_map_and_tokenize_bit_for_bit_identical_to_serial():
+    records = [{"text": f"sample {i} lightning fast data streaming", "i": i} for i in range(120)]
+
+    def _transform(rec):
+        # Introduce small variable latency to force out-of-order thread completions!
+        if rec["i"] % 3 == 0:
+            time.sleep(0.0005)
+        return {**rec, "text": rec["text"].upper()}
+
+    tok = lambda s: [ord(c) % 251 + 1 for c in s[:30]]
+
+    serial = list(
+        Pipeline.from_dataset(records, num_lanes=4, seed=42, shuffle=True)
+        .map(_transform, parallelism=1, ordered=True)
+        .tokenize(tok, parallelism=1, add_eos=False)
+    )
+    parallel = list(
+        Pipeline.from_dataset(records, num_lanes=4, seed=42, shuffle=True)
+        .map(_transform, parallelism=6, ordered=True)
+        .tokenize(tok, parallelism=6, add_eos=False)
+    )
+    assert len(serial) == len(parallel) == 120
+    for a, b in zip(serial, parallel):
+        np.testing.assert_array_equal(a["input_ids"], b["input_ids"])
+
+
+def test_ensure_mixture_corrects_post_filter_and_post_pack_ratios():
+    # Source A passes filter 100%, source B passes filter only 25%, input weights 50/50 -> raw stream is 80% A / 20% B.
+    # ensure_mixture({"a": 0.5, "b": 0.5}) reorders buffered records to maintain 50/50 ratio over the prefix!
+    src_a = [{"src": "a", "keep": True, "input_ids": np.array([1, 2, 3, 4], dtype=np.int64)} for _ in range(200)]
+    src_b = [
+        {"src": "b", "keep": (i % 4 == 0), "input_ids": np.array([5, 6, 7, 8], dtype=np.int64)} for i in range(400)
+    ]
+
+    pipe = (
+        Pipeline.from_mixture(
+            {"a": src_a, "b": src_b},
+            weights={"a": 0.5, "b": 0.5},
+            exhaustion_policy="redistribute",
+            num_lanes=2,
+            seed=42,
+            shuffle=False,
+        )
+        .filter(lambda r: r["keep"])
+        .ensure_mixture({"a": 0.5, "b": 0.5}, max_buffer_size=512, weight_by="samples")
+    )
+    it = iter(pipe)
+    first_120 = [next(it)["src"] for _ in range(120)]
+    counts = Counter(first_120)
+    ratio_a = counts["a"] / len(first_120)
+    assert 0.45 <= ratio_a <= 0.55, f"ensure_mixture should maintain ~0.50 ratio, got {ratio_a:.3f} ({counts})"
+
+    # Also verify ensure_mixture works AFTER .pack() using component_weights!
+    pipe_packed = (
+        Pipeline.from_mixture(
+            {"a": src_a, "b": src_b},
+            weights={"a": 0.5, "b": 0.5},
+            exhaustion_policy="redistribute",
+            num_lanes=2,
+            seed=42,
+        )
+        .filter(lambda r: r["keep"])
+        .pack(seq_len=16, strategy="best_fit", flat=True, flush_every_k_chunks=4)
+        .ensure_mixture({"a": 0.5, "b": 0.5}, max_buffer_size=64, weight_by="auto")
+    )
+    packed_out = list(pipe_packed)
+    assert len(packed_out) > 0
+    for p in packed_out:
+        _assert_valid_flat_pack(p, seq_len=16)
+
+
+# ---------------------------------------------------------------------------
+# Elastic Checkpoint / Resume across Rank Resize (2 ranks -> 4 ranks)
+# ---------------------------------------------------------------------------
+
+
+def _serialize_batch(b: dict) -> tuple:
+    return (
+        tuple(b["input_ids"].reshape(-1).tolist()),
+        tuple(b["position_ids"].reshape(-1).tolist()),
+        tuple(b["attention_mask"].reshape(-1).tolist()),
+        tuple(tuple(c.tolist()) for c in b["cu_seqlens"]),
+    )
+
+
+def test_pretraining_packing_elastic_resume_2_to_4_ranks_exact_parity():
+    src_web = [{"text": f"web doc {i} " * (2 + (i % 5))} for i in range(96)]
+    src_code = [{"text": f"def fn_{i}(): return {i} " * (2 + (i % 4))} for i in range(96)]
+    tok = lambda s: [abs(hash(w)) % 500 + 1 for w in s.split()]
+
+    def _build_pipe(world_size: int, rank: int, runner: str = "inline", num_workers: int = 1) -> Pipeline:
+        return (
+            Pipeline.from_mixture(
+                {"web": src_web, "code": src_code},
+                weights={"web": 0.6, "code": 0.4},
+                exhaustion_policy="redistribute",
+                num_lanes=8,
+                seed=42,
+                shuffle=True,
+                world_size=world_size,
+                rank=rank,
+                runner=runner,
+                num_workers=num_workers,
+            )
+            .tokenize(tok, field="text", add_eos=True, eos_token_id=2)
+            .pack(seq_len=32, strategy="best_fit", flat=True, flush_every_k_chunks=2, num_bins=4)
+            .batch(batch_size=2, drop_last=False)
+        )
+
+    # Reference: single rank uninterrupted
+    ref_batches = [_serialize_batch(b) for b in _build_pipe(world_size=1, rank=0)]
+    assert len(ref_batches) >= 16
+
+    # Phase 1: 2 ranks, take 5 batches per rank, checkpoint & merge
+    phase1_batches = []
+    states_p1 = []
+    for r in range(2):
+        p = _build_pipe(world_size=2, rank=r)
+        it = iter(p)
+        for _ in range(5):
+            phase1_batches.append(_serialize_batch(next(it)))
+        states_p1.append(p.state_dict())
+
+    merged_p1 = Pipeline.merge_state_dicts(states_p1)
+    assert len(merged_p1["lanes"]) == 8
+
+    # Phase 2: resize to 4 ranks, take 2 batches per rank, checkpoint & merge
+    phase2_batches = []
+    states_p2 = []
+    for r in range(4):
+        p = _build_pipe(world_size=4, rank=r)
+        p.load_state_dict(merged_p1)
+        it = iter(p)
+        for _ in range(2):
+            try:
+                phase2_batches.append(_serialize_batch(next(it)))
+            except StopIteration:
+                break
+        states_p2.append(p.state_dict())
+
+    merged_p2 = Pipeline.merge_state_dicts(states_p2)
+
+    # Phase 3: resize to 1 rank and finish epoch!
+    p_final = _build_pipe(world_size=1, rank=0)
+    p_final.load_state_dict(merged_p2)
+    phase3_batches = [_serialize_batch(b) for b in p_final]
+
+    all_resumed = phase1_batches + phase2_batches + phase3_batches
+    assert Counter(all_resumed) == Counter(ref_batches), "Elastic 2->4->1 resume must have exact batch parity!"
+
+
+# ---------------------------------------------------------------------------
+# RL & Post-Training Pipelines: GRPO group_repeat, dynamic_mixture, mix_replay
+# ---------------------------------------------------------------------------
+
+
+def test_rl_grpo_group_repeat_and_elastic_resume_2_to_4_ranks():
+    prompts = [{"prompt_id": f"p_{i}", "prompt": f"Solve math problem {i}", "difficulty": i % 3} for i in range(48)]
+    group_size = 4
+
+    def _build_rl_pipe(world_size: int, rank: int) -> Pipeline:
+        return (
+            Pipeline.from_dataset(
+                prompts,
+                num_lanes=8,
+                seed=77,
+                shuffle=True,
+                world_size=world_size,
+                rank=rank,
+            )
+            .group_repeat(group_size=group_size, id_field="prompt_id")
+            .batch(batch_size=4, drop_last=False)
+        )
+
+    # Reference: verify every prompt appears exactly 4 times with group_idx 0..3
+    ref_rollouts = []
+    for batch in _build_rl_pipe(1, 0):
+        for pid, gid, gidx in zip(batch["prompt_id"], batch["group_id"], batch["group_idx"].tolist()):
+            ref_rollouts.append((pid, gid, gidx))
+    assert len(ref_rollouts) == 48 * group_size
+    by_prompt: dict[str, list[int]] = defaultdict(list)
+    for pid, gid, gidx in ref_rollouts:
+        assert pid == gid
+        by_prompt[pid].append(gidx)
+    assert len(by_prompt) == 48
+    assert all(idxs == [0, 1, 2, 3] for idxs in by_prompt.values())
+
+    # Elastic 2 ranks -> 4 ranks mid-epoch (stopping mid-group cleanly!)
+    p1_rollouts = []
+    states = []
+    for r in range(2):
+        # Use batch_size=3 so stopping after 3 batches (= 9 rollouts) cuts RIGHT INSIDE a group of 4!
+        pipe = (
+            Pipeline.from_dataset(prompts, num_lanes=8, seed=77, shuffle=True, world_size=2, rank=r)
+            .group_repeat(group_size=group_size, id_field="prompt_id")
+            .batch(batch_size=3, drop_last=False)
+        )
+        it = iter(pipe)
+        for _ in range(3):
+            b = next(it)
+            for pid, gid, gidx in zip(b["prompt_id"], b["group_id"], b["group_idx"].tolist()):
+                p1_rollouts.append((pid, gid, gidx))
+        states.append(pipe.state_dict())
+
+    merged = Pipeline.merge_state_dicts(states)
+
+    p2_rollouts = []
+    for r in range(4):
+        pipe = (
+            Pipeline.from_dataset(prompts, num_lanes=8, seed=77, shuffle=True, world_size=4, rank=r)
+            .group_repeat(group_size=group_size, id_field="prompt_id")
+            .batch(batch_size=3, drop_last=False)
+        )
+        pipe.load_state_dict(merged)
+        for b in pipe:
+            for pid, gid, gidx in zip(b["prompt_id"], b["group_id"], b["group_idx"].tolist()):
+                p2_rollouts.append((pid, gid, gidx))
+
+    all_rollouts = p1_rollouts + p2_rollouts
+    assert len(all_rollouts) == 48 * group_size
+    assert len(set(all_rollouts)) == 48 * group_size
+    assert Counter(all_rollouts) == Counter(ref_rollouts)
+
+
+def test_rl_dynamic_curriculum_and_live_replay_buffer():
+    easy = [{"task": "easy", "prompt_id": f"e_{i}"} for i in range(400)]
+    hard = [{"task": "hard", "prompt_id": f"h_{i}"} for i in range(400)]
+
+    controller = DynamicMixtureController({"easy": 0.9, "hard": 0.1})
+    replay = ReplayBuffer(capacity=1024, prioritized=True)
+
+    pipe = (
+        Pipeline.from_mixture(
+            {"easy": easy, "hard": hard},
+            controller=controller,
+            exhaustion_policy="redistribute",
+            num_lanes=4,
+            seed=42,
+        )
+        .dynamic_mixture(controller)
+        .mix_replay(replay, replay_ratio=0.3, seed=42, tag_field="is_replay")
+    )
+
+    it = iter(pipe)
+
+    # Phase 1: ReplayBuffer empty + easy-heavy curriculum
+    phase1 = [next(it) for _ in range(80)]
+    assert all(r["is_replay"] is False for r in phase1)
+    assert sum(1 for r in phase1 if r["task"] == "easy") > 60
+
+    # Actor thread pushes live high-priority rollouts & shifts curriculum via reward feedback!
+    def _actor_update():
+        for i in range(50):
+            replay.push({"task": "rollout", "prompt_id": f"rl_{i}"}, priority=2.0 if i % 2 == 0 else 1.0)
+        # Easy has high reward (0.95), hard has low reward (0.1) -> inverse_reward upsamples hard!
+        controller.update_from_rewards({"easy": 0.95, "hard": 0.10}, temperature=0.2, mode="inverse_reward")
+
+    t = threading.Thread(target=_actor_update)
+    t.start()
+    t.join()
+
+    # Phase 2: Immediately sees live replay trajectories + hard-heavy curriculum!
+    phase2 = [next(it) for _ in range(200)]
+    replay_count = sum(1 for r in phase2 if r["is_replay"])
+    offline_phase2 = [r for r in phase2 if not r["is_replay"]]
+    hard_share = sum(1 for r in offline_phase2 if r["task"] == "hard") / max(1, len(offline_phase2))
+
+    assert replay_count > 25, f"Expected live replay interleaving (~30%), got {replay_count}/200"
+    assert hard_share > 0.70, f"Expected curriculum shift toward hard tasks, got {hard_share:.3f}"
+
+    # Also test direct pipeline.set_weights(...) steering
+    pipe.set_weights({"easy": 0.95, "hard": 0.05})
+    phase3 = [next(it) for _ in range(120)]
+    offline_phase3 = [r for r in phase3 if not r["is_replay"]]
+    easy_share = sum(1 for r in offline_phase3 if r["task"] == "easy") / max(1, len(offline_phase3))
+    assert easy_share > 0.75, f"Expected set_weights shift back to easy, got {easy_share:.3f}"
+
+
+# ---------------------------------------------------------------------------
+# Runner Parity: inline vs thread (Py3.13 & Py3.14t!) vs process + threaded checkpointing
+# ---------------------------------------------------------------------------
+
+
+def test_runner_parity_inline_vs_thread_vs_process_and_threaded_checkpoint():
+    records = [{"id": i, "text": f"token_{i} alpha beta gamma delta"} for i in range(160)]
+
+    base = (
+        Pipeline.from_dataset(records, num_lanes=8, seed=42, shuffle=True)
+        .map(_double_text_fn, parallelism=2, ordered=True)
+        .tokenize(_whitespace_tok_fn, field="text", add_eos=False, parallelism=2)
+        .pack(seq_len=24, strategy="wrap", flat=True, flush_every_k_chunks=2)
+        .batch(batch_size=2, drop_last=False)
+    )
+
+    inline_out = [_serialize_batch(b) for b in base.with_runtime(runner="inline", num_workers=1)]
+    thread_out = [
+        _serialize_batch(b)
+        for b in base.with_runtime(runner="thread", num_workers=4, prefetch_factor=3)
+    ]
+    process_out = [
+        _serialize_batch(b)
+        for b in base.with_runtime(runner="process", num_workers=1)
+    ]
+
+    assert len(inline_out) > 10
+    assert thread_out == inline_out, "Threaded runner must match inline runner bit-for-bit!"
+    assert process_out == inline_out, "Process runner must match inline runner bit-for-bit!"
+
+    # Test mid-epoch checkpointing under threaded runner with active prefetching (ZERO dropped prefetched batches!)
+    t_pipe_a = base.with_runtime(runner="thread", num_workers=4, prefetch_factor=3)
+    it_a = iter(t_pipe_a)
+    first_7 = [_serialize_batch(next(it_a)) for _ in range(7)]
+    ckpt = t_pipe_a.state_dict()
+    it_a.close()
+
+    # Resume on DIFFERENT worker count (4 -> 2) under threaded runner
+    t_pipe_b = base.with_runtime(runner="thread", num_workers=2, prefetch_factor=2)
+    t_pipe_b.load_state_dict(ckpt)
+    rest = [_serialize_batch(b) for b in t_pipe_b]
+
+    assert first_7 + rest == inline_out, "Threaded checkpoint/resume must lose ZERO prefetched batches!"
+
+
+def test_shuffle_op_checkpoint_determinism():
+    records = [{"id": i} for i in range(100)]
+    pipe = Pipeline.from_dataset(records, num_lanes=4, seed=42, shuffle=False).shuffle(buffer_size=8, seed=99)
+    full = [r["id"] for r in pipe]
+    assert len(full) == 100
+    assert set(full) == set(range(100))
+    assert full != list(range(100))
+
+    pipe_a = Pipeline.from_dataset(records, num_lanes=4, seed=42, shuffle=False).shuffle(buffer_size=8, seed=99)
+    it_a = iter(pipe_a)
+    prefix = [next(it_a)["id"] for _ in range(37)]
+    ckpt = pipe_a.state_dict()
+
+    pipe_b = Pipeline.from_dataset(records, num_lanes=4, seed=42, shuffle=False).shuffle(buffer_size=8, seed=99)
+    pipe_b.load_state_dict(ckpt)
+    suffix = [r["id"] for r in pipe_b]
+    assert prefix + suffix == full
+
+
+def test_free_threaded_concurrency_stress():
+    """Stress multi-threaded pipeline execution & concurrent replay/weight updates (especially on Python 3.14t)."""
+    src_a = [{"text": f"stream_a item {i} " * 4, "id": i} for i in range(300)]
+    src_b = [{"text": f"stream_b item {i} " * 4, "id": i} for i in range(300)]
+    replay = ReplayBuffer(capacity=512)
+    ctrl = DynamicMixtureController({"a": 0.5, "b": 0.5})
+    enc = tiktoken.get_encoding("cl100k_base")
+
+    pipe = (
+        Pipeline.from_mixture(
+            {"a": src_a, "b": src_b},
+            controller=ctrl,
+            exhaustion_policy="redistribute",
+            num_lanes=8,
+            seed=42,
+            runner="thread",
+            num_workers=4,
+            prefetch_factor=2,
+        )
+        .mix_replay(replay, replay_ratio=0.1, seed=42)
+        .tokenize(enc, field="text", add_eos=True, parallelism=4)
+        .pack(seq_len=64, strategy="first_fit", flat=True, flush_every_k_chunks=4)
+        .batch(batch_size=4)
+    )
+
+    stop = threading.Event()
+
+    def _actor():
+        idx = 0
+        while not stop.is_set() and idx < 200:
+            replay.push({"text": f"live rollout {idx} reasoning trace " * 3, "id": 10000 + idx})
+            if idx % 20 == 0:
+                w = 0.2 if (idx // 20) % 2 == 0 else 0.8
+                ctrl.set_weights({"a": w, "b": 1.0 - w})
+            idx += 1
+            time.sleep(0.0005)
+
+    actor = threading.Thread(target=_actor, daemon=True)
+    actor.start()
+    try:
+        batches = list(pipe)
+    finally:
+        stop.set()
+        actor.join(timeout=5.0)
+
+    assert len(batches) > 0
+    for b in batches:
+        assert b["input_ids"].ndim == 2 and b["input_ids"].shape[1] == 64
