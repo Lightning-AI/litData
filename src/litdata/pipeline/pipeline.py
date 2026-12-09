@@ -26,7 +26,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 import numpy as np
 
@@ -64,8 +64,8 @@ from litdata.pipeline.types import CursorAdvance, FlushSentinel, LaneEndSentinel
 from litdata.streaming.elastic import _balanced_slice
 from litdata.utilities.env import _DistributedEnv
 
-RunnerMode = Literal["inline", "thread", "process", "auto"]
-_LaneSource = DatasetLaneSource | MixtureLaneSource
+RunnerMode: TypeAlias = Literal["inline", "thread", "process", "auto"]
+_LaneSource: TypeAlias = DatasetLaneSource | MixtureLaneSource
 
 
 def _resolve_runner_mode(runner: RunnerMode, num_workers: int) -> Literal["inline", "thread", "process"]:
