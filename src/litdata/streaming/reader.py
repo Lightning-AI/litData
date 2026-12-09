@@ -84,6 +84,7 @@ class PrepareChunksThread(Thread):
         max_cache_size: int | None = None,
         max_pre_download: int = 2,
         rank: int | None = None,
+        worker_env: _WorkerEnv | None = None,
     ) -> None:
         super().__init__(daemon=True)
         self._config = config
@@ -95,7 +96,7 @@ class PrepareChunksThread(Thread):
         )
         self._pre_download_counter = 0
         self._distributed_env = distributed_env
-        self._worker_env = _WorkerEnv.detect()
+        self._worker_env = worker_env if worker_env is not None else _WorkerEnv.detect()
 
         self._chunks_index_to_be_deleted: deque[int] = deque()
         self._max_cache_size = max_cache_size
@@ -844,8 +845,11 @@ class BinaryReader:
         self._posix_fast = False
         self._posix_keep = 4
         self._posix_willneed = True
+        self._posix_advised_chunks: set[int] = set()
         self._timing = StreamingTimingStats.instance()
         self._pytree_loader = isinstance(self._item_loader, PyTreeLoader)
+        self._needs_download_thread: bool | None = None
+        self._use_on_demand_bytes: bool | None = None
 
     def _get_chunk_index_from_index(self, index: int) -> tuple[int, int]:
         # Load the config containing the index
@@ -853,6 +857,22 @@ class BinaryReader:
             raise Exception("The reader index isn't defined.")
 
         return self._config._get_chunk_index_from_index(index)  # type: ignore
+
+    def _refresh_config_flags(self) -> None:
+        cfg = self._config
+        if cfg is None:
+            self._needs_download_thread = None
+            self._use_on_demand_bytes = None
+            return
+        self._needs_download_thread = bool(cfg._remote_dir or cfg._compressor)
+        self._use_on_demand_bytes = bool(
+            self._pytree_loader
+            and self.on_demand_bytes
+            and cfg._remote_dir
+            and cfg._config
+            and not cfg._config.get("encryption", None)
+            and not cfg._config.get("compression", None)
+        )
 
     def _try_load_config(self) -> ChunksConfig | None:
         """Try to load the chunks config if the index files are available."""
@@ -866,7 +886,31 @@ class BinaryReader:
             self._storage_options,
             self._session_options,
         )
+        self._refresh_config_flags()
         return self._config
+
+    def shallow_clone_for_thread(self, worker_env: _WorkerEnv) -> "BinaryReader":
+        """Create a thread-private BinaryReader sharing the parsed ChunksConfig."""
+        if self._config is None:
+            self._try_load_config()
+        clone = object.__new__(BinaryReader)
+        clone.__dict__.update(self.__dict__)
+        clone._item_loader = self._item_loader.shallow_clone_for_thread()
+        clone._pytree_loader = isinstance(clone._item_loader, PyTreeLoader)
+        if self._config is not None:
+            clone._config = self._config.clone_for_worker(clone._item_loader)
+        clone._worker_env = worker_env
+        clone._rank = clone._distributed_env.global_rank * worker_env.world_size + worker_env.rank
+        clone._prepare_thread = None
+        clone._last_chunk_index = None
+        clone._last_chunk_size = None
+        clone._chunks_queued_for_download = False
+        clone._shared_chunk_indexes = set()
+        clone._held_shared = set()
+        clone._window_reader = None
+        clone._posix_advised_chunks = set()
+        clone._refresh_config_flags()
+        return clone
 
     def set_keep_node_shard(self, keep: bool) -> None:
         """Pin this node's chunk files when the shard fits in ``max_cache_size``."""
@@ -945,10 +989,14 @@ class BinaryReader:
         if self._config is None:
             return
         warmer = getattr(self._item_loader, "warm_posix_chunk", None)
+        advised = self._posix_advised_chunks
         for chunk_index in chunk_indexes:
-            chunk_filepath, _, _ = self._config[ChunkedIndex(index=-1, chunk_index=chunk_index)]
+            if chunk_index in advised:
+                continue
+            chunk_filepath, _, _ = self._config.get_chunk_meta(chunk_index)
             if not os.path.isfile(chunk_filepath):
                 continue
+            advised.add(chunk_index)
             if self._posix_willneed:
                 advise_willneed(chunk_filepath)
             if warmer is not None:
@@ -978,6 +1026,7 @@ class BinaryReader:
                     self._max_cache_size,
                     self._max_pre_download,
                     self._rank,
+                    worker_env=getattr(self, "_worker_env", None),
                 )
                 # Attach the force download queue and readiness signals used by the item loader wait loop.
                 self._item_loader._force_download_queue = self._prepare_thread._force_download_queue  # type: ignore
@@ -1025,38 +1074,37 @@ class BinaryReader:
             raise ValueError("The Reader.read(...) method expects a chunked Index.")
 
         # Load the config containing the index
-        if self._config is None and self._try_load_config() is None:
-            raise Exception("The reader index isn't defined.")
+        cfg = self._config
+        if cfg is None:
+            cfg = self._try_load_config()
+            if cfg is None:
+                raise Exception("The reader index isn't defined.")
+        if self._needs_download_thread is None:
+            self._refresh_config_flags()
 
         # Fetch the element
-        chunk_filepath, begin, filesize_bytes = self.config[index]
+        chunk_filepath, begin, filesize_bytes = cfg.get_chunk_meta(index.chunk_index)
         timing = self._timing
         decode_t0 = timing.start() if timing.enabled else None
 
         if self._pytree_loader:
-            if (
-                self.on_demand_bytes
-                and self._config
-                and self._config._remote_dir
-                and self._config._config
-                and not self._config._config.get("encryption", None)
-                and not self._config._config.get("compression", None)
-            ):
+            if self._use_on_demand_bytes and not index.chunk_indexes:
                 raw_bytes = self.read_item_bytes(index, begin)
                 item = self._item_loader.load_item_from_bytes(raw_bytes, index.chunk_index)
             else:
-                self.setup_thread_and_download_chunk(index)
-                pytree_loader = self._item_loader
-                assert isinstance(pytree_loader, PyTreeLoader)
-                item = pytree_loader.load_item_from_chunk(
+                if self._needs_download_thread:
+                    self.setup_thread_and_download_chunk(index)
+                item = self._item_loader.load_item_from_chunk(  # type: ignore[call-arg]
                     index.index, index.chunk_index, chunk_filepath, begin, filesize_bytes, self._encryption
                 )
         else:
-            self.setup_thread_and_download_chunk(index)
+            if self._needs_download_thread:
+                self.setup_thread_and_download_chunk(index)
             item = self._item_loader.load_item_from_chunk(
                 index.index, index.chunk_index, chunk_filepath, begin, filesize_bytes
             )
-        timing.record("item_decode_s", decode_t0)
+        if decode_t0 is not None:
+            timing.record("item_decode_s", decode_t0)
 
         # We need to request deletion after the latest element has been loaded.
         # Otherwise, this could trigger segmentation fault error depending on the item loader used.
@@ -1154,11 +1202,47 @@ class BinaryReader:
 
         return self.config.intervals
 
+    def can_fast_local_read(self) -> bool:
+        """True when reads can bypass ChunkedIndex/prefetch/timing machinery."""
+        cfg = self._config
+        if cfg is None:
+            cfg = self._try_load_config()
+            if cfg is None:
+                return False
+        if self._needs_download_thread is None:
+            self._refresh_config_flags()
+        return (
+            not self._needs_download_thread
+            and not self._use_on_demand_bytes
+            and not self._timing.enabled
+            and (self._pytree_loader or isinstance(self._item_loader, TokensLoader))
+        )
+
+    def read_fast_local(self, item_index: int, chunk_index: int) -> Any:
+        """Zero-allocation hot-path read for local uncompressed PyTree/Tokens chunks."""
+        cfg = self._config
+        assert cfg is not None
+        chunk_filepath, begin, filesize_bytes = cfg.get_chunk_meta(chunk_index)
+        if self._pytree_loader:
+            item = self._item_loader.load_item_from_chunk(  # type: ignore[call-arg]
+                item_index, chunk_index, chunk_filepath, begin, filesize_bytes, self._encryption
+            )
+        else:
+            item = self._item_loader.load_item_from_chunk(
+                item_index, chunk_index, chunk_filepath, begin, filesize_bytes
+            )
+            if chunk_index != self._last_chunk_index:
+                if self._last_chunk_index is not None:
+                    self._item_loader.close(self._last_chunk_index)
+                self._last_chunk_index = chunk_index
+        return item
+
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_prepare_thread"] = None
         # Window metadata and POSIX mappings are process-local; recreate after spawn.
         state["_window_reader"] = None
+        state["_posix_advised_chunks"] = set()
         # StreamingTimingStats holds a threading.Lock and is process-local.
         state.pop("_timing", None)
         return state
@@ -1166,6 +1250,12 @@ class BinaryReader:
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._timing = StreamingTimingStats.instance()
+        if not hasattr(self, "_posix_advised_chunks"):
+            self._posix_advised_chunks = set()
+        if not hasattr(self, "_needs_download_thread"):
+            self._needs_download_thread = None
+        if not hasattr(self, "_use_on_demand_bytes"):
+            self._use_on_demand_bytes = None
 
     def __del__(self) -> None:
         window_reader = getattr(self, "_window_reader", None)
@@ -1181,7 +1271,7 @@ class BinaryReader:
         if closer is not None:
             with suppress(Exception):
                 closer()
-        if self._prepare_thread and not self._prepare_thread._has_exited:
+        if self._prepare_thread and not getattr(self._prepare_thread, "_has_exited", True):
             self._prepare_thread.force_stop()
             self._prepare_thread = None
 
