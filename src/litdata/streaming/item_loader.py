@@ -59,7 +59,6 @@ from litdata.streaming.framed_zstd import (
 )
 from litdata.streaming.posix_fast import advise_willneed, madvise_mmap, posix_page_bytes
 from litdata.streaming.serializers import (
-    BytesSerializer,
     JsonLeaf,
     NoHeaderTensorSerializer,
     Serializer,
@@ -76,6 +75,19 @@ _BATCH_SKIP = object()
 _UNSET = object()
 _HAS_PREAD = hasattr(os, "pread")
 _DEFAULT_OFFSET_CACHE_MAX = 64
+
+
+_MEMORYVIEW_SAFE_SERIALIZER_NAMES = frozenset(
+    {
+        "IntegerSerializer",
+        "FloatSerializer",
+        "StringSerializer",
+        "BooleanSerializer",
+        "JsonSerializer",
+        "PickleSerializer",
+    }
+)
+_ARROW_ACCESSOR_CACHE_MAX = 4
 
 
 def _pread_exact(fd: int, size: int, offset: int, handle: FileIO | None = None) -> bytes:
@@ -98,18 +110,29 @@ def _pread_exact(fd: int, size: int, offset: int, handle: FileIO | None = None) 
     if handle is None:
         raise OSError("Neither a valid file descriptor nor file handle is open.")
     handle.seek(offset)
-    return handle.read(size)
+    data = handle.read(size)
+    if len(data) == size or not data:
+        return data
+    parts = [data]
+    total = len(data)
+    while total < size:
+        part = handle.read(size - total)
+        if not part:
+            break
+        parts.append(part)
+        total += len(part)
+    return b"".join(parts)
 
 
 def _clone_serializer(serializer: Serializer) -> Serializer:
-    """Fast serializer clone avoiding expensive ``copy.deepcopy`` on startup."""
-    if getattr(type(serializer), "setup", None) is Serializer.setup:
-        # Stateless built-in serializer (Bytes, String, Int, Float, Tensor, Numpy, JPEG, PIL, etc.)
-        return serializer
+    """Clone a serializer so per-worker/per-thread mutable state is never shared."""
     try:
         return copy.copy(serializer)
     except Exception:
-        return deepcopy(serializer)
+        try:
+            return deepcopy(serializer)
+        except Exception:
+            return serializer
 
 
 # Cap for cheap leaves (text / nested JSON). Images/video scale down from avg bytes.
@@ -719,11 +742,11 @@ class BaseItemLoader(ABC):
         self._sample_compression = self._compression_level == "sample"
         self._is_encrypted = bool(self._config.get("encryption")) if is_cfg_dict else False
         self._is_mds = is_cfg_dict and self._config.get("format") == "mds"
-        self._bytes_leaf_mask = tuple(isinstance(s, BytesSerializer) for s in self._serializers_list)
-        self._any_bytes_leaf = any(self._bytes_leaf_mask)
-        self._needs_owned_slice = any(
-            isinstance(s, (BytesSerializer, TensorSerializer, NoHeaderTensorSerializer)) for s in self._serializers_list
+        self._bytes_leaf_mask = tuple(
+            type(s).__name__ not in _MEMORYVIEW_SAFE_SERIALIZER_NAMES for s in self._serializers_list
         )
+        self._any_bytes_leaf = any(self._bytes_leaf_mask)
+        self._needs_owned_slice = self._any_bytes_leaf
         # Compile a specialized unflatten for this dataset's fixed treespec. Falls back to the
         # stock pytree path only when there is no data_spec (e.g. some parquet/MDS shapes).
         self._unflatten = (
@@ -1093,11 +1116,15 @@ class PyTreeLoader(BaseItemLoader):
                 self._close_non_mmap_handle()
                 self._apply_mapped_chunk(chunk_index, cached)
             else:
-                self._chunk_filepath = chunk_filepath
+                self._chunk_filepath = None
                 if not self._posix_fast:
                     self._close_open_chunk()
                 else:
                     self._close_non_mmap_handle()
+                    self._clear_arrow_footer()
+                    self._chunk_rows = None
+                    self._chunk_rows_index = None
+                    self._win_start = 0
                 if self._is_encrypted or chunk_index not in self._mmap_allowed_chunks:
                     self._clear_item_page()
                     self._mmap_view = None
@@ -1105,6 +1132,7 @@ class PyTreeLoader(BaseItemLoader):
                     self._open_fd = self._open_handle.fileno()
                     self._mmap = None
                     self._offsets = None
+                    self._chunk_filepath = chunk_filepath
                 else:
                     self._ensure_chunk_mmap(chunk_filepath, chunk_index, make_current=True)
 
@@ -1191,6 +1219,7 @@ class PyTreeLoader(BaseItemLoader):
             fd = handle.fileno()
 
         try:
+            file_size = os.fstat(fd).st_size
             prefix = _pread_exact(fd, _PREFIX_STRUCT.size, 0, handle)
             if is_framed_chunk(prefix):
                 if len(prefix) < _PREFIX_STRUCT.size:
@@ -1203,10 +1232,11 @@ class PyTreeLoader(BaseItemLoader):
                 offsets_off = _PREFIX_STRUCT.size
                 offsets_end = offsets_off + 4 * (n + 1)
                 table_end = offsets_end + _FRAME_STRUCT.size * n_frames
+                if table_end > file_size:
+                    raise RuntimeError("truncated framed zstd offset/frame table")
                 dir_bytes = _pread_exact(fd, table_end, 0, handle)
                 if len(dir_bytes) < table_end:
                     raise RuntimeError("truncated framed zstd offset/frame table")
-                file_size = os.fstat(fd).st_size
                 f_offsets = list(struct.unpack_from("<" + "I" * (n + 1), dir_bytes, offsets_off))
                 frames: list[FrameSpec] = []
                 pos = offsets_end
@@ -1240,8 +1270,11 @@ class PyTreeLoader(BaseItemLoader):
             if len(prefix) < 4:
                 return None, None
             n = struct.unpack_from("<I", prefix, 0)[0]
-            table_bytes = _pread_exact(fd, 4 * (n + 1), 4, handle)
-            if len(table_bytes) < 4 * (n + 1):
+            table_size = 4 * (n + 1)
+            if 4 + table_size > file_size:
+                return None, None
+            table_bytes = _pread_exact(fd, table_size, 4, handle)
+            if len(table_bytes) < table_size:
                 return None, None
             offsets = list(struct.unpack("<" + "I" * (n + 1), table_bytes))
             self._put_cached_offsets(chunk_index, chunk_filepath, offsets)
@@ -1259,7 +1292,11 @@ class PyTreeLoader(BaseItemLoader):
         if offsets is not None and 0 <= table_idx < len(offsets) - 1:
             begin = offsets[table_idx]
             end = offsets[table_idx + 1]
-            return _pread_exact(self._open_fd, end - begin, begin, self._open_handle)
+            if 0 <= begin <= end:
+                nbytes = end - begin
+                data = _pread_exact(self._open_fd, nbytes, begin, self._open_handle)
+                if len(data) == nbytes:
+                    return data
         assert self._open_handle is not None
         return self._load_data(self._open_handle, offset)
 
@@ -1348,7 +1385,16 @@ class PyTreeLoader(BaseItemLoader):
                 if owned_handle is not None:
                     with contextlib.suppress(OSError):
                         owned_handle.close()
-            raw = self._framed_compressor().decompress(compressed)
+            if len(compressed) != frame.compressed_len:
+                raise RuntimeError(
+                    f"truncated framed zstd frame {frame_i}: read {len(compressed)} bytes, "
+                    f"expected {frame.compressed_len}"
+                )
+            decompress = self._framed_compressor().decompress
+            try:
+                raw = decompress(compressed, decompressed_size=frame.uncompressed_len)
+            except TypeError:
+                raw = decompress(compressed)
             if len(raw) != frame.uncompressed_len:
                 raise RuntimeError(
                     f"framed zstd frame {frame_i} inflated to {len(raw)} bytes, expected {frame.uncompressed_len}"
@@ -1446,8 +1492,27 @@ class PyTreeLoader(BaseItemLoader):
                 if reader is None or batch_i < 0 or batch_i >= int(reader.num_record_batches):
                     return _BATCH_SKIP
                 acc = _ArrowBatchAccessor(reader.get_batch(batch_i))
+                if len(accessors) >= _ARROW_ACCESSOR_CACHE_MAX:
+                    oldest_key = next(iter(accessors))
+                    accessors.pop(oldest_key).close()
                 accessors[batch_i] = acc
             if rel < 0 or rel >= acc.num_rows:
+                # Non-uniform batch sizes: scan batches to locate exact row.
+                reader = self._arrow_reader
+                if reader is None:
+                    return _BATCH_SKIP
+                running = 0
+                for bi in range(int(reader.num_record_batches)):
+                    b_acc = accessors.get(bi)
+                    if b_acc is None:
+                        b_acc = _ArrowBatchAccessor(reader.get_batch(bi))
+                        if len(accessors) >= _ARROW_ACCESSOR_CACHE_MAX:
+                            oldest_key = next(iter(accessors))
+                            accessors.pop(oldest_key).close()
+                        accessors[bi] = b_acc
+                    if running <= table_idx < running + b_acc.num_rows:
+                        return b_acc.get_row(table_idx - running)
+                    running += b_acc.num_rows
                 return _BATCH_SKIP
             return acc.get_row(rel)
         ends = self._arrow_stream_ends
@@ -1622,6 +1687,7 @@ class PyTreeLoader(BaseItemLoader):
             owned_handle = _open_chunk_file(chunk_filepath)
             handle = owned_handle
             fd = handle.fileno()
+        ipc_bytes: bytes | None = None
         try:
             file_size = os.fstat(fd).st_size
             if file_size < 12:
@@ -1636,31 +1702,34 @@ class PyTreeLoader(BaseItemLoader):
             if start < 0 or ipc_len <= 0:
                 self._no_arrow_chunks.add(chunk_index)
                 return _BATCH_SKIP
+            if not _PYARROW_AVAILABLE:
+                raise ModuleNotFoundError(
+                    "Chunk contains an Arrow-only IPC payload (LDARW01) that requires 'pyarrow'. "
+                    "Install it with: pip install pyarrow"
+                )
+            # Read footer into owned bytes via pread instead of pa.memory_map so shared chunks
+            # that a co-worker may unlink/replace never cause SIGSEGV.
+            ipc_bytes = _pread_exact(fd, ipc_len, start, handle)
+            if len(ipc_bytes) != ipc_len:
+                self._no_arrow_chunks.add(chunk_index)
+                return _BATCH_SKIP
         finally:
             if owned_handle is not None:
                 with contextlib.suppress(OSError):
                     owned_handle.close()
 
-        if not _PYARROW_AVAILABLE:
-            raise ModuleNotFoundError(
-                "Chunk contains an Arrow-only IPC payload (LDARW01) that requires 'pyarrow'. "
-                "Install it with: pip install pyarrow"
-            )
-
         import pyarrow as pa
 
         self._clear_arrow_footer()
-        mm_src = pa.memory_map(chunk_filepath, "r")
         try:
-            mm_src.seek(start)
-            ipc_buf = mm_src.read_buffer(ipc_len)
-            is_file = ipc_buf.slice(0, 6).to_pybytes() == _ARROW_IPC_FILE_MAGIC
+            assert ipc_bytes is not None
+            ipc_buf = pa.py_buffer(ipc_bytes)
+            is_file = len(ipc_bytes) >= 6 and ipc_bytes[:6] == _ARROW_IPC_FILE_MAGIC
             reader = pa.ipc.open_file(ipc_buf) if is_file else pa.ipc.open_stream(ipc_buf)
-            self._arrow_mm_source = mm_src
+            self._arrow_mm_source = None
             self._setup_arrow_accessors(reader, is_file, chunk_index)
         except Exception:
-            with contextlib.suppress(OSError, ValueError):
-                mm_src.close()
+            self._clear_arrow_footer()
             self._no_arrow_chunks.add(chunk_index)
             return _BATCH_SKIP
         return self._extract_arrow_row(table_idx)
@@ -2138,11 +2207,9 @@ class PyTreeLoader(BaseItemLoader):
         self._is_encrypted = bool(cfg.get("encryption")) if is_cfg_dict else False
         self._is_mds = is_cfg_dict and cfg.get("format") == "mds"
         slist = getattr(self, "_serializers_list", ())
-        self._bytes_leaf_mask = tuple(isinstance(s, BytesSerializer) for s in slist)
+        self._bytes_leaf_mask = tuple(type(s).__name__ not in _MEMORYVIEW_SAFE_SERIALIZER_NAMES for s in slist)
         self._any_bytes_leaf = any(self._bytes_leaf_mask)
-        self._needs_owned_slice = any(
-            isinstance(s, (BytesSerializer, TensorSerializer, NoHeaderTensorSerializer)) for s in slist
-        )
+        self._needs_owned_slice = self._any_bytes_leaf
         data_spec = getattr(self, "_data_spec", None)
         if isinstance(data_spec, TreeSpec):
             self._unflatten = _compile_treespec_unflatten(data_spec)
@@ -2151,9 +2218,17 @@ class PyTreeLoader(BaseItemLoader):
 
     def shallow_clone_for_thread(self) -> "PyTreeLoader":
         """Create a thread-private PyTreeLoader sharing immutable schema & thread-safe offset cache."""
-        clone = object.__new__(PyTreeLoader)
+        clone = object.__new__(type(self))
         clone.__dict__.update(self.__dict__)
-        # Private per-thread I/O handles, mmap LRU, decode windows, and cursors (zero hot-path locks).
+        # Private per-thread I/O handles, prefetch providers, serializers, mmap LRU, decode windows, and cursors.
+        clone._force_download_queue = None
+        clone._chunk_ready_provider = None
+        clone._prefetch_error_provider = None
+        clone._batch_rows = None
+        if hasattr(self, "_serializers") and self._serializers is not None:
+            clone._serializers = {k: _clone_serializer(v) for k, v in self._serializers.items()}
+            if hasattr(self, "_data_format") and self._data_format is not None:
+                clone._serializers_list = [clone._serializers[df] for df in self._data_format]
         clone._chunk_filepath = None
         clone._decrypted_chunks = {}
         clone._open_handle = None
@@ -2316,8 +2391,11 @@ class TokensLoader(BaseItemLoader):
 
     def shallow_clone_for_thread(self) -> "TokensLoader":
         """Create a thread-private TokensLoader sharing immutable schema."""
-        clone = object.__new__(TokensLoader)
+        clone = object.__new__(type(self))
         clone.__dict__.update(self.__dict__)
+        clone._force_download_queue = None
+        clone._chunk_ready_provider = None
+        clone._prefetch_error_provider = None
         clone._mmaps = {}
         clone._buffers = {}
         clone._counter = defaultdict(int)

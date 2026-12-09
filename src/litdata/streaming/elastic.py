@@ -58,6 +58,24 @@ def _extract_roi(interval: Any) -> tuple[int, int]:
     raise ValueError(f"Expected interval of length >= 2, got {interval!r}")
 
 
+def _make_rng(*parts: int) -> np.random.RandomState:
+    """Create a deterministic ``RandomState`` accepting negative or >32-bit integer parts.
+
+    Preserves exact bit-for-bit compatibility with ``np.random.RandomState(list(parts))``
+    when every part already fits in uint32.
+    """
+    arr: list[int] = []
+    for p in parts:
+        v = int(p)
+        if 0 <= v <= 0xFFFFFFFF:
+            arr.append(v)
+        else:
+            v_u64 = v & 0xFFFFFFFFFFFFFFFF
+            arr.append(0x80000000 | (v_u64 & 0x7FFFFFFF))
+            arr.append((v_u64 >> 32) & 0xFFFFFFFF)
+    return np.random.RandomState(arr)
+
+
 def _permute_chunk_items(
     roi_start: int,
     roi_end: int,
@@ -75,7 +93,7 @@ def _permute_chunk_items(
     items = list(range(roi_start, roi_end))
     if not shuffle:
         return items
-    rng = np.random.RandomState([seed, n_chunks, epoch, chunk_index])
+    rng = _make_rng(seed, n_chunks, epoch, chunk_index)
     if window is not None and window > 1:
         return _window_shuffle(items, window, rng)
     return rng.permutation(items).tolist()
@@ -119,7 +137,7 @@ def canonical_chunk_order(
     ncn = max(1, int(num_canonical_nodes))
     indexes = list(range(n_chunks))
     if shuffle:
-        indexes = np.random.RandomState([seed, epoch]).permutation(indexes).tolist()
+        indexes = _make_rng(seed, epoch).permutation(indexes).tolist()
     if ncn == 1 or n_chunks == 1:
         return indexes
     # Contiguous buckets so a chunk never straddles two canonical nodes.
@@ -129,7 +147,7 @@ def canonical_chunk_order(
     if window is not None and window > 1:
         out: list[int] = []
         for bucket_idx, bucket in enumerate(buckets):
-            rng = np.random.RandomState([seed, epoch, bucket_idx])
+            rng = _make_rng(seed, epoch, bucket_idx)
             out.extend(_window_shuffle(bucket, window, rng))
         return out
     return [c for bucket in buckets for c in bucket]
@@ -602,7 +620,7 @@ class LogicalLanePlan:
 
         order = list(range(self._n_chunks))
         if self.shuffle and self._n_chunks > 1:
-            order = np.random.RandomState([self.seed, self.epoch]).permutation(order).tolist()
+            order = _make_rng(self.seed, self.epoch).permutation(order).tolist()
 
         lane_chunks: list[list[int]] = [[] for _ in range(self.num_lanes)]
         # Each segment is (chunk_index, sub_start, sub_end) within chunk_items(chunk_index).
@@ -795,9 +813,23 @@ class ElasticLaneScheduler:
             policy=lane_policy,
         )
         self.cursors: dict[int, LaneCursor] = {}
-        self._active_chunk_items: dict[int, tuple[int, list[int]]] = {}
+        self._epoch_plans: dict[int, LogicalLanePlan] = {plan.epoch: plan}
+        self._active_chunk_items: dict[int, tuple[int, int, list[int]]] = {}
         self._rr_pos: int = 0
         self._init_fresh_cursors()
+
+    def _plan_for_epoch(self, epoch: int) -> LogicalLanePlan:
+        p = self._epoch_plans.get(epoch)
+        if p is None:
+            p = self.plan.for_epoch(epoch)
+            self._epoch_plans[epoch] = p
+        return p
+
+    def _plan_for_lane(self, lane_id: int) -> LogicalLanePlan:
+        cur = self.cursors.get(lane_id)
+        if cur is None or cur.epoch == self.plan.epoch:
+            return self.plan
+        return self._plan_for_epoch(cur.epoch)
 
     def _init_fresh_cursors(self) -> None:
         self.cursors = {}
@@ -828,7 +860,8 @@ class ElasticLaneScheduler:
         for lane_id, cursor in self.cursors.items():
             if cursor.exhausted:
                 continue
-            total += max(0, self.plan.lane_length(lane_id) - cursor.samples_yielded)
+            lane_plan = self._plan_for_lane(lane_id)
+            total += max(0, lane_plan.lane_length(lane_id) - cursor.samples_yielded)
         return total
 
     @property
@@ -847,7 +880,8 @@ class ElasticLaneScheduler:
             cur = self.cursors[lid]
             if cur.exhausted:
                 continue
-            chunks = self.plan.lane_chunks(lid)[cur.chunk_pos :]
+            lane_plan = self._plan_for_lane(lid)
+            chunks = lane_plan.lane_chunks(lid)[cur.chunk_pos :]
             if chunks:
                 lane_lists.append(chunks)
                 if len(chunks) > max_len:
@@ -870,8 +904,9 @@ class ElasticLaneScheduler:
         if lane_id not in self.cursors:
             raise KeyError(f"Lane {lane_id} is not owned by this scheduler (owned={self.owned_lanes})")
         restored = cursor.copy()
-        chunks = self.plan.lane_chunks(lane_id)
-        if restored.chunk_pos >= len(chunks) or self.plan.lane_length(lane_id) == 0:
+        lane_plan = self._plan_for_epoch(restored.epoch)
+        chunks = lane_plan.lane_chunks(lane_id)
+        if restored.chunk_pos >= len(chunks) or lane_plan.lane_length(lane_id) == 0:
             restored.exhausted = True
         self.cursors[lane_id] = restored
         self._active_chunk_items.pop(lane_id, None)
@@ -880,15 +915,16 @@ class ElasticLaneScheduler:
         cursor = self.cursors[lane_id]
         if cursor.exhausted:
             return None
-        chunks = self.plan.lane_chunks(lane_id)
+        lane_plan = self._plan_for_lane(lane_id)
+        chunks = lane_plan.lane_chunks(lane_id)
         while cursor.chunk_pos < len(chunks):
             chunk_index = chunks[cursor.chunk_pos]
             cached = self._active_chunk_items.get(lane_id)
-            if cached is not None and cached[0] == cursor.chunk_pos:
-                items = cached[1]
+            if cached is not None and cached[0] == cursor.epoch and cached[1] == cursor.chunk_pos:
+                items = cached[2]
             else:
-                items = self.plan.lane_chunk_items(lane_id, cursor.chunk_pos)
-                self._active_chunk_items[lane_id] = (cursor.chunk_pos, items)
+                items = lane_plan.lane_chunk_items(lane_id, cursor.chunk_pos)
+                self._active_chunk_items[lane_id] = (cursor.epoch, cursor.chunk_pos, items)
             if cursor.item_pos < len(items):
                 return chunk_index, items
             cursor.chunk_pos += 1
@@ -905,6 +941,7 @@ class ElasticLaneScheduler:
             return None
         chunk_index, items = loaded
         cursor = self.cursors[lane_id]
+        lane_plan = self._plan_for_lane(lane_id)
         item_index = items[cursor.item_pos]
         cursor.item_pos += 1
         cursor.samples_yielded += 1
@@ -914,9 +951,9 @@ class ElasticLaneScheduler:
             cursor.chunk_pos += 1
             cursor.item_pos = 0
             self._active_chunk_items.pop(lane_id, None)
-            chunks = self.plan.lane_chunks(lane_id)
+            chunks = lane_plan.lane_chunks(lane_id)
             while cursor.chunk_pos < len(chunks):
-                if self.plan.lane_segment_len(lane_id, cursor.chunk_pos) > 0:
+                if lane_plan.lane_segment_len(lane_id, cursor.chunk_pos) > 0:
                     break
                 cursor.chunk_pos += 1
             if cursor.chunk_pos >= len(chunks):
@@ -950,7 +987,7 @@ class ElasticLaneScheduler:
 
     def set_epoch(self, epoch: int) -> None:
         """Advance to ``epoch``, rebuilding the deterministic chunk plan and resetting cursors."""
-        self.plan = self.plan.for_epoch(epoch)
+        self.plan = self._plan_for_epoch(epoch)
         self._init_fresh_cursors()
 
     def state_dict(self) -> dict[str, Any]:
@@ -974,7 +1011,11 @@ class ElasticLaneScheduler:
         }
 
     @staticmethod
-    def merge_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    def merge_state_dicts(
+        states: Sequence[Mapping[str, Any]],
+        *,
+        allow_mixed_epochs: bool = False,
+    ) -> dict[str, Any]:
         """Merge local state dicts from any ``(world_size, num_workers)`` topology into one global O(L) state."""
         non_empty = [s for s in states if s]
         if not non_empty:
@@ -994,20 +1035,54 @@ class ElasticLaneScheduler:
 
         merged_lanes: dict[str, dict[str, Any]] = {}
         merged_rr: dict[str, int] = {}
+        merged_rr_progress: dict[str, tuple[int, int]] = {}
+        max_epoch = epoch
 
         for state in non_empty:
+            st_fmt = state.get("format", _ELASTIC_LANES_FORMAT)
+            if st_fmt != _ELASTIC_LANES_FORMAT:
+                raise ValueError(f"Unsupported elastic lane checkpoint format: {st_fmt!r}")
             if int(state["num_lanes"]) != num_lanes:
                 raise ValueError(
                     f"Cannot merge elastic lane states with mismatched num_lanes: {state['num_lanes']} != {num_lanes}"
                 )
             if int(state["seed"]) != seed:
                 raise ValueError(f"Cannot merge elastic lane states with mismatched seed: {state['seed']} != {seed}")
-            if int(state["epoch"]) != epoch:
-                raise ValueError(f"Cannot merge elastic lane states with mismatched epoch: {state['epoch']} != {epoch}")
+            st_epoch = int(state["epoch"])
+            if not allow_mixed_epochs and st_epoch != epoch:
+                raise ValueError(f"Cannot merge elastic lane states with mismatched epoch: {st_epoch} != {epoch}")
+            if st_epoch > max_epoch:
+                max_epoch = st_epoch
+            if "shuffle" in state and bool(state["shuffle"]) != shuffle:
+                raise ValueError(
+                    f"Cannot merge elastic lane states with mismatched shuffle: {state['shuffle']!r} != {shuffle!r}"
+                )
+            if "window" in state and state["window"] != window:
+                raise ValueError(
+                    f"Cannot merge elastic lane states with mismatched window: {state['window']!r} != {window!r}"
+                )
+            if "chunk_assignment" in state and state["chunk_assignment"] != chunk_assignment:
+                raise ValueError(
+                    "Cannot merge elastic lane states with mismatched chunk_assignment: "
+                    f"{state['chunk_assignment']!r} != {chunk_assignment!r}"
+                )
+
+            state_lanes = state.get("lanes", {})
+            state_progress = (
+                st_epoch,
+                sum(int(c.get("samples_yielded", 0)) for c in state_lanes.values() if isinstance(c, Mapping)),
+            )
             for k, v in state.get("rr_by_key", {}).items():
-                merged_rr[str(k)] = int(v)
-            for lid_str, raw_cursor in state.get("lanes", {}).items():
+                sk = str(k)
+                if sk not in merged_rr_progress or state_progress >= merged_rr_progress[sk]:
+                    merged_rr_progress[sk] = state_progress
+                    merged_rr[sk] = int(v)
+            for lid_str, raw_cursor in state_lanes.items():
                 cand = LaneCursor.from_dict(raw_cursor)
+                if str(cand.lane_id) != str(lid_str):
+                    raise ValueError(
+                        f"Elastic lane cursor key mismatch: key={lid_str!r} != cursor.lane_id={cand.lane_id}"
+                    )
                 existing_raw = merged_lanes.get(str(lid_str))
                 if existing_raw is None or cand.progress_key() >= LaneCursor.from_dict(existing_raw).progress_key():
                     merged_lanes[str(lid_str)] = cand.to_dict()
@@ -1016,7 +1091,7 @@ class ElasticLaneScheduler:
             "format": _ELASTIC_LANES_FORMAT,
             "num_lanes": num_lanes,
             "seed": seed,
-            "epoch": epoch,
+            "epoch": max_epoch if allow_mixed_epochs else epoch,
             "shuffle": shuffle,
             "window": window,
             "chunk_assignment": chunk_assignment,
@@ -1038,10 +1113,30 @@ class ElasticLaneScheduler:
                 f"Cannot restore elastic lane checkpoint with num_lanes={ckpt_lanes} "
                 f"into scheduler with num_lanes={self.plan.num_lanes}"
             )
+        if "seed" in state and int(state["seed"]) != self.plan.seed:
+            raise ValueError(
+                f"Cannot restore elastic lane checkpoint with seed={state['seed']} "
+                f"into scheduler with seed={self.plan.seed}"
+            )
+        if "shuffle" in state and bool(state["shuffle"]) != self.plan.shuffle:
+            raise ValueError(
+                f"Cannot restore elastic lane checkpoint with shuffle={state['shuffle']!r} "
+                f"into scheduler with shuffle={self.plan.shuffle!r}"
+            )
+        if "window" in state and state["window"] != self.plan.window:
+            raise ValueError(
+                f"Cannot restore elastic lane checkpoint with window={state['window']!r} "
+                f"into scheduler with window={self.plan.window!r}"
+            )
+        if "chunk_assignment" in state and state["chunk_assignment"] != self.plan.chunk_assignment:
+            raise ValueError(
+                f"Cannot restore elastic lane checkpoint with chunk_assignment={state['chunk_assignment']!r} "
+                f"into scheduler with chunk_assignment={self.plan.chunk_assignment!r}"
+            )
 
         ckpt_epoch = int(state.get("epoch", self.plan.epoch))
         if ckpt_epoch != self.plan.epoch:
-            self.plan = self.plan.for_epoch(ckpt_epoch)
+            self.plan = self._plan_for_epoch(ckpt_epoch)
             self._init_fresh_cursors()
 
         raw_lanes = state.get("lanes", {})
@@ -1051,7 +1146,10 @@ class ElasticLaneScheduler:
             if raw_cursor is None:
                 raw_cursor = raw_lanes.get(lane_id)
             if raw_cursor is not None:
-                self.set_cursor(LaneCursor.from_dict(raw_cursor))
+                cand = LaneCursor.from_dict(raw_cursor)
+                if cand.lane_id != lane_id:
+                    raise ValueError(f"Elastic lane cursor lane_id mismatch: expected {lane_id}, got {cand.lane_id}")
+                self.set_cursor(cand)
             else:
                 empty = self.plan.lane_length(lane_id) == 0
                 self.cursors[lane_id] = LaneCursor(

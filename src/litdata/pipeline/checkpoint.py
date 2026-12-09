@@ -56,6 +56,7 @@ def merge_pipeline_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str,
 
     merged_lanes: dict[str, dict[str, Any]] = {}
     merged_rr: dict[str, int] = {}
+    merged_rr_progress: dict[str, tuple[int, int, int]] = {}
     latest_controller: dict[str, Any] | None = None
     best_controller_version = -1
 
@@ -77,8 +78,22 @@ def merge_pipeline_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str,
                 f"Cannot merge pipeline checkpoints with mismatched stages: {state.get('stage_names')} != {stage_names}"
             )
 
+        state_lanes = state.get("lanes", {})
+        state_progress = (
+            sum(1 for l_st in state_lanes.values() if isinstance(l_st, Mapping) and l_st.get("exhausted", False)),
+            sum(int(l_st.get("outputs_yielded", 0)) for l_st in state_lanes.values() if isinstance(l_st, Mapping)),
+            sum(
+                int(l_st.get("source", {}).get("seq_id", 0))
+                for l_st in state_lanes.values()
+                if isinstance(l_st, Mapping) and isinstance(l_st.get("source"), Mapping)
+            ),
+        )
         for k, v in state.get("rr_by_key", {}).items():
-            merged_rr[str(k)] = int(v)
+            ks = str(k)
+            prev_p = merged_rr_progress.get(ks)
+            if prev_p is None or state_progress >= prev_p:
+                merged_rr[ks] = int(v)
+                merged_rr_progress[ks] = state_progress
 
         ctrl = state.get("controller")
         if isinstance(ctrl, Mapping):
@@ -87,7 +102,7 @@ def merge_pipeline_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str,
                 best_controller_version = ver
                 latest_controller = deepcopy(dict(ctrl))
 
-        for lid_str, lane_st in state.get("lanes", {}).items():
+        for lid_str, lane_st in state_lanes.items():
             key = str(lid_str)
             existing = merged_lanes.get(key)
             if existing is None or lane_progress_key(lane_st) >= lane_progress_key(existing):
@@ -123,8 +138,10 @@ def validate_pipeline_checkpoint(
         raise ValueError(
             f"Cannot load checkpoint with num_lanes={ckpt_lanes} into Pipeline with num_lanes={expected_num_lanes}"
         )
-    ckpt_stages = list(state.get("stage_names", []))
-    if ckpt_stages and ckpt_stages != list(expected_stage_names):
-        raise ValueError(
-            f"Cannot load checkpoint with stages {ckpt_stages} into Pipeline with stages {list(expected_stage_names)}"
-        )
+    if "stage_names" in state:
+        ckpt_stages = list(state.get("stage_names", []))
+        if ckpt_stages != list(expected_stage_names):
+            raise ValueError(
+                f"Cannot load checkpoint with stages {ckpt_stages} into Pipeline with stages "
+                f"{list(expected_stage_names)}"
+            )

@@ -60,7 +60,7 @@ class _PackSegment:
 
     def to_state(self) -> dict[str, Any]:
         return {
-            "tokens": list(self.tokens),
+            "tokens": self.tokens.tolist(),
             "source_id": int(self.source_id),
             "payload": deepcopy(self.payload),
         }
@@ -88,18 +88,45 @@ class _OpenBin:
         self.last_record = record
 
     def to_state(self) -> dict[str, Any]:
+        last_meta: dict[str, Any] | None = None
+        if self.last_record is not None:
+            lr = self.last_record
+            last_meta = {
+                "lane_id": int(lr.lane_id),
+                "seq_id": int(lr.seq_id),
+                "source_id": int(lr.source_id),
+                "source_name": lr.source_name,
+                "chunk_id": int(lr.chunk_id),
+                "item_id": int(lr.item_id),
+                "source_cursor_after": deepcopy(lr.source_cursor_after),
+            }
         return {
             "segments": [s.to_state() for s in self.segments],
             "length": int(self.length),
-            "last_record": deepcopy(self.last_record),
+            "last_record_meta": last_meta,
         }
 
     @classmethod
     def from_state(cls, data: Mapping[str, Any]) -> _OpenBin:
+        last_rec: PipelineRecord | None = None
+        meta = data.get("last_record_meta")
+        if isinstance(meta, Mapping):
+            last_rec = PipelineRecord(
+                payload=None,
+                lane_id=int(meta["lane_id"]),
+                seq_id=int(meta["seq_id"]),
+                source_id=int(meta["source_id"]),
+                source_name=str(meta["source_name"]),
+                chunk_id=int(meta["chunk_id"]),
+                item_id=int(meta["item_id"]),
+                source_cursor_after=deepcopy(meta.get("source_cursor_after")),
+            )
+        elif data.get("last_record") is not None:
+            last_rec = deepcopy(data.get("last_record"))
         return cls(
             segments=[_PackSegment.from_state(s) for s in data.get("segments", [])],
             length=int(data.get("length", 0)),
-            last_record=deepcopy(data.get("last_record")),
+            last_record=last_rec,
         )
 
 
@@ -259,18 +286,25 @@ class PackOp(Operator):
         n = len(tokens)
         if n == 0:
             return []
+        seg_payload: Any = None if self.flat else record.payload
         if n > self.seq_len:
             if not self.truncate_long:
                 return []
             tokens = tokens[: self.seq_len]
             n = self.seq_len
+            if not self.flat:
+                if isinstance(record.payload, Mapping):
+                    seg_payload = dict(record.payload)
+                    seg_payload[self.field] = tokens
+                else:
+                    seg_payload = tokens
 
         lane_id = record.lane_id
         bins = self._bins[lane_id][domain]
         seg = _PackSegment(
             tokens=tokens,
             source_id=record.source_id,
-            payload=None if self.flat else record.payload,
+            payload=seg_payload,
         )
 
         # Find target bin according to first_fit or best_fit
@@ -316,7 +350,7 @@ class PackOp(Operator):
             return self._process_wrap(record, tokens, domain)
         return self._process_bin_fit(record, tokens, domain)
 
-    def _flush_lane(self, lane_id: int) -> list[PipelineRecord]:
+    def _flush_lane(self, lane_id: int, *, is_lane_end: bool) -> list[PipelineRecord]:
         domain_map = self._bins.get(lane_id)
         if not domain_map:
             return []
@@ -325,20 +359,29 @@ class PackOp(Operator):
         domain_keys = sorted(domain_map.keys(), key=lambda x: -1 if x is None else int(x))
         for domain in domain_keys:
             bins = domain_map[domain]
+            kept: list[_OpenBin] = []
             for b in bins:
-                if b.length > 0:
-                    if self.strategy == "wrap" and self.drop_remainder and b.length < self.seq_len:
-                        continue
-                    emitted.append(self._finalize_bin(b, lane_id))
+                if b.length <= 0:
+                    continue
+                if self.drop_remainder and b.length < self.seq_len:
+                    if not is_lane_end and self.strategy == "wrap":
+                        # Periodic flush with wrap+drop_remainder: carry the single bounded partial
+                        # buffer (< seq_len) forward rather than silently discarding mid-epoch tokens.
+                        kept.append(b)
+                    continue
+                emitted.append(self._finalize_bin(b, lane_id))
             bins.clear()
-        domain_map.clear()
+            if kept:
+                bins.extend(kept)
+        if is_lane_end:
+            domain_map.clear()
         return emitted
 
     def on_flush(self, sentinel: FlushSentinel) -> Iterable[PipelineRecord]:
-        return self._flush_lane(sentinel.lane_id)
+        return self._flush_lane(sentinel.lane_id, is_lane_end=False)
 
     def on_lane_end(self, lane_id: int) -> Iterable[PipelineRecord]:
-        return self._flush_lane(lane_id)
+        return self._flush_lane(lane_id, is_lane_end=True)
 
     def lane_state(self, lane_id: int) -> dict[str, Any]:
         domain_map = self._bins.get(lane_id, {})

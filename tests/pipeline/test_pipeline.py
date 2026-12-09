@@ -613,3 +613,103 @@ def test_free_threaded_concurrency_stress():
     for b in batches:
         assert b["input_ids"].ndim == 2
         assert b["input_ids"].shape[1] == 64
+
+
+def test_pipeline_linear_weight_schedule_no_starvation_and_state_before_iter():
+    """Linear WeightSchedule tracks smoothly without SWRR starvation; state_dict() after load preserves checkpoint."""
+    # 1. Linear WeightSchedule tracks smoothly without SWRR starvation.
+    from litdata.streaming.combined import WeightSchedule
+
+    src_a = [{"src": "a", "id": i} for i in range(150)]
+    src_b = [{"src": "b", "id": i} for i in range(150)]
+    sched = WeightSchedule.linear({0: [0.8, 0.2], 200: [0.2, 0.8]})
+
+    pipe = Pipeline.from_mixture(
+        {"a": src_a, "b": src_b},
+        weights=sched,
+        exhaustion_policy="stop",
+        num_lanes=1,
+        seed=42,
+        shuffle=False,
+    )
+    items = [r["src"] for r in pipe]
+    first_half = items[: len(items) // 2]
+    second_half = items[len(items) // 2 :]
+    # Neither stream is starved, and stream 'b' clearly rises in the second half.
+    assert first_half.count("a") > first_half.count("b") > 0
+    assert second_half.count("b") > second_half.count("a") > 0
+
+    # state_dict() immediately after load_state_dict() before yielding must preserve the checkpoint.
+    pipe_a = Pipeline.from_dataset([{"id": i} for i in range(40)], num_lanes=4, seed=42, shuffle=False)
+    it = iter(pipe_a)
+    _ = [next(it) for _ in range(10)]
+    ckpt = pipe_a.state_dict()
+
+    pipe_b = Pipeline.from_dataset([{"id": i} for i in range(40)], num_lanes=4, seed=42, shuffle=False)
+    pipe_b.load_state_dict(ckpt)
+    re_saved = pipe_b.state_dict()
+    assert re_saved["lanes"] == ckpt["lanes"]
+
+
+def test_pipeline_pack_drop_remainder_and_map_batch_input_and_rl_edge_cases():
+    """Verify PackOp periodic flush & drop_remainder, serial MapOp(batch_input=True), ReplayBuffer & GroupRepeatOp."""
+    # 1. PackOp wrap + drop_remainder keeps partial < seq_len buffer across periodic chunk flushes.
+    docs = [{"input_ids": np.arange(5, dtype=np.int64)} for _ in range(16)]
+    p_wrap = Pipeline.from_dataset(
+        docs, num_lanes=1, seed=42, shuffle=False, virtual_chunk_size=1, flush_every_k_chunks=1
+    ).pack(seq_len=8, strategy="wrap", drop_remainder=True, flush_every_k_chunks=1)
+    packed_wrap = list(p_wrap)
+    # 16 * 5 = 80 tokens -> exactly 10 full blocks of length 8 (0 discarded mid-epoch!).
+    assert len(packed_wrap) == 10
+    assert all(int(b["attention_mask"].sum()) == 8 for b in packed_wrap)
+
+    # 2. PackOp first_fit + drop_remainder drops incomplete bins at lane end.
+    p_ff = Pipeline.from_dataset(docs[:3], num_lanes=1, seed=42, shuffle=False).pack(
+        seq_len=8, strategy="first_fit", drop_remainder=True
+    )
+    assert list(p_ff) == []
+
+    # 3. PackOp flat=False + truncate_long=True truncates payload field too.
+    long_docs = [{"input_ids": np.arange(12, dtype=np.int64)}]
+    p_trunc = Pipeline.from_dataset(long_docs, num_lanes=1, seed=42, shuffle=False).pack(
+        seq_len=8, strategy="first_fit", flat=False, truncate_long=True
+    )
+    out_trunc = list(p_trunc)
+    assert len(out_trunc) == 1
+    assert len(out_trunc[0]["packed_samples"][0]["input_ids"]) == 8
+
+    # 4. Serial MapOp(batch_input=True, parallelism=1) executes in batches.
+    seen_batch_sizes: list[int] = []
+
+    def _batch_fn(batch: list[dict]) -> list[dict]:
+        seen_batch_sizes.append(len(batch))
+        return [{"v": x["v"] + 1} for x in batch]
+
+    p_map = Pipeline.from_dataset([{"v": i} for i in range(20)], num_lanes=1, seed=42, shuffle=False).map(
+        _batch_fn, batch_input=True, parallelism=1
+    )
+    res_map = list(p_map)
+    assert [r["v"] for r in res_map] == list(range(1, 21))
+    assert any(sz > 1 for sz in seen_batch_sizes)
+
+    # 5. ReplayBuffer.extend() is atomic on invalid priority; GroupRepeatOp deep-copies nested payloads.
+    rb = ReplayBuffer(capacity=16, prioritized=True)
+    rb.push({"x": 0}, priority=1.0)
+    with pytest.raises(ValueError, match="priority"):
+        rb.extend([{"x": 1}, {"x": 2}], priorities=[1.0, -5.0])
+    assert len(rb) == 1
+
+    # 6. DynamicMixtureController partial reward update preserves unmentioned source mass.
+    ctrl = DynamicMixtureController({"a": 0.5, "b": 0.3, "c": 0.2})
+    w = ctrl.update_from_rewards({"a": 1.0}, min_weight=0.0)
+    assert abs(w[0] - 0.5) < 1e-6
+    assert abs(w[1] - 0.3) < 1e-6
+    assert abs(w[2] - 0.2) < 1e-6
+
+    # 7. GroupRepeatOp deep-copies mutable nested lists so group members don't alias.
+    p_grp = Pipeline.from_dataset([{"prompt": "hi", "tags": ["a"]}], num_lanes=1, seed=42, shuffle=False).group_repeat(
+        2
+    )
+    grp_items = list(p_grp)
+    grp_items[0]["tags"].append("mutated")
+    assert grp_items[1]["tags"] == ["a"]

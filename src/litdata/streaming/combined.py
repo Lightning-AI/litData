@@ -122,10 +122,16 @@ class CounterPRNG:
         if weights is None:
             return [population[int(self.random() * n)] for _ in range(k)]
 
+        if len(weights) != n:
+            raise ValueError(f"Number of weights ({len(weights)}) does not match population ({n})")
+
         cum: list[float] = []
         total = 0.0
         for w in weights:
-            total += float(w)
+            fw = float(w)
+            if not math.isfinite(fw) or fw < 0.0:
+                raise ValueError(f"Weights must be finite and non-negative, got {w!r}")
+            total += fw
             cum.append(total)
         if total <= 0.0 or not math.isfinite(total):
             raise ValueError("Total of weights must be finite and greater than zero")
@@ -322,8 +328,9 @@ def estimate_tokens_per_byte(
 
     if ds_len is not None and ds_len > 0 and hasattr(dataset, "__getitem__"):
         k = min(num_samples, ds_len)
-        rng = np.random.RandomState(int(seed))
-        indices = sorted(rng.choice(ds_len, size=k, replace=False).tolist())
+        # O(k) memory & time (never allocate an O(ds_len) range/array for billion-sample datasets).
+        py_rng = random.Random(int(seed))  # noqa: S311
+        indices = sorted(py_rng.sample(range(ds_len), k))
         for idx in indices:
             samples.append(dataset[int(idx)])
     else:
@@ -336,6 +343,7 @@ def estimate_tokens_per_byte(
 
     total_tokens = 0
     total_bytes = 0
+    measured_bytes = 0
     measured = 0
     for sample in samples:
         toks, nbytes = _count_tokens_with_tokenizer(sample, tokenizer, text_field)
@@ -343,11 +351,12 @@ def estimate_tokens_per_byte(
             total_bytes += nbytes
         if toks > 0:
             total_tokens += toks
+            measured_bytes += nbytes
             measured += 1
 
-    if measured > 0 and total_bytes > 0:
-        tpb = total_tokens / total_bytes
-        sample_avg_bytes = total_bytes / measured
+    if measured > 0 and measured_bytes > 0:
+        tpb = total_tokens / measured_bytes
+        sample_avg_bytes = measured_bytes / measured
         avg_bytes = meta_avg_bytes if meta_avg_bytes is not None else sample_avg_bytes
         avg_tokens = (total_tokens / measured) if meta_avg_bytes is None else max(1.0, avg_bytes * tpb)
         return TokenCalibration(
@@ -689,8 +698,11 @@ class WeightSchedule:
     ) -> WeightSchedule:
         """Build a pretraining annealing / cooldown schedule (e.g. upsampling math/code at the end)."""
         if end_at is None or interpolation == "step":
+            step_waypoints: list[tuple[int | float, Sequence[float] | Mapping[str, float]]] = (
+                [(0, cooldown_weights)] if float(start_at) == 0.0 else [(0, base_weights), (start_at, cooldown_weights)]
+            )
             return cls(
-                [(0, base_weights), (start_at, cooldown_weights)],
+                step_waypoints,
                 unit=unit,
                 interpolation="step",
                 source_names=source_names,
@@ -762,7 +774,8 @@ def _build_dataset_lane_plan(
     """Build a :class:`LogicalLanePlan` + O(1) item reader for a StreamingDataset or indexable sequence."""
     if isinstance(dataset, StreamingDataset):
         if dataset.cache is None:
-            dataset.worker_env = _WorkerEnv.detect()
+            forced_env = getattr(dataset, "_forced_worker_env", None)
+            dataset.worker_env = forced_env if forced_env is not None else _WorkerEnv.detect()
             dataset.cache = dataset._create_cache(worker_env=dataset.worker_env)
             dataset.shuffler = dataset._create_shuffler(dataset.cache)
         # Sequential lane reads should prefetch full chunks via PrepareChunksThread, not per-item range GETs.
@@ -1062,21 +1075,37 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
         self._explicit_max_repeats = max_repeats is not None
         if max_repeats is None:
             self._max_repeats: list[int | None] = [None for _ in ds_list]
-        elif isinstance(max_repeats, int):
+        elif isinstance(max_repeats, int) and not isinstance(max_repeats, bool):
             if max_repeats < 0:
                 raise ValueError(f"max_repeats must be >= 0, got {max_repeats}")
             self._max_repeats = [max_repeats for _ in ds_list]
         elif isinstance(max_repeats, Mapping):
-            self._max_repeats = [
-                None if max_repeats.get(n) is None else int(max_repeats[n])  # type: ignore[arg-type]
-                for n in self._source_names
-            ]
+            self._max_repeats = []
+            for n in self._source_names:
+                val = max_repeats.get(n)
+                if val is not None:
+                    iv = int(val)
+                    if iv < 0:
+                        raise ValueError(f"max_repeats[{n!r}] must be >= 0, got {val!r}")
+                    self._max_repeats.append(iv)
+                else:
+                    self._max_repeats.append(None)
         else:
+            if isinstance(max_repeats, bool):
+                raise ValueError(f"max_repeats must be an int >= 0, sequence, or mapping, got {max_repeats!r}")
             if len(max_repeats) != len(ds_list):
                 raise ValueError(
                     f"Length of max_repeats ({len(max_repeats)}) must match number of datasets ({len(ds_list)})."
                 )
-            self._max_repeats = [None if r is None else int(r) for r in max_repeats]
+            self._max_repeats = []
+            for r in max_repeats:
+                if r is None:
+                    self._max_repeats.append(None)
+                else:
+                    ir = int(r)
+                    if ir < 0:
+                        raise ValueError(f"max_repeats entries must be >= 0, got {r!r}")
+                    self._max_repeats.append(ir)
 
         # Preserve legacy validation when caller explicitly passes iterate_over_all=True with static weights
         if (
@@ -1155,11 +1184,13 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
                 seed=seed,
             )
 
+        self._base_target_weights: list[float] = list(target_weights)
         self._target_weights: list[float] = list(target_weights)
         if weight_mode == "tokens":
             self._weights: list[float] = _token_to_sample_weights(target_weights, self._tokens_per_sample)
         else:
             self._weights = list(target_weights)
+        self._base_weights: list[float] = list(self._weights)
 
         # Distribute global max_cache_size budget & cap max_pre_download for large (e.g. 50+) mixtures
         if max_cache_size is not None:
@@ -1329,6 +1360,7 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
             state = self.__dict__.copy()
             state.pop("_weights_lock", None)
             state.pop("_weight_scheduler_ref", None)
+            state["_iterator"] = None
             return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -1518,11 +1550,17 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
     def clear_live_weights(self) -> None:
         """Clear a live ``set_weights`` override and return to the static or scheduled weights."""
         with self._weights_lock:
-            self._live_target_weights = None
-            self._weights_version += 1
+            base_target = list(getattr(self, "_base_target_weights", self._target_weights))
+            base_sample = list(getattr(self, "_base_weights", self._weights))
+            self._live_state["live_target_weights"] = None
+            self._live_state["target_weights"] = base_target
+            self._live_state["weights"] = base_sample
+            self._live_state["version"] += 1
+            self._target_weights = list(base_target)
+            self._weights = list(base_sample)
             xproc = self._xproc_weights
             if xproc is not None and not xproc._closed:
-                xproc.write(self._live_state["target_weights"], live=False)
+                xproc.write(base_target, live=False)
 
     def get_weights(self) -> list[float]:
         """Return the current effective sample-selection weights (thread-safe)."""
@@ -1545,8 +1583,6 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
         return target
 
     def get_len(self, num_workers: int, batch_size: int) -> int | None:
-        self.num_workers = num_workers
-        self.batch_size = batch_size
         if any(p in ("repeat", "reshuffle_on_repeat") for p in self._exhaustion_policies):
             return None
         if self._iterate_over_all or all(p == "redistribute" for p in self._exhaustion_policies):
@@ -1575,6 +1611,7 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
 
     def reset_state_dict(self) -> None:
         super().reset_state_dict()
+        self._iterator = None
         self._pending_mixer_state = None
         self._pending_elastic_state = None
 
@@ -1741,7 +1778,7 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
                 continue
             lane_dicts = [d for d in per_ds if isinstance(d, Mapping) and d.get("format") == "litdata.elastic_lanes.v1"]
             if lane_dicts:
-                merged_datasets[key] = ElasticLaneScheduler.merge_state_dicts(lane_dicts)
+                merged_datasets[key] = ElasticLaneScheduler.merge_state_dicts(lane_dicts, allow_mixed_epochs=True)
             else:
                 total_yielded = sum(int(d.get("num_samples_yielded", 0)) for d in per_ds)
                 merged_child = dict(per_ds[0])
@@ -1750,12 +1787,21 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
                 merged_child["resume_mode"] = "elastic"
                 merged_datasets[key] = merged_child
 
-        # Merge mixer state across ranks/workers
+        # Merge mixer state across ranks/workers using base + sum(delta) to avoid O(W^K) inflation across resumes.
         total_yielded_per_ds = [0 for _ in range(num_datasets)]
+        max_base_per_ds = [0 for _ in range(num_datasets)]
+        delta_per_ds = [0 for _ in range(num_datasets)]
+        has_delta_samples = any("delta_samples_yielded" in s.get("mixer", {}) for s in non_empty)
         max_repeat_counts = [0 for _ in range(num_datasets)]
         all_exhausted = [True for _ in range(num_datasets)]
         total_step = 0
+        max_base_step = 0
+        sum_delta_step = 0
+        has_delta_step = any("delta_step" in s.get("mixer", {}) for s in non_empty)
         total_tokens = 0.0
+        max_base_tokens = 0.0
+        sum_delta_tokens = 0.0
+        has_delta_tokens = any("delta_tokens_yielded" in s.get("mixer", {}) for s in non_empty)
         best_rng_state = None
         best_step = -1
         latest_live_weights = None
@@ -1765,7 +1811,18 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
             m = s.get("mixer", {})
             step = int(m.get("step", 0))
             total_step += step
-            total_tokens += float(m.get("tokens_yielded", 0.0))
+            if "delta_step" in m:
+                max_base_step = max(max_base_step, int(m.get("base_step", 0)))
+                sum_delta_step += int(m["delta_step"])
+            else:
+                sum_delta_step += step
+            toks = float(m.get("tokens_yielded", 0.0))
+            total_tokens += toks
+            if "delta_tokens_yielded" in m:
+                max_base_tokens = max(max_base_tokens, float(m.get("base_tokens_yielded", 0.0)))
+                sum_delta_tokens += float(m["delta_tokens_yielded"])
+            else:
+                sum_delta_tokens += toks
             if step >= best_step and m.get("rng_state") is not None:
                 best_step = step
                 best_rng_state = deepcopy(m["rng_state"])
@@ -1777,6 +1834,17 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
             for i, cnt in enumerate(m.get("num_samples_yielded", [])):
                 if i < num_datasets:
                     total_yielded_per_ds[i] += int(cnt)
+            if "delta_samples_yielded" in m:
+                for i, b in enumerate(m.get("base_samples_yielded", [])):
+                    if i < num_datasets:
+                        max_base_per_ds[i] = max(max_base_per_ds[i], int(b))
+                for i, d in enumerate(m.get("delta_samples_yielded", [])):
+                    if i < num_datasets:
+                        delta_per_ds[i] += int(d)
+            else:
+                for i, cnt in enumerate(m.get("num_samples_yielded", [])):
+                    if i < num_datasets:
+                        delta_per_ds[i] += int(cnt)
             for i, rc in enumerate(m.get("repeat_counts", [])):
                 if i < num_datasets:
                     max_repeat_counts[i] = max(max_repeat_counts[i], int(rc))
@@ -1784,6 +1852,13 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
             for i in range(num_datasets):
                 ex_val = bool(ex_list[i]) if ex_list and i < len(ex_list) else False
                 all_exhausted[i] = all_exhausted[i] and ex_val
+
+        if has_delta_step:
+            total_step = max_base_step + sum_delta_step
+        if has_delta_tokens:
+            total_tokens = max_base_tokens + sum_delta_tokens
+        if has_delta_samples:
+            total_yielded_per_ds = [max_base_per_ds[i] + delta_per_ds[i] for i in range(num_datasets)]
 
         # When every child uses elastic lanes without repeats, derive exact idempotent per-dataset
         # yielded counts directly from merged lane cursors so re-merging a restored checkpoint with
@@ -1817,8 +1892,14 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
             "rng_mode": first.get("mixer", {}).get("rng_mode", "mt19937"),
             "rng_state": best_rng_state,
             "step": total_step,
+            "base_step": total_step,
+            "delta_step": 0,
             "tokens_yielded": total_tokens,
+            "base_tokens_yielded": total_tokens,
+            "delta_tokens_yielded": 0.0,
             "num_samples_yielded": total_yielded_per_ds,
+            "base_samples_yielded": list(total_yielded_per_ds),
+            "delta_samples_yielded": [0 for _ in range(num_datasets)],
             "repeat_counts": max_repeat_counts,
             "exhausted_datasets": all_exhausted,
             "live_weights": latest_live_weights,
@@ -1980,14 +2061,23 @@ class _CombinedDatasetIterator(Iterator):
         self._dataset_iters: list[Iterator[Any] | None] = [None for _ in datasets]
 
         self._dataset_indexes: list[int | None] = list(range(len(datasets)))
-        self._num_samples_yielded: list[int] = (
-            deepcopy(num_samples_yielded) if num_samples_yielded is not None else [0 for _ in range(len(datasets))]
-        )
-        self._original_weights: list[float | None] = list(deepcopy(weights))
-        self._weights: list[float | None] = list(deepcopy(weights))
+        if num_samples_yielded is not None:
+            padded_yielded = [int(x) for x in num_samples_yielded[: len(datasets)]]
+            padded_yielded.extend([0] * (len(datasets) - len(padded_yielded)))
+            self._num_samples_yielded: list[int] = padded_yielded
+        else:
+            self._num_samples_yielded = [0 for _ in range(len(datasets))]
+        if parent is not None:
+            with parent._weights_lock:
+                snap_weights = list(parent._live_state["weights"]) if weights is None else list(deepcopy(weights))
+                self._last_weights_version: int = int(parent._live_state["version"])
+        else:
+            snap_weights = list(deepcopy(weights))
+            self._last_weights_version = 0
+        self._original_weights: list[float | None] = list(snap_weights)
+        self._weights: list[float | None] = list(snap_weights)
         self._step: int = int(sum(self._num_samples_yielded))
         self._tokens_yielded: float = 0.0
-        self._last_weights_version: int = parent._weights_version if parent is not None else 0
         self._last_xproc_seq: int = (
             parent._xproc_weights.version if parent is not None and parent._xproc_weights is not None else 0
         )
@@ -2013,15 +2103,27 @@ class _CombinedDatasetIterator(Iterator):
         # O(1) RNG restore when mixer_state carries rng_state; O(1) seek for CounterPRNG;
         # fast fallback for legacy v1 checkpoints without rng_state.
         restored_rng = False
+        self._samples_yielded_in_batch = 0
+        self._cur_dataset_index = -1
         if mixer_state is not None:
             if mixer_state.get("step") is not None:
                 self._step = int(mixer_state["step"])
             if mixer_state.get("tokens_yielded") is not None:
                 self._tokens_yielded = float(mixer_state["tokens_yielded"])
             if mixer_state.get("num_samples_yielded") is not None and num_samples_yielded is None:
-                self._num_samples_yielded = [int(x) for x in mixer_state["num_samples_yielded"]]
+                raw_nsy = [int(x) for x in mixer_state["num_samples_yielded"][: len(datasets)]]
+                raw_nsy.extend([0] * (len(datasets) - len(raw_nsy)))
+                self._num_samples_yielded = raw_nsy
             if mixer_state.get("repeat_counts") is not None:
-                self._repeat_counts = [int(x) for x in mixer_state["repeat_counts"]]
+                raw_rc = [int(x) for x in mixer_state["repeat_counts"][: len(datasets)]]
+                raw_rc.extend([0] * (len(datasets) - len(raw_rc)))
+                self._repeat_counts = raw_rc
+            if mixer_state.get("cur_dataset_index") is not None:
+                restored_cur = int(mixer_state["cur_dataset_index"])
+                if -1 <= restored_cur < len(datasets):
+                    self._cur_dataset_index = restored_cur
+            if mixer_state.get("samples_yielded_in_batch") is not None:
+                self._samples_yielded_in_batch = max(0, int(mixer_state["samples_yielded_in_batch"]))
             if mixer_state.get("exhausted_datasets") is not None:
                 for i, is_ex in enumerate(mixer_state["exhausted_datasets"]):
                     if i < len(self._exhausted) and is_ex:
@@ -2030,11 +2132,28 @@ class _CombinedDatasetIterator(Iterator):
                             self._mark_dataset_exhausted(i)
             for i, lane_it in enumerate(self._lane_iters):
                 if lane_it is not None and lane_it.scheduler.exhausted:
-                    self._mark_dataset_exhausted(i)
+                    policy = self._exhaustion_policies[i]
+                    limit = self._max_repeats[i]
+                    # Only mark exhausted on restore if this dataset cannot repeat and is redistributing;
+                    # repeat / reshuffle_on_repeat reopen on next draw, and stop halts on next draw.
+                    if policy == "redistribute" or (
+                        policy in ("repeat", "reshuffle_on_repeat")
+                        and limit is not None
+                        and self._repeat_counts[i] >= limit
+                    ):
+                        self._mark_dataset_exhausted(i)
             rng_state = mixer_state.get("rng_state")
             if isinstance(rng_state, Mapping):
                 _deserialize_rng_state(self._rng, rng_state)
                 restored_rng = True
+
+        # Immutable baseline from restored checkpoint + per-worker incremental deltas for idempotent elastic merges.
+        self._base_step: int = int(self._step)
+        self._delta_step: int = 0
+        self._base_tokens_yielded: float = float(self._tokens_yielded)
+        self._delta_tokens_yielded: float = 0.0
+        self._base_samples_yielded: list[int] = list(self._num_samples_yielded)
+        self._delta_samples_yielded: list[int] = [0 for _ in datasets]
 
         if not restored_rng and num_samples_yielded is not None:
             _advance_rng_legacy(self._rng, sum(num_samples_yielded))
@@ -2042,8 +2161,6 @@ class _CombinedDatasetIterator(Iterator):
             self._rng.jump(self._step)
 
         self._use_streaming_dataloader = use_streaming_dataloader
-        self._samples_yielded_in_batch = 0
-        self._cur_dataset_index = -1
 
         emit_trace("combined", "B", CAT_EPOCH)
 
@@ -2121,20 +2238,37 @@ class _CombinedDatasetIterator(Iterator):
                             parent._live_state["live_target_weights"] = None
                             parent._live_state["version"] += 1
 
-        need_update = (
-            xproc_changed
-            or parent._weights_version != self._last_weights_version
-            or (parent._weight_schedule is not None and parent._live_target_weights is None)
-        )
-        if not need_update:
-            return
+        with parent._weights_lock:
+            cur_ver = int(parent._live_state["version"])
+            live_target = parent._live_state["live_target_weights"]
+            need_update = (
+                xproc_changed
+                or cur_ver != self._last_weights_version
+                or (parent._weight_schedule is not None and live_target is None)
+            )
+            if not need_update:
+                return
+            self._last_weights_version = cur_ver
+            if live_target is not None:
+                resolved = list(parent._live_state["weights"])
+            elif parent._weight_schedule is not None:
+                pos = self._tokens_yielded if parent._weight_schedule.unit == "tokens" else float(self._step)
+                target = parent._weight_schedule.weights_at(pos)
+                resolved = (
+                    _token_to_sample_weights(target, parent._tokens_per_sample)
+                    if parent._weight_mode == "tokens"
+                    else target
+                )
+            else:
+                resolved = list(parent._live_state["weights"])
 
-        self._last_weights_version = parent._weights_version
-        resolved = parent._resolve_weights_for_position(self._step, self._tokens_yielded)
         active_sum = sum(resolved[i] for i in range(len(self._datasets)) if self._dataset_indexes[i] is not None)
         if active_sum <= 0.0:
+            new_weights = [None if self._dataset_indexes[i] is None else 0.0 for i in range(len(self._datasets))]
+            self._release_inactive_handles(new_weights)
+            self._weights = new_weights
             return
-        new_weights: list[float | None] = [
+        new_weights = [
             None if self._dataset_indexes[i] is None else resolved[i] / active_sum for i in range(len(self._datasets))
         ]
         self._release_inactive_handles(new_weights)
@@ -2173,13 +2307,16 @@ class _CombinedDatasetIterator(Iterator):
             self._dataset_iters[dataset_index] = lane_iter
             return
 
-        if reshuffle and hasattr(ds, "set_epoch"):
+        if hasattr(ds, "set_epoch"):
             ds.set_epoch(repeat_epoch)
         self._dataset_iters[dataset_index] = iter(ds)
 
     def _uses_legacy_fast_path(self) -> bool:
         return self._parent is None or (
             not self._parent._explicit_exhaustion_policy
+            and not self._parent._explicit_max_repeats
+            and self._num_lanes is None
+            and self._parent._rng_mode == "mt19937"
             and self._parent._weight_schedule is None
             and self._parent._live_target_weights is None
             and self._parent._xproc_weights is None
@@ -2250,16 +2387,20 @@ class _CombinedDatasetIterator(Iterator):
                             pass
 
                 # Exhausted (either "redistribute", max_repeats reached, or empty dataset)
+                self._mark_dataset_exhausted(dataset_index)
                 if len(indexes_left) == 1:
                     emit_trace("combined", "E", CAT_EPOCH)
                     raise
-                self._mark_dataset_exhausted(dataset_index)
 
     def _get_dataset_index(self) -> int:
         if self._batching_method == BatchingMethod.STRATIFIED:
             dataset_idx = self._set_new_dataset_index()
         elif self._batching_method == BatchingMethod.PER_STREAM:
-            if self._cur_dataset_index == -1 or self._dataset_indexes[self._cur_dataset_index] is None:
+            if (
+                self._cur_dataset_index == -1
+                or self._dataset_indexes[self._cur_dataset_index] is None
+                or (self._weights[self._cur_dataset_index] or 0.0) <= 0.0
+            ):
                 self._cur_dataset_index = self._set_new_dataset_index()
                 self._samples_yielded_in_batch = 0
 
@@ -2267,11 +2408,16 @@ class _CombinedDatasetIterator(Iterator):
             limit = self._batch_size[dataset_idx] if isinstance(self._batch_size, Sequence) else self._batch_size
 
             if self._samples_yielded_in_batch >= limit:
-                candidate_idx = self._cur_dataset_index
-                active = [i for i in self._dataset_indexes if i is not None and (self._weights[i] or 0.0) > 0.0]
-                if len(active) > 1:
-                    while candidate_idx == self._cur_dataset_index:
-                        candidate_idx = self._set_new_dataset_index()
+                other = [
+                    i
+                    for i in self._dataset_indexes
+                    if i is not None and i != self._cur_dataset_index and (self._weights[i] or 0.0) > 0.0
+                ]
+                if other:
+                    other_weights = [float(self._weights[i]) for i in other]  # type: ignore[arg-type]
+                    (candidate_idx,) = self._rng.choices(other, weights=other_weights, k=1)
+                else:
+                    candidate_idx = self._cur_dataset_index
                 self._cur_dataset_index = candidate_idx
                 self._samples_yielded_in_batch = 0
                 dataset_idx = self._cur_dataset_index
@@ -2293,9 +2439,13 @@ class _CombinedDatasetIterator(Iterator):
             it = self._ensure_dataset_iter(dataset_index)
         sample = next(it)
         self._num_samples_yielded[dataset_index] += 1
+        self._delta_samples_yielded[dataset_index] += 1
         self._step += 1
+        self._delta_step += 1
         if self._parent is not None and dataset_index < len(self._parent._tokens_per_sample):
-            self._tokens_yielded += self._parent._tokens_per_sample[dataset_index]
+            tok_inc = self._parent._tokens_per_sample[dataset_index]
+            self._tokens_yielded += tok_inc
+            self._delta_tokens_yielded += tok_inc
 
         if self._use_streaming_dataloader:
             out: dict[str, Any] = {
@@ -2340,10 +2490,18 @@ class _CombinedDatasetIterator(Iterator):
             "rng_mode": self._rng_mode,
             "rng_state": _serialize_rng_state(self._rng),
             "step": int(self._step),
+            "base_step": int(self._base_step),
+            "delta_step": int(self._delta_step),
             "tokens_yielded": float(self._tokens_yielded),
+            "base_tokens_yielded": float(self._base_tokens_yielded),
+            "delta_tokens_yielded": float(self._delta_tokens_yielded),
             "num_samples_yielded": [int(x) for x in self._num_samples_yielded],
+            "base_samples_yielded": [int(x) for x in self._base_samples_yielded],
+            "delta_samples_yielded": [int(x) for x in self._delta_samples_yielded],
             "repeat_counts": [int(x) for x in self._repeat_counts],
             "exhausted_datasets": [bool(x) for x in self._exhausted],
+            "cur_dataset_index": int(self._cur_dataset_index),
+            "samples_yielded_in_batch": int(self._samples_yielded_in_batch),
             "live_weights": (
                 list(self._parent._live_target_weights)
                 if self._parent is not None and self._parent._live_target_weights is not None

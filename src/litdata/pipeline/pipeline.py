@@ -250,10 +250,12 @@ class _LaneExecutor:
 
         prefix_ops = self.ops[: self._first_stateful]
         use_parallel = self._max_prefix_parallelism > 1 and self.stage_executor is not None
-        has_batch_tok = any(isinstance(op, TokenizeOp) for op in prefix_ops)
+        has_batch_op = any(
+            isinstance(op, TokenizeOp) or (isinstance(op, MapOp) and op.batch_input) for op in prefix_ops
+        )
         if use_parallel:
-            window_size = max(self._max_prefix_parallelism * 4, 32 if has_batch_tok else 8)
-        elif has_batch_tok:
+            window_size = max(self._max_prefix_parallelism * 4, 32 if has_batch_op else 8)
+        elif has_batch_op:
             window_size = 64
         else:
             window_size = 1
@@ -273,6 +275,7 @@ class _LaneExecutor:
 
         # Run stateless prefix over the pulled records
         current: list[PipelineRecord] = records
+        reordered_unordered = False
         for op in prefix_ops:
             if not current:
                 break
@@ -283,7 +286,9 @@ class _LaneExecutor:
                 and op.parallelism > 1
             ):
                 current = _run_stateless_op_parallel(op, current, self.stage_executor)
-            elif isinstance(op, TokenizeOp) and len(current) > 1:
+                if not op.ordered and len(current) > 1:
+                    reordered_unordered = True
+            elif (isinstance(op, TokenizeOp) or (isinstance(op, MapOp) and op.batch_input)) and len(current) > 1:
                 mapped = op.apply_batch_payloads([r.payload for r in current])
                 current = [rec.replace_payload(p) for rec, p in zip(current, mapped)]
             else:
@@ -291,6 +296,25 @@ class _LaneExecutor:
                 for rec in current:
                     nxt.extend(op.process(rec))
                 current = nxt
+
+        if reordered_unordered and current:
+            # An unordered parallel stage can emit a later record before an earlier one; only advance
+            # the committed source cursor once the entire unordered micro-window has drained so
+            # checkpointing mid-window never skips unyielded earlier records.
+            current = [
+                PipelineRecord(
+                    payload=r.payload,
+                    lane_id=r.lane_id,
+                    seq_id=r.seq_id,
+                    source_id=r.source_id,
+                    source_name=r.source_name,
+                    chunk_id=r.chunk_id,
+                    item_id=r.item_id,
+                    component_weights=r.component_weights,
+                    source_cursor_after=(last_pulled_cursor if i == len(current) - 1 else None),
+                )
+                for i, r in enumerate(current)
+            ]
 
         if current:
             self._lookahead.extend(current)
@@ -951,9 +975,16 @@ class Pipeline:
     def state_dict(self) -> dict[str, Any]:
         """Return a compact O(len(owned_lanes)) elastic checkpoint matching the last yielded output."""
         owned = self._active_owned_lanes
+        pending_lanes = (
+            self._pending_checkpoint.get("lanes", {})
+            if self._pending_checkpoint is not None and not self._active_lane_states
+            else {}
+        )
         lanes_out: dict[str, dict[str, Any]] = {}
         for lid in owned:
             st = self._active_lane_states.get(lid)
+            if st is None and pending_lanes:
+                st = pending_lanes.get(str(lid)) or pending_lanes.get(lid)
             if st is not None:
                 lanes_out[str(lid)] = deepcopy(st)
             else:
@@ -968,6 +999,12 @@ class Pipeline:
                 }
         ctrl_state = self._source.controller.state_dict() if isinstance(self._source, MixtureLaneSource) else None
         ws = self._get_weight_scheduler()
+        if self._pending_checkpoint is not None and not self._active_lane_states:
+            rr_by_key = deepcopy(dict(self._pending_checkpoint.get("rr_by_key", {})))
+            if self._topology_key(owned) not in rr_by_key:
+                rr_by_key[self._topology_key(owned)] = int(self._initial_rr_pos(owned, self._pending_checkpoint, {}))
+        else:
+            rr_by_key = {self._topology_key(owned): int(self._active_rr_pos)}
         return {
             "format": PIPELINE_CHECKPOINT_FORMAT,
             "num_lanes": self.num_lanes,
@@ -978,7 +1015,7 @@ class Pipeline:
             "rank": self._rank,
             "num_workers": self._num_workers,
             "owned_lanes": list(owned),
-            "rr_by_key": {self._topology_key(owned): int(self._active_rr_pos)},
+            "rr_by_key": rr_by_key,
             "controller": ctrl_state,
             "weight_scheduler": ws.state_dict() if ws is not None else None,
             "lanes": lanes_out,
@@ -1068,9 +1105,9 @@ class Pipeline:
     ) -> Iterator[Any]:
         """Single-consumer execution (with optional ThreadPool/ProcessPool for parallel stateless stages)."""
         stage_executor = self._build_stage_executor()
+        executors: dict[int, _LaneExecutor] = {}
         try:
             # Build independent per-lane executors (each owns fresh cloned source & op instances)
-            executors: dict[int, _LaneExecutor] = {}
             saved_lanes = ckpt.get("lanes", {}) if ckpt else {}
             init_states: dict[int, dict[str, Any]] = {}
 
@@ -1119,6 +1156,9 @@ class Pipeline:
                     mux.mark_done(lid)
                     self._active_rr_pos = mux.rr_pos
         finally:
+            for ex in executors.values():
+                with contextlib.suppress(Exception):
+                    ex.source.close()
             if stage_executor is not None:
                 stage_executor.shutdown(wait=True)
 
@@ -1256,5 +1296,8 @@ class Pipeline:
                 for t in threads:
                     with contextlib.suppress(Exception):
                         t.join(timeout=5.0)
+            for ex in prebuilt_executors.values():
+                with contextlib.suppress(Exception):
+                    ex.source.close()
             if stage_executor is not None:
                 stage_executor.shutdown(wait=True)

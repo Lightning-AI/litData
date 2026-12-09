@@ -28,9 +28,12 @@ import atexit
 import contextlib
 import inspect
 import os
+import secrets
+import sys
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any
 
@@ -43,6 +46,7 @@ _RECEIVER_CACHE_MAX: int = 1024
 _HEADER_SIZE: int = 16  # 16-byte aligned payload start; byte 0 holds slot state
 _ALIGN: int = 16
 _ALLOC_GRANULARITY: int = 64 * 1024  # 64 KiB growth granularity
+_MIN_DEV_SHM_HEADROOM: int = 4 * 1024 * 1024  # Keep at least 4 MiB free in /dev/shm to avoid SIGBUS
 _SHM_PREFIX: str = "ldshm_"
 
 _SLOT_FREE: int = 0
@@ -56,6 +60,14 @@ _KIND_TENSOR: int = 3
 # Python 3.13+ added ``track=False`` to avoid spurious resource_tracker warnings on
 # cross-process shared memory handles whose lifecycle is explicitly managed here.
 _SHM_HAS_TRACK: bool = "track" in inspect.signature(SharedMemory.__init__).parameters
+
+_posixshmem: Any
+try:
+    import _posixshmem as _posixshmem_mod
+
+    _posixshmem = _posixshmem_mod
+except ImportError:
+    _posixshmem = None
 
 
 def _open_shm(name: str | None = None, *, create: bool = False, size: int = 0) -> SharedMemory:
@@ -81,11 +93,13 @@ def _align_up(n: int, align: int = _ALIGN) -> int:
 
 
 def _unlink_name(name: str) -> None:
+    if _posixshmem is not None:
+        with contextlib.suppress(FileNotFoundError, OSError):
+            _posixshmem.shm_unlink(f"/{name}" if not name.startswith("/") else name)
+        return
     try:
         shm = _open_shm(name=name, create=False)
-    except FileNotFoundError:
-        return
-    except OSError:
+    except (FileNotFoundError, OSError, ValueError):
         return
     try:
         with contextlib.suppress(FileNotFoundError, OSError):
@@ -93,6 +107,21 @@ def _unlink_name(name: str) -> None:
     finally:
         with contextlib.suppress(OSError):
             shm.close()
+
+
+def _check_dev_shm_space(alloc_size: int) -> None:
+    """Raise ``OSError`` if ``/dev/shm`` lacks enough free space + headroom (prevents Docker SIGBUS)."""
+    if sys.platform != "linux" or not os.path.isdir("/dev/shm"):  # noqa: S108
+        return
+    try:
+        st = os.statvfs("/dev/shm")  # noqa: S108
+    except OSError:
+        return
+    free_bytes = st.f_bavail * st.f_frsize
+    total_bytes = st.f_blocks * st.f_frsize
+    headroom = min(_MIN_DEV_SHM_HEADROOM, total_bytes // 8)
+    if free_bytes < alloc_size + headroom:
+        raise OSError(f"Insufficient /dev/shm space for {alloc_size} bytes (free={free_bytes}, headroom={headroom})")
 
 
 class _Placeholder:
@@ -120,7 +149,14 @@ def _is_coalescable_tensor(obj: Any) -> bool:
 
 
 def _is_coalescable_ndarray(obj: Any) -> bool:
-    return isinstance(obj, np.ndarray) and not obj.dtype.hasobject and obj.nbytes > 0
+    return (
+        isinstance(obj, np.ndarray)
+        and not obj.dtype.hasobject
+        and obj.dtype.names is None
+        and obj.dtype.subdtype is None
+        and obj.dtype.kind != "T"
+        and obj.nbytes > 0
+    )
 
 
 def _estimate_payload_bytes(obj: Any, stop_at: int) -> int:
@@ -187,7 +223,13 @@ def _collect_leaves(
         return obj
     if t is torch.Tensor:
         if _is_coalescable_tensor(obj):
-            ten = obj if obj.is_contiguous() else obj.contiguous()
+            ten = obj
+            if ten.is_conj():
+                ten = ten.resolve_conj()
+            if ten.is_neg():
+                ten = ten.resolve_neg()
+            if not ten.is_contiguous():
+                ten = ten.contiguous()
             nbytes = ten.numel() * ten.element_size()
             idx = len(leaves)
             leaves.append((_KIND_TENSOR, ten, nbytes, ten.dtype, tuple(ten.shape)))
@@ -231,6 +273,7 @@ class _WorkerShmPool:
 
     def __init__(self, num_slots: int = _DEFAULT_RING_SLOTS) -> None:
         self._pid: int = os.getpid()
+        self._tag: str = secrets.token_hex(4)
         self._lock = threading.Lock()
         self._num_slots = max(2, int(num_slots))
         self._slots: list[_PoolSlot] = [_PoolSlot(i) for i in range(self._num_slots)]
@@ -242,6 +285,7 @@ class _WorkerShmPool:
         if pid != self._pid:
             # Post-fork child: drop inherited parent descriptors without closing/unlinking them.
             self._pid = pid
+            self._tag = secrets.token_hex(4)
             self._slots = [_PoolSlot(i) for i in range(self._num_slots)]
             self._cursor = 0
             self._oneshot_seq = 0
@@ -265,18 +309,21 @@ class _WorkerShmPool:
                     return slot.shm, slot.name, slot.slot_id, slot.generation, False
 
                 # Allocate or grow this slot.
+                prev_capacity = slot.capacity
                 if slot.shm is not None:
                     old_shm = slot.shm
                     slot.shm = None
+                    slot.capacity = 0
                     with contextlib.suppress(FileNotFoundError, OSError):
                         old_shm.unlink()
                     with contextlib.suppress(OSError):
                         old_shm.close()
 
                 slot.generation += 1
-                alloc_payload = max(payload_bytes, slot.capacity * 2)
+                alloc_payload = max(payload_bytes, prev_capacity * 2)
                 alloc_size = _align_up(_HEADER_SIZE + alloc_payload, _ALLOC_GRANULARITY)
-                name = f"{_SHM_PREFIX}{self._pid}_{slot.slot_id}_{slot.generation}"
+                _check_dev_shm_space(alloc_size)
+                name = f"{_SHM_PREFIX}{self._pid}_{self._tag}_{slot.slot_id}_{slot.generation}"
                 # Remove any stale segment with the same name (e.g. PID reuse).
                 _unlink_name(name)
                 shm = _open_shm(name=name, create=True, size=alloc_size)
@@ -287,11 +334,17 @@ class _WorkerShmPool:
                 slot.capacity = alloc_size - _HEADER_SIZE
                 return shm, name, slot.slot_id, slot.generation, False
 
+            if sys.platform == "win32":
+                # Windows deletes named shared memory when the last handle closes, so one-shot
+                # handoff after close is unsupported; fall back to standard pickling.
+                raise OSError("All SHM ring slots busy and one-shot SHM is unsupported on Windows")
+
             # All ring slots are currently in flight — allocate a one-shot segment.
             self._oneshot_seq += 1
             seq = self._oneshot_seq
             alloc_size = _align_up(needed, _ALLOC_GRANULARITY)
-            name = f"{_SHM_PREFIX}{self._pid}_os_{seq}"
+            _check_dev_shm_space(alloc_size)
+            name = f"{_SHM_PREFIX}{self._pid}_{self._tag}_os_{seq}"
             _unlink_name(name)
             shm = _open_shm(name=name, create=True, size=alloc_size)
             assert shm.buf is not None
@@ -324,14 +377,25 @@ class _WorkerShmPool:
 _WORKER_POOL = _WorkerShmPool()
 
 
+class _CachedHandle:
+    __slots__ = ("generation", "name", "shm", "active_readers", "retired")
+
+    def __init__(self, generation: int, name: str, shm: SharedMemory) -> None:
+        self.generation = generation
+        self.name = name
+        self.shm = shm
+        self.active_readers: int = 0
+        self.retired: bool = False
+
+
 class _ReceiverShmCache:
     """Receiver-side cache of opened SharedMemory handles keyed by ``(worker_pid, slot_id)``."""
 
     def __init__(self, max_handles: int = _RECEIVER_CACHE_MAX) -> None:
         self._lock = threading.Lock()
         self._max_handles = max_handles
-        # (worker_pid, slot_id) -> (generation, name, SharedMemory)
-        self._handles: OrderedDict[tuple[int, int], tuple[int, str, SharedMemory]] = OrderedDict()
+        # (worker_pid, slot_id) -> _CachedHandle
+        self._handles: OrderedDict[tuple[int, int], _CachedHandle] = OrderedDict()
         # worker_pid -> set of all segment names observed from that worker
         self._names_by_pid: dict[int, set[str]] = {}
 
@@ -345,37 +409,60 @@ class _ReceiverShmCache:
         self._handles = OrderedDict()
         self._names_by_pid = {}
 
-    def get(self, worker_pid: int, slot_id: int, generation: int, name: str) -> SharedMemory:
+    @staticmethod
+    def _retire_or_close(entry: _CachedHandle, to_close: list[SharedMemory]) -> None:
+        entry.retired = True
+        if entry.active_readers == 0:
+            to_close.append(entry.shm)
+
+    @contextlib.contextmanager
+    def borrow(self, worker_pid: int, slot_id: int, generation: int, name: str) -> Iterator[SharedMemory]:
         key = (worker_pid, slot_id)
+        to_close: list[SharedMemory] = []
         with self._lock:
             entry = self._handles.get(key)
-            if entry is not None:
-                gen, cached_name, shm = entry
-                if gen == generation and cached_name == name:
-                    self._handles.move_to_end(key)
-                    return shm
-                # Slot grew to a new generation: close stale mapping.
-                self._handles.pop(key, None)
-                with contextlib.suppress(OSError):
-                    shm.close()
+            if entry is not None and entry.generation == generation and entry.name == name:
+                entry.active_readers += 1
+                self._handles.move_to_end(key)
+            else:
+                if entry is not None:
+                    self._handles.pop(key, None)
+                    self._retire_or_close(entry, to_close)
 
-            shm = _open_shm(name=name, create=False)
-            self._handles[key] = (generation, name, shm)
-            self._handles.move_to_end(key)
-            names = self._names_by_pid.get(worker_pid)
-            if names is None:
-                names = set()
-                self._names_by_pid[worker_pid] = names
-            names.add(name)
+                shm = _open_shm(name=name, create=False)
+                entry = _CachedHandle(generation, name, shm)
+                entry.active_readers = 1
+                self._handles[key] = entry
+                self._handles.move_to_end(key)
+                names = self._names_by_pid.get(worker_pid)
+                if names is None:
+                    names = set()
+                    self._names_by_pid[worker_pid] = names
+                names.add(name)
 
-            while len(self._handles) > self._max_handles:
-                _, (_, _, evicted) = self._handles.popitem(last=False)
-                with contextlib.suppress(OSError):
-                    evicted.close()
-            return shm
+                while len(self._handles) > self._max_handles:
+                    _, evicted = self._handles.popitem(last=False)
+                    self._retire_or_close(evicted, to_close)
+
+        for old_shm in to_close:
+            with contextlib.suppress(OSError, BufferError):
+                old_shm.close()
+
+        try:
+            yield entry.shm
+        finally:
+            close_now: SharedMemory | None = None
+            with self._lock:
+                entry.active_readers -= 1
+                if entry.retired and entry.active_readers == 0:
+                    close_now = entry.shm
+            if close_now is not None:
+                with contextlib.suppress(OSError, BufferError):
+                    close_now.close()
 
     def cleanup(self, worker_pids: set[int] | list[int] | None = None, *, unlink_dead: bool = True) -> None:
         target_pids = set(worker_pids) if worker_pids is not None else None
+        to_close: list[SharedMemory] = []
         with self._lock:
             keys = list(self._handles.keys())
             for key in keys:
@@ -384,9 +471,7 @@ class _ReceiverShmCache:
                     continue
                 entry = self._handles.pop(key, None)
                 if entry is not None:
-                    _, _, shm = entry
-                    with contextlib.suppress(OSError):
-                        shm.close()
+                    self._retire_or_close(entry, to_close)
 
             pids_to_sweep = list(target_pids) if target_pids is not None else list(self._names_by_pid.keys())
             names_to_unlink: list[str] = []
@@ -394,6 +479,10 @@ class _ReceiverShmCache:
                 names = self._names_by_pid.pop(pid, None)
                 if names and unlink_dead:
                     names_to_unlink.extend(names)
+
+        for shm in to_close:
+            with contextlib.suppress(OSError, BufferError):
+                shm.close()
 
         if unlink_dead:
             for name in names_to_unlink:
@@ -464,49 +553,81 @@ def _unpack_shm_batch(
     descriptors: list[tuple[int, int, int, Any, tuple[int, ...] | None]],
 ) -> Any:
     """Reconstruct exact Python objects from a coalesced SHM arena and release the slot."""
+    if not (
+        isinstance(name, str)
+        and name.startswith(_SHM_PREFIX)
+        and "/" not in name
+        and "\\" not in name
+        and ".." not in name
+    ):
+        raise ValueError(f"Invalid SHM coalescing segment name: {name!r}")
+
     if one_shot:
         shm = _open_shm(name=name, create=False)
+        buf: memoryview | None = None
         try:
             buf = shm.buf
             assert buf is not None
             values = _materialize_values(buf, descriptors)
             return _rebuild_tree(skeleton, values)
         finally:
+            buf = None
             with contextlib.suppress(FileNotFoundError, OSError):
                 shm.unlink()
             with contextlib.suppress(OSError):
                 shm.close()
 
-    shm = _RECEIVER_CACHE.get(worker_pid, slot_id, generation, name)
-    buf = shm.buf
-    assert buf is not None
-    try:
-        values = _materialize_values(buf, descriptors)
-        return _rebuild_tree(skeleton, values)
-    finally:
-        # Mark slot free immediately — all objects have been copied out into owned Python buffers.
-        buf[0] = _SLOT_FREE
+    with _RECEIVER_CACHE.borrow(worker_pid, slot_id, generation, name) as shm:
+        buf = shm.buf
+        assert buf is not None
+        try:
+            values = _materialize_values(buf, descriptors)
+            return _rebuild_tree(skeleton, values)
+        finally:
+            # Mark slot free immediately — all objects have been copied out into owned Python buffers.
+            buf[0] = _SLOT_FREE
+            buf = None
 
 
 def _materialize_values(
     buf: memoryview,
     descriptors: list[tuple[int, int, int, Any, tuple[int, ...] | None]],
 ) -> list[Any]:
+    buf_len = len(buf)
     values: list[Any] = [None] * len(descriptors)
     for i, (kind, offset, nbytes, dtype_meta, shape) in enumerate(descriptors):
+        if offset < _HEADER_SIZE or nbytes < 0 or offset + nbytes > buf_len:
+            raise ValueError(
+                f"SHM coalescing descriptor out of bounds: offset={offset}, nbytes={nbytes}, buf_len={buf_len}"
+            )
         if kind == _KIND_BYTES:
             values[i] = bytes(buf[offset : offset + nbytes])
         elif kind == _KIND_BYTEARRAY:
             values[i] = bytearray(buf[offset : offset + nbytes])
         elif kind == _KIND_NDARRAY:
             dt = np.dtype(dtype_meta)
+            if dt.hasobject or dt.names is not None or dt.subdtype is not None or dt.kind == "T":
+                raise ValueError(f"Unsupported SHM coalescing ndarray dtype: {dt!r}")
+            if dt.itemsize <= 0 or nbytes % dt.itemsize != 0:
+                raise ValueError(f"Invalid SHM coalescing ndarray size: nbytes={nbytes}, itemsize={dt.itemsize}")
             count = nbytes // dt.itemsize
-            values[i] = np.frombuffer(buf, dtype=dt, count=count, offset=offset).reshape(shape).copy()
+            view = np.frombuffer(buf, dtype=dt, count=count, offset=offset)
+            try:
+                values[i] = view.reshape(shape).copy()
+            finally:
+                del view
         elif kind == _KIND_TENSOR:
             assert shape is not None
             out = torch.empty(shape, dtype=dtype_meta)
+            if out.numel() * out.element_size() != nbytes:
+                raise ValueError(
+                    f"SHM coalescing tensor byte-size mismatch: shape={shape}, dtype={dtype_meta}, nbytes={nbytes}"
+                )
             src_u8 = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=offset)
-            out.reshape(-1).view(torch.uint8).copy_(src_u8)
+            try:
+                out.reshape(-1).view(torch.uint8).copy_(src_u8)
+            finally:
+                del src_u8
             values[i] = out
         else:
             raise ValueError(f"Unknown SHM coalescing leaf kind: {kind}")
@@ -564,8 +685,11 @@ def maybe_coalesce_batch(
     if payload_bytes < threshold_bytes:
         return batch
 
-    shm, name, slot_id, generation, one_shot = _WORKER_POOL.acquire(payload_bytes)
-    buf = shm.buf
+    try:
+        shm, name, slot_id, generation, one_shot = _WORKER_POOL.acquire(payload_bytes)
+    except OSError:
+        return batch
+    buf: memoryview | None = shm.buf
     assert buf is not None
 
     try:
@@ -574,25 +698,34 @@ def maybe_coalesce_batch(
                 buf[offset : offset + nbytes] = obj
             elif kind == _KIND_NDARRAY:
                 dst = np.frombuffer(buf, dtype=np.uint8, count=nbytes, offset=offset)
-                np.copyto(dst, obj.view(np.uint8).reshape(-1))
+                try:
+                    np.copyto(dst, obj.reshape(-1).view(np.uint8))
+                finally:
+                    del dst
             elif kind == _KIND_TENSOR:
                 dst_u8 = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=offset)
-                dst_u8.copy_(obj.reshape(-1).view(torch.uint8))
+                try:
+                    dst_u8.copy_(obj.reshape(-1).view(torch.uint8))
+                finally:
+                    del dst_u8
 
         # Publish after all bytes are written.
         buf[0] = _SLOT_IN_USE
     except Exception:
         if one_shot:
+            buf = None
             with contextlib.suppress(FileNotFoundError, OSError):
                 shm.unlink()
             with contextlib.suppress(OSError):
                 shm.close()
         else:
-            buf[0] = _SLOT_FREE
+            if buf is not None:
+                buf[0] = _SLOT_FREE
         raise
 
     if one_shot:
-        # Close creator handle; segment stays alive until receiver unlinks it.
+        # Release memoryview before closing the creator handle; segment stays alive on POSIX until receiver unlinks it.
+        buf = None
         with contextlib.suppress(OSError):
             shm.close()
 

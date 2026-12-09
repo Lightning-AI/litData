@@ -40,8 +40,10 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import gc
+import math
 import os
 import struct
+import sys
 import threading
 import time
 import traceback
@@ -181,30 +183,34 @@ _NP_DTYPE_LIST: tuple[np.dtype[Any], ...] = (
 _NP_DTYPE_TO_ID: dict[np.dtype[Any], int] = {dt: i for i, dt in enumerate(_NP_DTYPE_LIST)}
 _NP_DTYPE_CUSTOM_ID = 255
 
-_TORCH_DTYPE_LIST: tuple[Any, ...] = ()
+# Permanent wire IDs for PyTorch dtypes (independent of torch version feature set).
+_TORCH_WIRE_DTYPES: tuple[tuple[int, str], ...] = (
+    (0, "uint8"),
+    (1, "int8"),
+    (2, "uint16"),
+    (3, "int16"),
+    (4, "uint32"),
+    (5, "int32"),
+    (6, "uint64"),
+    (7, "int64"),
+    (8, "float16"),
+    (9, "bfloat16"),
+    (10, "float32"),
+    (11, "float64"),
+    (12, "bool"),
+    (13, "complex64"),
+    (14, "complex128"),
+    (15, "float8_e4m3fn"),
+    (16, "float8_e5m2"),
+)
+_TORCH_ID_TO_DTYPE: dict[int, Any] = {}
 _TORCH_DTYPE_TO_ID: dict[Any, int] = {}
 if torch is not None:
-    _candidates = (
-        "uint8",
-        "int8",
-        "uint16",
-        "int16",
-        "uint32",
-        "int32",
-        "uint64",
-        "int64",
-        "float16",
-        "bfloat16",
-        "float32",
-        "float64",
-        "bool",
-        "complex64",
-        "complex128",
-        "float8_e4m3fn",
-        "float8_e5m2",
-    )
-    _TORCH_DTYPE_LIST = tuple(getattr(torch, name) for name in _candidates if hasattr(torch, name))
-    _TORCH_DTYPE_TO_ID = {dt: i for i, dt in enumerate(_TORCH_DTYPE_LIST)}
+    for _wire_id, _dtype_name in _TORCH_WIRE_DTYPES:
+        _dt = getattr(torch, _dtype_name, None)
+        if _dt is not None:
+            _TORCH_ID_TO_DTYPE[_wire_id] = _dt
+            _TORCH_DTYPE_TO_ID[_dt] = _wire_id
 
 _PRIMITIVE_TYPES = frozenset((str, int, float, bool, type(None)))
 
@@ -348,41 +354,85 @@ def _open_or_create_retry(fn: Callable[[], Any], attempts: int = 8, delay_s: flo
 class ShmSampleLease:
     """Refcounted owner keeping an ``iceoryx2`` ``Sample`` alive while zero-copy views exist.
 
-    Implements Python's PEP 688 ``__buffer__`` protocol so any ``memoryview``, slice,
-    ``np.frombuffer`` array, or ``torch.frombuffer`` tensor created from this lease
-    automatically holds a reference to ``self`` and releases the underlying SHM sample as
-    soon as the last derived view is garbage collected.
-
-    Can also be used as a context manager or released explicitly via :meth:`release` once
-    all derived views are no longer accessed.
+    Implements Python's PEP 688 ``__buffer__`` / ``__release_buffer__`` protocol on
+    Python 3.12+ (and an ``__array_interface__`` bridge on Python 3.10–3.11) so any
+    ``memoryview``, slice, ``np.frombuffer`` array, or ``torch.frombuffer`` tensor
+    created from this lease holds a strong reference to ``self`` and releases the
+    underlying SHM sample deterministically once the last derived view is dropped.
     """
 
-    __slots__ = ("_sample", "_ptr", "_nbytes", "__weakref__")
+    __slots__ = ("_sample", "_ptr", "_nbytes", "_allow_writable", "_owner_pid", "_lock", "_exports", "__weakref__")
 
-    def __init__(self, sample: Any, ptr: int, nbytes: int) -> None:
+    def __init__(self, sample: Any, ptr: int, nbytes: int, *, allow_writable: bool = True) -> None:
         self._sample: Any = sample
         self._ptr: int = ptr
         self._nbytes: int = nbytes
+        self._allow_writable: bool = bool(allow_writable)
+        self._owner_pid: int = os.getpid()
+        self._lock = threading.Lock()
+        self._exports: int = 0
 
     @property
     def released(self) -> bool:
         return self._sample is None
 
+    def _acquire_export(self, *, writable: bool) -> memoryview:
+        with self._lock:
+            if self._sample is None:
+                raise ValueError("Cannot acquire buffer from an already-released ShmSampleLease.")
+            if writable and not self._allow_writable:
+                raise ValueError("Cannot acquire writable view on a shared multi-subscriber ShmSampleLease.")
+            if self._nbytes == 0:
+                mv = memoryview(b"")
+            else:
+                mv = _PyMemoryView_FromMemory(self._ptr, self._nbytes, _PyBUF_WRITE if writable else _PyBUF_READ)
+            self._exports += 1
+            return mv
+
+    def _release_export(self) -> None:
+        with self._lock:
+            if self._exports > 0:
+                self._exports -= 1
+
     def __buffer__(self, flags: int) -> memoryview:
-        if self._sample is None:
-            raise ValueError("Cannot acquire buffer from an already-released ShmSampleLease.")
-        return _PyMemoryView_FromMemory(self._ptr, self._nbytes, _PyBUF_READ)
+        return self._acquire_export(writable=False)
+
+    def __release_buffer__(self, view: memoryview) -> None:
+        view.release()
+        self._release_export()
+
+    def as_memoryview(self, *, writable: bool = False) -> memoryview:
+        """Return a read-only or writable ``memoryview`` backed by this lease across Python 3.10–3.14t."""
+        if writable and not self._allow_writable:
+            writable = False
+        if sys.version_info >= (3, 12):
+            return memoryview(_WritableLeaseProxy(self)) if writable else memoryview(self)
+        # Python 3.10 / 3.11 fallback: NumPy's __array_interface__ retains arr.base -> proxy -> lease.
+        if self._nbytes == 0:
+            with self._lock:
+                if self._sample is None:
+                    raise ValueError("Cannot acquire buffer from an already-released ShmSampleLease.")
+            return memoryview(b"")
+        proxy = _LeaseArrayInterface(self, writable=writable)
+        arr: Any = np.asarray(proxy)
+        return memoryview(arr)
 
     def writable_view(self) -> memoryview:
-        """Return a writable ``memoryview`` tied to this lease (used by ``torch.frombuffer``)."""
-        if self._sample is None:
-            raise ValueError("Cannot acquire buffer from an already-released ShmSampleLease.")
-        return memoryview(_WritableLeaseProxy(self))
+        """Return a writable (or read-only if multi-subscriber) ``memoryview`` tied to this lease."""
+        return self.as_memoryview(writable=self._allow_writable)
 
     def release(self) -> None:
         """Explicitly return the loaned ``iceoryx2`` ``Sample`` to the publisher pool."""
-        sample = self._sample
-        self._sample = None
+        if os.getpid() != self._owner_pid:
+            self._sample = None
+            return
+        with self._lock:
+            if self._exports > 0:
+                raise BufferError(
+                    f"Cannot release ShmSampleLease while {self._exports} zero-copy view(s) are still exported."
+                )
+            sample = self._sample
+            self._sample = None
         if sample is not None:
             sample.delete()
 
@@ -393,7 +443,14 @@ class ShmSampleLease:
         self.release()
 
     def __del__(self) -> None:
-        self.release()
+        if os.getpid() != getattr(self, "_owner_pid", -1):
+            self._sample = None
+            return
+        sample = getattr(self, "_sample", None)
+        self._sample = None
+        if sample is not None:
+            with contextlib.suppress(Exception):
+                sample.delete()
 
 
 class _WritableLeaseProxy:
@@ -405,9 +462,41 @@ class _WritableLeaseProxy:
         self._lease = lease
 
     def __buffer__(self, flags: int) -> memoryview:
-        if self._lease._sample is None:
-            raise ValueError("ShmSampleLease has been released.")
-        return _PyMemoryView_FromMemory(self._lease._ptr, self._lease._nbytes, _PyBUF_WRITE)
+        return self._lease._acquire_export(writable=True)
+
+    def __release_buffer__(self, view: memoryview) -> None:
+        view.release()
+        self._lease._release_export()
+
+
+class _LeaseArrayInterface:
+    """Python 3.10–3.11 zero-copy buffer owner via NumPy's ``__array_interface__``."""
+
+    __slots__ = ("_lease", "_writable", "_acquired")
+
+    def __init__(self, lease: ShmSampleLease, *, writable: bool) -> None:
+        self._lease = lease
+        self._writable = writable
+        self._acquired = False
+        with lease._lock:
+            if lease._sample is None:
+                raise ValueError("Cannot acquire buffer from an already-released ShmSampleLease.")
+            lease._exports += 1
+            self._acquired = True
+
+    @property
+    def __array_interface__(self) -> dict[str, Any]:
+        return {
+            "shape": (self._lease._nbytes,),
+            "typestr": "|u1",
+            "data": (self._lease._ptr, not self._writable),
+            "version": 3,
+        }
+
+    def __del__(self) -> None:
+        if getattr(self, "_acquired", False):
+            self._acquired = False
+            self._lease._release_export()
 
 
 # ---------------------------------------------------------------------------
@@ -428,9 +517,24 @@ def _encode_shape_meta(dtype_id: int, shape: tuple[int, ...], dtype_str: bytes =
     return header + dtype_str + shape_bytes
 
 
-def _decode_shape_meta(buf: bytes | memoryview, offset: int = 0) -> tuple[int, tuple[int, ...], bytes]:
+def _validate_numpy_dtype(dt: np.dtype[Any]) -> None:
+    if dt.hasobject or dt.kind == "T" or dt.fields is not None or dt.subdtype is not None:
+        raise TypeError(
+            f"Unsupported numpy.ndarray dtype for iceoryx2 shared-memory packing: {dt!r} "
+            "(object, StringDType, structured, and subarray dtypes cannot be shared as raw bytes)."
+        )
+
+
+def _decode_shape_meta(
+    buf: bytes | memoryview, offset: int = 0, limit: int | None = None
+) -> tuple[int, tuple[int, ...], bytes]:
+    end = len(buf) if limit is None else limit
+    if offset < 0 or offset + _ARRAY_META_STRUCT.size > end:
+        raise ValueError("Corrupted frame: truncated array metadata header.")
     dtype_id, ndim, dtype_str_len = _ARRAY_META_STRUCT.unpack_from(buf, offset)
     pos = offset + _ARRAY_META_STRUCT.size
+    if pos + dtype_str_len + ndim * 8 > end:
+        raise ValueError("Corrupted frame: truncated array dtype/shape metadata.")
     dtype_str = bytes(buf[pos : pos + dtype_str_len]) if dtype_str_len else b""
     pos += dtype_str_len
     shape = struct.unpack_from(f"<{ndim}Q", buf, pos) if ndim else ()
@@ -439,6 +543,7 @@ def _decode_shape_meta(buf: bytes | memoryview, offset: int = 0) -> tuple[int, t
 
 def _encode_ndarray_ext(arr: np.ndarray[Any, Any], leaves: list[tuple[int, Any, int, int]], cur_off: list[int]) -> Any:
     mp = _require_msgpack()
+    _validate_numpy_dtype(arr.dtype)
     if not arr.flags.c_contiguous:
         arr = np.ascontiguousarray(arr)
     nbytes = arr.nbytes
@@ -458,12 +563,23 @@ def _encode_ndarray_ext(arr: np.ndarray[Any, Any], leaves: list[tuple[int, Any, 
     return mp.ExtType(_EXT_NDARRAY, payload)
 
 
-def _encode_torch_ext(ten: Any, leaves: list[tuple[int, Any, int, int]], cur_off: list[int]) -> Any:
-    mp = _require_msgpack()
+def _prepare_cpu_tensor(ten: Any) -> Any:
     if ten.device.type != "cpu":
         raise TypeError(f"Only CPU torch.Tensor objects can be packed into CPU shared memory (got {ten.device}).")
+    if torch is not None and ten.layout != torch.strided:
+        raise TypeError(f"Only strided CPU torch.Tensor objects can be packed into shared memory (got {ten.layout}).")
+    if ten.is_conj():
+        ten = ten.resolve_conj()
+    if ten.is_neg():
+        ten = ten.resolve_neg()
     if not ten.is_contiguous():
         ten = ten.contiguous()
+    return ten
+
+
+def _encode_torch_ext(ten: Any, leaves: list[tuple[int, Any, int, int]], cur_off: list[int]) -> Any:
+    mp = _require_msgpack()
+    ten = _prepare_cpu_tensor(ten)
     dt_id = _TORCH_DTYPE_TO_ID.get(ten.dtype)
     if dt_id is None:
         raise TypeError(f"Unsupported torch.Tensor dtype for iceoryx2 packing: {ten.dtype}")
@@ -480,6 +596,8 @@ def _encode_torch_ext(ten: Any, leaves: list[tuple[int, Any, int, int]], cur_off
 
 
 def _normalize_memoryview(mv: memoryview) -> memoryview:
+    if mv.nbytes == 0:
+        return memoryview(b"")
     if mv.c_contiguous and mv.format == "B" and mv.ndim == 1:
         return mv
     if mv.c_contiguous:
@@ -544,6 +662,8 @@ def _walk_pytree(obj: Any, leaves: list[tuple[int, Any, int, int]], cur_off: lis
 
 
 def _walk_fallback(obj: Any, leaves: list[tuple[int, Any, int, int]], cur_off: list[int]) -> Any:
+    if isinstance(obj, np.generic):
+        return _walk_pytree(obj.item(), leaves, cur_off)
     if isinstance(obj, bool):
         return bool(obj)
     if isinstance(obj, int):
@@ -552,6 +672,12 @@ def _walk_fallback(obj: Any, leaves: list[tuple[int, Any, int, int]], cur_off: l
         return float(obj)
     if isinstance(obj, str):
         return str(obj)
+    if isinstance(obj, bytes):
+        return _walk_pytree(bytes(obj), leaves, cur_off)
+    if isinstance(obj, bytearray):
+        return _walk_pytree(bytearray(obj), leaves, cur_off)
+    if isinstance(obj, memoryview):
+        return _walk_pytree(_normalize_memoryview(obj), leaves, cur_off)
     if isinstance(obj, list):
         return _walk_pytree(list(obj), leaves, cur_off)
     if isinstance(obj, tuple):
@@ -575,9 +701,7 @@ def _build_pack_plan(obj: Any) -> _PackPlan:
 
     # Fast path 1: single CPU torch.Tensor (e.g. Text-4096 [B, 4096] uint32 batch)
     if torch is not None and t is torch.Tensor:
-        if obj.device.type != "cpu":
-            raise TypeError(f"Only CPU torch.Tensor objects can be packed into CPU shared memory (got {obj.device}).")
-        ten = obj if obj.is_contiguous() else obj.contiguous()
+        ten = _prepare_cpu_tensor(obj)
         dt_id = _TORCH_DTYPE_TO_ID.get(ten.dtype)
         if dt_id is None:
             raise TypeError(f"Unsupported torch.Tensor dtype: {ten.dtype}")
@@ -588,6 +712,7 @@ def _build_pack_plan(obj: Any) -> _PackPlan:
 
     # Fast path 2: single np.ndarray
     if t is np.ndarray:
+        _validate_numpy_dtype(obj.dtype)
         arr = obj if obj.flags.c_contiguous else np.ascontiguousarray(obj)
         nbytes = arr.nbytes
         dt_id = _NP_DTYPE_TO_ID.get(arr.dtype, _NP_DTYPE_CUSTOM_ID)
@@ -706,13 +831,31 @@ def _reconstruct_ndarray(
     dt_str: bytes,
     *,
     zero_copy: bool,
+    frame_len: int,
 ) -> np.ndarray[Any, Any]:
-    dtype = _NP_DTYPE_LIST[dt_id] if dt_id != _NP_DTYPE_CUSTOM_ID else np.dtype(dt_str.decode("ascii"))
+    if dt_id != _NP_DTYPE_CUSTOM_ID:
+        if dt_id >= len(_NP_DTYPE_LIST):
+            raise ValueError(f"Corrupted frame: invalid numpy dtype_id {dt_id}.")
+        dtype = _NP_DTYPE_LIST[dt_id]
+    else:
+        dtype = np.dtype(dt_str.decode("ascii"))
+        _validate_numpy_dtype(dtype)
+    expected_nbytes = math.prod(shape) * dtype.itemsize
+    if expected_nbytes != nbytes:
+        raise ValueError(
+            f"Corrupted frame: ndarray shape {shape} with dtype {dtype} requires {expected_nbytes} bytes, got {nbytes}."
+        )
+    if abs_off < 0 or nbytes < 0 or abs_off > frame_len or nbytes > frame_len - abs_off:
+        raise ValueError(
+            f"Corrupted frame: ndarray slice [{abs_off}:{abs_off + nbytes}] exceeds frame_len={frame_len}."
+        )
     if nbytes == 0:
         return np.empty(shape, dtype=dtype)
     count = nbytes // dtype.itemsize
     if zero_copy:
         return np.frombuffer(base_mv, dtype=dtype, count=count, offset=abs_off).reshape(shape)
+    if base_ptr == 0:
+        raise ValueError("Corrupted frame: null source buffer pointer for non-empty ndarray.")
     out = np.empty(shape, dtype=dtype)
     _MEMMOVE(int(out.__array_interface__["data"][0]), base_ptr + abs_off, nbytes)
     return out
@@ -727,20 +870,33 @@ def _reconstruct_torch(
     shape: tuple[int, ...],
     *,
     zero_copy: bool,
+    frame_len: int,
 ) -> Any:
     if torch is None:
         raise ImportError("PyTorch is required to unpack torch.Tensor leaves.")
-    dtype = _TORCH_DTYPE_LIST[dt_id]
+    dtype = _TORCH_ID_TO_DTYPE.get(dt_id)
+    if dtype is None:
+        raise ValueError(f"Corrupted frame: unsupported torch dtype_id {dt_id}.")
+    numel = math.prod(shape)
+    expected_nbytes = numel * dtype.itemsize
+    if expected_nbytes != nbytes:
+        raise ValueError(
+            f"Corrupted frame: torch.Tensor shape {shape} with dtype {dtype} requires "
+            f"{expected_nbytes} bytes, got {nbytes}."
+        )
+    if abs_off < 0 or nbytes < 0 or abs_off > frame_len or nbytes > frame_len - abs_off:
+        raise ValueError(f"Corrupted frame: tensor slice [{abs_off}:{abs_off + nbytes}] exceeds frame_len={frame_len}.")
     if nbytes == 0:
         return torch.empty(shape, dtype=dtype)
     if zero_copy:
         assert torch_mv is not None
-        numel = nbytes // dtype.itemsize
         if torch_mv.readonly:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
                 return torch.frombuffer(torch_mv, dtype=dtype, count=numel, offset=abs_off).reshape(shape)
         return torch.frombuffer(torch_mv, dtype=dtype, count=numel, offset=abs_off).reshape(shape)
+    if base_ptr == 0:
+        raise ValueError("Corrupted frame: null source buffer pointer for non-empty torch.Tensor.")
     out = torch.empty(shape, dtype=dtype)
     _MEMMOVE(int(out.data_ptr()), base_ptr + abs_off, nbytes)
     return out
@@ -751,37 +907,67 @@ def _decode_fast_frame(
     base_mv: memoryview,
     lease: ShmSampleLease | None,
     base_ptr: int,
+    meta_len: int,
     data_offset: int,
     data_len: int,
+    frame_len: int,
     *,
     zero_copy: bool,
 ) -> Any:
+    meta_end = _HEADER_SIZE + meta_len
     if frame_kind == _FRAME_FAST_TORCH:
-        dt_id, shape, _ = _decode_shape_meta(base_mv, _HEADER_SIZE)
+        dt_id, shape, _ = _decode_shape_meta(base_mv, _HEADER_SIZE, meta_end)
         torch_mv = (lease.writable_view() if lease is not None else base_mv) if zero_copy else None
-        return _reconstruct_torch(torch_mv, base_ptr, data_offset, data_len, dt_id, shape, zero_copy=zero_copy)
+        return _reconstruct_torch(
+            torch_mv, base_ptr, data_offset, data_len, dt_id, shape, zero_copy=zero_copy, frame_len=frame_len
+        )
     if frame_kind == _FRAME_FAST_NDARRAY:
-        dt_id, shape, dt_str = _decode_shape_meta(base_mv, _HEADER_SIZE)
-        return _reconstruct_ndarray(base_mv, base_ptr, data_offset, data_len, dt_id, shape, dt_str, zero_copy=zero_copy)
+        dt_id, shape, dt_str = _decode_shape_meta(base_mv, _HEADER_SIZE, meta_end)
+        ro_mv = base_mv.toreadonly() if zero_copy and not base_mv.readonly else base_mv
+        return _reconstruct_ndarray(
+            ro_mv, base_ptr, data_offset, data_len, dt_id, shape, dt_str, zero_copy=zero_copy, frame_len=frame_len
+        )
     if frame_kind == _FRAME_FAST_BYTES:
         if data_len == 0:
             return memoryview(b"") if zero_copy else b""
         if zero_copy:
-            return base_mv[data_offset : data_offset + data_len]
+            ro_mv = base_mv.toreadonly() if not base_mv.readonly else base_mv
+            return ro_mv[data_offset : data_offset + data_len]
         return _STRING_AT(base_ptr + data_offset, data_len)
     if frame_kind == _FRAME_FAST_BYTEARRAY:
         if data_len == 0:
             return memoryview(b"") if zero_copy else bytearray()
         if zero_copy:
-            return base_mv[data_offset : data_offset + data_len]
+            ro_mv = base_mv.toreadonly() if not base_mv.readonly else base_mv
+            return ro_mv[data_offset : data_offset + data_len]
         return bytearray(_STRING_AT(base_ptr + data_offset, data_len))
     if frame_kind == _FRAME_FAST_MEMORYVIEW:
         if data_len == 0:
             return memoryview(b"")
         if zero_copy:
-            return base_mv[data_offset : data_offset + data_len]
+            ro_mv = base_mv.toreadonly() if not base_mv.readonly else base_mv
+            return ro_mv[data_offset : data_offset + data_len]
         return memoryview(_STRING_AT(base_ptr + data_offset, data_len))
     raise ValueError(f"Unknown frame kind: {frame_kind}")
+
+
+def _validate_leaf_slice(off: int, n: int, data_len: int) -> None:
+    if off < 0 or n < 0 or off > data_len or n > data_len - off:
+        raise ValueError(f"Corrupted frame: leaf slice [{off}:{off + n}] exceeds data_len={data_len}.")
+
+
+def _unpack_array_ext(payload: bytes) -> tuple[int, int, int, tuple[int, ...], bytes]:
+    if len(payload) < 20:
+        raise ValueError(f"Corrupted frame: array ext payload too short ({len(payload)} bytes).")
+    off, n, dt_id, ndim, dt_str_len = _UNPACK_QQBBH(payload, 0)
+    expected_len = 20 + dt_str_len + ndim * 8
+    if len(payload) != expected_len:
+        raise ValueError(f"Corrupted frame: array ext payload length {len(payload)} != expected {expected_len}.")
+    pos = 20
+    dt_str = payload[pos : pos + dt_str_len] if dt_str_len else b""
+    pos += dt_str_len
+    shape = struct.unpack_from(f"<{ndim}Q", payload, pos) if ndim else ()
+    return off, n, dt_id, shape, dt_str
 
 
 class _ZeroCopyExtHook:
@@ -793,7 +979,18 @@ class _ZeroCopyExtHook:
     3.14t where ``gc.collect(0)`` is a stop-the-world pass).
     """
 
-    __slots__ = ("_mp", "_base_mv", "_data_mv", "_lease", "_torch_mv", "_base_ptr", "_data_offset")
+    __slots__ = (
+        "_mp",
+        "_base_mv",
+        "_ro_mv",
+        "_data_mv",
+        "_lease",
+        "_torch_mv",
+        "_base_ptr",
+        "_data_offset",
+        "_data_len",
+        "_frame_len",
+    )
 
     def __init__(
         self,
@@ -803,37 +1000,56 @@ class _ZeroCopyExtHook:
         base_ptr: int,
         data_offset: int,
         data_len: int,
+        frame_len: int,
     ) -> None:
         self._mp = mp
         self._base_mv = base_mv
-        self._data_mv = base_mv[data_offset : data_offset + data_len]
+        self._ro_mv = base_mv.toreadonly() if not base_mv.readonly else base_mv
+        self._data_mv = self._ro_mv[data_offset : data_offset + data_len]
         self._lease = lease
         self._torch_mv: memoryview | None = None
         self._base_ptr = base_ptr
         self._data_offset = data_offset
+        self._data_len = data_len
+        self._frame_len = frame_len
 
     def __call__(self, code: int, payload: bytes) -> Any:
         if code in (_EXT_BYTES, _EXT_MEMORYVIEW, _EXT_BYTEARRAY):
+            if len(payload) != 16:
+                raise ValueError(f"Corrupted frame: buffer ext payload length {len(payload)} != 16.")
             off, n = _UNPACK_QQ(payload)
+            _validate_leaf_slice(off, n, self._data_len)
             return self._data_mv[off : off + n] if n else memoryview(b"")
         if code == _EXT_NDARRAY:
-            off, n, dt_id, ndim, dt_str_len = _UNPACK_QQBBH(payload, 0)
-            pos = 20
-            dt_str = payload[pos : pos + dt_str_len] if dt_str_len else b""
-            pos += dt_str_len
-            shape = struct.unpack_from(f"<{ndim}Q", payload, pos) if ndim else ()
+            off, n, dt_id, shape, dt_str = _unpack_array_ext(payload)
+            _validate_leaf_slice(off, n, self._data_len)
             return _reconstruct_ndarray(
-                self._base_mv, self._base_ptr, self._data_offset + off, n, dt_id, shape, dt_str, zero_copy=True
+                self._ro_mv,
+                self._base_ptr,
+                self._data_offset + off,
+                n,
+                dt_id,
+                shape,
+                dt_str,
+                zero_copy=True,
+                frame_len=self._frame_len,
             )
         if code == _EXT_TORCH:
-            off, n, dt_id, ndim, _ = _UNPACK_QQBBH(payload, 0)
-            shape = struct.unpack_from(f"<{ndim}Q", payload, 20) if ndim else ()
+            off, n, dt_id, shape, _ = _unpack_array_ext(payload)
+            _validate_leaf_slice(off, n, self._data_len)
             torch_mv = self._torch_mv
             if torch_mv is None:
                 torch_mv = self._lease.writable_view() if self._lease is not None else self._base_mv
                 self._torch_mv = torch_mv
             return _reconstruct_torch(
-                torch_mv, self._base_ptr, self._data_offset + off, n, dt_id, shape, zero_copy=True
+                torch_mv,
+                self._base_ptr,
+                self._data_offset + off,
+                n,
+                dt_id,
+                shape,
+                zero_copy=True,
+                frame_len=self._frame_len,
             )
         if code == _EXT_TUPLE:
             return tuple(self._mp.unpackb(payload, raw=False, strict_map_key=False, ext_hook=self))
@@ -845,38 +1061,71 @@ class _ZeroCopyExtHook:
 class _CopyExtHook:
     """Cycle-free msgpack ``ext_hook`` that materializes owned leaf copies."""
 
-    __slots__ = ("_mp", "_base_mv", "_base_ptr", "_data_offset", "_data_base_ptr")
+    __slots__ = ("_mp", "_base_mv", "_base_ptr", "_data_offset", "_data_base_ptr", "_data_len", "_frame_len")
 
-    def __init__(self, mp: Any, base_mv: memoryview, base_ptr: int, data_offset: int) -> None:
+    def __init__(
+        self,
+        mp: Any,
+        base_mv: memoryview,
+        base_ptr: int,
+        data_offset: int,
+        data_len: int,
+        frame_len: int,
+    ) -> None:
         self._mp = mp
         self._base_mv = base_mv
         self._base_ptr = base_ptr
         self._data_offset = data_offset
         self._data_base_ptr = base_ptr + data_offset
+        self._data_len = data_len
+        self._frame_len = frame_len
 
     def __call__(self, code: int, payload: bytes) -> Any:
         if code == _EXT_BYTES:
+            if len(payload) != 16:
+                raise ValueError(f"Corrupted frame: bytes ext payload length {len(payload)} != 16.")
             off, n = _UNPACK_QQ(payload)
+            _validate_leaf_slice(off, n, self._data_len)
             return _STRING_AT(self._data_base_ptr + off, n) if n else b""
         if code == _EXT_BYTEARRAY:
+            if len(payload) != 16:
+                raise ValueError(f"Corrupted frame: bytearray ext payload length {len(payload)} != 16.")
             off, n = _UNPACK_QQ(payload)
+            _validate_leaf_slice(off, n, self._data_len)
             return bytearray(_STRING_AT(self._data_base_ptr + off, n)) if n else bytearray()
         if code == _EXT_MEMORYVIEW:
+            if len(payload) != 16:
+                raise ValueError(f"Corrupted frame: memoryview ext payload length {len(payload)} != 16.")
             off, n = _UNPACK_QQ(payload)
+            _validate_leaf_slice(off, n, self._data_len)
             return memoryview(_STRING_AT(self._data_base_ptr + off, n)) if n else memoryview(b"")
         if code == _EXT_NDARRAY:
-            off, n, dt_id, ndim, dt_str_len = _UNPACK_QQBBH(payload, 0)
-            pos = 20
-            dt_str = payload[pos : pos + dt_str_len] if dt_str_len else b""
-            pos += dt_str_len
-            shape = struct.unpack_from(f"<{ndim}Q", payload, pos) if ndim else ()
+            off, n, dt_id, shape, dt_str = _unpack_array_ext(payload)
+            _validate_leaf_slice(off, n, self._data_len)
             return _reconstruct_ndarray(
-                self._base_mv, self._base_ptr, self._data_offset + off, n, dt_id, shape, dt_str, zero_copy=False
+                self._base_mv,
+                self._base_ptr,
+                self._data_offset + off,
+                n,
+                dt_id,
+                shape,
+                dt_str,
+                zero_copy=False,
+                frame_len=self._frame_len,
             )
         if code == _EXT_TORCH:
-            off, n, dt_id, ndim, _ = _UNPACK_QQBBH(payload, 0)
-            shape = struct.unpack_from(f"<{ndim}Q", payload, 20) if ndim else ()
-            return _reconstruct_torch(None, self._base_ptr, self._data_offset + off, n, dt_id, shape, zero_copy=False)
+            off, n, dt_id, shape, _ = _unpack_array_ext(payload)
+            _validate_leaf_slice(off, n, self._data_len)
+            return _reconstruct_torch(
+                None,
+                self._base_ptr,
+                self._data_offset + off,
+                n,
+                dt_id,
+                shape,
+                zero_copy=False,
+                frame_len=self._frame_len,
+            )
         if code == _EXT_TUPLE:
             return tuple(self._mp.unpackb(payload, raw=False, strict_map_key=False, ext_hook=self))
         if code == _EXT_BIGINT:
@@ -901,7 +1150,13 @@ def _unpack_from_views(
         raise ValueError(f"Invalid iceoryx2 LitData frame magic: {magic!r}")
     if version != _FRAME_VERSION:
         raise ValueError(f"Unsupported iceoryx2 LitData frame version: {version}")
-    if data_offset + data_len > frame_len:
+    if data_offset < _HEADER_SIZE or data_offset > frame_len:
+        raise ValueError(f"Corrupted frame: invalid data_offset({data_offset}) for frame_len({frame_len}).")
+    if meta_len > data_offset - _HEADER_SIZE:
+        raise ValueError(
+            f"Corrupted frame: _HEADER_SIZE({_HEADER_SIZE}) + meta_len({meta_len}) > data_offset({data_offset})."
+        )
+    if data_len > frame_len - data_offset:
         raise ValueError(
             f"Corrupted frame: data_offset({data_offset}) + data_len({data_len}) > frame_len({frame_len})."
         )
@@ -910,19 +1165,19 @@ def _unpack_from_views(
         return _FRAME_EOF, EndOfStream
 
     if frame_kind == _FRAME_ERROR:
-        msg = _STRING_AT(base_ptr + _HEADER_SIZE, meta_len).decode("utf-8", errors="replace")
+        msg = _STRING_AT(base_ptr + _HEADER_SIZE, meta_len).decode("utf-8", errors="replace") if meta_len else ""
         return _FRAME_ERROR, msg
 
     if frame_kind != _FRAME_PYTREE:
         return frame_kind, _decode_fast_frame(
-            frame_kind, base_mv, lease, base_ptr, data_offset, data_len, zero_copy=zero_copy
+            frame_kind, base_mv, lease, base_ptr, meta_len, data_offset, data_len, frame_len, zero_copy=zero_copy
         )
 
     mp = _require_msgpack()
     ext_hook: Any = (
-        _ZeroCopyExtHook(mp, base_mv, lease, base_ptr, data_offset, data_len)
+        _ZeroCopyExtHook(mp, base_mv, lease, base_ptr, data_offset, data_len, frame_len)
         if zero_copy
-        else _CopyExtHook(mp, base_mv, base_ptr, data_offset)
+        else _CopyExtHook(mp, base_mv, base_ptr, data_offset, data_len, frame_len)
     )
     meta_slice = base_mv[_HEADER_SIZE : _HEADER_SIZE + meta_len]
     try:
@@ -963,13 +1218,14 @@ def unpack_pytree_from_sample(
     *,
     zero_copy: bool = False,
     return_lease: bool = False,
+    allow_writable: bool = True,
 ) -> Any:
     """Decode an ``iceoryx2.Sample`` directly from shared memory.
 
     * When ``zero_copy=False``, the ``Sample`` is unconditionally deleted before returning.
     * When ``zero_copy=True``, the ``Sample`` is wrapped in a :class:`ShmSampleLease` that
-      stays alive automatically via PEP 688 buffer refcounts until every returned view is
-      dropped (or ``lease.release()`` is called).
+      stays alive automatically via buffer refcounts until every returned view is dropped
+      (or ``lease.release()`` is called once views are released).
     """
     ptr = int(sample.payload_ptr)
     nbytes = int(sample.header.number_of_elements)
@@ -985,18 +1241,25 @@ def unpack_pytree_from_sample(
             raise WorkerRemoteError(obj)
         return (obj, None) if return_lease else obj
 
-    lease = ShmSampleLease(sample, ptr, nbytes)
+    lease = ShmSampleLease(sample, ptr, nbytes, allow_writable=allow_writable)
+    base_mv: memoryview | None = None
     try:
-        base_mv = memoryview(lease)
+        base_mv = lease.as_memoryview(writable=False)
         kind, obj = _unpack_from_views(base_mv, lease, ptr, nbytes, zero_copy=True)
     except BaseException:
-        lease.release()
+        if base_mv is not None:
+            with contextlib.suppress(BufferError):
+                base_mv.release()
+        with contextlib.suppress(BufferError):
+            lease.release()
         raise
 
     if kind == _FRAME_EOF:
+        base_mv.release()
         lease.release()
         return (EndOfStream, None) if return_lease else EndOfStream
     if kind == _FRAME_ERROR:
+        base_mv.release()
         lease.release()
         raise WorkerRemoteError(obj)
 
@@ -1071,6 +1334,25 @@ class Iceoryx2SPSCChannel:
     ) -> None:
         if role not in ("producer", "consumer", "both"):
             raise ValueError(f"role must be 'producer', 'consumer', or 'both' (got {role!r}).")
+        self._closed = True
+        self._owner_pid = os.getpid()
+        self._owns_node = False
+        self._node: Any = None
+        self._data_svc: Any = None
+        self._pub: Any = None
+        self._sub: Any = None
+        self._ev_svc: Any = None
+        self._data_notifier: Any = None
+        self._data_listener: Any = None
+        self._ack_svc: Any = None
+        self._ack_notifier: Any = None
+        self._ack_listener: Any = None
+        self._connected = False
+        self._saw_producer = False
+        self._eof_received = False
+        self._recv_count = 0
+        self._ev_ids: dict[int, Any] = {}
+
         self.config = ChannelConfig(
             channel_name=channel_name,
             run_id=run_id or _generate_run_id(),
@@ -1084,27 +1366,14 @@ class Iceoryx2SPSCChannel:
             connect_timeout_s=connect_timeout_s,
         )
         self.role = role
-        self._closed = False
         self._owns_node = _node is None
-        self._node: Any = _node if _node is not None else _create_iox2_node()
-
-        self._data_svc: Any = None
-        self._pub: Any = None
-        self._sub: Any = None
-        self._ev_svc: Any = None
-        self._data_notifier: Any = None
-        self._data_listener: Any = None
-        self._ack_svc: Any = None
-        self._ack_notifier: Any = None
-        self._ack_listener: Any = None
-
-        self._connected = False
-        self._saw_producer = False
-        self._eof_received = False
-        self._recv_count = 0
-        self._ev_ids: dict[int, Any] = {}
-
-        self._open_ports()
+        try:
+            self._node = _node if _node is not None else _create_iox2_node()
+            self._closed = False
+            self._open_ports()
+        except BaseException:
+            self.close()
+            raise
 
     @classmethod
     def from_config(
@@ -1265,7 +1534,8 @@ class Iceoryx2SPSCChannel:
             n_recv = sample_mut.send()
             if n_recv > 0:
                 if self._data_notifier is not None:
-                    self._data_notifier.notify()
+                    with contextlib.suppress(Exception):
+                        self._data_notifier.notify()
                 return True
             # n_recv == 0: either consumer closed OR iceoryx2 0.10.1 sub-first full-buffer quirk.
             if not self._wait_for_space_or_close():
@@ -1276,7 +1546,7 @@ class Iceoryx2SPSCChannel:
     def _send_control(self, frame_kind: int, payload: bytes = b"") -> int:
         if self._closed or self._pub is None:
             return 0
-        if not self._connected and not self.wait_for_consumer(timeout_s=1.0):
+        if not self._connected and not self.wait_for_consumer(timeout_s=self.config.connect_timeout_s):
             return 0
         if (
             self.config.allocation_strategy.lower().replace("-", "_") == "static"
@@ -1298,13 +1568,16 @@ class Iceoryx2SPSCChannel:
                         dst[_HEADER_SIZE:total] = payload
                 finally:
                     dst.release()
-                n_recv = int(u.assume_init().send())
-            except Exception:
-                del u
+                sample_init = u.assume_init()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    u.delete()
                 raise
+            n_recv = int(sample_init.send())
             if n_recv > 0:
                 if self._data_notifier is not None:
-                    self._data_notifier.notify()
+                    with contextlib.suppress(Exception):
+                        self._data_notifier.notify()
                 return n_recv
             if not self._wait_for_space_or_close():
                 return 0
@@ -1317,7 +1590,7 @@ class Iceoryx2SPSCChannel:
             else str(exc)
         )
         n_recv = self._send_control(_FRAME_ERROR, msg.encode("utf-8", errors="replace"))
-        if n_recv > 0 and wait_ack:
+        if n_recv > 0 and wait_ack and self.role != "both":
             self._wait_for_eof_ack(ack_timeout_s)
 
     def send_eof(self, *, wait_ack: bool = True, ack_timeout_s: float = 5.0) -> None:
@@ -1329,10 +1602,12 @@ class Iceoryx2SPSCChannel:
         """
         if self._closed or self._pub is None:
             return
+        if not self._connected and not self.wait_for_consumer(timeout_s=self.config.connect_timeout_s):
+            return
         if self._data_svc.dynamic_config.number_of_subscribers == 0:
             return
         n_recv = self._send_control(_FRAME_EOF)
-        if n_recv > 0 and wait_ack:
+        if n_recv > 0 and wait_ack and self.role != "both":
             self._wait_for_eof_ack(ack_timeout_s)
 
     def _wait_for_eof_ack(self, timeout_s: float) -> None:
@@ -1365,9 +1640,9 @@ class Iceoryx2SPSCChannel:
         try:
             return self._sub.receive()
         except Exception as exc:
-            # Handle deferred refcounting (e.g. Python 3.14t) hitting ExceedsMaxBorrows
+            # Handle deferred refcounting (e.g. Python 3.14t) or cyclic views hitting ExceedsMaxBorrows
             if "ExceedsMaxBorrows" in str(exc):
-                gc.collect(0)
+                gc.collect()
                 return self._sub.receive()
             raise
 
@@ -1378,7 +1653,9 @@ class Iceoryx2SPSCChannel:
         return_lease: bool = False,
     ) -> tuple[bool, Any]:
         """Non-blocking receive. Returns ``(has_item, item_or_EndOfStream)``."""
-        if self._closed or self._eof_received:
+        if getattr(self, "_closed", True):
+            raise ChannelClosedError("Consumer channel is closed.")
+        if self._eof_received:
             return (True, (EndOfStream, None) if return_lease else EndOfStream)
         sample = self._try_receive_sample()
         if sample is None:
@@ -1461,9 +1738,25 @@ class Iceoryx2SPSCChannel:
         if getattr(self, "_closed", True):
             return
         self._closed = True
+        if os.getpid() != getattr(self, "_owner_pid", -1):
+            # Never touch parent iceoryx2 handles from a forked child process.
+            for attr in (
+                "_sub",
+                "_pub",
+                "_data_listener",
+                "_data_notifier",
+                "_ack_listener",
+                "_ack_notifier",
+                "_data_svc",
+                "_ev_svc",
+                "_ack_svc",
+                "_node",
+            ):
+                setattr(self, attr, None)
+            return
 
         # Signal consumer close to wake any producer waiting on ACK / space.
-        if self.role in ("consumer", "both"):
+        if getattr(self, "role", None) in ("consumer", "both"):
             self._notify_ack(_EVENT_CONSUMER_CLOSED)
 
         # Delete subscriber first so any producer blocked in RetryUntilDelivered unblocks immediately.
@@ -1556,6 +1849,7 @@ class Iceoryx2WorkerTransport:
             for i in range(num_workers)
         )
 
+        self._owner_pid: int = os.getpid()
         self._node: Any = None
         self._channels: list[Iceoryx2SPSCChannel] = []
         self._active_workers: list[int] = []
@@ -1621,6 +1915,7 @@ class Iceoryx2WorkerTransport:
             self._node = None
             raise
 
+        self._owner_pid = os.getpid()
         self._opened = True
         return self
 
@@ -1634,6 +1929,7 @@ class Iceoryx2WorkerTransport:
             self._cursor = idx % len(self._active_workers)
 
     def _recv_deterministic(self, *, zero_copy: bool, timeout_s: float | None) -> Any:
+        deadline = None if timeout_s is None else (time.perf_counter() + timeout_s)
         while self._active_workers:
             idx = self._cursor % len(self._active_workers)
             wid = self._active_workers[idx]
@@ -1641,7 +1937,10 @@ class Iceoryx2WorkerTransport:
 
             ok, item = ch.try_recv(zero_copy=zero_copy)
             if not ok:
-                item = ch.recv(timeout_s=timeout_s, zero_copy=zero_copy)
+                rem = None if deadline is None else max(0.0, deadline - time.perf_counter())
+                if rem is not None and rem <= 0.0:
+                    raise TimeoutError(f"Timed out waiting for sample on channel {ch.config.channel_name!r}.")
+                item = ch.recv(timeout_s=rem, zero_copy=zero_copy)
 
             if item is EndOfStream:
                 self._retire_worker(idx)
@@ -1739,6 +2038,13 @@ class Iceoryx2WorkerTransport:
         if getattr(self, "_closed", True):
             return
         self._closed = True
+        if os.getpid() != getattr(self, "_owner_pid", -1):
+            self._waitset_guards.clear()
+            self._waitset = None
+            self._channels.clear()
+            self._active_workers.clear()
+            self._node = None
+            return
 
         for guard in self._waitset_guards.values():
             with contextlib.suppress(Exception):
@@ -1788,50 +2094,59 @@ class Iceoryx2RolloutPublisher:
         drop_on_full: bool,
     ) -> None:
         mod = _require_iox2()
-        self._closed = False
+        self._closed = True
+        self._owner_pid = os.getpid()
         self._drop_on_full = drop_on_full
-        self._node = _create_iox2_node()
-
-        def _open_data() -> Any:
-            return (
-                self._node.service_builder(mod.ServiceName.new(service_name))
-                .publish_subscribe(mod.Slice[ctypes.c_uint8])
-                .max_publishers(max_publishers)
-                .max_subscribers(max_subscribers)
-                .max_nodes(max_publishers + max_subscribers + 4)
-                .history_size(0)
-                .subscriber_max_buffer_size(buffer_size)
-                .subscriber_max_borrowed_samples(max_borrowed_samples)
-                .enable_safe_overflow(drop_on_full)
-                .open_or_create()
-            )
-
-        self._data_svc = _open_or_create_retry(_open_data)
-        strategy = (
-            mod.BackpressureStrategy.DiscardData if drop_on_full else mod.BackpressureStrategy.RetryUntilDelivered
-        )
-        self._pub = (
-            self._data_svc.publisher_builder()
-            .initial_max_slice_len(initial_max_slice_len)
-            .allocation_strategy(_resolve_allocation_strategy(allocation_strategy))
-            .max_loaned_samples(1)
-            .backpressure_strategy(strategy)
-            .create()
-        )
+        self._node: Any = None
+        self._data_svc: Any = None
+        self._pub: Any = None
         self._ev_svc: Any = None
         self._notifier: Any = None
-        if event_service_name is not None:
-            self._ev_svc = _open_or_create_retry(
-                lambda: (
-                    self._node.service_builder(mod.ServiceName.new(event_service_name))
-                    .event()
-                    .max_notifiers(max_publishers)
-                    .max_listeners(max_subscribers)
+        try:
+            self._node = _create_iox2_node()
+            self._closed = False
+
+            def _open_data() -> Any:
+                return (
+                    self._node.service_builder(mod.ServiceName.new(service_name))
+                    .publish_subscribe(mod.Slice[ctypes.c_uint8])
+                    .max_publishers(max_publishers)
+                    .max_subscribers(max_subscribers)
                     .max_nodes(max_publishers + max_subscribers + 4)
+                    .history_size(0)
+                    .subscriber_max_buffer_size(buffer_size)
+                    .subscriber_max_borrowed_samples(max_borrowed_samples)
+                    .enable_safe_overflow(drop_on_full)
                     .open_or_create()
                 )
+
+            self._data_svc = _open_or_create_retry(_open_data)
+            strategy = (
+                mod.BackpressureStrategy.DiscardData if drop_on_full else mod.BackpressureStrategy.RetryUntilDelivered
             )
-            self._notifier = self._ev_svc.notifier_builder().create()
+            self._pub = (
+                self._data_svc.publisher_builder()
+                .initial_max_slice_len(initial_max_slice_len)
+                .allocation_strategy(_resolve_allocation_strategy(allocation_strategy))
+                .max_loaned_samples(1)
+                .backpressure_strategy(strategy)
+                .create()
+            )
+            if event_service_name is not None:
+                self._ev_svc = _open_or_create_retry(
+                    lambda: (
+                        self._node.service_builder(mod.ServiceName.new(event_service_name))
+                        .event()
+                        .max_notifiers(max_publishers)
+                        .max_listeners(max_subscribers)
+                        .max_nodes(max_publishers + max_subscribers + 4)
+                        .open_or_create()
+                    )
+                )
+                self._notifier = self._ev_svc.notifier_builder().create()
+        except BaseException:
+            self.close()
+            raise
 
     def wait_for_subscriber(self, timeout_s: float = 30.0) -> bool:
         """Wait until at least one trainer/replay subscriber is connected."""
@@ -1854,18 +2169,27 @@ class Iceoryx2RolloutPublisher:
             n_recv = int(sample_mut.send())
             if n_recv > 0:
                 if self._notifier is not None:
-                    self._notifier.notify()
+                    with contextlib.suppress(Exception):
+                        self._notifier.notify()
                 return n_recv
             if self._drop_on_full or self._closed or self._data_svc.dynamic_config.number_of_subscribers == 0:
                 return 0
             if self._notifier is not None:
-                self._notifier.notify()
+                with contextlib.suppress(Exception):
+                    self._notifier.notify()
             time.sleep(0.0005)
 
     def close(self) -> None:
         if getattr(self, "_closed", True):
             return
         self._closed = True
+        if os.getpid() != getattr(self, "_owner_pid", -1):
+            self._notifier = None
+            self._pub = None
+            self._ev_svc = None
+            self._data_svc = None
+            self._node = None
+            return
         for attr in ("_notifier", "_pub"):
             obj = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -1902,41 +2226,51 @@ class Iceoryx2RolloutSubscriber:
         zero_copy: bool,
     ) -> None:
         mod = _require_iox2()
-        self._closed = False
+        self._closed = True
+        self._owner_pid = os.getpid()
+        self._allow_writable = max_subscribers <= 1
         self.zero_copy = zero_copy
-        self._node = _create_iox2_node()
-
-        def _open_data() -> Any:
-            return (
-                self._node.service_builder(mod.ServiceName.new(service_name))
-                .publish_subscribe(mod.Slice[ctypes.c_uint8])
-                .max_publishers(max_publishers)
-                .max_subscribers(max_subscribers)
-                .max_nodes(max_publishers + max_subscribers + 4)
-                .history_size(0)
-                .subscriber_max_buffer_size(buffer_size)
-                .subscriber_max_borrowed_samples(max_borrowed_samples)
-                .enable_safe_overflow(drop_on_full)
-                .open_or_create()
-            )
-
-        self._data_svc = _open_or_create_retry(_open_data)
-        self._sub = self._data_svc.subscriber_builder().buffer_size(buffer_size).create()
-
+        self._node: Any = None
+        self._data_svc: Any = None
+        self._sub: Any = None
         self._ev_svc: Any = None
         self._listener: Any = None
-        if event_service_name is not None:
-            self._ev_svc = _open_or_create_retry(
-                lambda: (
-                    self._node.service_builder(mod.ServiceName.new(event_service_name))
-                    .event()
-                    .max_notifiers(max_publishers)
-                    .max_listeners(max_subscribers)
+        try:
+            self._node = _create_iox2_node()
+            self._closed = False
+
+            def _open_data() -> Any:
+                return (
+                    self._node.service_builder(mod.ServiceName.new(service_name))
+                    .publish_subscribe(mod.Slice[ctypes.c_uint8])
+                    .max_publishers(max_publishers)
+                    .max_subscribers(max_subscribers)
                     .max_nodes(max_publishers + max_subscribers + 4)
+                    .history_size(0)
+                    .subscriber_max_buffer_size(buffer_size)
+                    .subscriber_max_borrowed_samples(max_borrowed_samples)
+                    .enable_safe_overflow(drop_on_full)
                     .open_or_create()
                 )
-            )
-            self._listener = self._ev_svc.listener_builder().create()
+
+            self._data_svc = _open_or_create_retry(_open_data)
+            self._sub = self._data_svc.subscriber_builder().buffer_size(buffer_size).create()
+
+            if event_service_name is not None:
+                self._ev_svc = _open_or_create_retry(
+                    lambda: (
+                        self._node.service_builder(mod.ServiceName.new(event_service_name))
+                        .event()
+                        .max_notifiers(max_publishers)
+                        .max_listeners(max_subscribers)
+                        .max_nodes(max_publishers + max_subscribers + 4)
+                        .open_or_create()
+                    )
+                )
+                self._listener = self._ev_svc.listener_builder().create()
+        except BaseException:
+            self.close()
+            raise
 
     def try_receive(self, *, zero_copy: bool | None = None) -> tuple[bool, Any]:
         """Non-blocking receive. Returns ``(has_rollout, rollout_batch)``."""
@@ -1946,14 +2280,14 @@ class Iceoryx2RolloutSubscriber:
             sample = self._sub.receive()
         except Exception as exc:
             if "ExceedsMaxBorrows" in str(exc):
-                gc.collect(0)
+                gc.collect()
                 sample = self._sub.receive()
             else:
                 raise
         if sample is None:
             return False, None
         zc = self.zero_copy if zero_copy is None else zero_copy
-        return True, unpack_pytree_from_sample(sample, zero_copy=zc)
+        return True, unpack_pytree_from_sample(sample, zero_copy=zc, allow_writable=self._allow_writable)
 
     def receive(self, *, timeout_s: float | None = None, zero_copy: bool | None = None) -> Any:
         """Receive one rollout batch, waiting up to ``timeout_s`` (or indefinitely if ``None``)."""
@@ -1993,7 +2327,12 @@ class Iceoryx2RolloutSubscriber:
             return []
         items = [self.receive(timeout_s=timeout_s, zero_copy=zero_copy)]
         while len(items) < max_items:
-            ok, item = self.try_receive(zero_copy=zero_copy)
+            try:
+                ok, item = self.try_receive(zero_copy=zero_copy)
+            except Exception as exc:
+                if "ExceedsMaxBorrows" in str(exc):
+                    break
+                raise
             if not ok:
                 break
             items.append(item)
@@ -2003,6 +2342,13 @@ class Iceoryx2RolloutSubscriber:
         if getattr(self, "_closed", True):
             return
         self._closed = True
+        if os.getpid() != getattr(self, "_owner_pid", -1):
+            self._sub = None
+            self._listener = None
+            self._ev_svc = None
+            self._data_svc = None
+            self._node = None
+            return
         for attr in ("_sub", "_listener"):
             obj = getattr(self, attr, None)
             setattr(self, attr, None)

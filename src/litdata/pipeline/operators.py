@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import random
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
@@ -249,11 +250,14 @@ def _encode_batch_with_tokenizer(tokenizer: Any, texts: list[str]) -> list[np.nd
             )
             return [flat_ids[int(off_arr[i]) : int(off_arr[i + 1])] for i in range(len(texts))]
 
-    # 2. tuetoken: _core.encode_ordinary_batch runs parallel Rust BPE directly
+    # 2. tuetoken / tiktoken: encode_ordinary_batch runs parallel Rust BPE directly
     core = getattr(tok, "_core", None)
     if core is not None and hasattr(core, "encode_ordinary_batch") and len(texts) > 1:
         with contextlib.suppress(Exception):
             return [list(x) for x in core.encode_ordinary_batch(texts)]
+    if hasattr(tok, "encode_ordinary_batch") and len(texts) > 1:
+        with contextlib.suppress(Exception):
+            return [list(x) for x in tok.encode_ordinary_batch(texts)]
 
     # 3. HuggingFace tokenizers.Tokenizer: encode_batch(texts, add_special_tokens=False)
     if hasattr(tok, "encode_batch") and len(texts) > 1:
@@ -542,7 +546,10 @@ class EnsureMixtureOp(Operator):
         resolved: dict[int, float] = {}
         if isinstance(raw, Mapping):
             for k, v in raw.items():
-                if isinstance(k, int):
+                fv = float(v)
+                if not math.isfinite(fv) or fv < 0.0:
+                    raise ValueError(f"ensure_mixture: weights must be finite and >= 0, got {v!r} for {k!r}")
+                if isinstance(k, int) and not isinstance(k, bool):
                     cid = k
                 elif str(k) in name_to_id:
                     cid = name_to_id[str(k)]
@@ -551,12 +558,15 @@ class EnsureMixtureOp(Operator):
                     return
                 else:
                     raise KeyError(f"ensure_mixture: unknown source name {k!r} (known: {list(source_names)})")
-                if float(v) > 0.0:
-                    resolved[cid] = float(v)
+                if fv > 0.0:
+                    resolved[cid] = fv
         else:
             for idx, v in enumerate(raw):
-                if float(v) > 0.0:
-                    resolved[idx] = float(v)
+                fv = float(v)
+                if not math.isfinite(fv) or fv < 0.0:
+                    raise ValueError(f"ensure_mixture: weights must be finite and >= 0, got {v!r} at index {idx}")
+                if fv > 0.0:
+                    resolved[idx] = fv
         total = sum(resolved.values())
         if total <= 0.0:
             raise ValueError(f"ensure_mixture: target_weights must sum to > 0, got {raw!r}")
@@ -572,6 +582,11 @@ class EnsureMixtureOp(Operator):
             return st
         if not self._target_by_id:
             self._resolve_targets(source_names=None)
+        if not self._target_by_id:
+            raise RuntimeError(
+                f"ensure_mixture: target_weights {self._raw_target_weights!r} uses string source names "
+                "but bind_source_names() has not been called."
+            )
         swrr: SmoothWeightedRoundRobin[int] = SmoothWeightedRoundRobin(self._target_by_id, order=self._order)
         st = {
             "swrr": swrr,
@@ -643,8 +658,9 @@ class EnsureMixtureOp(Operator):
             chosen = swrr.select(avail)
             item = self._pop_for_component(st, chosen) if chosen is not None else None
             if item is None:
-                # Fallback to any buffered item (e.g., off-target component)
-                for dq in st["singles"].values():
+                # Fallback to any buffered item (e.g., off-target component) in deterministic component order
+                for cid in sorted(st["singles"].keys()):
+                    dq = st["singles"][cid]
                     if dq:
                         item = dq.popleft()
                         st["buffered"] -= 1

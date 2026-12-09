@@ -54,16 +54,23 @@ K = TypeVar("K")
 
 
 class SmoothWeightedRoundRobin(Generic[K]):
-    """Deterministic deficit-tracking Smooth Weighted Round Robin (SWRR) selector.
+    """Deterministic incremental-credit Smooth Weighted Round Robin (SWRR) selector.
 
     Supports both sample weighting (``weight=1.0``) and variable token weighting,
-    multi-component packed records via :meth:`record_multi`, live target updates,
-    and O(M) checkpoint serialization.
+    multi-component packed records via :meth:`record_multi`, continuous linear/cosine
+    target schedules without starvation or historical debt, and O(M) checkpoints.
     """
 
     def __init__(self, target: Mapping[K, float], order: Sequence[K] | None = None) -> None:
         keys = list(order) if order is not None else list(target.keys())
-        pos = {k: float(target[k]) for k in keys if k in target and float(target[k]) > 0.0}
+        pos: dict[K, float] = {}
+        for k in keys:
+            if k in target:
+                v = float(target[k])
+                if not math.isfinite(v) or v < 0.0:
+                    raise ValueError(f"SWRR target weights must be finite and >= 0, got {target[k]!r} for {k!r}")
+                if v > 0.0:
+                    pos[k] = v
         total = sum(pos.values())
         if total <= 0.0:
             self._target: dict[K, float] = {}
@@ -73,6 +80,7 @@ class SmoothWeightedRoundRobin(Generic[K]):
             self._target = {k: v / total for k, v in pos.items()}
             self._order = [k for k in keys if k in self._target]
             self._index = {k: i for i, k in enumerate(self._order)}
+        self._credits: dict[K, float] = defaultdict(float)
         self._emitted: dict[K, float] = defaultdict(float)
         self._total: float = 0.0
 
@@ -85,9 +93,9 @@ class SmoothWeightedRoundRobin(Generic[K]):
         return self._total
 
     def get_deficits(self) -> dict[K, float]:
-        on_target_total = sum(self._emitted.get(k, 0.0) for k in self._target)
-        effective_total = max(1.0, on_target_total)
-        return {k: self._target[k] * effective_total - self._emitted.get(k, 0.0) for k in self._target}
+        # Incremental credit + one-step target lookahead stays bounded in [-1, 1] under constant,
+        # piecewise-step, AND every-step linear/cosine schedules (no historical debt, no starvation).
+        return {k: self._credits.get(k, 0.0) + self._target[k] for k in self._target}
 
     def peek(self) -> K | None:
         active = [k for k in self._order if k in self._target]
@@ -109,25 +117,48 @@ class SmoothWeightedRoundRobin(Generic[K]):
         w = float(weight)
         self._emitted[component] += w
         self._total += w
+        if component in self._target:
+            for k, t_w in self._target.items():
+                self._credits[k] += t_w * w
+            self._credits[component] -= w
 
     def record_multi(self, contributions: Mapping[K, float]) -> None:
+        on_target_w = 0.0
         for component, weight in contributions.items():
             w = float(weight)
             self._emitted[component] += w
             self._total += w
+            if component in self._target:
+                on_target_w += w
+                self._credits[component] -= w
+        if on_target_w > 0.0:
+            for k, t_w in self._target.items():
+                self._credits[k] += t_w * on_target_w
 
     def update_target(self, new_target: Mapping[K, float], *, forget_history: bool = False) -> None:
-        pos = {k: float(v) for k, v in new_target.items() if float(v) > 0.0}
+        pos: dict[K, float] = {}
+        for k, raw_v in new_target.items():
+            v = float(raw_v)
+            if not math.isfinite(v) or v < 0.0:
+                raise ValueError(f"SWRR target weights must be finite and >= 0, got {raw_v!r} for {k!r}")
+            if v > 0.0:
+                pos[k] = v
         total = sum(pos.values())
         if total <= 0.0:
             self._target = {}
+            self._credits.clear()
             return
         self._target = {k: v / total for k, v in pos.items()}
         for k in self._target:
             if k not in self._index:
                 self._index[k] = len(self._order)
                 self._order.append(k)
+        # Drop credits for inactive keys so they don't carry stale biases if re-enabled later.
+        for k in list(self._credits.keys()):
+            if k not in self._target:
+                del self._credits[k]
         if forget_history:
+            self._credits.clear()
             self._emitted.clear()
             self._total = 0.0
 
@@ -140,6 +171,7 @@ class SmoothWeightedRoundRobin(Generic[K]):
         return {
             "target": list(self._target.items()),
             "order": list(self._order),
+            "credits": list(self._credits.items()),
             "emitted": list(self._emitted.items()),
             "total": float(self._total),
         }
@@ -150,6 +182,14 @@ class SmoothWeightedRoundRobin(Generic[K]):
         self._index = {k: i for i, k in enumerate(self._order)}
         self._emitted = defaultdict(float, ((k, float(v)) for k, v in state.get("emitted", [])))
         self._total = float(state.get("total", 0.0))
+        if "credits" in state:
+            self._credits = defaultdict(float, ((k, float(v)) for k, v in state.get("credits", [])))
+        else:
+            on_target_total = sum(self._emitted.get(k, 0.0) for k in self._target)
+            self._credits = defaultdict(
+                float,
+                ((k, self._target[k] * on_target_total - self._emitted.get(k, 0.0)) for k in self._target),
+            )
 
 
 class DynamicMixtureController:
@@ -199,11 +239,13 @@ class DynamicMixtureController:
 
     @property
     def version(self) -> int:
-        return self._version
+        with self._lock:
+            return self._version
 
     @property
     def is_live_override(self) -> bool:
-        return self._live_override
+        with self._lock:
+            return self._live_override
 
     def mark_live_override(self, active: bool = True) -> None:
         with self._lock:
@@ -222,6 +264,15 @@ class DynamicMixtureController:
         with self._lock:
             return list(self._weights)
 
+    def _resolve_source_key(self, key: str | int, name_to_idx: Mapping[str, int]) -> int:
+        if isinstance(key, int) and not isinstance(key, bool):
+            if 0 <= key < len(self._weights):
+                return key
+            raise IndexError(f"Mixture source index {key} out of range [0, {len(self._weights)})")
+        if isinstance(key, str) and key in name_to_idx:
+            return name_to_idx[key]
+        raise KeyError(f"Unknown mixture source {key!r}; valid names: {self._names}")
+
     def set_weights(self, new_weights: Sequence[float] | Mapping[str | int, float]) -> list[float]:
         """Atomically update target mixture weights from a sequence or ``{name_or_idx: weight}`` mapping."""
         with self._lock:
@@ -229,12 +280,7 @@ class DynamicMixtureController:
                 resolved = list(self._weights)
                 name_to_idx = {name: i for i, name in enumerate(self._names)}
                 for k, v in new_weights.items():
-                    if isinstance(k, int):
-                        idx = k
-                    elif k in name_to_idx:
-                        idx = name_to_idx[k]
-                    else:
-                        raise KeyError(f"Unknown mixture source {k!r}; valid names: {self._names}")
+                    idx = self._resolve_source_key(k, name_to_idx)
                     resolved[idx] = float(v)
                 normed = _normalize_weights(resolved)
             else:
@@ -263,16 +309,22 @@ class DynamicMixtureController:
         """
         if temperature <= 0.0 or not math.isfinite(temperature):
             raise ValueError(f"temperature must be finite and > 0, got {temperature}")
+        if not math.isfinite(ema_alpha) or not (0.0 < ema_alpha <= 1.0):
+            raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha!r}")
+        if not math.isfinite(min_weight):
+            raise ValueError(f"min_weight must be finite, got {min_weight!r}")
         if not (0.0 <= min_weight < 1.0 / max(1, len(self._weights))):
             min_weight = min(max(0.0, min_weight), 0.5 / max(1, len(self._weights)))
 
         with self._lock:
             name_to_idx = {name: i for i, name in enumerate(self._names)}
             scores = [0.0 for _ in self._weights]
-            provided = set()
+            provided: set[int] = set()
             for key, raw_r in source_rewards.items():
-                idx = key if isinstance(key, int) else name_to_idx[str(key)]
+                idx = self._resolve_source_key(key, name_to_idx)
                 r = float(raw_r)
+                if not math.isfinite(r):
+                    raise ValueError(f"Reward for source {key!r} must be finite, got {raw_r!r}")
                 name = self._names[idx]
                 prev = self._reward_ema.get(name, r)
                 self._reward_ema[name] = (1.0 - ema_alpha) * prev + ema_alpha * r
@@ -289,12 +341,21 @@ class DynamicMixtureController:
             if not provided:
                 return list(self._weights)
 
+            n = len(self._weights)
             max_s = max(scores[i] for i in provided)
-            exp_scores = [
-                math.exp(scores[i] - max_s) if i in provided else self._weights[i] for i in range(len(self._weights))
-            ]
-            raw_normed = _normalize_weights(exp_scores)
-            n = len(raw_normed)
+            prov_exps = {i: math.exp(scores[i] - max_s) for i in provided}
+            prov_sum = sum(prov_exps.values()) or 1.0
+            if len(provided) < n:
+                # Preserve probability mass of unmentioned sources while redistributing among provided sources.
+                provided_mass = sum(self._weights[i] for i in provided)
+                if provided_mass <= 0.0:
+                    provided_mass = len(provided) / n
+                raw_weights = [
+                    (provided_mass * prov_exps[i] / prov_sum) if i in provided else self._weights[i] for i in range(n)
+                ]
+            else:
+                raw_weights = [prov_exps[i] / prov_sum for i in range(n)]
+            raw_normed = _normalize_weights(raw_weights)
             floor_total = min_weight * n
             adjusted = [min_weight + (1.0 - floor_total) * w for w in raw_normed]
             self._weights = _normalize_weights(adjusted)
@@ -505,15 +566,25 @@ class MixtureLaneSource:
         max_repeats: int | Sequence[int | None] | Mapping[str, int | None] | None,
         names: Sequence[str],
     ) -> list[int | None]:
+        def _checked(val: Any) -> int | None:
+            if val is None:
+                return None
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"max_repeats must be an int >= 0 or None, got {val!r}")
+            if val < 0:
+                raise ValueError(f"max_repeats must be >= 0, got {val}")
+            return int(val)
+
         if max_repeats is None:
             return [None for _ in names]
-        if isinstance(max_repeats, int):
-            return [max_repeats for _ in names]
+        if isinstance(max_repeats, (int, bool)):
+            v = _checked(max_repeats)
+            return [v for _ in names]
         if isinstance(max_repeats, Mapping):
-            return [None if max_repeats.get(n) is None else int(max_repeats[n]) for n in names]  # type: ignore[arg-type]
+            return [_checked(max_repeats.get(n)) for n in names]
         if len(max_repeats) != len(names):
             raise ValueError(f"max_repeats length ({len(max_repeats)}) must match sources ({len(names)})")
-        return [None if r is None else int(r) for r in max_repeats]
+        return [_checked(r) for r in max_repeats]
 
     @staticmethod
     def _calibrate_sources(
@@ -530,6 +601,8 @@ class MixtureLaneSource:
             if len(tokens_per_sample) != n:
                 raise ValueError(f"tokens_per_sample length ({len(tokens_per_sample)}) must match sources ({n})")
             costs = [float(x) for x in tokens_per_sample]
+            if any(not math.isfinite(x) or x <= 0.0 for x in costs):
+                raise ValueError(f"tokens_per_sample entries must be finite and > 0, got {tokens_per_sample!r}")
             calibs = [
                 TokenCalibration(
                     tokens_per_byte=DEFAULT_FALLBACK_TOKENS_PER_BYTE,
@@ -544,11 +617,16 @@ class MixtureLaneSource:
 
         tpb_list: list[float] | None = None
         if isinstance(tokens_per_byte, (int, float)):
-            tpb_list = [float(tokens_per_byte) for _ in range(n)]
+            val = float(tokens_per_byte)
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"tokens_per_byte must be finite and > 0, got {tokens_per_byte!r}")
+            tpb_list = [val for _ in range(n)]
         elif tokens_per_byte is not None:
             if len(tokens_per_byte) != n:
                 raise ValueError(f"tokens_per_byte length ({len(tokens_per_byte)}) must match sources ({n})")
             tpb_list = [float(x) for x in tokens_per_byte]
+            if any(not math.isfinite(x) or x <= 0.0 for x in tpb_list):
+                raise ValueError(f"tokens_per_byte entries must be finite and > 0, got {tokens_per_byte!r}")
 
         calibs = []
         costs = []
@@ -767,8 +845,16 @@ class MixtureLaneSource:
         if any(abs(a - b) > 1e-12 for a, b in zip(eff, st["last_weights"])):
             st["last_weights"] = list(eff)
             active_target = {i: eff[i] for i in range(len(eff)) if not st["exhausted"][i] and eff[i] > 0.0}
-            # Forget stale emission history on scheduled/live weight shifts so new weights apply immediately!
-            st["swrr"].update_target(active_target, forget_history=True)
+            # Incremental-credit SWRR keeps deficits bounded in [-1, 1] without clearing history, so
+            # both step jumps AND every-step linear/cosine schedules track immediately without starvation.
+            st["swrr"].update_target(active_target, forget_history=False)
+
+    def close(self) -> None:
+        for child in self._children:
+            child.close()
+        for st in self._lane_state_map.values():
+            for child in st.get("child_sources", ()):
+                child.close()
 
     def next_event_for_lane(self, lane_id: int) -> PipelineRecord | FlushSentinel | LaneEndSentinel:
         """Pull the next mixed record, flush sentinel, or end sentinel for ``lane_id``."""
@@ -852,6 +938,12 @@ class MixtureLaneSource:
                         st["seq_id"] = seq_id + 1
                         st["step"] += 1
                         st["tokens_yielded"] += self._tokens_per_sample[chosen]
+                        prev_chunk = st["last_chunk"].get(chosen)
+                        if prev_chunk is not None and prev_chunk != ev2.chunk_id and self.flush_every_k_chunks > 0:
+                            st["chunks_seen"] += 1
+                            if st["chunks_seen"] >= self.flush_every_k_chunks:
+                                st["chunks_seen"] = 0
+                                st["pending_flush"] = True
                         st["last_chunk"][chosen] = ev2.chunk_id
                         return PipelineRecord(
                             payload=ev2.payload,

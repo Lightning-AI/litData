@@ -18,6 +18,7 @@ import os
 import threading
 from collections import OrderedDict, defaultdict
 from contextlib import suppress
+from copy import deepcopy
 from pathlib import Path
 from time import time
 from typing import Any, Optional
@@ -41,7 +42,7 @@ logger = logging.getLogger("litdata.streaming.config")
 
 _INDEX_CACHE_MAX_ENTRIES = 64
 _INDEX_CACHE_LOCK = threading.Lock()
-_INDEX_CACHE: OrderedDict[tuple[str, int, int, int, int], tuple[list[dict[str, Any]], dict[str, Any], Any]] = (
+_INDEX_CACHE: OrderedDict[tuple[str, int, int, int, int, int], tuple[list[dict[str, Any]], dict[str, Any], Any]] = (
     OrderedDict()
 )
 
@@ -54,10 +55,10 @@ def _load_index_cached(cache_dir: str) -> tuple[list[dict[str, Any]], dict[str, 
     while automatically invalidating whenever index.json changes on disk.
     """
     index_path = os.path.join(cache_dir, _INDEX_FILENAME)
-    stat_key: tuple[str, int, int, int, int] | None = None
+    stat_key: tuple[str, int, int, int, int, int] | None = None
     try:
         st = os.stat(index_path)
-        stat_key = (os.path.abspath(cache_dir), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        stat_key = (os.path.abspath(cache_dir), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
     except OSError:
         stat_key = None
 
@@ -67,7 +68,7 @@ def _load_index_cached(cache_dir: str) -> tuple[list[dict[str, Any]], dict[str, 
             if cached is not None:
                 _INDEX_CACHE.move_to_end(stat_key)
                 chunks, raw_cfg, parsed_spec = cached
-                return chunks, dict(raw_cfg), parsed_spec
+                return [dict(c) for c in chunks], deepcopy(raw_cfg), parsed_spec
 
     data = load_index_file(cache_dir)
     chunks = data["chunks"]
@@ -76,7 +77,7 @@ def _load_index_cached(cache_dir: str) -> tuple[list[dict[str, Any]], dict[str, 
 
     if stat_key is not None:
         with _INDEX_CACHE_LOCK:
-            _INDEX_CACHE[stat_key] = (chunks, dict(raw_cfg), parsed_spec)
+            _INDEX_CACHE[stat_key] = ([dict(c) for c in chunks], deepcopy(raw_cfg), parsed_spec)
             _INDEX_CACHE.move_to_end(stat_key)
             while len(_INDEX_CACHE) > _INDEX_CACHE_MAX_ENTRIES:
                 _INDEX_CACHE.popitem(last=False)
@@ -224,11 +225,19 @@ class ChunksConfig:
     def clone_for_worker(self, item_loader: BaseItemLoader) -> "ChunksConfig":
         """Create a lightweight worker view sharing immutable chunk index & metadata."""
         self.prepopulate_chunk_meta()
-        clone = object.__new__(ChunksConfig)
+        clone = object.__new__(type(self))
         clone.__dict__.update(self.__dict__)
         clone._item_loader = item_loader
         clone._skip_chunk_indexes_deletion = None
         clone._shared_chunk_indexes = set()
+        clone._chunk_meta_cache = {}
+        clone._file_published = {}
+        clone._file_published_lock = threading.Lock()
+        if self._remote_dir and self._chunks is not None:
+            clone._downloader = get_downloader(
+                self._remote_dir, self._cache_dir, self._chunks, self._storage_options, self._session_options
+            )
+            clone._downloader._on_file_published = clone.notify_file_published
         return clone
 
     def can_delete(self, chunk_index: int) -> bool:
@@ -507,13 +516,16 @@ class ChunksConfig:
                 zero_based.append((start, end))
                 ends.append(end)
                 start = end
-            self.zero_based_roi = zero_based
+            # Publish ends BEFORE zero_based_roi so readers never see zero_based_roi without ends.
             self._zero_based_roi_ends = ends
+            self.zero_based_roi = zero_based
 
-        if index >= 0 and self._zero_based_roi_ends is not None:
-            chunk_index = bisect.bisect_right(self._zero_based_roi_ends, index)
-            if chunk_index < len(self.zero_based_roi):
-                internal = self.zero_based_roi[chunk_index]
+        ends_opt = self._zero_based_roi_ends
+        zero_based = self.zero_based_roi
+        if index >= 0 and ends_opt is not None and zero_based is not None:
+            chunk_index = bisect.bisect_right(ends_opt, index)
+            if chunk_index < len(zero_based):
+                internal = zero_based[chunk_index]
                 if internal[0] <= index < internal[1]:
                     real_index_to_read_from = self._intervals[chunk_index][1] + (index - internal[0])
                     return real_index_to_read_from, chunk_index

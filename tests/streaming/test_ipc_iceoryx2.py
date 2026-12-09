@@ -676,3 +676,93 @@ def test_spsc_sub_first_full_buffer_backpressure() -> None:
         consumer.close()
         proc.join(timeout=15.0)
         assert proc.exitcode == 0
+
+
+def test_ipc_validation_corrupted_frames_and_edge_types() -> None:
+    """Validate frame header/leaf bounds, reject unsafe dtypes, and handle conj/neg, scalars & empty views."""
+    import struct
+
+    # 1. Reject unsafe dtypes (object, structured) on encode.
+    with pytest.raises(TypeError):
+        pack_pytree_into_buffer(np.array(["a", "b"], dtype=object))
+    with pytest.raises(TypeError):
+        pack_pytree_into_buffer({"x": np.zeros(4, dtype=[("a", "i4"), ("b", "f4")])})
+
+    # 2. Edge types: conj/neg CPU tensors, np.generic scalars, empty multi-dim memoryview, bytes subclasses.
+    class _MyBytes(bytes):
+        pass
+
+    base_c = torch.tensor([1.0 + 2.0j, -3.0 + 4.0j], dtype=torch.complex64)
+    base_n = torch.tensor([2.0, -5.0], dtype=torch.float32)
+    empty_mv = memoryview(np.empty((0, 3), dtype=np.float32))
+    payload = {
+        "conj": base_c.conj(),
+        "neg": base_n.neg(),
+        "np_int": np.int64(99),
+        "np_float": np.float32(1.5),
+        "empty_mv": empty_mv,
+        "sub_bytes": _MyBytes(b"hello"),
+    }
+    buf = pack_pytree_into_buffer(payload)
+    out = unpack_pytree_from_buffer(buf, zero_copy=False)
+    assert torch.equal(out["conj"], payload["conj"].resolve_conj())
+    assert torch.equal(out["neg"], payload["neg"].resolve_neg())
+    assert out["np_int"] == 99
+    assert abs(out["np_float"] - 1.5) < 1e-6
+    assert len(out["empty_mv"]) == 0
+    assert out["sub_bytes"] == b"hello"
+
+    # 3. Corrupted header: meta_len exceeding data_offset must raise ValueError, not crash.
+    bad_hdr = bytearray(buf)
+    magic, version, kind, flags, _meta_len, data_offset, data_len = struct.unpack_from("<4sBBHIIQ", bad_hdr, 0)
+    struct.pack_into("<4sBBHIIQ", bad_hdr, 0, magic, version, kind, flags, data_offset + 100, data_offset, data_len)
+    with pytest.raises(ValueError, match="Corrupted frame"):
+        unpack_pytree_from_buffer(bad_hdr, zero_copy=False)
+
+
+def test_ipc_lease_refuses_premature_release_and_closed_try_recv() -> None:
+    """ShmSampleLease refuses release() while views exist; try_recv on closed channel raises ChannelClosedError."""
+    with Iceoryx2SPSCChannel("lease_guard", role="both", buffer_size=4, max_borrowed_samples=4) as ch:
+        assert ch.send({"arr": np.arange(64, dtype=np.int32)})
+        decoded, lease = ch.recv(zero_copy=True, return_lease=True)
+        assert lease is not None
+        with pytest.raises(BufferError):
+            lease.release()
+        del decoded
+        gc.collect()
+        lease.release()
+        assert lease.released
+
+        # role="both" send_eof(wait_ack=True) must not self-deadlock waiting for ACK.
+        ch.send_eof(wait_ack=True, ack_timeout_s=1.0)
+        assert ch.recv(timeout_s=1.0) is EndOfStream
+
+    from litdata.streaming.ipc_iceoryx2 import ChannelClosedError
+
+    with pytest.raises(ChannelClosedError):
+        ch.try_recv()
+
+
+def _empty_shard_producer_proc(cfg: Any) -> None:
+    ch = Iceoryx2SPSCChannel.from_config(cfg, role="producer")
+    try:
+        # Empty shard: immediately send_eof() without sending any data batches first.
+        ch.send_eof(wait_ack=True, ack_timeout_s=10.0)
+    finally:
+        ch.close()
+
+
+def test_ipc_empty_shard_send_eof_waits_for_consumer() -> None:
+    """An empty producer shard calling send_eof() before consumer opens still delivers EndOfStream cleanly."""
+    cfg = ChannelConfig(channel_name="empty_eof", run_id=f"empty_{os.getpid()}", connect_timeout_s=10.0)
+    ctx = mp.get_context("spawn")
+    proc = ctx.Process(target=_empty_shard_producer_proc, args=(cfg,))
+    proc.start()
+    try:
+        # Delay consumer startup so producer enters send_eof() before subscriber exists.
+        time.sleep(0.3)
+        with Iceoryx2SPSCChannel.from_config(cfg, role="consumer") as consumer:
+            assert consumer.recv(timeout_s=10.0) is EndOfStream
+    finally:
+        proc.join(timeout=10.0)
+        assert proc.exitcode == 0

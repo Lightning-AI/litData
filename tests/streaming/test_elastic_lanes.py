@@ -540,3 +540,130 @@ def test_logical_lane_plan_more_lanes_than_chunks():
         seen.extend(plan.iter_lane(lid))
     assert len(seen) == 1600
     assert len(set(seen)) == 1600
+
+
+def test_combined_multi_resume_no_exponential_step_blowup():
+    """Repeated elastic save -> merge -> resume cycles must accumulate step & tokens linearly, never O(W^K)."""
+    ds_a = [f"a_{i}" for i in range(200)]
+    ds_b = [f"b_{i}" for i in range(200)]
+
+    merged: dict | None = None
+    total_yielded = 0
+    for _round in range(3):
+        states = []
+        for rank in range(2):
+            ds = _RelaxedCombinedDataset(
+                [ds_a, ds_b],
+                seed=42,
+                weights=[0.5, 0.5],
+                iterate_over_all=False,
+                exhaustion_policy="redistribute",
+                num_lanes=4,
+                world_size=2,
+                global_rank=rank,
+                weight_mode="tokens",
+                tokens_per_sample=[10.0, 20.0],
+            )
+            if merged is not None:
+                ds.load_elastic_state_dict(merged)
+            it = iter(ds)
+            for _ in range(10):
+                next(it)
+                total_yielded += 1
+            states.append(ds.elastic_state_dict())
+        merged = CombinedStreamingDataset.merge_elastic_state_dicts(states)
+
+    assert merged is not None
+    # 3 rounds * 2 ranks * 10 items = 60 total steps (previously blew up exponentially to 140+!).
+    assert merged["mixer"]["step"] == total_yielded == 60
+    assert 600.0 <= merged["mixer"]["tokens_yielded"] <= 1200.0
+
+
+def test_combined_per_stream_resume_clear_live_weights_and_pickle(tmp_path):
+    """per_stream resume, clear_live_weights(), WeightSchedule.cooldown(start_at=0), and post-iter pickle work."""
+    import pickle
+
+    # 1. WeightSchedule.cooldown(start_at=0) works without ValueError.
+    sched = WeightSchedule.cooldown([0.5, 0.5], [0.1, 0.9], start_at=0, end_at=100)
+    assert sched.weights_at(0) == [0.5, 0.5]
+    assert sched.weights_at(100) == [0.1, 0.9]
+
+    # 2. per_stream mid-batch resume produces exact deterministic continuation + picklable after iter.
+    dir_a = str(tmp_path / "per_stream_a")
+    dir_b = str(tmp_path / "per_stream_b")
+    for d, prefix in ((dir_a, "a"), (dir_b, "b")):
+        c = Cache(d, chunk_size=10)
+        for i in range(40):
+            c[i] = f"{prefix}_{i}"
+        c.done()
+        c.merge()
+
+    full_ds = CombinedStreamingDataset(
+        [StreamingDataset(dir_a, shuffle=False), StreamingDataset(dir_b, shuffle=False)],
+        seed=7,
+        weights=[0.5, 0.5],
+        batching_method="per_stream",
+        iterate_over_all=False,
+        rng_mode="counter",
+    )
+    full_ds.batch_size = 4
+    full_items = list(full_ds)
+    assert pickle.loads(pickle.dumps(full_ds)) is not None  # noqa: S301
+
+    part_ds = CombinedStreamingDataset(
+        [StreamingDataset(dir_a, shuffle=False), StreamingDataset(dir_b, shuffle=False)],
+        seed=7,
+        weights=[0.5, 0.5],
+        batching_method="per_stream",
+        iterate_over_all=False,
+        rng_mode="counter",
+    )
+    part_ds.batch_size = 4
+    it = iter(part_ds)
+    prefix_items = [next(it) for _ in range(14)]  # Stop mid-batch (14 % 4 == 2)
+    snap = part_ds.state_dict(num_workers=0, batch_size=4, include_mixer_state=True)
+
+    resumed_ds = CombinedStreamingDataset(
+        [StreamingDataset(dir_a, shuffle=False), StreamingDataset(dir_b, shuffle=False)],
+        seed=7,
+        weights=[0.5, 0.5],
+        batching_method="per_stream",
+        iterate_over_all=False,
+        rng_mode="counter",
+    )
+    resumed_ds.batch_size = 4
+    resumed_ds.load_state_dict(snap)
+    suffix = list(resumed_ds)
+    assert prefix_items + suffix == full_items
+
+    # 3. clear_live_weights restores base weights.
+    part_ds.set_weights([0.9, 0.1])
+    assert part_ds.get_weights() == [0.9, 0.1]
+    part_ds.clear_live_weights()
+    assert part_ds.get_weights() == [0.5, 0.5]
+
+    # 4. Negative / bool max_repeats rejected.
+    with pytest.raises(ValueError, match="max_repeats"):
+        _RelaxedCombinedDataset([[1, 2], [3, 4]], max_repeats=-1)
+    with pytest.raises(ValueError, match="max_repeats"):
+        _RelaxedCombinedDataset([[1, 2], [3, 4]], max_repeats=True)  # type: ignore[arg-type]
+
+
+def test_elastic_merge_mixed_epochs_reshuffle_on_repeat():
+    """ElasticLaneScheduler.merge_state_dicts(allow_mixed_epochs=True) merges ranks on different repeat epochs."""
+    intervals = [(i * 10, i * 10, (i + 1) * 10, (i + 1) * 10) for i in range(4)]
+    plan0 = LogicalLanePlan(intervals, num_lanes=4, seed=42, epoch=0, shuffle=True)
+    plan1 = plan0.for_epoch(1)
+    sched_r0 = ElasticLaneScheduler(plan0, world_size=2, global_rank=0)
+    sched_r1 = ElasticLaneScheduler(plan1, world_size=2, global_rank=1)
+    sched_r0.next_for_lane(0)
+    sched_r1.next_for_lane(2)
+
+    s0 = sched_r0.state_dict()
+    s1 = sched_r1.state_dict()
+    with pytest.raises(ValueError, match="mismatched epoch"):
+        ElasticLaneScheduler.merge_state_dicts([s0, s1])
+    merged = ElasticLaneScheduler.merge_state_dicts([s0, s1], allow_mixed_epochs=True)
+    assert len(merged["lanes"]) == 4
+    assert merged["lanes"]["0"]["epoch"] == 0
+    assert merged["lanes"]["2"]["epoch"] == 1

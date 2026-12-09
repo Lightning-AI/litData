@@ -86,17 +86,18 @@ class ReplayBuffer:
         item_list = list(items)
         if priorities is not None and len(priorities) != len(item_list):
             raise ValueError(f"priorities length ({len(priorities)}) must match items ({len(item_list)})")
+        validated: list[tuple[Any, float]] = []
+        if priorities is None:
+            validated = [(it, 1.0) for it in item_list]
+        else:
+            for it, p in zip(item_list, priorities):
+                pf = float(p)
+                if not math.isfinite(pf) or pf <= 0.0:
+                    raise ValueError(f"priority must be finite and positive, got {p!r}")
+                validated.append((it, pf))
         with self._lock:
-            if priorities is None:
-                for it in item_list:
-                    self._items.append((it, 1.0))
-            else:
-                for it, p in zip(item_list, priorities):
-                    pf = float(p)
-                    if not math.isfinite(pf) or pf <= 0.0:
-                        raise ValueError(f"priority must be finite and positive, got {p!r}")
-                    self._items.append((it, pf))
-            self._total_pushed += len(item_list)
+            self._items.extend(validated)
+            self._total_pushed += len(validated)
 
     def clear(self) -> None:
         with self._lock:
@@ -111,10 +112,12 @@ class ReplayBuffer:
             if not self._prioritized:
                 idx = rng.randrange(n)
             else:
+                max_p = max(p for _, p in self._items)
+                inv_max = 1.0 / max_p if max_p > 0.0 else 1.0
                 cum: list[float] = []
                 total = 0.0
                 for _, p in self._items:
-                    total += p
+                    total += p * inv_max
                     cum.append(total)
                 idx = bisect_right(cum, rng.random() * total, 0, n - 1)
             item, _ = self._items[idx]
@@ -186,7 +189,7 @@ class GroupRepeatOp(Operator):
         out: list[PipelineRecord] = []
         for g_idx in range(self.group_size):
             if isinstance(payload, Mapping):
-                copy_payload: dict[str, Any] = dict(payload)
+                copy_payload: dict[str, Any] = deepcopy(dict(payload))
                 copy_payload[self.group_id_field] = group_id
                 copy_payload[self.group_idx_field] = g_idx
                 copy_payload[self.group_size_field] = self.group_size
@@ -194,7 +197,7 @@ class GroupRepeatOp(Operator):
                     copy_payload[self.id_field] = group_id
             else:
                 copy_payload = {
-                    "prompt": payload,
+                    "prompt": deepcopy(payload),
                     self.id_field: group_id,
                     self.group_id_field: group_id,
                     self.group_idx_field: g_idx,

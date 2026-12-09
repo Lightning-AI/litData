@@ -179,6 +179,7 @@ class DatasetLaneSource:
         )
 
         # Per-lane lazy state: only created for lanes actually accessed on this rank.
+        self._epoch_plans: dict[int, LogicalLanePlan] = {self.epoch: self.plan}
         self._cursors: dict[int, LaneCursor] = {}
         self._chunk_items_cache: dict[int, tuple[int, list[int]]] = {}
         self._seq_ids: dict[int, int] = {}
@@ -194,6 +195,13 @@ class DatasetLaneSource:
     def total_items(self) -> int:
         return self.plan.total_items
 
+    def _plan_for_epoch(self, epoch: int) -> LogicalLanePlan:
+        plan = self._epoch_plans.get(epoch)
+        if plan is None:
+            plan = self.plan.for_epoch(epoch)
+            self._epoch_plans[epoch] = plan
+        return plan
+
     def _ensure_lane(self, lane_id: int) -> LaneCursor:
         cursor = self._cursors.get(lane_id)
         if cursor is None:
@@ -208,7 +216,7 @@ class DatasetLaneSource:
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
-        self.plan = self.plan.for_epoch(self.epoch)
+        self.plan = self._plan_for_epoch(self.epoch)
         self._cursors.clear()
         self._chunk_items_cache.clear()
         self._seq_ids.clear()
@@ -218,6 +226,10 @@ class DatasetLaneSource:
 
     def set_flush_every_k_chunks(self, k: int) -> None:
         self.flush_every_k_chunks = max(0, int(k))
+
+    def close(self) -> None:
+        if isinstance(self.dataset, StreamingDataset) and hasattr(self.dataset, "_close_reader"):
+            self.dataset._close_reader()
 
     def clone_fresh(self) -> DatasetLaneSource:
         """Create a lightweight clone sharing the immutable dataset & plan but fresh cursors."""
@@ -234,10 +246,12 @@ class DatasetLaneSource:
         clone._item_loader = self._item_loader
         clone._dataset_kwargs = dict(self._dataset_kwargs)
         clone.plan = self.plan
+        clone._epoch_plans = dict(self._epoch_plans)
         if isinstance(self.dataset, StreamingDataset) and hasattr(self.dataset, "_make_thread_worker_dataset"):
             # Thread-private StreamingDataset clone shares immutable ChunksConfig & index but owns
             # an independent Cache/ItemLoader/mmap state (zero cross-thread lock contention).
-            w_ds = self.dataset._make_thread_worker_dataset(worker_id=0, num_workers=1)
+            shared_reader = getattr(self.dataset.cache, "_reader", None) if self.dataset.cache is not None else None
+            w_ds = self.dataset._make_thread_worker_dataset(worker_id=0, num_workers=1, shared_reader=shared_reader)
             w_ds._on_demand_bytes = False
             if w_ds.cache is not None and getattr(w_ds.cache, "_reader", None) is not None:
                 w_ds.cache._reader.on_demand_bytes = False
@@ -294,10 +308,9 @@ class DatasetLaneSource:
 
     def restore_lane_state(self, lane_id: int, state: Mapping[str, Any]) -> None:
         cursor = LaneCursor.from_dict(state["cursor"])
-        if cursor.epoch != self.epoch:
-            self.set_epoch(cursor.epoch)
-        chunks = self.plan.lane_chunks(lane_id)
-        if cursor.chunk_pos >= len(chunks) or self.plan.lane_length(lane_id) == 0:
+        plan = self._plan_for_epoch(cursor.epoch)
+        chunks = plan.lane_chunks(lane_id)
+        if cursor.chunk_pos >= len(chunks) or plan.lane_length(lane_id) == 0:
             cursor.exhausted = True
         self._cursors[lane_id] = cursor
         self._chunk_items_cache.pop(lane_id, None)
@@ -323,8 +336,9 @@ class DatasetLaneSource:
         if cursor.exhausted:
             return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
 
-        chunks = self.plan.lane_chunks(lane_id)
-        can_evict = not self.plan.uses_subchunk_partitioning
+        plan = self._plan_for_epoch(cursor.epoch)
+        chunks = plan.lane_chunks(lane_id)
+        can_evict = not plan.uses_subchunk_partitioning
         is_streaming = isinstance(self.dataset, StreamingDataset)
         while cursor.chunk_pos < len(chunks):
             chunk_index = chunks[cursor.chunk_pos]
@@ -332,7 +346,7 @@ class DatasetLaneSource:
             if cached is not None and cached[0] == cursor.chunk_pos:
                 items = cached[1]
             else:
-                items = self.plan.lane_chunk_items(lane_id, cursor.chunk_pos)
+                items = plan.lane_chunk_items(lane_id, cursor.chunk_pos)
                 self._chunk_items_cache[lane_id] = (cursor.chunk_pos, items)
             if cursor.item_pos < len(items):
                 item_index = items[cursor.item_pos]
@@ -349,7 +363,7 @@ class DatasetLaneSource:
                     cursor.item_pos = 0
                     self._chunk_items_cache.pop(lane_id, None)
                     while cursor.chunk_pos < len(chunks):
-                        if self.plan.lane_segment_len(lane_id, cursor.chunk_pos) > 0:
+                        if plan.lane_segment_len(lane_id, cursor.chunk_pos) > 0:
                             break
                         cursor.chunk_pos += 1
                     if cursor.chunk_pos >= len(chunks):

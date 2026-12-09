@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import copy
 import logging
 import os
@@ -52,24 +53,20 @@ from litdata.utilities.dataset_utilities import (
     subsample_streaming_dataset,
 )
 from litdata.utilities.encryption import Encryption
-from litdata.utilities.env import _DistributedEnv, _is_in_dataloader_worker, _WorkerEnv
+from litdata.utilities.env import (
+    _DistributedEnv,
+    _is_in_dataloader_worker,
+    _WorkerEnv,
+    get_thread_worker_env,
+)
+from litdata.utilities.env import (
+    set_thread_worker_env as set_thread_worker_env,
+)
 from litdata.utilities.format import _convert_bytes_to_int, _is_absolute_cache_size, _parse_max_cache_size
 from litdata.utilities.hf_dataset import index_hf_dataset
 from litdata.utilities.shuffle import _get_shared_chunks
 
 logger = logging.getLogger("litdata.streaming.dataset")
-
-_THREAD_WORKER_ENV = threading.local()
-
-
-def set_thread_worker_env(worker_env: _WorkerEnv | None) -> None:
-    """Bind a per-thread ``_WorkerEnv`` for threaded ``StreamingDataLoader`` workers."""
-    _THREAD_WORKER_ENV.worker_env = worker_env
-
-
-def get_thread_worker_env() -> _WorkerEnv | None:
-    """Return the active thread-local ``_WorkerEnv``, or ``None`` if unset."""
-    return getattr(_THREAD_WORKER_ENV, "worker_env", None)
 
 
 class StreamingDataset(IterableDataset):
@@ -616,6 +613,10 @@ class StreamingDataset(IterableDataset):
             drop_last,
             item_window,
             self.posix_fast.window_shuffle if self.posix_fast is not None else False,
+            self.input_dir.path,
+            tuple(self.subsampled_files) if self.subsampled_files is not None else None,
+            tuple(self.region_of_interest) if self.region_of_interest is not None else None,
+            self.max_cache_size,
         )
 
     def prepare_shared_plan(
@@ -726,13 +727,23 @@ class StreamingDataset(IterableDataset):
         reader = getattr(cache, "_reader", None)
         if reader is None:
             return
-        reader._release_shared_locks()
+        # Stop & join background PrepareChunksThread BEFORE closing mmaps or releasing .cnt locks
+        # so the prefetch thread cannot concurrently touch a closing loader or delete a chunk in use.
+        prep = getattr(reader, "_prepare_thread", None)
+        if prep is not None:
+            reader._prepare_thread = None
+            if not getattr(prep, "_has_exited", True):
+                with contextlib.suppress(Exception):
+                    prep.force_stop()
+                if prep.is_alive() and prep is not threading.current_thread():
+                    with contextlib.suppress(Exception):
+                        prep.join(timeout=5.0)
         closer = getattr(reader._item_loader, "_close_open_chunk", None)
         if closer is not None:
-            closer()
-        if reader._prepare_thread is not None and not reader._prepare_thread._has_exited:
-            reader._prepare_thread.force_stop()
-            reader._prepare_thread = None
+            with contextlib.suppress(Exception):
+                closer()
+        with contextlib.suppress(Exception):
+            reader._release_shared_locks()
 
     def __iter__(self) -> "StreamingDataset":
         if self.window_direct_io:
@@ -1316,9 +1327,6 @@ class StreamingDataset(IterableDataset):
     def _advance_chunk_for_batch(self) -> bool:
         """Load the next chunk's index deque. Returns False if this worker is exhausted."""
         if self.num_chunks is not None and self.worker_next_chunk_index >= self.num_chunks:
-            self.current_epoch += 1
-            self.reset_state_dict()
-            self.on_demand_bytes = True
             return False
 
         self.consumed_sample_count_in_curr_chunk = 0
@@ -1372,6 +1380,9 @@ class StreamingDataset(IterableDataset):
             while not upcoming:
                 if not self._advance_chunk_for_batch():
                     if not items or (drop_last and len(items) < batch_size):
+                        self.current_epoch += 1
+                        self.reset_state_dict()
+                        self.on_demand_bytes = True
                         raise StopIteration
                     return items
                 upcoming = self.upcoming_indexes
@@ -1598,7 +1609,9 @@ class StreamingDataset(IterableDataset):
             "worker_chunks": [],
             "worker_intervals": [],
             "current_indexes": [],
+            "upcoming_indexes": deque(),
             "chunk_index": 0,
+            "worker_next_chunk_index": 0,
             "num_chunks": None,
             "global_index": 0,
             "index": 0,
@@ -1608,6 +1621,12 @@ class StreamingDataset(IterableDataset):
             "random_state": None,
             "shuffler": None,
             "_state_dict": None,
+            "_precomputed_plan": None,
+            "_thread_shared_reader": None,
+            "_forced_worker_env": None,
+            "_fast_local_ready": False,
+            "_elastic_item_lists": None,
+            "_elastic_drop_first": None,
             "num_workers": 1,
             "batch_size": 1,
         }
