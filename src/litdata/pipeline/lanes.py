@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
 from typing import Any
 
 from litdata.pipeline.types import FlushSentinel, LaneEndSentinel, PipelineRecord
@@ -95,13 +94,13 @@ def _resolve_source_plan(
         target_chunks = max(num_lanes * 2, 1)
         csize = max(1, (total + target_chunks - 1) // target_chunks) if total > 0 else 1
 
-    intervals = []
+    seq_intervals: list[list[int]] = []
     for start in range(0, total, csize):
         end = min(total, start + csize)
-        intervals.append([start, start, end, end])
+        seq_intervals.append([start, start, end, end])
 
     plan = LogicalLanePlan(
-        intervals,
+        seq_intervals,
         num_lanes=num_lanes,
         seed=seed,
         epoch=epoch,
@@ -219,9 +218,11 @@ class DatasetLaneSource:
             # an independent Cache/ItemLoader/mmap state (zero cross-thread lock contention).
             w_ds = self.dataset._make_thread_worker_dataset(worker_id=0, num_workers=1)
             clone.dataset = w_ds
-            clone._reader = lambda chunk_index, item_index, _ds=w_ds: _ds[
-                ChunkedIndex(index=item_index, chunk_index=chunk_index)
-            ]
+
+            def _read_clone(chunk_index: int, item_index: int, _ds: Any = w_ds) -> Any:
+                return _ds[ChunkedIndex(index=item_index, chunk_index=chunk_index)]
+
+            clone._reader = _read_clone
         else:
             clone.dataset = self.dataset
             clone._reader = self._reader
@@ -352,7 +353,7 @@ class TailLaneMultiplexer:
         self._n = len(self.owned_lanes)
         self._rr_pos: int = int(rr_pos) % self._n if self._n > 0 else 0
         self._buffers: dict[int, deque[Any]] = {lid: deque() for lid in self.owned_lanes}
-        self._done: dict[int, bool] = {lid: False for lid in self.owned_lanes}
+        self._done: dict[int, bool] = dict.fromkeys(self.owned_lanes, False)
 
     @property
     def rr_pos(self) -> int:

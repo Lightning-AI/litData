@@ -13,9 +13,7 @@
 
 from __future__ import annotations
 
-import json
 import os
-import sys
 import threading
 import time
 from collections import Counter, defaultdict
@@ -29,7 +27,6 @@ from litdata.pipeline import (
     Pipeline,
     ReorderBuffer,
     ReplayBuffer,
-    WeightSchedule,
 )
 from litdata.streaming.cache import Cache
 
@@ -52,10 +49,17 @@ def _assert_valid_flat_pack(pack: dict, seq_len: int, pad_token_id: int = 0) -> 
     mask = pack["attention_mask"]
     num_docs = pack["num_docs"]
 
-    assert isinstance(input_ids, np.ndarray) and input_ids.dtype == np.int64 and input_ids.shape == (seq_len,)
-    assert isinstance(pos_ids, np.ndarray) and pos_ids.dtype == np.int64 and pos_ids.shape == (seq_len,)
-    assert isinstance(cu_seqlens, np.ndarray) and cu_seqlens.dtype == np.int32
-    assert isinstance(mask, np.ndarray) and mask.dtype == np.bool_ and mask.shape == (seq_len,)
+    assert isinstance(input_ids, np.ndarray)
+    assert input_ids.dtype == np.int64
+    assert input_ids.shape == (seq_len,)
+    assert isinstance(pos_ids, np.ndarray)
+    assert pos_ids.dtype == np.int64
+    assert pos_ids.shape == (seq_len,)
+    assert isinstance(cu_seqlens, np.ndarray)
+    assert cu_seqlens.dtype == np.int32
+    assert isinstance(mask, np.ndarray)
+    assert mask.dtype == np.bool_
+    assert mask.shape == (seq_len,)
     assert num_docs >= 1
     assert len(cu_seqlens) == num_docs + 1
     assert int(cu_seqlens[0]) == 0
@@ -139,7 +143,8 @@ def test_pretraining_pipeline_from_path_with_tiktoken_pack_and_batch(tmpdir):
         assert b["input_ids"].shape == (bsz, seq_len)
         assert b["position_ids"].shape == (bsz, seq_len)
         assert b["attention_mask"].shape == (bsz, seq_len)
-        assert isinstance(b["cu_seqlens"], list) and len(b["cu_seqlens"]) == bsz
+        assert isinstance(b["cu_seqlens"], list)
+        assert len(b["cu_seqlens"]) == bsz
         assert b["num_docs"].shape == (bsz,)
         for i in range(bsz):
             _assert_valid_flat_pack(
@@ -192,7 +197,7 @@ def test_best_fit_packs_tighter_than_first_fit_on_constructed_case():
     # best_fit places len=2 into Bin1 (exact fit 10/10, emitted immediately!),
     # while first_fit places len=2 into Bin0 (8/10, not emitted yet).
     docs = [
-        {"input_ids": np.arange(1, 7, dtype=np.int64)},   # len 6 -> bin 0
+        {"input_ids": np.arange(1, 7, dtype=np.int64)},  # len 6 -> bin 0
         {"input_ids": np.arange(10, 18, dtype=np.int64)},  # len 8 -> bin 1
         {"input_ids": np.arange(20, 22, dtype=np.int64)},  # len 2
         {"input_ids": np.arange(30, 34, dtype=np.int64)},  # len 4
@@ -509,14 +514,8 @@ def test_runner_parity_inline_vs_thread_vs_process_and_threaded_checkpoint():
     )
 
     inline_out = [_serialize_batch(b) for b in base.with_runtime(runner="inline", num_workers=1)]
-    thread_out = [
-        _serialize_batch(b)
-        for b in base.with_runtime(runner="thread", num_workers=4, prefetch_factor=3)
-    ]
-    process_out = [
-        _serialize_batch(b)
-        for b in base.with_runtime(runner="process", num_workers=1)
-    ]
+    thread_out = [_serialize_batch(b) for b in base.with_runtime(runner="thread", num_workers=4, prefetch_factor=3)]
+    process_out = [_serialize_batch(b) for b in base.with_runtime(runner="process", num_workers=1)]
 
     assert len(inline_out) > 10
     assert thread_out == inline_out, "Threaded runner must match inline runner bit-for-bit!"
@@ -603,4 +602,5 @@ def test_free_threaded_concurrency_stress():
 
     assert len(batches) > 0
     for b in batches:
-        assert b["input_ids"].ndim == 2 and b["input_ids"].shape[1] == 64
+        assert b["input_ids"].ndim == 2
+        assert b["input_ids"].shape[1] == 64

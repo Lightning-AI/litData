@@ -609,16 +609,45 @@ class LogicalLanePlan:
             order = np.random.RandomState([self.seed, self.epoch]).permutation(order).tolist()
 
         lane_chunks: list[list[int]] = [[] for _ in range(self.num_lanes)]
-        if chunk_assignment == "interleaved":
+        # Each segment is (chunk_index, sub_start, sub_end) within chunk_items(chunk_index).
+        lane_segments: list[list[tuple[int, int, int]]] = [[] for _ in range(self.num_lanes)]
+        if 0 < self._n_chunks < self.num_lanes:
+            # When num_lanes exceeds n_chunks, partition each chunk permuted item sequence
+            # into disjoint balanced slices across lanes so every rank stays active with 0 overlaps.
+            all_lane_ids = list(range(self.num_lanes))
             for pos, chunk_idx in enumerate(order):
-                lane_chunks[pos % self.num_lanes].append(chunk_idx)
+                roi_start, roi_end = self._rois[chunk_idx]
+                chunk_len = max(0, roi_end - roi_start)
+                chunk_lanes = _balanced_slice(all_lane_ids, self._n_chunks, pos)
+                base, rem = divmod(chunk_len, len(chunk_lanes))
+                cursor = 0
+                for sub_i, lid in enumerate(chunk_lanes):
+                    sub_len = base + (1 if sub_i < rem else 0)
+                    if sub_len > 0:
+                        lane_chunks[lid].append(chunk_idx)
+                        lane_segments[lid].append((chunk_idx, cursor, cursor + sub_len))
+                    cursor += sub_len
+        elif chunk_assignment == "interleaved":
+            for pos, chunk_idx in enumerate(order):
+                roi_start, roi_end = self._rois[chunk_idx]
+                chunk_len = max(0, roi_end - roi_start)
+                lid = pos % self.num_lanes
+                lane_chunks[lid].append(chunk_idx)
+                lane_segments[lid].append((chunk_idx, 0, chunk_len))
         else:
             for lane_id in range(self.num_lanes):
-                lane_chunks[lane_id] = _balanced_slice(order, self.num_lanes, lane_id)
+                chunks_for_lane = _balanced_slice(order, self.num_lanes, lane_id)
+                lane_chunks[lane_id] = chunks_for_lane
+                for chunk_idx in chunks_for_lane:
+                    roi_start, roi_end = self._rois[chunk_idx]
+                    lane_segments[lane_id].append((chunk_idx, 0, max(0, roi_end - roi_start)))
 
         self._lane_chunks: tuple[tuple[int, ...], ...] = tuple(tuple(c) for c in lane_chunks)
+        self._lane_segments: tuple[tuple[tuple[int, int, int], ...], ...] = tuple(
+            tuple(segs) for segs in lane_segments
+        )
         self._lane_lengths: tuple[int, ...] = tuple(
-            sum(max(0, self._rois[c][1] - self._rois[c][0]) for c in chunks) for chunks in self._lane_chunks
+            sum(sub_end - sub_start for _, sub_start, sub_end in segs) for segs in self._lane_segments
         )
         self._total_items = sum(self._lane_lengths)
 
@@ -691,6 +720,18 @@ class LogicalLanePlan:
             return [lane_id for idx, lane_id in enumerate(rank_lanes) if idx % num_workers == worker_rank]
         return _balanced_slice(rank_lanes, num_workers, worker_rank)
 
+    def lane_chunk_items(self, lane_id: int, chunk_pos: int) -> list[int]:
+        """Return the deterministic item visit slice for ``(lane_id, chunk_pos)``."""
+        chunk_index, sub_start, sub_end = self._lane_segments[lane_id][chunk_pos]
+        items = self.chunk_items(chunk_index)
+        if sub_start == 0 and sub_end == len(items):
+            return items
+        return items[sub_start:sub_end]
+
+    def lane_segment_len(self, lane_id: int, chunk_pos: int) -> int:
+        _, sub_start, sub_end = self._lane_segments[lane_id][chunk_pos]
+        return max(0, sub_end - sub_start)
+
     def iter_lane(
         self,
         lane_id: int,
@@ -702,7 +743,7 @@ class LogicalLanePlan:
         chunks = self._lane_chunks[lane_id]
         for pos in range(max(0, start_chunk_pos), len(chunks)):
             chunk_index = chunks[pos]
-            items = self.chunk_items(chunk_index)
+            items = self.lane_chunk_items(lane_id, pos)
             offset = max(0, start_item_pos) if pos == start_chunk_pos else 0
             for item in items[offset:]:
                 yield (chunk_index, item)
@@ -821,7 +862,7 @@ class ElasticLaneScheduler:
             if cached is not None and cached[0] == cursor.chunk_pos:
                 items = cached[1]
             else:
-                items = self.plan.chunk_items(chunk_index)
+                items = self.plan.lane_chunk_items(lane_id, cursor.chunk_pos)
                 self._active_chunk_items[lane_id] = (cursor.chunk_pos, items)
             if cursor.item_pos < len(items):
                 return chunk_index, items
@@ -850,8 +891,7 @@ class ElasticLaneScheduler:
             self._active_chunk_items.pop(lane_id, None)
             chunks = self.plan.lane_chunks(lane_id)
             while cursor.chunk_pos < len(chunks):
-                roi_start, roi_end = self.plan.chunk_roi(chunks[cursor.chunk_pos])
-                if roi_end > roi_start:
+                if self.plan.lane_segment_len(lane_id, cursor.chunk_pos) > 0:
                     break
                 cursor.chunk_pos += 1
             if cursor.chunk_pos >= len(chunks):
@@ -934,13 +974,13 @@ class ElasticLaneScheduler:
             if int(state["num_lanes"]) != num_lanes:
                 raise ValueError(
                     f"Cannot merge elastic lane states with mismatched num_lanes: "
-                    f"{state[num_lanes]} != {num_lanes}"
+                    f"{state['num_lanes']} != {num_lanes}"
                 )
             if int(state["seed"]) != seed:
-                raise ValueError(f"Cannot merge elastic lane states with mismatched seed: {state[seed]} != {seed}")
+                raise ValueError(f"Cannot merge elastic lane states with mismatched seed: {state['seed']} != {seed}")
             if int(state["epoch"]) != epoch:
                 raise ValueError(
-                    f"Cannot merge elastic lane states with mismatched epoch: {state[epoch]} != {epoch}"
+                    f"Cannot merge elastic lane states with mismatched epoch: {state['epoch']} != {epoch}"
                 )
             for k, v in state.get("rr_by_key", {}).items():
                 merged_rr[str(k)] = int(v)

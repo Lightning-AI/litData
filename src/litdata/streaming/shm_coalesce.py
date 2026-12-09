@@ -390,7 +390,7 @@ class _ReceiverShmCache:
 
 def _sweep_dev_shm_for_pids(pids: set[int]) -> None:
     """Best-effort sweep of ``/dev/shm`` for segments owned by exited worker PIDs."""
-    shm_dir = "/dev/shm"
+    shm_dir = "/dev/shm"  # noqa: S108
     if not os.path.isdir(shm_dir):
         return
     prefixes = tuple(f"{_SHM_PREFIX}{pid}_" for pid in pids)
@@ -488,6 +488,7 @@ def _materialize_values(
             count = nbytes // dt.itemsize
             values[i] = np.frombuffer(buf, dtype=dt, count=count, offset=offset).reshape(shape).copy()
         elif kind == _KIND_TENSOR:
+            assert shape is not None
             out = torch.empty(shape, dtype=dtype_meta)
             src_u8 = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=offset)
             out.reshape(-1).view(torch.uint8).copy_(src_u8)
@@ -554,7 +555,7 @@ def maybe_coalesce_batch(
 
     try:
         for (kind, obj, nbytes, _dtype_meta, _shape), (_, offset, _, _, _) in zip(leaves, descriptors):
-            if kind == _KIND_BYTES or kind == _KIND_BYTEARRAY:
+            if kind in (_KIND_BYTES, _KIND_BYTEARRAY):
                 buf[offset : offset + nbytes] = obj
             elif kind == _KIND_NDARRAY:
                 dst = np.frombuffer(buf, dtype=np.uint8, count=nbytes, offset=offset)
@@ -593,7 +594,7 @@ def maybe_coalesce_batch(
 
 def list_litdata_shm_names(pid: int | None = None) -> list[str]:
     """List active LitData SHM segments in ``/dev/shm`` (useful for diagnostics & tests)."""
-    shm_dir = "/dev/shm"
+    shm_dir = "/dev/shm"  # noqa: S108
     if not os.path.isdir(shm_dir):
         return []
     prefix = f"{_SHM_PREFIX}{pid}_" if pid is not None else _SHM_PREFIX

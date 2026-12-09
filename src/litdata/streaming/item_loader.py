@@ -435,23 +435,44 @@ class _ArrowBatchAccessor:
                 if pa.types.is_boolean(t) and len(bufs) >= 2 and bufs[1] is not None:
                     bmv = memoryview(bufs[1])
                     views.append(bmv)
-                    extractors.append((name, lambda r, bmv=bmv, off=off: bool((bmv[(off + r) >> 3] >> ((off + r) & 7)) & 1)))
+                    extractors.append(
+                        (name, lambda r, bmv=bmv, off=off: bool((bmv[(off + r) >> 3] >> ((off + r) & 7)) & 1))
+                    )
                     continue
-                if (pa.types.is_string(t) or pa.types.is_large_string(t)) and len(bufs) >= 3 and bufs[1] is not None and bufs[2] is not None:
+                if (
+                    (pa.types.is_string(t) or pa.types.is_large_string(t))
+                    and len(bufs) >= 3
+                    and bufs[1] is not None
+                    and bufs[2] is not None
+                ):
                     ofmt = "q" if pa.types.is_large_string(t) else "i"
                     raw_omv = memoryview(bufs[1])
                     omv = raw_omv.cast(ofmt)
                     dmv = memoryview(bufs[2])
                     views.extend((omv, raw_omv, dmv))
-                    extractors.append((name, lambda r, omv=omv, dmv=dmv, off=off: bytes(dmv[omv[off + r] : omv[off + r + 1]]).decode("utf-8")))
+                    extractors.append(
+                        (
+                            name,
+                            lambda r, omv=omv, dmv=dmv, off=off: bytes(
+                                dmv[omv[off + r] : omv[off + r + 1]]
+                            ).decode("utf-8"),
+                        )
+                    )
                     continue
-                if (pa.types.is_binary(t) or pa.types.is_large_binary(t)) and len(bufs) >= 3 and bufs[1] is not None and bufs[2] is not None:
+                if (
+                    (pa.types.is_binary(t) or pa.types.is_large_binary(t))
+                    and len(bufs) >= 3
+                    and bufs[1] is not None
+                    and bufs[2] is not None
+                ):
                     ofmt = "q" if pa.types.is_large_binary(t) else "i"
                     raw_omv = memoryview(bufs[1])
                     omv = raw_omv.cast(ofmt)
                     dmv = memoryview(bufs[2])
                     views.extend((omv, raw_omv, dmv))
-                    extractors.append((name, lambda r, omv=omv, dmv=dmv, off=off: bytes(dmv[omv[off + r] : omv[off + r + 1]])))
+                    extractors.append(
+                        (name, lambda r, omv=omv, dmv=dmv, off=off: bytes(dmv[omv[off + r] : omv[off + r + 1]]))
+                    )
                     continue
                 if (pa.types.is_list(t) or pa.types.is_large_list(t)) and len(bufs) >= 2 and bufs[1] is not None:
                     val_arr = arr.values
@@ -460,7 +481,12 @@ class _ArrowBatchAccessor:
                         lofmt = "q" if pa.types.is_large_list(t) else "i"
                         vbufs = val_arr.buffers()
                         voff = int(val_arr.offset)
-                        if (pa.types.is_binary(vt) or pa.types.is_large_binary(vt)) and len(vbufs) >= 3 and vbufs[1] is not None and vbufs[2] is not None:
+                        if (
+                            (pa.types.is_binary(vt) or pa.types.is_large_binary(vt))
+                            and len(vbufs) >= 3
+                            and vbufs[1] is not None
+                            and vbufs[2] is not None
+                        ):
                             bofmt = "q" if pa.types.is_large_binary(vt) else "i"
                             raw_lomv = memoryview(bufs[1])
                             lomv = raw_lomv.cast(lofmt)
@@ -469,14 +495,21 @@ class _ArrowBatchAccessor:
                             bdmv = memoryview(vbufs[2])
                             views.extend((lomv, raw_lomv, bomv, raw_bomv, bdmv))
 
-                            def _get_bin_list(r: int, lomv=lomv, bomv=bomv, bdmv=bdmv, off=off, voff=voff) -> list[bytes]:
+                            def _get_bin_list(
+                                r: int, lomv=lomv, bomv=bomv, bdmv=bdmv, off=off, voff=voff
+                            ) -> list[bytes]:
                                 s = lomv[off + r] + voff
                                 e = lomv[off + r + 1] + voff
                                 return [bytes(bdmv[bomv[k] : bomv[k + 1]]) for k in range(s, e)]
 
                             extractors.append((name, _get_bin_list))
                             continue
-                        if (pa.types.is_string(vt) or pa.types.is_large_string(vt)) and len(vbufs) >= 3 and vbufs[1] is not None and vbufs[2] is not None:
+                        if (
+                            (pa.types.is_string(vt) or pa.types.is_large_string(vt))
+                            and len(vbufs) >= 3
+                            and vbufs[1] is not None
+                            and vbufs[2] is not None
+                        ):
                             bofmt = "q" if pa.types.is_large_string(vt) else "i"
                             raw_lomv = memoryview(bufs[1])
                             lomv = raw_lomv.cast(lofmt)

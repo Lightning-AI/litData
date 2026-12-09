@@ -70,7 +70,8 @@ Before writing examples or answering how-tos, read the cookbook. Highlights:
 | **Paths / URLs / Studio mounts / `Dir` / time templates**                     | `reference/resolver.md` (+ README `#resolve-paths`) |
 | **Downloaders / uploaders / removers / FUSE→cloud / optimize I/O**            | `reference/data-movement.md` (+ `processing.md`)    |
 | **Multi-node optimize/map** (`num_nodes`, `DATA_OPTIMIZER_*`, index merge)    | `reference/multi-node.md` (+ `processing.md`)       |
-| Read path, shuffle math, item loaders, Combined/Parallel                      | `reference/streaming.md`                            |
+| Read path, shuffle math, item loaders, Combined/Parallel, thread/SHM/iceoryx2 | `reference/streaming.md`                            |
+| **Composable `Pipeline`, logical lanes, live mixtures, fast tokenizers**      | `reference/pipeline.md`                             |
 | **Cache / BinaryWriter / BinaryReader / `index.json` / FsProvider / sampler** | `reference/storage-format.md`                       |
 | Cache / prefetch / eviction / shared-chunk deletion                           | `reference/cache-and-chunk-lifecycle.md`            |
 | **Env vars** (async prefetch, cache, debug, `DATA_OPTIMIZER_*`, Studio)       | `reference/env-vars.md`                             |
@@ -89,7 +90,8 @@ Before writing examples or answering how-tos, read the cookbook. Highlights:
 | Symbol                                                                                                      | Purpose                                      |
 | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
 | `StreamingDataset` / `StreamingDataLoader`                                                                  | Optimized stream + resumable loader          |
-| `CombinedStreamingDataset` / `ParallelStreamingDataset`                                                     | Mix or zip streams                           |
+| `CombinedStreamingDataset` / `ParallelStreamingDataset`                                                     | Mix (elastic/live weights) or zip streams    |
+| `litdata.pipeline.Pipeline` / `LogicalLanePlan` / `DynamicMixtureController`                                | Composable DAG, O(L) lanes, packing, RL      |
 | `StreamingRawDataset`                                                                                       | Raw file stream                              |
 | `TokensLoader`                                                                                              | Token windows for LLMs                       |
 | `optimize` / `map` / `merge_datasets` / `walk` / `complete_dataset`                                         | Write / transform / merge / finish index     |

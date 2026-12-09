@@ -95,7 +95,19 @@ Both subclass `_BaseStreamingDatasetWrapper` (`utilities/base.py:27`) which fans
 
 - **`CombinedStreamingDataset`** (`combined.py:40`) — samples **one** dataset per step by weight (seeded `random.Random`). `iterate_over_all=True` iterates until all exhausted, re-normalizing weights; `batching_method` is `"stratified"` (mix within a batch) or `"per_stream"` (whole batch from one dataset). Weights default to inverse dataset length.
 - **`ParallelStreamingDataset`** (`parallel.py:44`) — pulls **one sample from every dataset per step**, yields a tuple or `transform(samples[, rngs])`. Supports cycling (`length` = None/int/`inf`), resumable per-worker RNGs seeded via SHA-256 from `(seed, worker_rank, samples_yielded, cycles)`, and `reset_rngs`.
-- Combined / Parallel **resume only with the same** `world_size`, `num_workers`, and `batch_size` (no elastic restripe).
+- `CombinedStreamingDataset(..., num_lanes=L, rng_mode="counter")` supports **elastic topology changes** (scale up/down across ranks and workers with O(L) checkpoints via `LogicalLanePlan`), live in-place `set_weights()`, `weight_schedule`, and per-source `exhaustion_policy`. Legacy mode (without `num_lanes`) and `ParallelStreamingDataset` still resume only with matching `world_size`, `num_workers`, and `batch_size`.
+
+## High-Throughput Execution Backends (`StreamingDataLoader`)
+
+- **`backend="process" | "thread" | "auto"`** (`dataloader.py`):
+  - `"process"` (default when GIL is enabled): standard PyTorch multiprocessing workers. Automatically enables **SHM coalescing** (`shm_coalesce=True`, threshold 64 KiB) to pack multi-leaf PyTree / VLM byte payloads into a single `/dev/shm/ldshm_*` segment per batch with automatic unlink + `atexit`/SIGTERM cleanup.
+  - `"thread"`: native threaded worker pool sharing chunk mmaps and avoiding IPC pickling/copying; works with `ParquetLoader` without requiring `spawn` and delivers massive speedups on free-threaded **Python 3.14t (`GIL=False`)**.
+  - `"auto"`: selects `"thread"` automatically when `sys._is_gil_enabled() is False` (Python 3.13t/3.14t), `"process"` otherwise.
+- **Optional `iceoryx2` zero-copy IPC transport** (`src/litdata/streaming/ipc_iceoryx2.py`): pass `ipc_backend="iceoryx2"` (requires `pip install iceoryx2 msgpack`) for lock-free shared-memory process-mode batch transport (`Iceoryx2StreamingDataLoader` / `Iceoryx2QueueChannel`) on GIL Python 3.13.
+- **Zero-copy & fast path optimizations**:
+  - `item_loader.py`: non-mmap fallback reads only the exact item byte range instead of the whole chunk; per-chunk offset tables are cached; `BinaryWriter` supports `list[bytes]` / multi-image VLM rows natively.
+  - `config.py`: `ChunksConfig.load()` caches parsed `index.json` metadata keyed by `(path, mtime, size, inode)` with lazy `filename_to_size_map`.
+  - `shuffle.py`: O(C+W) hoisted worker-to-chunk assignment (`_associate_chunks_and_intervals_to_workers`).
 
 ## Gotchas (read before editing)
 

@@ -19,7 +19,6 @@ import math
 import threading
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from copy import deepcopy
 from typing import Any, Generic, Literal, TypeVar
 
 from litdata.pipeline.lanes import DatasetLaneSource
@@ -172,9 +171,7 @@ class DynamicMixtureController:
             weights = [float(w) for w in initial_weights]
             if source_names is not None:
                 if len(source_names) != len(weights):
-                    raise ValueError(
-                        f"source_names length ({len(source_names)}) must match weights ({len(weights)})"
-                    )
+                    raise ValueError(f"source_names length ({len(source_names)}) must match weights ({len(weights)})")
                 self._names = tuple(str(n) for n in source_names)
             else:
                 self._names = tuple(f"source_{i}" for i in range(len(weights)))
@@ -292,8 +289,7 @@ class DynamicMixtureController:
 
             max_s = max(scores[i] for i in provided)
             exp_scores = [
-                math.exp(scores[i] - max_s) if i in provided else self._weights[i]
-                for i in range(len(self._weights))
+                math.exp(scores[i] - max_s) if i in provided else self._weights[i] for i in range(len(self._weights))
             ]
             raw_normed = _normalize_weights(exp_scores)
             n = len(raw_normed)
@@ -446,7 +442,7 @@ class MixtureLaneSource:
         if isinstance(policy, str):
             if policy not in valid:
                 raise ValueError(f"Invalid exhaustion_policy: {policy!r}")
-            return [policy for _ in names]  # type: ignore[misc]
+            return [policy for _ in names]
         if isinstance(policy, Mapping):
             out: list[ExhaustionPolicy] = []
             for name in names:
@@ -682,7 +678,8 @@ class MixtureLaneSource:
         st["last_weights"] = [float(x) for x in state.get("last_weights", st["last_weights"])]
         for child, child_st in zip(st["child_sources"], state.get("children", [])):
             child.restore_lane_state(lane_id, child_st)
-        if state.get("controller") is not None and (self._controller.is_live_override or state["controller"].get("live_override")):
+        ctrl_state = state.get("controller")
+        if ctrl_state is not None and (self._controller.is_live_override or ctrl_state.get("live_override")):
             self._controller.load_state_dict(state["controller"])
             st["last_controller_version"] = self._controller.version
 
@@ -696,9 +693,7 @@ class MixtureLaneSource:
         st["last_controller_version"] = self._controller.version
         if any(abs(a - b) > 1e-12 for a, b in zip(eff, st["last_weights"])):
             st["last_weights"] = list(eff)
-            active_target = {
-                i: eff[i] for i in range(len(eff)) if not st["exhausted"][i] and eff[i] > 0.0
-            }
+            active_target = {i: eff[i] for i in range(len(eff)) if not st["exhausted"][i] and eff[i] > 0.0}
             # Forget stale emission history on scheduled/live weight shifts so new weights apply immediately!
             st["swrr"].update_target(active_target, forget_history=True)
 
@@ -799,9 +794,7 @@ class MixtureLaneSource:
             # Exhausted -> redistribute or finish if no remaining active sources
             st["exhausted"][chosen] = True
             remaining_target = {
-                i: st["last_weights"][i]
-                for i in range(n)
-                if not st["exhausted"][i] and st["last_weights"][i] > 0.0
+                i: st["last_weights"][i] for i in range(n) if not st["exhausted"][i] and st["last_weights"][i] > 0.0
             }
             if not remaining_target:
                 st["done"] = True

@@ -37,6 +37,7 @@ Fork-safety note:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import gc
 import os
@@ -54,7 +55,7 @@ import numpy as np
 try:
     import msgpack
 except ImportError:  # pragma: no cover
-    msgpack = None  # type: ignore[assignment]
+    msgpack = None
 
 try:
     import torch
@@ -64,7 +65,7 @@ except ImportError:  # pragma: no cover
 try:
     import iceoryx2 as iox2
 except ImportError:  # pragma: no cover
-    iox2 = None  # type: ignore[assignment]
+    iox2 = None
 
 __all__ = [
     "ChannelClosedError",
@@ -270,7 +271,7 @@ def _create_iox2_node() -> Any:
     pid = os.getpid()
     if _FIRST_NODE_PID is None:
         _FIRST_NODE_PID = pid
-    elif _FIRST_NODE_PID != pid:
+    elif pid != _FIRST_NODE_PID:
         raise RuntimeError(
             "Detected iceoryx2 Node creation in a forked child process after the parent process "
             f"(pid={_FIRST_NODE_PID}) already initialized iceoryx2. iceoryx2 is NOT fork-safe once "
@@ -595,11 +596,11 @@ def _build_pack_plan(obj: Any) -> _PackPlan:
 
     # General PyTree path
     mp = _require_msgpack()
-    leaves: list[tuple[int, Any, int, int]] = []
+    pytree_leaves: list[tuple[int, Any, int, int]] = []
     cur_off = [0]
-    skeleton = _walk_pytree(obj, leaves, cur_off)
+    skeleton = _walk_pytree(obj, pytree_leaves, cur_off)
     meta_bytes = mp.packb(skeleton, use_bin_type=True)
-    return _PackPlan(_FRAME_PYTREE, meta_bytes, cur_off[0], leaves)
+    return _PackPlan(_FRAME_PYTREE, meta_bytes, cur_off[0], pytree_leaves)
 
 
 def _write_plan_to_ptr(plan: _PackPlan, base_ptr: int, total_capacity: int, *, align_to_ptr: bool) -> int:
@@ -744,14 +745,10 @@ def _decode_fast_frame(
     if frame_kind == _FRAME_FAST_TORCH:
         dt_id, shape, _ = _decode_shape_meta(base_mv, _HEADER_SIZE)
         torch_mv = (lease.writable_view() if lease is not None else base_mv) if zero_copy else None
-        return _reconstruct_torch(
-            torch_mv, base_ptr, data_offset, data_len, dt_id, shape, zero_copy=zero_copy
-        )
+        return _reconstruct_torch(torch_mv, base_ptr, data_offset, data_len, dt_id, shape, zero_copy=zero_copy)
     if frame_kind == _FRAME_FAST_NDARRAY:
         dt_id, shape, dt_str = _decode_shape_meta(base_mv, _HEADER_SIZE)
-        return _reconstruct_ndarray(
-            base_mv, base_ptr, data_offset, data_len, dt_id, shape, dt_str, zero_copy=zero_copy
-        )
+        return _reconstruct_ndarray(base_mv, base_ptr, data_offset, data_len, dt_id, shape, dt_str, zero_copy=zero_copy)
     if frame_kind == _FRAME_FAST_BYTES:
         if data_len == 0:
             return memoryview(b"") if zero_copy else b""
@@ -802,7 +799,7 @@ class _ZeroCopyExtHook:
         self._data_offset = data_offset
 
     def __call__(self, code: int, payload: bytes) -> Any:
-        if code == _EXT_BYTES or code == _EXT_MEMORYVIEW or code == _EXT_BYTEARRAY:
+        if code in (_EXT_BYTES, _EXT_MEMORYVIEW, _EXT_BYTEARRAY):
             off, n = _UNPACK_QQ(payload)
             return self._data_mv[off : off + n] if n else memoryview(b"")
         if code == _EXT_NDARRAY:
@@ -865,9 +862,7 @@ class _CopyExtHook:
         if code == _EXT_TORCH:
             off, n, dt_id, ndim, _ = _UNPACK_QQBBH(payload, 0)
             shape = struct.unpack_from(f"<{ndim}Q", payload, 20) if ndim else ()
-            return _reconstruct_torch(
-                None, self._base_ptr, self._data_offset + off, n, dt_id, shape, zero_copy=False
-            )
+            return _reconstruct_torch(None, self._base_ptr, self._data_offset + off, n, dt_id, shape, zero_copy=False)
         if code == _EXT_TUPLE:
             return tuple(self._mp.unpackb(payload, raw=False, strict_map_key=False, ext_hook=self))
         if code == _EXT_BIGINT:
@@ -1221,10 +1216,8 @@ class Iceoryx2SPSCChannel:
         if self._closed or self._data_svc.dynamic_config.number_of_subscribers == 0:
             return False
         if self._data_notifier is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._data_notifier.notify()
-            except Exception:
-                pass
         if self._ack_listener is not None:
             mod = _require_iox2()
             events = self._ack_listener.timed_wait(mod.Duration.from_millis(2))
@@ -1339,10 +1332,8 @@ class Iceoryx2SPSCChannel:
             if ev_id is None:
                 ev_id = _require_iox2().EventId.new(event_id)
                 self._ev_ids[event_id] = ev_id
-            try:
+            with contextlib.suppress(Exception):
                 self._ack_notifier.notify_with_custom_event_id(ev_id)
-            except Exception:
-                pass
 
     def _try_receive_sample(self) -> Any:
         if self._sub is None:
@@ -1398,7 +1389,7 @@ class Iceoryx2SPSCChannel:
         Returns the decoded batch, :data:`EndOfStream` on EOF, or raises ``TimeoutError``
         if ``timeout_s`` expires.
         """
-        if self._closed:
+        if getattr(self, "_closed", True):
             raise ChannelClosedError("Consumer channel is closed.")
         if self._eof_received:
             return (EndOfStream, None) if return_lease else EndOfStream
@@ -1443,7 +1434,7 @@ class Iceoryx2SPSCChannel:
 
     def close(self) -> None:
         """Deterministically release all ``iceoryx2`` ports, services, and SHM handles."""
-        if self._closed:
+        if getattr(self, "_closed", True):
             return
         self._closed = True
 
@@ -1463,10 +1454,8 @@ class Iceoryx2SPSCChannel:
             obj = getattr(self, attr, None)
             setattr(self, attr, None)
             if obj is not None:
-                try:
+                with contextlib.suppress(Exception):
                     obj.delete()
-                except Exception:
-                    pass
 
         self._data_svc = None
         self._ev_svc = None
@@ -1565,7 +1554,7 @@ class Iceoryx2WorkerTransport:
         """Open all worker consumer channels in the main process (call AFTER fork/spawn)."""
         if self._opened:
             return self
-        if self._closed:
+        if getattr(self, "_closed", True):
             raise ChannelClosedError("Iceoryx2WorkerTransport is already closed.")
 
         mod = _require_iox2()
@@ -1593,10 +1582,8 @@ class Iceoryx2WorkerTransport:
         wid = self._active_workers.pop(idx)
         guard = self._waitset_guards.pop(wid, None)
         if guard is not None:
-            try:
+            with contextlib.suppress(Exception):
                 guard.delete()
-            except Exception:
-                pass
         if self._active_workers:
             self._cursor = idx % len(self._active_workers)
 
@@ -1679,7 +1666,7 @@ class Iceoryx2WorkerTransport:
         """Receive the next batch from the worker pool (returns :data:`EndOfStream` when done)."""
         if not self._opened:
             self.open_consumer()
-        if self._closed:
+        if getattr(self, "_closed", True):
             raise ChannelClosedError("Iceoryx2WorkerTransport is closed.")
         zc = self.zero_copy if zero_copy is None else zero_copy
         if self.deterministic:
@@ -1699,22 +1686,18 @@ class Iceoryx2WorkerTransport:
 
     def close(self) -> None:
         """Close all worker channels, WaitSet guards, and shared ``iceoryx2`` node."""
-        if self._closed:
+        if getattr(self, "_closed", True):
             return
         self._closed = True
 
         for guard in self._waitset_guards.values():
-            try:
+            with contextlib.suppress(Exception):
                 guard.delete()
-            except Exception:
-                pass
         self._waitset_guards.clear()
 
         if self._waitset is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._waitset.delete()
-            except Exception:
-                pass
             self._waitset = None
 
         for ch in self._channels:
@@ -1812,7 +1795,7 @@ class Iceoryx2RolloutPublisher:
 
     def publish(self, rollout_batch: Any) -> int:
         """Publish a variable-size RL rollout PyTree zero-copy; returns subscriber delivery count."""
-        if self._closed:
+        if getattr(self, "_closed", True):
             raise ChannelClosedError("Iceoryx2RolloutPublisher is closed.")
         plan = _build_pack_plan(rollout_batch)
         while True:
@@ -1830,17 +1813,15 @@ class Iceoryx2RolloutPublisher:
             time.sleep(0.0005)
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", True):
             return
         self._closed = True
         for attr in ("_notifier", "_pub"):
             obj = getattr(self, attr, None)
             setattr(self, attr, None)
             if obj is not None:
-                try:
+                with contextlib.suppress(Exception):
                     obj.delete()
-                except Exception:
-                    pass
         self._ev_svc = None
         self._data_svc = None
         self._node = None
@@ -1909,7 +1890,7 @@ class Iceoryx2RolloutSubscriber:
 
     def try_receive(self, *, zero_copy: bool | None = None) -> tuple[bool, Any]:
         """Non-blocking receive. Returns ``(has_rollout, rollout_batch)``."""
-        if self._closed:
+        if getattr(self, "_closed", True):
             raise ChannelClosedError("Iceoryx2RolloutSubscriber is closed.")
         try:
             sample = self._sub.receive()
@@ -1969,17 +1950,15 @@ class Iceoryx2RolloutSubscriber:
         return items
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", True):
             return
         self._closed = True
         for attr in ("_sub", "_listener"):
             obj = getattr(self, attr, None)
             setattr(self, attr, None)
             if obj is not None:
-                try:
+                with contextlib.suppress(Exception):
                     obj.delete()
-                except Exception:
-                    pass
         self._ev_svc = None
         self._data_svc = None
         self._node = None

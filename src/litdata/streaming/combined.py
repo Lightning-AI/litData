@@ -569,12 +569,12 @@ def _build_dataset_lane_plan(
     if hasattr(dataset, "__len__") and hasattr(dataset, "__getitem__"):
         total = len(dataset)
         csize = max(1, min(chunk_size_fallback, max(1, total // max(1, num_lanes))))
-        intervals = []
+        seq_intervals: list[list[int]] = []
         for start in range(0, total, csize):
             end = min(total, start + csize)
-            intervals.append([start, start, end, end])
+            seq_intervals.append([start, start, end, end])
         plan = LogicalLanePlan(
-            intervals,
+            seq_intervals,
             num_lanes=num_lanes,
             seed=seed,
             epoch=epoch,
@@ -706,7 +706,8 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
         else:
             if len(exhaustion_policy) != len(datasets):
                 raise ValueError(
-                    f"Length of exhaustion_policy ({len(exhaustion_policy)}) must match number of datasets ({len(datasets)})."
+                    f"Length of exhaustion_policy ({len(exhaustion_policy)}) must match "
+                    f"number of datasets ({len(datasets)})."
                 )
             for p in exhaustion_policy:
                 self._validate_exhaustion_policy(p)
@@ -807,7 +808,7 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
         worker_id: int,
         num_workers: int,
         shared_readers: list[Any] | None = None,
-    ) -> "CombinedStreamingDataset":
+    ) -> CombinedStreamingDataset:
         """Create an isolated per-thread combined dataset view sharing read-only child plans and live weights."""
         worker_ds = copy.copy(self)
         # Share the live-weight lock/reference across threads so set_weights() propagates live
@@ -1556,6 +1557,9 @@ class _CombinedDatasetIterator(Iterator):
                     self._mark_dataset_exhausted(dataset_index)
 
         if self._uses_legacy_fast_path() and not self._iterate_over_all:
+            if not any(index is not None for index in self._dataset_indexes):
+                emit_trace("combined", "E", CAT_EPOCH)
+                raise StopIteration
             return self._get_sample(self._get_dataset_index())
 
         # General upgraded loop supporting per-dataset exhaustion policies, schedules, and live weights.
@@ -1573,10 +1577,7 @@ class _CombinedDatasetIterator(Iterator):
                 emit_trace("combined", "E", CAT_EPOCH)
                 raise StopIteration
 
-            if len(active_positive) == 1:
-                dataset_index = active_positive[0]
-            else:
-                dataset_index = self._get_dataset_index()
+            dataset_index = active_positive[0] if len(active_positive) == 1 else self._get_dataset_index()
 
             try:
                 return self._get_sample(dataset_index)

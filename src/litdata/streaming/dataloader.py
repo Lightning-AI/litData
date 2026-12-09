@@ -10,8 +10,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 import asyncio
+import atexit
+import contextlib
 import cProfile
 import gc
 import inspect
@@ -22,7 +23,6 @@ import queue
 import sys
 import threading
 import traceback
-import atexit
 import weakref
 from collections import deque
 from collections.abc import Callable
@@ -58,8 +58,8 @@ from litdata.streaming.sampler import CacheBatchSampler
 from litdata.streaming.shm_coalesce import (
     DEFAULT_SHM_COALESCE_THRESHOLD_BYTES,
     cleanup_receiver_shm,
-    register_receiver_worker_pids,
     maybe_coalesce_batch,
+    register_receiver_worker_pids,
 )
 from litdata.streaming.timing import StreamingTimingStats
 from litdata.utilities._pytree import tree_flatten
@@ -845,10 +845,8 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                 return True
             except queue.Full:
                 if must_deliver and self._epoch_cancel_event.is_set():
-                    try:
+                    with contextlib.suppress(queue.Empty):
                         q.get_nowait()
-                    except queue.Empty:
-                        pass
 
     def _worker_main(self, worker_id: int) -> None:
         worker_env = _WorkerEnv(world_size=self._num_workers, rank=worker_id)
@@ -1017,12 +1015,10 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         self._threads.clear()
         self._active_workers.clear()
         if self._shared_reader is not None:
-            try:
+            with contextlib.suppress(Exception):
                 ldr = getattr(self._shared_reader, "_item_loader", None)
                 if ldr is not None and hasattr(ldr, "_close_open_chunk"):
                     ldr._close_open_chunk()
-            except Exception:
-                pass
             self._shared_reader = None
         self._epoch_finished = True
         finalizer = getattr(self, "_loader_finalizer", None)
@@ -1030,10 +1026,8 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
             finalizer.detach()
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self._shutdown_workers()
-        except Exception:
-            pass
 
 
 
@@ -1059,10 +1053,8 @@ def _fast_litdata_collate(items: list[Any]) -> Any:
                         same = False
                         break
                 if same:
-                    try:
+                    with contextlib.suppress(Exception):
                         return torch.from_numpy(np.stack(items, axis=0))
-                    except Exception:
-                        pass
     return litdata_collate(items)
 
 
@@ -1291,7 +1283,9 @@ class StreamingDataLoader(DataLoader):
         shm_active = num_workers > 0 and resolved_backend == "process" and shm_coalesce is not False
 
         if collate_fn is None:
-            collate_fn = _fast_litdata_collate if (resolved_backend == "thread" or num_workers == 0) else litdata_collate
+            collate_fn = (
+                _fast_litdata_collate if (resolved_backend == "thread" or num_workers == 0) else litdata_collate
+            )
         collate_fn = StreamingDataLoaderCollateFn(
             collate_fn,
             shm_coalesce=shm_active,
@@ -1544,7 +1538,8 @@ class StreamingDataLoader(DataLoader):
                         raise ValueError(
                             "CombinedStreamingDataset and ParallelStreamingDataset support resume only "
                             "when world_size, num_workers, and batch_size match the checkpoint. "
-                            "Elastic restripe is implemented for StreamingDataset (and CombinedStreamingDataset with num_lanes)."
+                            "Elastic restripe is implemented for StreamingDataset "
+                            "(and CombinedStreamingDataset with num_lanes)."
                         )
 
         elastic = combined_elastic
@@ -1591,7 +1586,8 @@ class StreamingDataLoader(DataLoader):
         if isinstance(self.dataset, CombinedStreamingDataset):
             self.dataset._set_use_streaming_dataloader(True)
             if combined_elastic:
-                ds_payload = obj.get("dataset") if isinstance(obj.get("dataset"), dict) else obj
+                raw_ds = obj.get("dataset")
+                ds_payload = raw_ds if isinstance(raw_ds, dict) else obj
                 self.dataset.load_elastic_state_dict(ds_payload)
                 self._num_samples_yielded_wrapper = {}
                 self.restore = True

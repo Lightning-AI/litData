@@ -131,11 +131,9 @@ def test_elastic_lane_multi_resize_exact_per_lane_ordering():
                 if merged_state is not None:
                     sched.load_state_dict(merged_state)
                 it = iter(sched)
-                taken = 0
-                for lid, cid, iid in it:
+                for taken, (lid, cid, iid) in enumerate(it, start=1):
                     observed_by_lane[lid].append((cid, iid))
                     observed_all.append((cid, iid))
-                    taken += 1
                     if steps_per_worker is not None and taken >= steps_per_worker:
                         break
                 states.append(sched.state_dict())
@@ -204,7 +202,9 @@ def test_100m_samples_memory_and_state_size_is_o_l():
     assert isinstance(stream, CanonicalItemStream)
     assert len(stream) == 100_000_000
     # Slice deep at 99,995,000 without materializing the prefix!
-    deep_slice = list(slice_canonical_stream(intervals, start=99_995_000, stop=99_995_050, seed=42, epoch=0, shuffle=True))
+    deep_slice = list(
+        slice_canonical_stream(intervals, start=99_995_000, stop=99_995_050, seed=42, epoch=0, shuffle=True)
+    )
     elapsed_stream = time.perf_counter() - t0
     assert len(deep_slice) == 50
     assert elapsed_stream < 1.0, f"Lazy 100M stream slice took too long: {elapsed_stream:.3f}s"
@@ -219,7 +219,7 @@ def test_100m_samples_memory_and_state_size_is_o_l():
     elapsed_lanes = time.perf_counter() - t1
 
     assert len(first_128) == 128
-    assert len(set((c, i) for _, c, i in first_128)) == 128
+    assert len({(c, i) for _, c, i in first_128}) == 128
     serialized_bytes = len(json.dumps(ckpt).encode("utf-8"))
     assert serialized_bytes < 16_384, f"O(L) state too large: {serialized_bytes} bytes"
     assert elapsed_lanes < 1.0, f"100M lane planning took too long: {elapsed_lanes:.3f}s"
@@ -255,7 +255,9 @@ def test_combined_o1_rng_resume_mt19937_and_counter():
     assert 0.0 <= val_at_10m < 1.0
 
     # Counter mode exact resume on CombinedStreamingDataset
-    ref_ds = _RelaxedCombinedDataset([ds_a, ds_b], seed=99, weights=[0.3, 0.7], iterate_over_all=False, rng_mode="counter")
+    ref_ds = _RelaxedCombinedDataset(
+        [ds_a, ds_b], seed=99, weights=[0.3, 0.7], iterate_over_all=False, rng_mode="counter"
+    )
     ref_all = list(ref_ds)
 
     ds_part = _RelaxedCombinedDataset(
@@ -519,3 +521,16 @@ def test_combined_elastic_topology_change_world_2_to_4():
     assert len(combined) == 128
     assert len(set(combined)) == 128
     assert set(combined) == set(ds_a) | set(ds_b)
+
+
+def test_logical_lane_plan_more_lanes_than_chunks():
+    # 16 chunks of 100 items each = 1,600 items across 96 logical lanes (32 ranks -> 3 lanes/rank).
+    intervals = [(i * 100, i * 100, (i + 1) * 100, (i + 1) * 100) for i in range(16)]
+    plan = LogicalLanePlan(intervals, num_lanes=96, seed=42, epoch=0, shuffle=True)
+    assert plan.total_items == 1600
+    assert all(plan.lane_length(lid) > 0 for lid in range(96))
+    seen = []
+    for lid in range(96):
+        seen.extend(plan.iter_lane(lid))
+    assert len(seen) == 1600
+    assert len(set(seen)) == 1600

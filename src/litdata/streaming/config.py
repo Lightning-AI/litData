@@ -195,7 +195,7 @@ class ChunksConfig:
         if self._filename_to_size_map is None:
             size_map: dict[str, int] = {}
             for cnk in self._original_chunks_for_size_map:
-                # since files downloaded while reading will be decompressed, we need to store the name without compression
+                # files downloaded while reading are decompressed, so store the name without compression
                 filename_without_compression = self._decompressed_filename(cnk["filename"])
                 size_map[filename_without_compression] = cnk["chunk_bytes"]
             self._filename_to_size_map = size_map

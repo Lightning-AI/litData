@@ -684,7 +684,7 @@ class StreamingDataset(IterableDataset):
                 worker_end = worker_start + node_size * eff_workers
                 shared_chunks = _get_shared_chunks(workers_chunks[worker_start:worker_end])
                 keep_shard = getattr(shuffler, "node_shard_fits", None)
-                self._precomputed_plan = (plan_key, workers_chunks, workers_intervals, shared_chunks, keep_shard)
+                self._precomputed_plan: Any = (plan_key, workers_chunks, workers_intervals, shared_chunks, keep_shard)
         else:
             self._precomputed_plan = None
 
@@ -1391,7 +1391,7 @@ class StreamingDataset(IterableDataset):
                     append(item)
             else:
                 for _ in range(take):
-                    append(transform(read_fast(popleft(), chunk_index)))  # type: ignore[misc]
+                    append(transform(read_fast(popleft(), chunk_index)))  # type: ignore[misc,operator]
 
             self.has_triggered_download = True
             self.global_index += take

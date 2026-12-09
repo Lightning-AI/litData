@@ -68,7 +68,7 @@ class _PackSegment:
     @classmethod
     def from_state(cls, data: Mapping[str, Any]) -> _PackSegment:
         return cls(
-            tokens=[int(t) for t in data["tokens"]],
+            tokens=np.asarray(data["tokens"], dtype=np.int64),
             source_id=int(data["source_id"]),
             payload=deepcopy(data.get("payload")),
         )
@@ -244,11 +244,7 @@ class PackOp(Operator):
             space = self.seq_len - cur.length
             take = min(space, n - pos)
             slice_tokens = tokens[pos : pos + take]
-            seg_payload = (
-                None
-                if self.flat
-                else {self.field: np.asarray(slice_tokens, dtype=np.int64)}
-            )
+            seg_payload = None if self.flat else {self.field: np.asarray(slice_tokens, dtype=np.int64)}
             cur.add(_PackSegment(tokens=slice_tokens, source_id=record.source_id, payload=seg_payload), record)
             pos += take
             if cur.length >= self.seq_len:
@@ -326,7 +322,7 @@ class PackOp(Operator):
             return []
         emitted: list[PipelineRecord] = []
         # Deterministic domain iteration order
-        domain_keys = sorted(domain_map.keys(), key=lambda x: (-1 if x is None else int(x)))
+        domain_keys = sorted(domain_map.keys(), key=lambda x: -1 if x is None else int(x))
         for domain in domain_keys:
             bins = domain_map[domain]
             for b in bins:

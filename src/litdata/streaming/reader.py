@@ -1186,7 +1186,7 @@ class BinaryReader:
         pair = self.config.download_chunk_bytes_from_index(index.chunk_index, offset, 8)
         begin, end = np.frombuffer(pair, np.uint32)
         actual_item_length = end - begin
-        return self.config.download_chunk_bytes_from_index(index.chunk_index, begin, actual_item_length)
+        return self.config.download_chunk_bytes_from_index(index.chunk_index, int(begin), int(actual_item_length))
 
     def get_length(self) -> int:
         """Get the number of samples across all chunks."""

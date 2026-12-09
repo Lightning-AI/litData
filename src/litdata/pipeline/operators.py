@@ -15,8 +15,8 @@
 
 from __future__ import annotations
 
+import contextlib
 import random
-import threading
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -30,9 +30,11 @@ from litdata.pipeline.mixture import SmoothWeightedRoundRobin
 from litdata.pipeline.types import FlushSentinel, PipelineRecord
 
 try:
-    import torch as _torch
+    import torch as _torch_mod
 except ImportError:  # pragma: no cover
-    _torch = None  # type: ignore[assignment]
+    _torch_mod = None  # type: ignore[assignment]
+
+_torch: Any = _torch_mod
 
 
 class ReorderBuffer:
@@ -161,10 +163,7 @@ class MapOp(Operator):
         return (record.replace_payload(self.fn(record.payload)),)
 
     def describe(self) -> str:
-        return (
-            f"{self.name}(parallelism={self.parallelism}, ordered={self.ordered}, "
-            f"batch_input={self.batch_input})"
-        )
+        return f"{self.name}(parallelism={self.parallelism}, ordered={self.ordered}, batch_input={self.batch_input})"
 
     def estimated_memory_bytes(self, num_owned_lanes: int) -> int:
         return self.parallelism * 64 * 1024 if self.parallelism > 1 else 0
@@ -240,7 +239,7 @@ def _encode_batch_with_tokenizer(tokenizer: Any, texts: list[str]) -> list[np.nd
 
     # 1. fastokens: encode_batch_flat returns (uint32_bytes, uint64_offsets) with zero Python list allocs
     if hasattr(tok, "encode_batch_flat") and len(texts) > 1:
-        try:
+        with contextlib.suppress(Exception):
             buf, offsets = tok.encode_batch_flat(texts)
             flat_ids = np.frombuffer(buf, dtype=np.uint32)
             off_arr = (
@@ -249,30 +248,22 @@ def _encode_batch_with_tokenizer(tokenizer: Any, texts: list[str]) -> list[np.nd
                 else np.asarray(offsets, dtype=np.int64)
             )
             return [flat_ids[int(off_arr[i]) : int(off_arr[i + 1])] for i in range(len(texts))]
-        except Exception:
-            pass
 
     # 2. tuetoken: _core.encode_ordinary_batch runs parallel Rust BPE directly
     core = getattr(tok, "_core", None)
     if core is not None and hasattr(core, "encode_ordinary_batch") and len(texts) > 1:
-        try:
+        with contextlib.suppress(Exception):
             return [list(x) for x in core.encode_ordinary_batch(texts)]
-        except Exception:
-            pass
 
     # 3. HuggingFace tokenizers.Tokenizer: encode_batch(texts, add_special_tokens=False)
     if hasattr(tok, "encode_batch") and len(texts) > 1:
-        try:
-            res = tok.encode_batch(texts, add_special_tokens=False)
-            return [_extract_ids(r) for r in res]
-        except TypeError:
+        with contextlib.suppress(Exception):
             try:
+                res = tok.encode_batch(texts, add_special_tokens=False)
+                return [_extract_ids(r) for r in res]
+            except TypeError:
                 res = tok.encode_batch(texts)
                 return [_extract_ids(r) for r in res]
-            except Exception:
-                pass
-        except Exception:
-            pass
 
     return [_encode_text_with_tokenizer(tok, t) for t in texts]
 
@@ -288,7 +279,7 @@ def _infer_eos_token_id(tokenizer: Any, explicit_eos: int | None) -> int | None:
 
 
 class TokenizeOp(Operator):
-    """High-throughput tokenization operator supporting tiktoken, fastokens, tuetoken, tiktoken-fast, HuggingFace, and callable tokenizers."""
+    """High-throughput tokenization operator supporting tiktoken, fastokens, tuetoken, HuggingFace, and callables."""
 
     def __init__(
         self,
@@ -740,7 +731,9 @@ class EnsureMixtureOp(Operator):
 
     def describe(self) -> str:
         ratios = ", ".join(f"{k}:{v:.2f}" for k, v in sorted(self._target_by_id.items()))
-        return f"ensure_mixture(target=[{ratios}], max_buffer_size={self.max_buffer_size}, weight_by={self.weight_by!r})"
+        return (
+            f"ensure_mixture(target=[{ratios}], max_buffer_size={self.max_buffer_size}, weight_by={self.weight_by!r})"
+        )
 
     def estimated_memory_bytes(self, num_owned_lanes: int) -> int:
         return max(1, num_owned_lanes) * self.max_buffer_size * 512
@@ -796,9 +789,12 @@ def default_collate(items: list[Any]) -> Any:
         return list(items)
 
     if isinstance(first, list):
-        if all(isinstance(it, list) and len(it) == len(first) for it in items):
-            if first and isinstance(first[0], (int, float, np.number)):
-                return np.asarray(items)
+        if (
+            first
+            and isinstance(first[0], (int, float, np.number))
+            and all(isinstance(it, list) and len(it) == len(first) for it in items)
+        ):
+            return np.asarray(items)
         return list(items)
 
     return list(items)

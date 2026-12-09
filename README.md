@@ -530,6 +530,34 @@ Your own parquet on disk or S3 → [Stream parquet datasets](#stream-parquet).
 ## Features for optimizing and streaming datasets for model training
 
 <details>
+  <summary> ⚡ High-throughput threaded backend, elastic logical lanes & composable Pipeline <a id="pipeline-and-threads" href="#pipeline-and-threads">🔗</a> </summary>
+  &nbsp;
+
+- **Threaded & auto-free-threaded `StreamingDataLoader`:** Pass `backend="thread"` (or `backend="auto"` to pick threads automatically when `sys._is_gil_enabled() is False` on Python 3.13t/3.14t) for sub-50 ms TTFB, shared chunk mmaps, zero pickling overhead, and fork-free `ParquetLoader` workers.
+- **Zero-copy process IPC:** Process workers automatically coalesce large multi-leaf batches into a single `/dev/shm` segment (`shm_coalesce=True`). For multi-GiB/s IPC on GIL Python 3.13, install `iceoryx2` + `msgpack` and pass `ipc_backend="iceoryx2"`.
+- **O(L) elastic logical lanes & live mixtures:** `CombinedStreamingDataset(..., num_lanes=64, rng_mode="counter")` supports arbitrary rank/worker resizing with ~KB checkpoints, live in-place `set_weights()`, `weight_schedule`, and per-source `exhaustion_policy`.
+- **Composable `litdata.pipeline.Pipeline`:** Chain `.tokenize()` (auto-accelerating `fastokens`, `tuetoken`, `tiktoken`, HuggingFace `tokenizers`), `.pack(seq_len=4096, flat=True)` (with FlashAttention `cu_seqlens`), `.ensure_mixture()`, `.batch()`, and `Pipeline.from_queue()` for RL rollouts with exact cross-topology checkpoint/resume.
+
+```python
+from litdata import StreamingDataset, StreamingDataLoader
+from litdata.pipeline import Pipeline
+
+# 1. Native threaded StreamingDataLoader (or auto on Python 3.13t/3.14t)
+loader = StreamingDataLoader(StreamingDataset("s3://my-bucket/data"), batch_size=64, num_workers=8, backend="auto")
+
+# 2. Composable stateful pretraining pipeline with elastic O(L) checkpointing
+pipe = (
+    Pipeline.mix({"web": ds_web, "code": ds_code}, weights={"web": 0.7, "code": 0.3}, num_lanes=64)
+    .tokenize(tokenizer, text_key="text", batch_input=True)
+    .pack(seq_len=4096, flat=True)
+    .batch(batch_size=8)
+    .with_runtime(runner="thread", num_workers=4)
+)
+```
+
+</details>
+
+<details>
   <summary> ✅ Stream raw files as-is (no optimize) — StreamingRawDataset <a id="stream-raw" href="#stream-raw">🔗</a> </summary>
   &nbsp;
 
@@ -2908,6 +2936,20 @@ Speed to stream a synthetic ImageNet-scale set from **Vast NFS** with POSIX-fast
 |---|---|
 | 48 | **18.2k** |
 | 208 | **35.8k** |
+
+### Threaded Backend, Free-Threaded Python 3.14t, SHM Coalescing & `iceoryx2`
+
+`StreamingDataLoader` supports `backend="thread"` (or `backend="auto"`, which enables threads automatically on free-threaded Python 3.13t/3.14t), single-segment `/dev/shm` batch coalescing (`shm_coalesce=True`, on by default for process workers), and an optional zero-copy `ipc_backend="iceoryx2"` transport (`pip install iceoryx2 msgpack`).
+
+Measured on an 8× H200 / 192-vCPU Lightning Studio (warm cache, DOP=16):
+
+| Workload | Python 3.13 (`process`, SHM) | Python 3.13 (`iceoryx2`, zero-copy) | Python 3.14t (`backend="thread"`, `GIL=False`) |
+| --- | ---: | ---: | ---: |
+| Text 4096-token blocks (`bs=64`) | **170.2k** samp/s (`697 MTok/s`) | **693–743k** samp/s (`2.84–3.04 GTok/s`) | **1,375.3k** samp/s (`5.63 GTok/s`, `21.5 GiB/s`, `32ms` TTFB) |
+| VLM image+text PyTree (~222 KiB, `bs=16`) | **20.0k** samp/s (`4.23 GiB/s`, `thread`) | **37.2–57.5k** samp/s (`7.68–11.88 GiB/s`) | **226.5k** samp/s (`47.9 GiB/s`, `38ms` TTFB) |
+| 3-source RL prompts (`bs=32`) | **75.1k** samp/s (`1.54 GiB/s`) | — | **314.1k** samp/s (`6.45 GiB/s`) |
+
+On Cloudflare R2 across 4 physical nodes (32 ranks, `backend="thread"` on Python 3.14t), sustained throughput scales to **2.02 GiB/s (`542.5 MTok/s`)** for 4096-token text and **2.70 GiB/s** for VLM PyTrees, with live elastic cluster resize (`8 → 16 → 32 → 24` ranks) preserving **0 duplicates and 0 skips** via O(L) logical-lane checkpoints (~42 KB).
 
 ### Raw Dataset
 

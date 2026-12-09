@@ -16,17 +16,18 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import multiprocessing
 import pickle
-import sys
-
-import numpy as np
 import queue
+import sys
 import threading
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from typing import Any, Literal
+
+import numpy as np
 
 from litdata.pipeline.checkpoint import (
     PIPELINE_CHECKPOINT_FORMAT,
@@ -65,7 +66,6 @@ RunnerMode = Literal["inline", "thread", "process"]
 _LaneSource = DatasetLaneSource | MixtureLaneSource
 
 
-
 def _json_safe_state(obj: Any) -> Any:
     if isinstance(obj, np.ndarray):
         return obj.tolist()
@@ -74,6 +74,7 @@ def _json_safe_state(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_json_safe_state(v) for v in obj]
     return obj
+
 
 def _format_bytes(nbytes: int) -> str:
     if nbytes < 1024:
@@ -773,9 +774,7 @@ class Pipeline:
         collate_fn: Callable[[list[Any]], Any] | None = None,
     ) -> Pipeline:
         """Collate records per lane into stacked NumPy/PyTorch/PyTree batches."""
-        return self._clone_with(
-            extra_op=BatchOp(batch_size=batch_size, drop_last=drop_last, collate_fn=collate_fn)
-        )
+        return self._clone_with(extra_op=BatchOp(batch_size=batch_size, drop_last=drop_last, collate_fn=collate_fn))
 
     # ------------------------------------------------------------------
     # RL & Post-Training first-class operators
@@ -861,9 +860,7 @@ class Pipeline:
                 kind = "stateless" if op.is_stateless else "stateful"
                 mem = op.estimated_memory_bytes(n_owned)
                 total_mem += mem
-                lines.append(
-                    f"    [{idx}] {op.describe()}  <{kind}, p={op.parallelism}, est. {_format_bytes(mem)}>"
-                )
+                lines.append(f"    [{idx}] {op.describe()}  <{kind}, p={op.parallelism}, est. {_format_bytes(mem)}>")
         lines.append("-" * 60)
         lines.append(f"  Estimated memory footprint (this rank): {_format_bytes(total_mem)}")
         return "\n".join(lines)
@@ -901,11 +898,7 @@ class Pipeline:
                     "source_ended": False,
                     "exhausted": False,
                 }
-        ctrl_state = (
-            self._source.controller.state_dict()
-            if isinstance(self._source, MixtureLaneSource)
-            else None
-        )
+        ctrl_state = self._source.controller.state_dict() if isinstance(self._source, MixtureLaneSource) else None
         return {
             "format": PIPELINE_CHECKPOINT_FORMAT,
             "num_lanes": self.num_lanes,
@@ -961,7 +954,9 @@ class Pipeline:
                 return concurrent.futures.ProcessPoolExecutor(max_workers=max_p, mp_context=ctx)
         return concurrent.futures.ThreadPoolExecutor(max_workers=max_p)
 
-    def _initial_rr_pos(self, owned: Sequence[int], ckpt: Mapping[str, Any] | None, lane_states: Mapping[int, dict[str, Any]]) -> int:
+    def _initial_rr_pos(
+        self, owned: Sequence[int], ckpt: Mapping[str, Any] | None, lane_states: Mapping[int, dict[str, Any]]
+    ) -> int:
         if not owned or not ckpt:
             return 0
         key = self._topology_key(owned)
@@ -1191,9 +1186,7 @@ class Pipeline:
             stop_event.set()
             if not sys.is_finalizing():
                 for t in threads:
-                    try:
+                    with contextlib.suppress(Exception):
                         t.join(timeout=5.0)
-                    except Exception:
-                        pass
             if stage_executor is not None:
                 stage_executor.shutdown(wait=True)

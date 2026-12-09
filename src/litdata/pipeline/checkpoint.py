@@ -62,8 +62,7 @@ def merge_pipeline_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str,
             raise ValueError(f"Unsupported pipeline checkpoint format: {state.get('format')!r}")
         if int(state["num_lanes"]) != num_lanes:
             raise ValueError(
-                f"Cannot merge pipeline checkpoints with mismatched num_lanes: "
-                f"{state['num_lanes']} != {num_lanes}"
+                f"Cannot merge pipeline checkpoints with mismatched num_lanes: {state['num_lanes']} != {num_lanes}"
             )
         if int(state["seed"]) != seed:
             raise ValueError(f"Cannot merge pipeline checkpoints with mismatched seed: {state['seed']} != {seed}")
@@ -73,8 +72,7 @@ def merge_pipeline_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str,
             )
         if list(state.get("stage_names", [])) != stage_names:
             raise ValueError(
-                f"Cannot merge pipeline checkpoints with mismatched stages: "
-                f"{state.get('stage_names')} != {stage_names}"
+                f"Cannot merge pipeline checkpoints with mismatched stages: {state.get('stage_names')} != {stage_names}"
             )
 
         for k, v in state.get("rr_by_key", {}).items():

@@ -42,7 +42,6 @@ from litdata.streaming.shm_coalesce import (
 from litdata.utilities.env import _DistributedEnv
 from litdata.utilities.shuffle import _associate_chunks_and_intervals_to_workers
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -311,7 +310,9 @@ def test_associate_chunks_10k_chunks_64_workers_fast():
     """O(C+W) assignment must handle 10,000 chunks x 64 workers in a few milliseconds."""
     n_chunks = 10_000
     chunk_size = 100
-    intervals = [Interval(i * chunk_size, i * chunk_size, (i + 1) * chunk_size, (i + 1) * chunk_size) for i in range(n_chunks)]
+    intervals = [
+        Interval(i * chunk_size, i * chunk_size, (i + 1) * chunk_size, (i + 1) * chunk_size) for i in range(n_chunks)
+    ]
     indexes = list(range(n_chunks))
     dist_env = _DistributedEnv(world_size=1, global_rank=0, num_nodes=1)
 
@@ -336,8 +337,10 @@ def test_chunks_config_index_cache_invalidation(tmp_path):
     sers = _get_serializers(None)
     cfg1 = ChunksConfig.load(d, sers)
     cfg2 = ChunksConfig.load(d, sers)
-    assert cfg1 is not None and cfg2 is not None
-    assert len(cfg1) == 20 and len(cfg2) == 20
+    assert cfg1 is not None
+    assert cfg2 is not None
+    assert len(cfg1) == 20
+    assert len(cfg2) == 20
     # Cached hit shares the underlying immutable chunk list.
     assert cfg1._chunks is cfg2._chunks
 
@@ -394,7 +397,7 @@ def test_shm_coalesce_nested_pytree_roundtrip():
         packed = maybe_coalesce_batch(batch, threshold_bytes=64 * 1024)
         assert isinstance(packed, _ShmCoalescedBatch)
 
-        restored = pickle.loads(pickle.dumps(packed))
+        restored = pickle.loads(pickle.dumps(packed))  # noqa: S301
         assert type(restored["images"][0]) is bytes
         assert restored["images"] == batch["images"]
         assert type(restored["raw_ba"]) is bytearray
@@ -657,7 +660,8 @@ def test_threaded_backend_64_thread_stress_pytree_and_tokens(tmp_path):
 
     assert len(seen_ids) == 2048
     assert sorted(seen_ids) == list(range(2048))
-    assert first_batch_time is not None and first_batch_time < 2.0
+    assert first_batch_time is not None
+    assert first_batch_time < 2.0
 
     # 2. TokensLoader stress test with 64 threads
     tok_dir = str(tmp_path / "stress_tok")
@@ -690,7 +694,8 @@ def test_arrow_footer_direct_accessor_matches_pyarrow_and_closes_cleanly(tmp_pat
     """_ArrowBatchAccessor matches PyArrow to_pylist() on multi-batch Arrow IPC chunks with zero BufferError."""
     pyarrow = pytest.importorskip("pyarrow")
     import struct
-    from litdata.streaming.item_loader import PyTreeLoader, _ARROW_FOOTER_MAGIC, _DEFAULT_BATCH_ROWS
+
+    from litdata.streaming.item_loader import _ARROW_FOOTER_MAGIC, _DEFAULT_BATCH_ROWS, PyTreeLoader
     from litdata.streaming.serializers import _get_serializers
 
     # Build a synthetic Arrow IPC file chunk with >256 rows (2 RecordBatches) covering rich column types + nulls.
@@ -732,7 +737,9 @@ def test_arrow_footer_direct_accessor_matches_pyarrow_and_closes_cleanly(tmp_pat
     ipc_bytes = sink.getvalue().to_pybytes()
 
     # Construct valid LitData chunk with empty binary slots + LDARW01 Arrow IPC footer.
-    header_bytes = struct.pack("<I", n_rows) + struct.pack("<" + "I" * (n_rows + 1), *([4 + 4 * (n_rows + 1)] * (n_rows + 1)))
+    header_bytes = struct.pack("<I", n_rows) + struct.pack(
+        "<" + "I" * (n_rows + 1), *([4 + 4 * (n_rows + 1)] * (n_rows + 1))
+    )
     trailer = struct.pack("<I", len(ipc_bytes)) + _ARROW_FOOTER_MAGIC
     chunk_path = tmp_path / "chunk-0-0.bin"
     chunk_path.write_bytes(header_bytes + ipc_bytes + trailer)
@@ -749,7 +756,9 @@ def test_arrow_footer_direct_accessor_matches_pyarrow_and_closes_cleanly(tmp_pat
             "encryption": None,
             "data_spec": None,
         },
-        chunks=[{"filename": "chunk-0-0.bin", "chunk_size": n_rows, "chunk_bytes": chunk_path.stat().st_size, "dim": None}],
+        chunks=[
+            {"filename": "chunk-0-0.bin", "chunk_size": n_rows, "chunk_bytes": chunk_path.stat().st_size, "dim": None}
+        ],
         serializers=_get_serializers(None),
     )
     if use_mmap:
@@ -768,10 +777,13 @@ def test_arrow_footer_direct_accessor_matches_pyarrow_and_closes_cleanly(tmp_pat
 def test_fast_litdata_collate_matches_default_collate():
     """_fast_litdata_collate matches default_collate exactly for homogeneous arrays and falls back safely."""
     from torch.utils.data._utils.collate import default_collate
+
     from litdata.streaming.dataloader import _fast_litdata_collate
 
     for dtype in (np.uint32, np.int64, np.float32, np.float64, np.uint8, np.bool_):
-        arrs = [(np.arange(16) % 2 if dtype is np.bool_ else np.arange(16)).astype(dtype).reshape(4, 4) for _ in range(8)]
+        arrs = [
+            (np.arange(16) % 2 if dtype is np.bool_ else np.arange(16)).astype(dtype).reshape(4, 4) for _ in range(8)
+        ]
         fast = _fast_litdata_collate(arrs)
         ref = default_collate(arrs)
         assert type(fast) is type(ref)
@@ -782,7 +794,8 @@ def test_fast_litdata_collate_matches_default_collate():
     # Fallback cases: mixed shapes, dicts, strings, object arrays.
     dicts = [{"a": i, "b": f"s{i}"} for i in range(4)]
     d_fast, d_ref = _fast_litdata_collate(dicts), default_collate(dicts)
-    assert torch.equal(d_fast["a"], d_ref["a"]) and d_fast["b"] == d_ref["b"]
+    assert torch.equal(d_fast["a"], d_ref["a"])
+    assert d_fast["b"] == d_ref["b"]
     mixed = [np.zeros(4, dtype=np.int64), np.zeros(4, dtype=np.float32)]
     res_mixed = _fast_litdata_collate(mixed)
     ref_mixed = default_collate(mixed)
@@ -803,7 +816,7 @@ def test_shm_coalesce_zero_leaks_on_subprocess_early_break_exit(tmp_path, persis
     cache.done()
     cache.merge()
 
-    before = set(glob.glob("/dev/shm/ldshm_*"))
+    before = set(glob.glob("/dev/shm/ldshm_*"))  # noqa: S108
     script = (
         "from litdata.streaming import StreamingDataset, StreamingDataLoader\n"
         f"ds = StreamingDataset({str(data_dir)!r}, shuffle=False)\n"
@@ -813,7 +826,9 @@ def test_shm_coalesce_zero_leaks_on_subprocess_early_break_exit(tmp_path, persis
         "    if idx >= 1:\n"
         "        break\n"
     )
-    res = subprocess.run([sys.executable, "-c", script], env=os.environ.copy(), capture_output=True, text=True, check=False)
+    res = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script], env=os.environ.copy(), capture_output=True, text=True, check=False
+    )
     assert res.returncode == 0, res.stderr
-    after = set(glob.glob("/dev/shm/ldshm_*"))
+    after = set(glob.glob("/dev/shm/ldshm_*"))  # noqa: S108
     assert after - before == set(), f"Leaked /dev/shm segments: {after - before}"

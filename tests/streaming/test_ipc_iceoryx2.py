@@ -221,7 +221,8 @@ def test_pytree_roundtrip_nested_vlm(zero_copy: bool) -> None:
     assert isinstance(buf, bytearray)
 
     decoded = unpack_pytree_from_buffer(buf, zero_copy=zero_copy)
-    assert isinstance(decoded, list) and len(decoded) == 4
+    assert isinstance(decoded, list)
+    assert len(decoded) == 4
     for exp, act in zip(batch, decoded):
         _assert_vlm_equal(exp, act, zero_copy=zero_copy)
 
@@ -459,7 +460,7 @@ p.join(timeout=10.0)
 assert p.exitcode == 0
 assert got == [(i, i, 1024) for i in range(8)]
 """
-    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, check=False)
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, check=False)  # noqa: S603
     assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
 
 
@@ -501,7 +502,8 @@ def test_multi_worker_transport_8_workers(deterministic: bool, zero_copy: bool) 
                 fill = batch["fill"]
                 raw = batch["raw"]
                 assert len(raw) == batch["size"]
-                assert raw[0] == fill and raw[-1] == fill
+                assert raw[0] == fill
+                assert raw[-1] == fill
                 assert int(batch["arr"][0]) == wid * 1000 + bidx
                 seen_per_worker[wid].append(bidx)
                 delivery_order.append(wid)
@@ -548,8 +550,7 @@ def test_rl_rollout_channel_cross_process(zero_copy: bool) -> None:
 
     with channel.open_subscriber(zero_copy=zero_copy) as sub:
         actors = [
-            ctx.Process(target=_rl_actor_producer, args=(channel, aid, rollouts_per_actor))
-            for aid in range(num_actors)
+            ctx.Process(target=_rl_actor_producer, args=(channel, aid, rollouts_per_actor)) for aid in range(num_actors)
         ]
         for p in actors:
             p.start()
