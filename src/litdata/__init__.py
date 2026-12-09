@@ -21,13 +21,23 @@ from litdata.processing.functions import map, merge_datasets, optimize, walk
 from litdata.processing.media_folder import iter_webdataset_tar, list_media_folder
 from litdata.raw.dataset import StreamingRawDataset
 from litdata.streaming.collate import litdata_collate
-from litdata.streaming.combined import CombinedStreamingDataset
+from litdata.streaming.combined import CombinedStreamingDataset, WeightSchedule
 from litdata.streaming.dataloader import StreamingDataLoader
 from litdata.streaming.dataset import StreamingDataset
 from litdata.streaming.dataset_update import dataset_update
 from litdata.streaming.item_loader import TokensLoader
 from litdata.streaming.parallel import ParallelStreamingDataset
 from litdata.streaming.temporal import TemporalArrayLoader
+from litdata.streaming.weight_scheduler import (
+    CooldownWeightScheduler,
+    CosineAnnealingWeightScheduler,
+    LambdaWeightScheduler,
+    LinearWeightScheduler,
+    LossAdaptiveWeightScheduler,
+    MultiStepWeightScheduler,
+    SequentialWeightScheduler,
+    WeightScheduler,
+)
 from litdata.streaming.writer import index_parquet_dataset
 from litdata.types import Audio, File, Graph, Image, Jpeg, JpegArray, Mesh, Nifti, Pdf, Pil, Tensor, Text, Tiff, Video
 from litdata.utilities.affinity import NumaAffinity, get_gpu_affinity, get_numa_affinity
@@ -54,6 +64,15 @@ __all__ = [
     "TokensLoader",
     "TemporalArrayLoader",
     "ParallelStreamingDataset",
+    "WeightSchedule",
+    "WeightScheduler",
+    "LambdaWeightScheduler",
+    "MultiStepWeightScheduler",
+    "LinearWeightScheduler",
+    "CosineAnnealingWeightScheduler",
+    "CooldownWeightScheduler",
+    "SequentialWeightScheduler",
+    "LossAdaptiveWeightScheduler",
     "map",
     "optimize",
     "dataset_update",

@@ -23,6 +23,8 @@ from litdata.streaming.dataset import StreamingDataset
 __NUM_CYCLES_KEY__ = "__NUM_CYCLES__"
 __NUM_SAMPLES_YIELDED_KEY__ = "__NUM_SAMPLES_YIELDED__"
 __SAMPLES_KEY__ = "__SAMPLES__"
+__ELASTIC_ITER_KEY__ = "__ELASTIC_ITER__"
+__ELASTIC_STATE_KEY__ = "__ELASTIC_STATE__"
 
 
 class _BaseStreamingDatasetWrapper(IterableDataset, ABC):

@@ -530,6 +530,61 @@ Your own parquet on disk or S3 → [Stream parquet datasets](#stream-parquet).
 ## Features for optimizing and streaming datasets for model training
 
 <details>
+  <summary> ⚡ High-throughput threaded backend, elastic logical lanes & composable Pipeline <a id="pipeline-and-threads" href="#pipeline-and-threads">🔗</a> </summary>
+  &nbsp;
+
+- **Threaded & auto-free-threaded `StreamingDataLoader`:** Pass `backend="thread"` (or `backend="auto"` to pick threads automatically when `sys._is_gil_enabled() is False` on Python 3.13t/3.14t) for sub-50 ms TTFB, shared chunk mmaps, zero pickling overhead, and fork-free `ParquetLoader` workers.
+- **Zero-copy process IPC:** Process workers automatically coalesce large multi-leaf batches into a single `/dev/shm` segment (`shm_coalesce=True`). For multi-GiB/s IPC on GIL Python 3.13, install `iceoryx2` + `msgpack` and pass `ipc_backend="iceoryx2"`.
+- **O(L) elastic logical lanes, named mixtures & 50+ source scaling:** `CombinedStreamingDataset({"web": ds_web, "code": ds_code}, weights={"web": 0.7, "code": 0.3}, num_lanes=64, rng_mode="counter")` auto-detects distributed rank/world size, supports arbitrary rank/worker resizing with ~KB checkpoints, scales cleanly to 50+ sources (parallel startup, shared `max_cache_size`, lazy activation for `weight == 0` sources), and supports live `set_weights()` across both thread and process workers (lock-free POSIX SHM).
+- **Fault-tolerant `WeightScheduler` (PyTorch `lr_scheduler`-style):** Drive multi-phase curricula, linear/cosine anneals, mid-training cooldowns, or online loss-adaptive mixing with `MultiStepWeightScheduler`, `LinearWeightScheduler`, `CosineAnnealingWeightScheduler`, `CooldownWeightScheduler`, `LambdaWeightScheduler`, `SequentialWeightScheduler`, or `LossAdaptiveWeightScheduler`. Scheduler state is automatically embedded in and restored from `StreamingDataLoader`, `CombinedStreamingDataset`, and `Pipeline` checkpoints (including across elastic resizes).
+- **Composable `litdata.pipeline.Pipeline`:** Chain `.tokenize()` (auto-accelerating `fastokens`, `tuetoken`, `tiktoken`, HuggingFace `tokenizers`), `.pack(seq_len=4096, flat=True)` (with FlashAttention `cu_seqlens`), `.ensure_mixture()`, `.batch()`, and `Pipeline.from_queue()` for RL rollouts with exact cross-topology checkpoint/resume.
+
+```python
+from litdata import (
+    CombinedStreamingDataset,
+    MultiStepWeightScheduler,
+    StreamingDataLoader,
+    StreamingDataset,
+)
+from litdata.pipeline import Pipeline
+
+# 1. Native threaded StreamingDataLoader (or auto on Python 3.13t/3.14t)
+loader = StreamingDataLoader(StreamingDataset("s3://my-bucket/data"), batch_size=64, num_workers=8, backend="auto")
+
+# 2. Named elastic mixture + PyTorch-style WeightScheduler (checkpointed with the loader)
+mix = CombinedStreamingDataset(
+    {"web": ds_web, "code": ds_code, "math": ds_math},
+    weights={"web": 0.7, "code": 0.2, "math": 0.1},
+    num_lanes=64,
+    exhaustion_policy="repeat",
+)
+mix_loader = StreamingDataLoader(mix, batch_size=64, num_workers=8, backend="auto")
+weight_scheduler = MultiStepWeightScheduler(
+    mix_loader,
+    milestones={
+        0: {"web": 0.7, "code": 0.2, "math": 0.1},
+        50_000: {"web": 0.2, "code": 0.4, "math": 0.4},
+    },
+    interpolation="cosine",
+)
+for batch in mix_loader:
+    ...
+    weight_scheduler.step()
+ckpt = mix_loader.state_dict()  # includes elastic lane cursors + weight_scheduler state
+
+# 3. Composable stateful pretraining pipeline with elastic O(L) checkpointing
+pipe = (
+    Pipeline.mix({"web": ds_web, "code": ds_code}, weights={"web": 0.7, "code": 0.3}, num_lanes=64)
+    .tokenize(tokenizer, text_key="text", batch_input=True)
+    .pack(seq_len=4096, flat=True)
+    .batch(batch_size=8)
+    .with_runtime(runner="thread", num_workers=4)
+)
+```
+
+</details>
+
+<details>
   <summary> ✅ Stream raw files as-is (no optimize) — StreamingRawDataset <a id="stream-raw" href="#stream-raw">🔗</a> </summary>
   &nbsp;
 
@@ -2908,6 +2963,20 @@ Speed to stream a synthetic ImageNet-scale set from **Vast NFS** with POSIX-fast
 |---|---|
 | 48 | **18.2k** |
 | 208 | **35.8k** |
+
+### Threaded Backend, Free-Threaded Python 3.14t, SHM Coalescing & `iceoryx2`
+
+`StreamingDataLoader` supports `backend="thread"` (or `backend="auto"`, which enables threads automatically on free-threaded Python 3.13t/3.14t), single-segment `/dev/shm` batch coalescing (`shm_coalesce=True`, on by default for process workers), and an optional zero-copy `ipc_backend="iceoryx2"` transport (`pip install iceoryx2 msgpack`).
+
+Measured on an 8× H200 / 192-vCPU Lightning Studio (warm cache, DOP=16):
+
+| Workload | Python 3.13 (`process`, SHM) | Python 3.13 (`iceoryx2`, zero-copy) | Python 3.14t (`backend="thread"`, `GIL=False`) |
+| --- | ---: | ---: | ---: |
+| Text 4096-token blocks (`bs=64`) | **170.2k** samp/s (`697 MTok/s`) | **693–743k** samp/s (`2.84–3.04 GTok/s`) | **1,375.3k** samp/s (`5.63 GTok/s`, `21.5 GiB/s`, `32ms` TTFB) |
+| VLM image+text PyTree (~222 KiB, `bs=16`) | **20.0k** samp/s (`4.23 GiB/s`, `thread`) | **37.2–57.5k** samp/s (`7.68–11.88 GiB/s`) | **226.5k** samp/s (`47.9 GiB/s`, `38ms` TTFB) |
+| 3-source RL prompts (`bs=32`) | **75.1k** samp/s (`1.54 GiB/s`) | — | **314.1k** samp/s (`6.45 GiB/s`) |
+
+On Cloudflare R2 across 4 physical nodes (32 ranks, `backend="thread"` on Python 3.14t), sustained throughput scales to **2.02 GiB/s (`542.5 MTok/s`)** for 4096-token text and **2.70 GiB/s** for VLM PyTrees, with live elastic cluster resize (`8 → 16 → 32 → 24` ranks) preserving **0 duplicates and 0 skips** via O(L) logical-lane checkpoints (~42 KB).
 
 ### Raw Dataset
 
