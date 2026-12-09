@@ -1,133 +1,64 @@
 <div align="center">
-<h1>
-  High-throughput data streaming, elastic mixtures &amp; distributed preprocessing for PyTorch
-</h1>
-<img src="https://pl-flash-data.s3.amazonaws.com/lit_data_logo.webp" alt="LitData" width="800px"/>
 
-&nbsp;
+<img src="https://pl-flash-data.s3.amazonaws.com/lit_data_logo.webp" alt="LitData" width="640px"/>
 
-<table>
-<tr>
-<td valign="top" align="left">
+<h3>Fast cloud streaming, elastic mixtures, and distributed preprocessing for PyTorch</h3>
 
-**Stream &amp; Scale**
+<p>
+  <a href="https://pypi.org/project/litdata/"><img src="https://img.shields.io/pypi/v/litdata" alt="PyPI"/></a>
+  <a href="https://pypi.org/project/litdata/"><img src="https://img.shields.io/pypi/dm/litdata" alt="Downloads"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Lightning-AI/litdata" alt="License"/></a>
+  <a href="https://discord.gg/VptPCZkGNa"><img src="https://img.shields.io/discord/1077906959069626439?label=Discord" alt="Discord"/></a>
+</p>
 
-✅ Stream raw cloud files with zero prep  
-✅ Up to 20× faster chunked streaming  
-✅ Native threaded loader &amp; Python 3.14t  
-✅ Zero-copy SHM &amp; optional `iceoryx2` IPC  
-✅ S3, GCS, Azure, R2, HF Hub &amp; POSIX-fast
-
-</td>
-<td valign="top" align="left">
-
-**Mix, Pack &amp; Resume**
-
-✅ Composable `Pipeline` (tokenize, pack, RL)  
-✅ PyTorch-style `WeightScheduler` curricula  
-✅ O(L) elastic resume across rank resizes  
-✅ Live `set_weights()` &amp; 50+ source mixtures  
-✅ Keyed lookup &amp; in-place `dataset_update`
-
-</td>
-<td valign="top" align="left">
-
-**Transform &amp; Optimize**
-
-✅ Distributed `optimize()` &amp; `map()`  
-✅ 14 typed multimodal wrappers  
-✅ Parquet, MDS, WebDataset &amp; HF Hub  
-✅ Zstd compression &amp; AES/RSA encryption  
-✅ Built-in tracing (`Litracer` / Perfetto)
-
-</td>
-</tr>
-</table>
-
----
-
-![PyPI](https://img.shields.io/pypi/v/litdata)
-![Downloads](https://img.shields.io/pypi/dm/litdata)
-![License](https://img.shields.io/github/license/Lightning-AI/litdata)
-[![Discord](https://img.shields.io/discord/1077906959069626439?label=Get%20Help%20on%20Discord)](https://discord.gg/VptPCZkGNa)
-
-<p align="center">
-  <a href="https://lightning.ai/">Lightning AI</a> •
-  <a href="#quick-start">Quick start</a> •
-  <a href="#benchmarks">Benchmarks</a> •
-  <a href="#litdata-vs-torchdata">vs torchdata</a> •
-  <a href="#speed-up-model-training">Stream &amp; Pipeline</a> •
-  <a href="#transform-datasets">Transform</a> •
-  <a href="#modality">Modality</a> •
-  <a href="#huggingface-datasets">Hugging Face</a> •
-  <a href="#key-features">Features</a> •
-  <a href="#resolve-paths">Cloud URLs</a> •
-  <a href="#start-from-a-template">Templates</a> •
-  <a href="#used-by">Used by</a> •
-  <a href="#skills">Skills</a> •
+<p>
+  <a href="#quick-start">Quick start</a> &middot;
+  <a href="#benchmarks">Benchmarks</a> &middot;
+  <a href="#modality">Modalities</a> &middot;
+  <a href="#huggingface-datasets">Hugging Face</a> &middot;
+  <a href="#key-features">Features</a> &middot;
+  <a href="#start-from-a-template">Templates</a> &middot;
+  <a href="#skills">Skills</a> &middot;
   <a href="#community">Community</a>
 </p>
 
-&nbsp;
-
-<a target="_blank" href="https://lightning.ai/docs/litdata/quick-start">
-  <img src="https://pl-bolts-doc-images.s3.us-east-2.amazonaws.com/app-2/get-started-badge.svg" height="36px" alt="Get started"/>
-</a>
-
 </div>
 
-&nbsp;
+---
 
 # Why LitData?
 
-Modern training clusters stall on data long before they stall on kernels: datasets don't fit on local disk, buckets contain millions of small files, mixtures shift mid-run, and preemption forces elastic cluster resizes.
+Large-scale PyTorch training often becomes I/O-bound: datasets outgrow local disk, object stores choke on millions of small files, and multi-source mixtures need clean pause/resume across cluster resizes.
 
-**LitData** is a pure-PyTorch data engine that covers the full lifecycle — from **zero-prep raw streaming** (`StreamingRawDataset`) and **distributed preprocessing** (`optimize()` / `map()`) to **multi-GiB/s chunk streaming** (`StreamingDataset` + `StreamingDataLoader`) and **elastically resumable pretraining &amp; RL DAGs** (`Pipeline` + `WeightScheduler`).
+LitData is a pure-PyTorch data library built to solve that without adding a framework around your training loop. It streams directly from S3, GCS, R2, Azure, Hugging Face Hub, or local/NFS storage — either as-is over existing files or from optimized chunked datasets — and includes multi-node preprocessing, elastic mixtures, and sequence packing.
 
-### Performance at a glance
+| Primitive | Use when |
+| --- | --- |
+| [`StreamingRawDataset`](#option-1-stream-existing-files-as-is) | You already have raw files on disk or object storage and want async batched loading with zero preprocessing |
+| [`optimize()` + `StreamingDataset`](#option-2-optimize-for-maximum-performance) | You want peak sustained throughput via 64 MB chunks, POSIX-fast mmap, compression, encryption, or keyed updates |
+| [`Pipeline` &amp; `WeightScheduler`](#option-3-elastic-mixtures-and-pipelines) | You are mixing datasets, scheduling curricula, packing tokens (`cu_seqlens`), running RL rollouts, or resizing clusters mid-run |
+| [`map()`](#transform-datasets) | You need to transform, embed, tokenize, or resize large datasets across cores and machines |
 
-| Workload | Setup | Sustained throughput |
-| --- | --- | --- |
-| **LLM 4096-token blocks** (warm cache, DOP=16) | Python 3.14t, `backend="thread"` | **5.63 GTok/s** (`21.5 GiB/s`, `32 ms` TTFB) |
-| **VLM image+text PyTrees** (~222 KiB, DOP=16) | Python 3.14t, `backend="thread"` | **47.9 GiB/s** (`226.5k samp/s`, `38 ms` TTFB) |
-| **VLM PyTrees on GIL Python 3.13** (process IPC) | `ipc_backend="iceoryx2"` | **7.7–11.9 GiB/s** (`37–57k samp/s`) |
-| **Multi-node Cloudflare R2** (4 nodes, 32 ranks) | Python 3.14t + live resize `8→16→32→24` | **2.70 GiB/s** VLM · **2.02 GiB/s** text · **0 dupes / 0 skips** |
-| **Hugging Face Hub** (15 datasets) | `optimize_hf` vs HF `datasets` streaming | **12/15** fastest optimized · **all 15** beat HF streaming |
-
-Full tables &amp; methodology → [Benchmarks](#benchmarks).
-
-&nbsp;
+See [Benchmarks](#benchmarks) for throughput on Python 3.13, free-threaded Python 3.14t (`backend="thread"`), zero-copy `iceoryx2`, multi-node Cloudflare R2, AWS S3, and Vast NFS.
 
 ## LitData vs torchdata <a id="litdata-vs-torchdata"></a>
 
-Different layers, not competitors: **LitData is an end-to-end streaming and preprocessing engine with its own chunked format, elastic mixtures, and a zero-prep raw path; [torchdata](https://github.com/meta-pytorch/data) is a toolkit of composable dataloading primitives with no storage format of its own.**
+LitData and [torchdata](https://github.com/meta-pytorch/data) operate at different layers. LitData provides an on-disk chunk format, cloud prefetch/caching, elastic mixtures, and a zero-prep raw reader; torchdata provides format-agnostic dataloading primitives.
 
 | | LitData | torchdata |
-|--|--|--|
-| Storage format | Own chunked binary format via [`optimize()`](#option-2-optimize-for-maximum-performance-); also reads Parquet, MDS, HF Hub, [raw files](#stream-raw) | None. Bring your own |
-| Remote data | Chunk-level streaming from S3, GCS, Azure, R2, HF Hub; async prefetch, local cache eviction, POSIX-fast mmap, retries | Per-file reads (`FileLister` / `FileReader`, fsspec + smart_open). No chunk cache or prefetch pipeline |
-| Execution &amp; IPC | `StreamingDataLoader` with `backend="process" \| "thread" \| "auto"` (Python 3.14t), SHM coalescing &amp; optional `iceoryx2` zero-copy IPC | Standard PyTorch process workers / `torchdata.nodes` |
-| Mixtures &amp; curricula | `CombinedStreamingDataset`, PyTorch-style `WeightScheduler`, live `set_weights()`, `Pipeline` (`.tokenize`, `.pack`, `.group_repeat`, `.mix_replay`) | Compose manually with `torchdata.nodes` |
-| Elastic resume | `state_dict()` / `load_state_dict()` with **O(L) logical lanes** — resize ranks or workers mid-run with 0 duplicates and 0 skips | `StatefulDataLoader.state_dict()` (per-worker state) |
-| Preprocessing | [`map()`](#transform-datasets) / `optimize()` distributed across machines; keyed lookup &amp; local `dataset_update()` | `ParallelMapper` (transforms live per epoch) |
+| --- | --- | --- |
+| Storage format | Chunked binary format via [`optimize()`](#option-2-optimize-for-maximum-performance); also reads Parquet, MDS, HF Hub, and [raw files](#stream-raw) | None (bring your own) |
+| Remote storage | Chunk-level streaming from S3, GCS, Azure, R2, HF Hub; async prefetch, cache eviction, POSIX-fast mmap, retries | Per-file reads (`FileLister` / `FileReader`, fsspec + smart_open); no chunk cache |
+| Execution &amp; IPC | `StreamingDataLoader` with `backend="process" \| "thread" \| "auto"` (Python 3.14t), SHM coalescing, optional `iceoryx2` | Standard PyTorch process workers / `torchdata.nodes` |
+| Mixtures &amp; curricula | `CombinedStreamingDataset`, `WeightScheduler`, live `set_weights()`, `Pipeline` (`.tokenize`, `.pack`, `.group_repeat`, `.mix_replay`) | Compose manually with `torchdata.nodes` |
+| Mid-epoch resume | `state_dict()` / `load_state_dict()` with O(L) elastic logical lanes across arbitrary rank/worker resizes | `StatefulDataLoader.state_dict()` (per-worker state) |
+| Preprocessing | Distributed [`map()`](#transform-datasets) / `optimize()`, keyed lookup, and local `dataset_update()` | `ParallelMapper` (runs live each epoch) |
 
-**Rule of thumb:** reach for **LitData** when you want cloud-native throughput, elastic checkpointing, dynamic mixtures, or multimodal chunking out of the box. Reach for **torchdata** when you want low-level iterator building blocks and prefer to assemble your own loading stack.
+The two compose cleanly: `StreamingDataset` is a PyTorch `IterableDataset`, so `torchdata.nodes.IterableWrapper` can consume it directly.
 
-The two compose cleanly: `StreamingDataset` is an `IterableDataset`, so `torchdata.nodes.IterableWrapper` can pull straight from it.
-
-&nbsp;
-
-# Looking for GPUs?
-Over 340,000 developers use [Lightning Cloud](https://lightning.ai/?utm_source=litdata&utm_medium=referral&utm_campaign=litdata) - purpose-built for PyTorch and PyTorch Lightning. 
-- [GPUs](https://lightning.ai/pricing?utm_source=litdata&utm_medium=referral&utm_campaign=litdata) from $0.19.   
-- [Clusters](https://lightning.ai/clusters?utm_source=litdata&utm_medium=referral&utm_campaign=litdata): frontier-grade training/inference clusters.   
-- [AI Studio (vibe train)](https://lightning.ai/studios?utm_source=litdata&utm_medium=referral&utm_campaign=litdata): workspaces where AI helps you debug, tune and vibe train.
-- [AI Studio (vibe deploy)](https://lightning.ai/studios?utm_source=litdata&utm_medium=referral&utm_campaign=litdata): workspaces where AI helps you optimize, and deploy models.     
-- [Notebooks](https://lightning.ai/notebooks?utm_source=litdata&utm_medium=referral&utm_campaign=litdata): Persistent GPU workspaces where AI helps you code and analyze.
-- [Inference](https://lightning.ai/deploy?utm_source=litdata&utm_medium=referral&utm_campaign=litdata): Deploy models as inference APIs.
+---
 
 # Quick start
-First, install LitData:
 
 ```bash
 pip install litdata
@@ -138,54 +69,42 @@ LitData supports the two most recent PyTorch minor releases, currently **2.14** 
 requires **PyTorch 2.4 or newer**. CI exercises all three. Those versions are declared in
 [`.github/torch-support.json`](.github/torch-support.json), which drives the CI matrix.
 
-Choose your workflow:
-
-1. 🚀 [Stream existing files with zero prep (`StreamingRawDataset`)](#option-1-stream-existing-files-as-is---streamingrawdataset)
-2. ⚡ [Optimize once &amp; stream at peak speed (`optimize` → `StreamingDataset`)](#option-2-optimize-for-maximum-performance-)
-3. 🧬 [Build elastic pretraining &amp; RL mixtures (`Pipeline` + `WeightScheduler`)](#option-3-composable-pretraining--rl-pipelines---pipeline--weightscheduler)
-4. 🏭 [Parallelize preprocessing across machines (`map`)](#transform-datasets)
-
-&nbsp;
-
 <details>
-  <summary>Advanced install</summary>
-
-Install all optional extras (cloud filesystems, compression, Parquet/Polars, Hugging Face, profiling):
+  <summary>Optional extras (cloud backends, Parquet, Hugging Face, iceoryx2)</summary>
 
 ```bash
 pip install 'litdata[extras]'
 ```
 
-- **Zero-copy process IPC (optional):** `pip install iceoryx2 msgpack` enables `StreamingDataLoader(..., ipc_backend="iceoryx2")` on Linux/macOS.
-- **Fast asyncio loop:** on Linux/macOS, `[extras]` includes optional `uvloop` for `StreamingRawDataset` (stdlib `asyncio` is used otherwise).
+- **Zero-copy process IPC:** `pip install iceoryx2 msgpack` enables `StreamingDataLoader(..., ipc_backend="iceoryx2")` on Linux and macOS.
+- **Faster asyncio loop:** on Linux and macOS, `[extras]` includes `uvloop` for `StreamingRawDataset` (falls back to stdlib `asyncio`).
 
 </details>
 
 <details>
-  <summary>AI agent skill (Cursor, Claude Code, …)</summary>
+  <summary>AI coding agent skill (Cursor, Claude Code, etc.)</summary>
 
-Install the LitData expert skill so coding agents know the full API, path resolver, `Pipeline` / `WeightScheduler` recipes, and internals. Full file map → [Skills](#skills).
+Install the LitData skill so coding agents have the current API, path resolver, `Pipeline` / `WeightScheduler` recipes, and internals (full map under [Skills](#skills)):
 
 ```bash
 npx skills add Lightning-AI/litData
 ```
 
-Source: [`.claude/skills/litdata/`](.claude/skills/litdata/) in this repository ([skills CLI](https://github.com/vercel-labs/skills)).
+Source: [`.claude/skills/litdata/`](.claude/skills/litdata/) ([skills CLI](https://github.com/vercel-labs/skills)).
 
 </details>
 
-&nbsp;
-
-----
+---
 
 # Speed up model training
-Stream datasets directly from cloud or local storage without full downloads. Pick the level of structure your workload needs:
 
-## Option 1: Stream existing files as-is ⚡⚡ — `StreamingRawDataset`
+Stream datasets directly from cloud or local storage without downloading the full dataset upfront.
 
-**No optimize step.** Point LitData at a folder of images, audio, text, or any files (local or cloud) and train with a normal PyTorch `DataLoader`. Downloads are **fully asynchronous** and **batched**; cloud clients include **built-in retries**. You receive **raw `bytes`** — decode, parse, or transform however you want.
+## Option 1: Stream existing files as-is <a id="option-1-stream-existing-files-as-is"></a><a id="option-1-stream-existing-files-as-is---streamingrawdataset"></a>
 
-Details → [Stream raw files](#stream-raw).
+`StreamingRawDataset` reads existing files from S3, GCS, Azure, Studio connections, or local disk with no preprocessing step. Downloads run asynchronously in batches via `__getitems__` with automatic retries, and each item yields raw `bytes` (or the output of `transform=`). Use it with a standard PyTorch `DataLoader`.
+
+Details: [Stream raw files](#stream-raw).
 
 ```python
 import io
@@ -195,7 +114,7 @@ from litdata import StreamingRawDataset
 
 dataset = StreamingRawDataset(
     "s3://my-bucket/raw-images/",  # or gs://, azure://, /teamspace/s3_connections/..., local path
-    transform=lambda b: Image.open(io.BytesIO(b)).convert("RGB"),  # optional — default is raw bytes
+    transform=lambda b: Image.open(io.BytesIO(b)).convert("RGB"),  # optional; defaults to raw bytes
 )
 loader = DataLoader(dataset, batch_size=32, num_workers=8)
 
@@ -203,21 +122,11 @@ for batch in loader:
     train_step(batch)
 ```
 
-**Key benefits:**
+## Option 2: Optimize for maximum performance <a id="option-2-optimize-for-maximum-performance"></a><a id="option-2-optimize-for-maximum-performance-"></a>
 
-✅ **Zero preprocess:**     No chunking job — use the files you already have.    
-✅ **Raw bytes, your rules:** Each sample is file `bytes`; decode with PIL, torchaudio, json, or any custom logic (`transform=` optional).    
-✅ **Fully async + batched:** Concurrent downloads via `asyncio` / `__getitems__` (not one-file-at-a-time).    
-✅ **Built-in retries:**     Cloud downloads retry transient failures (adaptive client retries).    
-✅ **Cloud-native:**        S3 / GCS / Azure / Studio connections; same path resolver as optimized streaming.    
-✅ **Grouped samples:**     Override `setup()` to yield image+mask, audio+transcript, etc.    
-✅ **Indexed once:**        `index.json.zstd` cached locally and on the bucket for fast restarts.    
-✅ **Upgrade path:**        When I/O becomes the bottleneck, `optimize` → `StreamingDataset` for max throughput.    
+When I/O becomes the bottleneck, run a one-time `optimize()` pass to pack samples into chunked binary files (default 64 MB) and stream them with `StreamingDataset` and `StreamingDataLoader`.
 
-## Option 2: Optimize for maximum performance ⚡⚡⚡  
-Accelerate model training (up to 20× faster) by optimizing datasets into chunked binary format for streaming directly from cloud or local storage.
-
-**Step 1: Optimize your data (one-time setup)**
+**1. Optimize once**
 
 ```python
 import numpy as np
@@ -225,9 +134,8 @@ import litdata as ld
 
 
 def random_images(index):
-    # Replace with your files: Image(path="photo.jpg") or Image(bytes=...).
-    # Wrappers pick the serializer (a caption string is not an image).
-    # quality/format encode JPEG — not uncompressed PIL RAW.
+    # Replace with your files: ld.Image(path="photo.jpg") or ld.Image(bytes=...).
+    # Typed wrappers select the serializer; quality/format encode JPEG rather than raw PIL bytes.
     array = np.random.randint(0, 256, (32, 32, 3), dtype=np.uint8)
     return {
         "index": index,
@@ -243,17 +151,17 @@ if __name__ == "__main__":
         inputs=list(range(1000)),
         output_dir="fast_data",
         num_workers=4,
-        chunk_bytes="64MB",  # default; see FAQ for larger samples
+        chunk_bytes="64MB",
     )
 ```
 
-**Step 2: Upload to cloud storage (optional — local/NFS paths stream in-place via POSIX-fast)**
+**2. Upload to object storage** *(optional — local, NVMe, and NFS paths mmap chunks in place via POSIX-fast)*
 
 ```bash
 aws s3 cp --recursive fast_data s3://my-bucket/fast_data
 ```
 
-**Step 3: Stream the data during training**
+**3. Stream during training**
 
 ```python
 import litdata as ld
@@ -261,37 +169,37 @@ import litdata as ld
 dataset = ld.StreamingDataset(
     "s3://my-bucket/fast_data",
     shuffle=True,
-    drop_last=True,  # important for multi-GPU so every rank sees the same length
+    drop_last=True,  # keeps rank lengths identical under DDP
     seed=42,
 )
 
-# backend="auto" picks native threads on free-threaded Python 3.13t/3.14t and SHM-coalesced processes otherwise
+# backend="auto" uses threads on free-threaded Python 3.13t/3.14t and SHM-coalesced processes otherwise
 dataloader = ld.StreamingDataLoader(dataset, batch_size=64, num_workers=4, backend="auto")
 for batch in dataloader:
     img, cls = batch["image"], batch["class"]
 ```
 
-**Keyed lookup and in-place patches** (requires `polars` and `optimize(..., key_fn=...)` or `build_keys_index`):
+**Keyed lookup and in-place patches** *(requires `polars` and `optimize(..., key_fn=...)` or `build_keys_index`)*:
 
 ```python
 ld.optimize(fn=fn, inputs=inputs, output_dir="fast_data", chunk_bytes="64MB", key_fn=lambda s: s["id"])
 
 ds = ld.StreamingDataset("fast_data")
-sample = ds["entity-id"]  # str keys
-sample = ds.get_by_key(42)  # int entity keys; ds[42] stays positional
+sample = ds["entity-id"]  # string key
+sample = ds.get_by_key(42)  # integer entity key (ds[42] remains positional)
 
 with ld.dataset_update("fast_data") as update:  # local directory only
     update["entity-id"] = {"id": "entity-id", "x": 1}
     update.commit()
 ```
 
-> `mode="append"` continues chunk numbering; `use_checkpoint=True` resumes an interrupted `optimize`. They are not the same.
+> `mode="append"` continues chunk numbering; `use_checkpoint=True` resumes an interrupted `optimize`. They serve different purposes.
 
-## Option 3: Composable pretraining &amp; RL pipelines ⚡⚡⚡ — `Pipeline` &amp; `WeightScheduler`
+## Option 3: Elastic mixtures and pipelines <a id="option-3-elastic-mixtures-and-pipelines"></a><a id="option-3-composable-pretraining--rl-pipelines---pipeline--weightscheduler"></a>
 
-Mix 50+ datasets, schedule dynamic curricula (mid-training cooldowns or loss-adaptive mixing), tokenize &amp; pack sequences with FlashAttention `cu_seqlens`, expand GRPO prompt groups, or resize your cluster mid-run with **O(L) checkpoints (~KB)** and **0 duplicates / 0 skips**.
+For multi-source LLM/VLM pretraining or RL, `CombinedStreamingDataset`, `WeightScheduler`, and `Pipeline` add named mixtures (scaling to 50+ datasets), dynamic weight schedules, online tokenization and packing (`cu_seqlens`), GRPO group expansion, and O(L) logical-lane checkpoints (~KB) that resume across arbitrary rank or worker resizes with zero duplicates and zero skips.
 
-Details → [Threaded backend, elastic lanes &amp; Pipeline](#pipeline-and-threads).
+Details: [Threaded backend, elastic logical lanes, and Pipeline](#pipeline-and-threads).
 
 ```python
 from litdata import (
@@ -299,11 +207,10 @@ from litdata import (
     MultiStepWeightScheduler,
     Pipeline,
     StreamingDataLoader,
-    StreamingDataset,
     WeightSchedule,
 )
 
-# A) Named elastic mixture + PyTorch lr_scheduler-style WeightScheduler (auto-saved in state_dict)
+# Named elastic mixture with a PyTorch lr_scheduler-style WeightScheduler
 mix = CombinedStreamingDataset(
     {"web": ds_web, "code": ds_code, "math": ds_math},
     weights={"web": 0.7, "code": 0.2, "math": 0.1},
@@ -323,9 +230,9 @@ scheduler = MultiStepWeightScheduler(
 for batch in loader:
     train_step(batch)
     scheduler.step()
-ckpt = loader.state_dict()  # includes O(L) elastic lane cursors + scheduler state
+ckpt = loader.state_dict()  # saves O(L) lane cursors + scheduler state
 
-# B) Composable stateful pretraining pipeline with online tokenization & sequence packing
+# Composable pretraining pipeline with online tokenization and FlashAttention sequence packing
 pipe = (
     Pipeline.from_mixture(  # alias: Pipeline.mix(...)
         {"web": ds_web, "code": ds_code},
@@ -339,28 +246,25 @@ pipe = (
         num_lanes=64,
     )
     .tokenize(tokenizer, field="text", output_field="input_ids")
-    .pack(seq_len=4096, flat=True)  # emits input_ids, position_ids, cu_seqlens, attention_mask
+    .pack(seq_len=4096, flat=True)  # input_ids, position_ids, cu_seqlens, attention_mask
     .batch(batch_size=8)
     .with_runtime(runner="thread", num_workers=4)
 )
 ```
 
-&nbsp;
-
-----
+---
 
 # Transform datasets
-Accelerate data processing tasks (scraping, image resizing, embedding creation, distributed inference) by parallelizing `map()` across workers and machines.
+
+Parallelize preprocessing workloads (image resizing, embedding extraction, tokenization, distributed inference) across workers and machines with `map()`.
 
 ```python
 import os
 from PIL import Image
 import litdata as ld
 
-# Use a local or cloud folder
 input_dir = "my_large_images"  # or "s3://my-bucket/my_large_images"
 output_dir = "my_resized_images"  # or "s3://my-bucket/my_resized_images"
-
 inputs = [os.path.join(input_dir, f) for f in os.listdir(input_dir)]
 
 
@@ -377,20 +281,11 @@ if __name__ == "__main__":
     )
 ```
 
-**Key benefits:**
-
-✅ **Parallelize processing:** Reduce wall-clock time by transforming data across cores and machines simultaneously.    
-✅ **Scale to large data:**    Stream remote inputs and outputs without staging entire datasets on local disk.    
-✅ **Flexible workloads:**     Resize images, generate embeddings, tokenize corpora, run batch inference.    
-✅ **Local or cloud:**         Run on your own workstation or auto-scale to cloud machines on Lightning Studios.    
-
-&nbsp;
-
-----
+---
 
 # Modality <a id="media-types"></a>
 
-Wrap each file so a caption is not treated as a path: Text(path=...), Image(path=...), Audio(path=...). Path and raw bytes are stored as-is; array / image / mesh encode.
+Wrap file inputs with typed leaves (`Text`, `Image`, `Audio`, `Video`, `File`, `Graph`, ...) so LitData knows which serializer to use and never mistakes a caption string for a file path. `path=` and `bytes=` store bytes as-is; `array=`, `image=`, and `mesh=` encode on write.
 
 <table width="100%">
 <tr>
@@ -398,142 +293,123 @@ Wrap each file so a caption is not treated as a path: Text(path=...), Image(path
 <th align="left">Write</th>
 <th align="left">Stream</th>
 </tr>
-<tr>
-<td colspan="3"><strong>Text</strong></td>
-</tr>
+<tr><td colspan="3"><strong>Text</strong></td></tr>
 <tr>
 <td valign="top"><a href="examples/modality/text.py">Text</a></td>
-<td>Text(path="a.txt")<br>Text(bytes=utf8)<br>Text(text="a caption")</td>
-<td>text  # str</td>
+<td><code>Text(path="a.txt")</code><br><code>Text(bytes=utf8)</code><br><code>Text(text="a caption")</code></td>
+<td><code>text</code> (<code>str</code>)</td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/text.py">Tokens</a></td>
-<td>Tensor(array=token_ids)<br>optimize(..., item_loader=TokensLoader())</td>
-<td>tokens  # Tensor, length block_size — <a href="#llm-training">LLM training</a></td>
+<td><code>Tensor(array=token_ids)</code><br><code>optimize(..., item_loader=TokensLoader())</code></td>
+<td><code>tokens</code> (1-D <code>Tensor</code>, length <code>block_size</code> — <a href="#llm-training">LLM training</a>)</td>
 </tr>
-<tr>
-<td colspan="3"><strong>Image</strong></td>
-</tr>
+<tr><td colspan="3"><strong>Image</strong></td></tr>
 <tr>
 <td valign="top"><a href="examples/modality/image.py">Image</a></td>
-<td>Image(path="a.jpg")<br>Image(bytes=jpeg)<br>Image(array=hwc, quality=95, format="jpeg")</td>
-<td>image.shape  # Tensor CHW</td>
+<td><code>Image(path="a.jpg")</code><br><code>Image(bytes=jpeg)</code><br><code>Image(array=hwc, quality=95, format="jpeg")</code></td>
+<td><code>image</code> (CHW <code>Tensor</code>)</td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/jpeg.py">Jpeg</a></td>
-<td>Jpeg(path="a.jpg")<br>Jpeg(array=hwc, quality=95)</td>
-<td>image.shape  # Tensor CHW</td>
+<td><code>Jpeg(path="a.jpg")</code><br><code>Jpeg(array=hwc, quality=95)</code></td>
+<td><code>image</code> (CHW <code>Tensor</code>)</td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/jpeg_array.py">JpegArray</a></td>
-<td>JpegArray(images=[Jpeg(path=p) for p in frames])</td>
-<td>images[0].shape  # Tensor CHW</td>
+<td><code>JpegArray(images=[Jpeg(path=p) for p in frames])</code></td>
+<td><code>images</code> (list of CHW <code>Tensor</code>)</td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/pil.py">Pil</a></td>
-<td>Pil(path="a.png")<br>Pil(image=pil_img, mode="RGB")</td>
-<td>pil_img.size  # PIL.Image</td>
+<td><code>Pil(path="a.png")</code><br><code>Pil(image=pil_img, mode="RGB")</code></td>
+<td><code>PIL.Image</code></td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/tiff.py">Tiff</a></td>
-<td>Tiff(path="a.tif")<br>Tiff(array=hw)</td>
-<td>array.shape  # NumPy</td>
+<td><code>Tiff(path="a.tif")</code><br><code>Tiff(array=hw)</code></td>
+<td>NumPy <code>ndarray</code></td>
 </tr>
-<tr>
-<td colspan="3"><strong>Audio and Video</strong></td>
-</tr>
+<tr><td colspan="3"><strong>Audio and video</strong></td></tr>
 <tr>
 <td valign="top"><a href="examples/modality/audio.py">Audio</a></td>
-<td>Audio(path="a.wav")<br>Audio(bytes=wav)<br>Audio(array=wave, sampling_rate=16000)</td>
-<td>audio["array"]<br>audio["sampling_rate"]</td>
+<td><code>Audio(path="a.wav")</code><br><code>Audio(bytes=wav)</code><br><code>Audio(array=wave, sampling_rate=16000)</code></td>
+<td><code>audio["array"]</code>, <code>audio["sampling_rate"]</code></td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/video.py">Video</a></td>
-<td>Video(path="c.mp4")<br>Video(bytes=mp4)<br>Video(array=frames, fps=25)</td>
-<td>video.get_frames_at(0)<br>video.get_frames_in_range(0, 8)</td>
+<td><code>Video(path="c.mp4")</code><br><code>Video(bytes=mp4)</code><br><code>Video(array=frames, fps=25)</code></td>
+<td><code>video.get_frames_at(0)</code>, <code>video.get_frames_in_range(0, 8)</code></td>
 </tr>
-<tr>
-<td colspan="3"><strong>File</strong></td>
-</tr>
+<tr><td colspan="3"><strong>File and document</strong></td></tr>
 <tr>
 <td valign="top"><a href="examples/modality/file.py">File</a></td>
-<td>File(path="doc.bin")<br>File(bytes=blob)</td>
-<td>sidecar  # raw bytes</td>
+<td><code>File(path="doc.bin")</code><br><code>File(bytes=blob)</code></td>
+<td>raw <code>bytes</code></td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/pdf.py">Pdf</a></td>
-<td>Pdf(path="p.pdf")<br>Pdf(pdf=pdfplumber_doc)</td>
-<td>pdf.pages[0]  # Pdfplumber</td>
+<td><code>Pdf(path="p.pdf")</code><br><code>Pdf(pdf=pdfplumber_doc)</code></td>
+<td><code>pdf.pages[0]</code> (<code>pdfplumber</code>)</td>
 </tr>
-<tr>
-<td colspan="3"><strong>3D and volume</strong></td>
-</tr>
+<tr><td colspan="3"><strong>3D and volume</strong></td></tr>
 <tr>
 <td valign="top"><a href="examples/modality/mesh.py">Mesh</a></td>
-<td>Mesh(path="m.glb")<br>Mesh(mesh=trimesh_obj, file_type="glb")</td>
-<td>mesh.vertices  # Trimesh</td>
+<td><code>Mesh(path="m.glb")</code><br><code>Mesh(mesh=trimesh_obj, file_type="glb")</code></td>
+<td><code>mesh.vertices</code> (<code>trimesh</code>)</td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/nifti.py">Nifti</a></td>
-<td>Nifti(path="v.nii.gz")<br>Nifti(array=vol, affine=np.eye(4))</td>
-<td>nifti.get_fdata()  # Nibabel</td>
+<td><code>Nifti(path="v.nii.gz")</code><br><code>Nifti(array=vol, affine=np.eye(4))</code></td>
+<td><code>nifti.get_fdata()</code> (<code>nibabel</code>)</td>
 </tr>
+<tr><td colspan="3"><strong>Array, graph, and parquet</strong></td></tr>
 <tr>
-<td colspan="3"><strong>Array and Graph</strong></td>
-</tr>
-<tr>
-<td valign="top"><a href="examples/modality/numpy_array.py">Numpy</a></td>
-<td>np.load("a.npy")<br>np.zeros((3, 4, 4))</td>
-<td>array  # NumPy</td>
+<td valign="top"><a href="examples/modality/numpy_array.py">NumPy</a></td>
+<td><code>np.load("a.npy")</code><br><code>np.zeros((3, 4, 4))</code></td>
+<td>NumPy <code>ndarray</code></td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/tensor.py">Tensor</a></td>
-<td>Tensor(array=torch.randn(3, 4, 4))</td>
-<td>feat  # Tensor — 1-D token ids use TokensLoader under Text</td>
+<td><code>Tensor(array=torch.randn(3, 4, 4))</code></td>
+<td><code>Tensor</code> (1-D token IDs use <code>TokensLoader</code>)</td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/graph.py">Graph</a></td>
-<td>Data(x=…, edge_index=…, y=…)<br>Graph(x=…, edge_index=…, y=…)<br>Graph(data=pyg_data)</td>
-<td>graph.x, graph.edge_index  # PyG Data or Graph — <a href="#pyg-graphs">PyG graphs</a></td>
-</tr>
-<tr>
-<td colspan="3"><strong>Parquet</strong></td>
+<td><code>Data(x=..., edge_index=..., y=...)</code><br><code>Graph(x=..., edge_index=..., y=...)</code><br><code>Graph(data=pyg_data)</code></td>
+<td>PyG <code>Data</code> or <code>Graph</code> (<a href="#pyg-graphs">PyG graphs</a>)</td>
 </tr>
 <tr>
 <td valign="top"><a href="examples/modality/parquet.py">Parquet</a></td>
-<td>folder of .parquet files<br>StreamingDataset(..., item_loader=ParquetLoader())</td>
-<td>row["col"]  # dict of columns — <a href="#stream-parquet">stream parquet</a></td>
+<td>Folder of <code>.parquet</code> files<br><code>StreamingDataset(..., item_loader=ParquetLoader())</code></td>
+<td><code>dict</code> of columns (<a href="#stream-parquet">stream parquet</a>)</td>
 </tr>
 </table>
 
-Examples (path on disk → optimize → batch): [examples/modality](examples/modality).
+Full end-to-end recipes: [examples/modality](examples/modality).
 
-For temporal arrays, use `optimize(..., item_loader=TemporalArrayLoader(field_groups=[["clock", "valid"]]))`
-and `StreamingDataset(..., item_loader=TemporalArrayLoader()).read_window(index, start=7, frames=64)`.
-LitData owns field grouping, window offsets, range reads and decoding; the application keeps its sampling policy.
-When in-place mmap is disabled (`LITDATA_POSIX_FAST=0`), local window reads request only the selected byte ranges without Python file buffering. Operating-system caching still applies; this setting does not enable direct I/O.
-See the [built-in window example](examples/temporal_arrays) for a small training adapter and request-count tradeoffs.
+For temporal arrays, pass `item_loader=TemporalArrayLoader(field_groups=[["clock", "valid"]])` to `optimize()` and call `StreamingDataset(..., item_loader=TemporalArrayLoader()).read_window(index, start=7, frames=64)`. When in-place mmap is disabled (`LITDATA_POSIX_FAST=0`), local window reads issue exact byte-range reads without Python buffering (OS page cache still applies; see [Direct reads on Linux NFS](#direct-reads-on-linux-nfs) for `O_DIRECT`). Example: [examples/temporal_arrays](examples/temporal_arrays).
 
-----
+---
 
-# Hugging Face Datasets 🤗 <a id="huggingface-datasets"></a><a id="stream-hf"></a>
+# Hugging Face Datasets <a id="huggingface-datasets"></a><a id="stream-hf"></a>
 
-Train on the Hub datasets you already use. Drop in a Hugging Face dataset with one call — then optimize once onto Lightning Cloud storage when you want faster training I/O than Hub parquet or Hugging Face `datasets` streaming.
-
-<details>
-  <summary>How to get the dataset URL</summary>
-
-https://github.com/user-attachments/assets/3ba9e2ef-bf6b-41fc-a578-e4b4113a0e72
-
-</details>
+Stream any Hugging Face Hub parquet dataset directly with `hf://`, or run `optimize_hf()` once to convert it into LitData chunks for higher training throughput.
 
 ```bash
 pip install 'litdata[extras]' huggingface_hub
 ```
 
-Gated datasets: set `HF_TOKEN`.
+Set `HF_TOKEN` for gated datasets.
 
-**Load from the Hub**
+<details>
+  <summary>How to find the Hub dataset URL</summary>
+
+https://github.com/user-attachments/assets/3ba9e2ef-bf6b-41fc-a578-e4b4113a0e72
+
+</details>
+
+**Stream directly from the Hub**
 
 ```python
 import litdata as ld
@@ -542,11 +418,11 @@ dataset = ld.StreamingDataset("hf://datasets/HuggingFaceH4/ultrachat_200k/data/t
 print("Sample", dataset[0])
 
 dataloader = ld.StreamingDataLoader(dataset, batch_size=4, num_workers=4, multiprocessing_context="spawn")
-for sample in dataloader:
+for batch in dataloader:
     pass
 ```
 
-**Optimize once for faster training**
+**Optimize once for repeated training**
 
 ```python
 import litdata as ld
@@ -555,15 +431,15 @@ ld.optimize_hf("stanfordnlp/imdb", output_dir="imdb-opt", split="train")
 dataset = ld.StreamingDataset("imdb-opt", shuffle=True, drop_last=True)
 ```
 
-`optimize_hf` converts a Hub dataset into LitData chunks. Later calls reuse `output_dir` if it is already optimized. Pass `revision=`, `config=`, `chunk_size=`, or `fn=` when you need them.
+`optimize_hf` reuses `output_dir` if already optimized and accepts `revision=`, `config=`, `chunk_size=`, and `fn=`.
 
-### Faster than Hub parquet and `datasets` streaming
+### Hub throughput comparison
 
-`StreamingDataset("hf://...")` loads Hub parquet as-is. Run `optimize_hf` once when you want higher training throughput. Both beat Hugging Face `datasets` streaming (`load_dataset(..., streaming=True)`) on every split below. Optimized chunks are **not** always fastest: **12/15** prefer `optimize_hf`; parquet stays ahead on [OpenThoughts](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k), [food101](https://huggingface.co/datasets/ethz/food101), and [cifar100](https://huggingface.co/datasets/uoft-cs/cifar100). Minipile, food101, and superb ks were re-measured with current defaults; the other twelve rows are unchanged.
+Both `StreamingDataset("hf://...")` and `optimize_hf` outperform Hugging Face `datasets` streaming (`load_dataset(..., streaming=True)`) across all 15 splits below. `optimize_hf` is fastest on 12/15; direct parquet remains faster on [OpenThoughts](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k), [food101](https://huggingface.co/datasets/ethz/food101), and [cifar100](https://huggingface.co/datasets/uoft-cs/cifar100).
 
-Sequential one-epoch read after a 200-row warmup. Reproduce: `scripts/bench/bench_hf_hub_suite.py`.
+Sequential one-epoch read after a 200-row warmup (`scripts/bench/bench_hf_hub_suite.py`):
 
-| Dataset | `optimize_hf` rows/s | parquet (`hf://`) rows/s | HF streaming rows/s |
+| Dataset | `optimize_hf` rows/s | Parquet (`hf://`) rows/s | HF streaming rows/s |
 | --- | ---: | ---: | ---: |
 | [HuggingFaceH4/ultrachat_200k](https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k) / train_sft | **47,285** | 31,209 | 6,752 |
 | [open-thoughts/OpenThoughts-114k](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k) / train | 6,508 | **12,292** | 1,492 |
@@ -581,14 +457,16 @@ Sequential one-epoch read after a 200-row warmup. Reproduce: `scripts/bench/benc
 | [uoft-cs/cifar100](https://huggingface.co/datasets/uoft-cs/cifar100) / train | 22,448 | **24,332** | 7,553 |
 | [s3prl/superb](https://huggingface.co/datasets/s3prl/superb) / train / ks | **7,101** | 6,775 | 314 |
 
-Your own parquet on disk or S3 → [Stream parquet datasets](#stream-parquet).
+Streaming your own Parquet files from disk or S3: [Stream parquet datasets](#stream-parquet).
+
+---
 
 # Key Features
 
-## Execution, Throughput & Elastic Resume
+## Execution, throughput, and elastic resume
 
 <details>
-  <summary> ⚡ High-throughput threaded backend, elastic logical lanes &amp; composable Pipeline <a id="pipeline-and-threads" href="#pipeline-and-threads">🔗</a> </summary>
+  <summary>Threaded backend, elastic logical lanes, and Pipeline <a id="pipeline-and-threads"></a></summary>
   &nbsp;
 
 - **Threaded &amp; auto-free-threaded `StreamingDataLoader`:** Pass `backend="thread"` (or `backend="auto"` to pick threads automatically when `sys._is_gil_enabled() is False` on Python 3.13t/3.14t) for sub-50 ms TTFB, shared chunk mmaps, zero pickling overhead, and fork-free `ParquetLoader` workers.
@@ -644,7 +522,7 @@ pipe = (
 </details>
 
 <details>
-  <summary> ✅ Streams on multi-GPU, multi-node <a id="multi-gpu" href="#multi-gpu">🔗</a> </summary>
+  <summary>Multi-GPU and multi-node streaming <a id="multi-gpu"></a></summary>
 
 &nbsp;
 
@@ -676,7 +554,7 @@ for batch in val_dataloader:
 </details>
 
 <details>
-  <summary> ✅ GPU-local CPU and NUMA memory affinity <a id="gpu-local-cpu-and-numa-memory-affinity" href="#gpu-local-cpu-and-numa-memory-affinity">🔗</a> </summary>
+  <summary>GPU-local CPU and NUMA memory affinity <a id="gpu-local-cpu-and-numa-memory-affinity"></a></summary>
 &nbsp;
 
 On Linux, opt in to placing each training rank and its DataLoader workers on the CPUs and RAM local to its GPU:
@@ -726,7 +604,7 @@ See the [Linux NUMA policy documentation](https://docs.kernel.org/admin-guide/mm
 </details>
 
 <details>
-  <summary> ✅ Shuffle, seed, and drop_last <a id="shuffle" href="#shuffle">🔗</a> </summary>
+  <summary>Shuffle, seed, and drop_last <a id="shuffle"></a></summary>
 &nbsp;
 
 Shuffling is **deterministic** and designed for distributed training:
@@ -765,7 +643,7 @@ loader = StreamingDataLoader(train, batch_size=64, shuffle=True, drop_last=True)
 </details>
 
 <details>
-  <summary> ✅ Pause, resume data streaming <a id="pause-resume" href="#pause-resume">🔗</a> </summary>
+  <summary>Pause and resume data streaming <a id="pause-resume"></a></summary>
 &nbsp;
 
 Stream data during long training, if interrupted, pick up right where you left off without any issues.
@@ -805,7 +683,7 @@ dataset = StreamingDataset("s3://my-bucket/my-data", shuffle=True, num_canonical
 </details>
 
 <details>
-  <summary> ✅ FAQ: chunk size &amp; shuffle before optimize <a id="faq-chunk-shuffle" href="#faq-chunk-shuffle">🔗</a> </summary>
+  <summary>FAQ: chunk size &amp; shuffle before optimize <a id="faq-chunk-shuffle"></a></summary>
 &nbsp;
 
 ### What `chunk_bytes` should I use?
@@ -834,7 +712,7 @@ Rough ImageNet order-of-magnitude on a Studio (not hard guarantees; right tuning
 </details>
 
 <details>
-  <summary> ✅ StreamingDataset & StreamingDataLoader knobs <a id="streaming-kwargs" href="#streaming-kwargs">🔗</a> </summary>
+  <summary>StreamingDataset and StreamingDataLoader arguments <a id="streaming-kwargs"></a></summary>
 &nbsp;
 
 **`StreamingDataset`**
@@ -884,10 +762,10 @@ Prefer `StreamingDataLoader` over a plain PyTorch `DataLoader` for optimized / c
 
 </details>
 
-## Mixtures, Curricula & Pretraining / RL
+## Mixtures, curricula, and pretraining
 
 <details>
-  <summary> ✅ LLM Pre-training <a id="llm-training" href="#llm-training">🔗</a> </summary>
+  <summary>LLM pretraining <a id="llm-training"></a></summary>
 &nbsp;
 
 LitData is highly optimized for LLM pre-training. First, we need to tokenize the entire dataset and then we can consume it.
@@ -954,7 +832,7 @@ for batch in tqdm(train_dataloader):
 </details>
 
 <details>
-  <summary> ✅ Combine datasets <a id="combine-datasets" href="#combine-datasets">🔗</a> </summary>
+  <summary>Combine datasets <a id="combine-datasets"></a></summary>
 &nbsp;
 
 Mix and match different sets of data to experiment and create better models.
@@ -1028,7 +906,7 @@ Other knobs: `seed` (default `42`), `force_override_state_dict=True`, named `dic
 </details>
 
 <details>
-  <summary> ✅ Parallel streaming <a id="parallel-streaming" href="#parallel-streaming">🔗</a> </summary>
+  <summary>Parallel streaming <a id="parallel-streaming"></a></summary>
 &nbsp;
 
 While `CombinedDataset` allows to fetch a sample from one of the datasets it wraps at each iteration, `ParallelStreamingDataset` can be used to fetch a sample from all the wrapped datasets at each iteration:
@@ -1080,7 +958,7 @@ parallel_dataset = ParallelStreamingDataset([dset_1, dset_2], transform=transfor
 </details>
 
 <details>
-  <summary> ✅ Cycle datasets <a id="cycle-datasets" href="#cycle-datasets">🔗</a> </summary>
+  <summary>Cycle datasets <a id="cycle-datasets"></a></summary>
 &nbsp;
 
 `ParallelStreamingDataset` can also be used to cycle a `StreamingDataset`. This allows to dissociate the epoch length from the number of samples in the dataset.
@@ -1107,7 +985,7 @@ You can even set `length` to `float("inf")` for an infinite dataset!
 </details>
 
 <details>
-  <summary> ✅ Split datasets for train, val, test <a id="split-datasets" href="#split-datasets">🔗</a> </summary>
+  <summary>Split datasets for train, val, test <a id="split-datasets"></a></summary>
 
 &nbsp;
 
@@ -1143,7 +1021,7 @@ train = dataset.subset(range(0, 30_000))
 </details>
 
 <details>
-  <summary> ✅ Load a subset of the remote dataset <a id="load-subset" href="#load-subset">🔗</a> </summary>
+  <summary>Load a subset of the remote dataset <a id="load-subset"></a></summary>
 
 &nbsp;
 Work on a smaller, manageable portion of your data to save time and resources.
@@ -1164,7 +1042,7 @@ small = dataset.subset([0, 10, 20])
 </details>
 
 <details>
-  <summary> ✅ Upsample from your source datasets <a id="upsample-datasets" href="#upsample-datasets">🔗</a> </summary>
+  <summary>Upsample from your source datasets <a id="upsample-datasets"></a></summary>
 
 &nbsp;
 Use to control the size of one iteration of a StreamingDataset using repeats. Contains `floor(N)` possibly shuffled copies of the source data, then a subsampling of the remainder.
@@ -1182,7 +1060,7 @@ print(len(dataset))  # display the length of your data
 </details>
 
 <details>
-  <summary> ✅ Transform datasets while Streaming <a id="transform-streaming" href="#transform-streaming">🔗</a> </summary>
+  <summary>Transform datasets while streaming <a id="transform-streaming"></a></summary>
 &nbsp;
 
 Transform datasets on-the-fly while streaming them, allowing for efficient data processing without the need to store intermediate results.
@@ -1242,7 +1120,7 @@ dataset = StreamingDatasetWithTransform(data_dir, cache_dir=str(cache_dir), shuf
 </details>
 
 <details>
-  <summary> ✅ Use any data transforms <a id="data-transforms" href="#data-transforms">🔗</a> </summary>
+  <summary>Use any data transforms <a id="data-transforms"></a></summary>
 &nbsp;
 
 Customize how your data is processed to better fit your needs.
@@ -1270,10 +1148,10 @@ for batch in dataloader:
 
 </details>
 
-## Formats, Raw Files & Modalities
+## Formats, raw files, and modalities
 
 <details>
-  <summary> ✅ Stream raw files as-is (no optimize) — StreamingRawDataset <a id="stream-raw" href="#stream-raw">🔗</a> </summary>
+  <summary>Stream raw files as-is (no optimize) — StreamingRawDataset <a id="stream-raw"></a></summary>
   &nbsp;
 
 `StreamingRawDataset` streams **your existing files** from local disk or cloud storage with **no conversion step**. It is a map-style `torch.utils.data.Dataset`: use a standard PyTorch `DataLoader` (not `StreamingDataLoader`).
@@ -1432,7 +1310,7 @@ Useful knobs: `num_workers`, `max_prefetch` (default 16; worker-aware), `downloa
 </details>
 
 <details>
-  <summary> ✅ Stream large cloud datasets <a id="stream-large" href="#stream-large">🔗</a> </summary>
+  <summary>Stream large cloud datasets <a id="stream-large"></a></summary>
 &nbsp;
 
 Use data stored on the cloud without needing to download it all to your computer, saving time and space.
@@ -1479,7 +1357,7 @@ Any local path, `s3://` / `gs://` / `r2://` / `azure://` / `hf://`, `local:` net
 </details>
 
 <details>
-  <summary> ✅ Stream parquet datasets <a id="stream-parquet" href="#stream-parquet">🔗</a> </summary>
+  <summary>Stream parquet datasets <a id="stream-parquet"></a></summary>
 &nbsp;
 
 Stream existing Parquet files with LitData **without** converting them to LitData chunks — or convert them when you need LitData’s optimized binary format. Hugging Face Hub datasets are covered in [Hugging Face Datasets](#huggingface-datasets).
@@ -1594,7 +1472,7 @@ map(
 </details>
 
 <details>
-  <summary> ✅ Stream MosaicML MDS datasets <a id="stream-mds" href="#stream-mds">🔗</a> </summary>
+  <summary>Stream MosaicML MDS datasets <a id="stream-mds"></a></summary>
 &nbsp;
 
 If you already have datasets written in [MosaicML Streaming](https://github.com/mosaicml/streaming) MDS (Mosaic Data Shard) format, you can stream them directly with LitData—no re-optimization or conversion required!
@@ -1633,17 +1511,17 @@ for sample in dataloader:
 
 **Key benefits:**
 
-✅ **Zero conversion:**       Reuse existing MDS shards as-is.    
-✅ **Drop-in APIs:**          Use the same `StreamingDataset` / `StreamingDataLoader` you already know.    
-✅ **Cloud-native:**          Stream MDS shards directly from S3, GCS, or Azure.    
-✅ **Easy migration:**        Move from MosaicML Streaming to LitData without re-optimizing.    
+- **Zero conversion:** Reuse existing MDS shards as-is.
+- **Drop-in APIs:** Use the same `StreamingDataset` and `StreamingDataLoader`.
+- **Cloud-native:** Stream MDS shards directly from S3, GCS, or Azure.
+- **Easy migration:** Move from MosaicML Streaming to LitData without re-optimizing.
 
 > **Note:** Encrypted data loading is not currently supported for the MDS format.
 
 </details>
 
 <details>
-  <summary> ✅ Optimize images as JPEG (not raw PIL) <a id="optimize-jpeg" href="#optimize-jpeg">🔗</a> </summary>
+  <summary>Optimize images as JPEG (not raw PIL) <a id="optimize-jpeg"></a></summary>
 &nbsp;
 
 How you return images from `optimize` controls storage size and streaming speed.
@@ -1674,7 +1552,7 @@ Ready-made ImageNet optimize/stream scripts: `benchmarks/litdata/` (`--write_mod
 </details>
 
 <details>
-  <summary> ✅ Custom serializers <a id="serializers" href="#serializers">🔗</a> </summary>
+  <summary>Custom serializers <a id="serializers"></a></summary>
 &nbsp;
 
 LitData serializes each **pytree leaf** with a pluggable registry. Built-ins (tried in order) include: `str`, `bool`, `int`, `float`, `video`, `audio`, `image`, `nifti`, `mesh`, `pdf`, `tifffile`, `file`, `pil`, `jpeg`, `jpeg_array`, `bytes`, `numpy` / `tensor` (and no-header variants), `graph`, and `pickle` (fallback).
@@ -1715,7 +1593,7 @@ Keys you pass are tried before the defaults (so they win over `pickle`). `optimi
 </details>
 
 <details>
-  <summary> ✅ Stream PyG graphs <a id="pyg-graphs" href="#pyg-graphs">🔗</a> </summary>
+  <summary>Stream PyG graphs <a id="pyg-graphs"></a></summary>
 &nbsp;
 
 Store [PyTorch Geometric](https://pytorch-geometric.readthedocs.io/) `Data` / `HeteroData` as packed tensors with pickled metadata. On read, LitData reconstructs with `from_dict` when `torch-geometric` is installed. Use `allow_pickle=True` only for trusted datasets. `optimize` needs a **top-level** function (spawn).
@@ -1849,7 +1727,7 @@ NetworkX (or any non-tensor object) uses `Graph(data=nx_graph)` → `graph:pickl
 </details>
 
 <details>
-  <summary> ✅ Use compression <a id="compression" href="#compression">🔗</a> </summary>
+  <summary>Use compression <a id="compression"></a></summary>
 &nbsp;
 
 Reduce your data footprint by using advanced compression algorithms.
@@ -1886,7 +1764,7 @@ Using [zstd](https://github.com/facebook/zstd), you can achieve high compression
 </details>
 
 <details>
-  <summary> ✅ Access samples without full data download <a id="access-samples" href="#access-samples">🔗</a> </summary>
+  <summary>Access samples without full data download <a id="access-samples"></a></summary>
 &nbsp;
 
 Look at specific parts of a large dataset without downloading the whole thing or loading it on a local machine.
@@ -1903,10 +1781,10 @@ print(dataset[42])  # show the 42th element of the dataset
 
 </details>
 
-## Cloud Storage, Caching & POSIX-Fast
+## Cloud storage, caching, and POSIX-fast
 
 <details>
-  <summary> ✅ Stream from multiple cloud providers <a id="cloud-providers" href="#cloud-providers">🔗</a> </summary>
+  <summary>Stream from multiple cloud providers <a id="cloud-providers"></a></summary>
 
 &nbsp;
 
@@ -1966,7 +1844,7 @@ dataset = ld.StreamingDataset("azure://my-bucket/my-data", storage_options=azure
 </details>
 
 <details>
-  <summary> ✅ Resolve any path or cloud URL (local, S3, GCS, R2, Azure, HF, Studio) <a id="resolve-paths" href="#resolve-paths">🔗</a> </summary>
+  <summary>Resolve any path or cloud URL (local, S3, GCS, R2, Azure, HF, Studio) <a id="resolve-paths"></a></summary>
 
 &nbsp;
 
@@ -2082,7 +1960,7 @@ if __name__ == "__main__":
 </details>
 
 <details>
-  <summary> ✅ Limit local cache space <a id="limit-cache" href="#limit-cache">🔗</a> </summary>
+  <summary>Limit local cache space <a id="limit-cache"></a></summary>
 &nbsp;
 
 Control how much disk the local chunk cache may use. Downloaded chunks are deleted after use once the cache exceeds the limit.
@@ -2110,7 +1988,7 @@ dataset = StreamingDataset(
 </details>
 
 <details>
-  <summary> ✅ Async chunk prefetch & environment variables <a id="async-prefetch-env" href="#async-prefetch-env">🔗</a> </summary>
+  <summary>Async chunk prefetch and environment variables <a id="async-prefetch-env"></a></summary>
 &nbsp;
 
 ### Async chunk prefetch
@@ -2169,7 +2047,7 @@ Multi-node `optimize`/`map` on Studios also uses `DATA_OPTIMIZER_*` (set by the 
 </details>
 
 <details>
-  <summary> ✅ Change cache directory path <a id="cache-directory" href="#cache-directory">🔗</a> </summary>
+  <summary>Change cache directory path <a id="cache-directory"></a></summary>
 &nbsp;
 
 Specify where cached chunk files are stored.
@@ -2201,7 +2079,7 @@ litdata cache clear   # delete cached chunks
 </details>
 
 <details>
-  <summary> ✅ Optimize loading on networked drives <a id="networked-drives" href="#networked-drives">🔗</a> </summary>
+  <summary>Optimize loading on networked drives <a id="networked-drives"></a></summary>
 &nbsp;
 
 Optimize data handling for computers on a local network to improve performance for on-site setups.
@@ -2217,7 +2095,7 @@ dataset = StreamingDataset(input_dir="local:/data/shared-drive/some-data")
 </details>
 
 <details>
-  <summary> ✅ Direct reads on Linux NFS <a id="direct-reads-on-linux-nfs" href="#direct-reads-on-linux-nfs">🔗</a> </summary>
+  <summary>Direct reads on Linux NFS <a id="direct-reads-on-linux-nfs"></a></summary>
 &nbsp;
 
 For a working set larger than client RAM, direct I/O can avoid filling the client's
@@ -2291,10 +2169,10 @@ interpreting cache-bypass or throughput results. No speedup is guaranteed.
 
 </details>
 
-## Preprocessing, Updating & Multi-Node Jobs
+## Preprocessing, updates, and multi-node jobs
 
 <details>
-  <summary> ✅ Parallelize data transformations (map) <a id="map" href="#map">🔗</a> </summary>
+  <summary>Parallelize data transformations (map) <a id="map"></a></summary>
 &nbsp;
 
 Apply the same change to different parts of the dataset at once to save time and effort.
@@ -2349,7 +2227,7 @@ if __name__ == "__main__":
 </details>
 
 <details>
-  <summary> ✅ <code>optimize</code> arguments reference <a id="optimize-kwargs" href="#optimize-kwargs">🔗</a> </summary>
+  <summary><code>optimize</code> arguments reference <a id="optimize-kwargs"></a></summary>
 &nbsp;
 
 Full knob list for `litdata.optimize` (see Quick start for the minimal recipe). **Exactly one of `chunk_bytes` or `chunk_size`.** Use `if __name__ == "__main__"`.
@@ -2390,7 +2268,7 @@ Related features: [shared queue](#shared-queue), [queue input](#queue-input), [a
 </details>
 
 <details>
-  <summary> ✅ Cloud-optimized <code>walk</code> (list files at scale) <a id="walk" href="#walk">🔗</a> </summary>
+  <summary>Cloud-optimized <code>walk</code> (list files at scale) <a id="walk"></a></summary>
 &nbsp;
 
 `litdata.walk` is a threaded, cloud-friendly alternative to `os.walk` for building large `inputs=` lists (especially on Lightning Studios). Yields `(dirpath, dirnames, filenames)` like `os.walk`, but **order is not depth-first**.
@@ -2413,7 +2291,7 @@ Prints a warning outside Lightning Studio — it is optimized for that environme
 </details>
 
 <details>
-  <summary> ✅ Use shared queue for Optimizing <a id="shared-queue" href="#shared-queue">🔗</a> </summary>
+  <summary>Use shared queue for optimizing <a id="shared-queue"></a></summary>
 &nbsp;
 
 `optimize` / `map` default to a **shared per-node queue** (`keep_data_ordered=False`). Work is packed per node, then every worker on that node pulls the next item, so a slow worker does not leave others idle. Set `keep_data_ordered=True` to keep a static per-worker slice (required for `use_checkpoint` and `align_chunking`).
@@ -2476,7 +2354,7 @@ Shared queue balances uneven workers. It does not change later `StreamingDataset
 </details>
 
 <details>
-  <summary> ✅ Use a <code>Queue</code> as input for optimizing data <a id="queue-input" href="#queue-input">🔗</a> </summary>
+  <summary>Use a <code>Queue</code> as input for optimizing data <a id="queue-input"></a></summary>
 &nbsp;
 
 Sometimes you don’t have a static list of inputs to optimize — instead, you have a stream of data coming in over time. In such cases, you can use a multiprocessing.Queue to feed data into the optimize() function.
@@ -2517,7 +2395,7 @@ if __name__ == "__main__":
 
     ld.optimize(
         fn=fn,  # Function to process each item
-        queue=q,  # 👈 Stream data from this queue
+        queue=q,  # stream data from this queue
         output_dir="fast_data",  # Where to store optimized data
         num_workers=2,
         chunk_size=100,
@@ -2527,7 +2405,7 @@ if __name__ == "__main__":
     producer.join()
 ```
 
-📌 Note: Using queues to optimize your dataset impacts optimization time, not streaming speed.
+> Note: Using queues to optimize your dataset impacts optimization time, not streaming speed.
 
 > Irrespective of number of workers, you only need to put one sentinel value to signal completion.
 >
@@ -2536,7 +2414,7 @@ if __name__ == "__main__":
 </details>
 
 <details>
-  <summary> ✅ Merge datasets <a id="merge-datasets" href="#merge-datasets">🔗</a> </summary>
+  <summary>Merge datasets <a id="merge-datasets"></a></summary>
 &nbsp;
 
 Merge multiple optimized datasets into one.
@@ -2581,7 +2459,7 @@ StreamingDataset("my_chunks")  # also tries this automatically
 </details>
 
 <details>
-  <summary> ✅ Easily modify optimized cloud datasets <a id="modify-datasets" href="#modify-datasets">🔗</a> </summary>
+  <summary>Easily modify optimized cloud datasets <a id="modify-datasets"></a></summary>
 &nbsp;
 
 Add new data to an existing dataset or start fresh if needed, providing flexibility in data management.
@@ -2624,7 +2502,7 @@ The `overwrite` mode will delete the existing data and start from fresh.
 </details>
 
 <details>
-  <summary> ✅ Filter illegal data <a id="filter-data" href="#filter-data">🔗</a> </summary>
+  <summary>Filter illegal data <a id="filter-data"></a></summary>
 &nbsp;
 
 Sometimes, you have bad data that you don't want to include in the optimized dataset. With LitData, yield only the good data sample to include. 
@@ -2684,7 +2562,7 @@ if __name__ == "__main__":
 </details>
 
 <details>
-  <summary> ✅ Reduce memory use for large files <a id="reduce-memory" href="#reduce-memory">🔗</a> </summary>
+  <summary>Reduce memory use for large files <a id="reduce-memory"></a></summary>
 &nbsp;
 
 Handle large data files efficiently without using too much of your computer's memory.
@@ -2728,7 +2606,7 @@ outputs = optimize(
 </details>
 
 <details>
-  <summary> ✅ Optimize / map across multiple machines (Lightning Studios) <a id="distributed-optimization" href="#distributed-optimization">🔗</a> </summary>
+  <summary>Optimize / map across multiple machines (Lightning Studios) <a id="distributed-optimization"></a></summary>
 &nbsp;
 
 On [Lightning Studios](https://lightning.ai/), `num_nodes` and `machine` scale `optimize` / `map` across many machines. This is **not** the same as `num_workers` (processes on one machine).
@@ -2780,10 +2658,10 @@ The same `num_nodes` / `machine` pattern works with `map`. See also [Parallelize
 
 </details>
 
-## Security, Debugging & Profiling
+## Security, debugging, and profiling
 
 <details>
-  <summary> ✅ Encrypt, decrypt data at chunk/sample level <a id="encrypt-decrypt" href="#encrypt-decrypt">🔗</a> </summary>
+  <summary>Encrypt and decrypt data at chunk or sample level <a id="encrypt-decrypt"></a></summary>
 &nbsp;
 
 Encrypt optimized data at **sample** or **chunk** level. Built-ins: `FernetEncryption` and `RSAEncryption` (`litdata.utilities.encryption`). Requires the `cryptography` package. **Not supported for Mosaic MDS.**
@@ -2841,7 +2719,7 @@ ds = StreamingDataset(input_dir=data_dir, encryption=rsa)
 </details>
 
 <details>
-  <summary> ✅ Profile data loading speed <a id="profile-loading" href="#profile-loading">🔗</a> </summary>
+  <summary>Profile data loading speed <a id="profile-loading"></a></summary>
 &nbsp;
 
 `StreamingDataLoader` can record a **viztracer** Chrome trace of the DataLoader worker loop so you can see where time goes (fetch, deserialize, collate, IPC).
@@ -2927,7 +2805,7 @@ Do not set `profile_cprofile` and `profile_batches` together — both install a 
 </details>
 
 <details>
-  <summary> ✅ Debug & Profile LitData with logs & Litracer <a id="debug-profile" href="#debug-profile">🔗</a> </summary>
+  <summary>Debug and profile LitData with logs and Litracer <a id="debug-profile"></a></summary>
 
 &nbsp;
 
@@ -2996,167 +2874,124 @@ Env overrides: `LITDATA_LOG_FILE`, `LITDATA_TRACE_LEVEL`, `LITDATA_TRACE_CATEGOR
 
 </details>
 
-&nbsp;
-
-----
+---
 
 # Benchmarks
-In this section we show sustained throughput benchmarks across local/free-threaded execution, multi-node cloud streaming, raw datasets, and optimization speed ([Reproduce the S3 benchmark](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries)).
 
-## Threaded Backend, Free-Threaded Python 3.14t, SHM Coalescing &amp; `iceoryx2`
+Sustained throughput across local/free-threaded execution, multi-node cloud streaming, raw files, and dataset optimization ([reproduce the S3 benchmark](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries)).
 
-`StreamingDataLoader` supports `backend="thread"` (or `backend="auto"`, which enables threads automatically on free-threaded Python 3.13t/3.14t), single-segment `/dev/shm` batch coalescing (`shm_coalesce="auto"`, on by default for process workers), and an optional zero-copy `ipc_backend="iceoryx2"` transport (`pip install iceoryx2 msgpack`).
+## Threaded backend, free-threaded Python 3.14t, SHM coalescing, and `iceoryx2`
+
+`StreamingDataLoader` supports `backend="thread"` (or `backend="auto"`, which selects threads automatically on free-threaded Python 3.13t/3.14t), single-segment `/dev/shm` batch coalescing (`shm_coalesce="auto"`, enabled by default for process workers), and an optional zero-copy `ipc_backend="iceoryx2"` transport (`pip install iceoryx2 msgpack`).
 
 Measured on an 8× H200 / 192-vCPU Lightning Studio (warm cache, DOP=16):
 
 | Workload | Python 3.13 (`process`, SHM) | Python 3.13 (`iceoryx2`, zero-copy) | Python 3.14t (`backend="thread"`, `GIL=False`) |
 | --- | ---: | ---: | ---: |
-| Text 4096-token blocks (`bs=64`) | **170.2k** samp/s (`697 MTok/s`) | **693–743k** samp/s (`2.84–3.04 GTok/s`) | **1,375.3k** samp/s (`5.63 GTok/s`, `21.5 GiB/s`, `32ms` TTFB) |
-| VLM image+text PyTree (~222 KiB, `bs=16`) | **20.0k** samp/s (`4.23 GiB/s`, `thread`) | **37.2–57.5k** samp/s (`7.68–11.88 GiB/s`) | **226.5k** samp/s (`47.9 GiB/s`, `38ms` TTFB) |
+| Text 4096-token blocks (`bs=64`) | **170.2k** samp/s (`697 MTok/s`) | **693–743k** samp/s (`2.84–3.04 GTok/s`) | **1,375.3k** samp/s (`5.63 GTok/s`, `21.5 GiB/s`, `32 ms` TTFB) |
+| VLM image+text PyTree (~222 KiB, `bs=16`) | **20.0k** samp/s (`4.23 GiB/s`, `thread`) | **37.2–57.5k** samp/s (`7.68–11.88 GiB/s`) | **226.5k** samp/s (`47.9 GiB/s`, `38 ms` TTFB) |
 | 3-source RL prompts (`bs=32`) | **75.1k** samp/s (`1.54 GiB/s`) | — | **314.1k** samp/s (`6.45 GiB/s`) |
 
-On Cloudflare R2 across 4 physical nodes (32 ranks, `backend="thread"` on Python 3.14t), sustained throughput scales to **2.02 GiB/s (`542.5 MTok/s`)** for 4096-token text and **2.70 GiB/s** for VLM PyTrees, with live elastic cluster resize (`8 → 16 → 32 → 24` ranks) preserving **0 duplicates and 0 skips** via O(L) logical-lane checkpoints (~42 KB).
+On Cloudflare R2 across 4 physical nodes (32 ranks, `backend="thread"` on Python 3.14t), sustained throughput scales to **2.02 GiB/s** (`542.5 MTok/s`) for 4096-token text and **2.70 GiB/s** for VLM PyTrees, with live elastic cluster resize (`8 → 16 → 32 → 24` ranks) preserving 0 duplicates and 0 skips via O(L) logical-lane checkpoints (~42 KB).
 
-## Streaming speed
-### LitData Chunks
-Data optimized and streamed with LitData achieves up to a 20× speed up over non-optimized data and 2× speed up over other streaming solutions.
+## Cloud &amp; NFS streaming
 
-Speed to stream Imagenet 1.2M from AWS S3:
+### Optimized chunks (ImageNet-1.2M)
 
-| Framework | Images / sec  1st Epoch (float32)  | Images / sec   2nd Epoch (float32) | Images / sec 1st Epoch (torch16) | Images / sec 2nd Epoch (torch16) |
-|---|---|---|---|---|
-| LitData | **5839** | **6692**  | **6282**  | **7221**  |
-| Web Dataset  | 3134 | 3924 | 3343 | 4424 |
-| Mosaic ML  | 2898 | 5099 | 2809 | 5158 |
+Streaming ImageNet-1.2M (1,281,167 images) from AWS S3:
 
-<details>
-  <summary> Benchmark details</summary>
-&nbsp;
+| Framework | 1st epoch (`float32`) | 2nd epoch (`float32`) | 1st epoch (`float16`) | 2nd epoch (`float16`) |
+| --- | ---: | ---: | ---: | ---: |
+| **LitData** | **5,839** img/s | **6,692** img/s | **6,282** img/s | **7,221** img/s |
+| WebDataset | 3,134 img/s | 3,924 img/s | 3,343 img/s | 4,424 img/s |
+| MosaicML | 2,898 img/s | 5,099 img/s | 2,809 img/s | 5,158 img/s |
 
-- [Imagenet-1.2M dataset](https://arxiv.org/abs/1409.0575) contains `1,281,167 images`.
-- To align with other benchmarks, we measured the streaming speed (`images per second`) loaded from [AWS S3](https://aws.amazon.com/s3/) for several frameworks.
+Other storage backends:
 
-</details>
-&nbsp;
+| Storage backend | Setup | Throughput |
+| --- | --- | ---: |
+| **Cloudflare R2** | ImageNet-1.2M (`float32`, 1st / 2nd epoch) | **5,335** / **5,630** img/s |
+| **Vast NFS** (POSIX-fast mmap, decode only) | Synthetic ImageNet-scale, 48 workers | **18.2k** img/s |
+| **Vast NFS** (POSIX-fast mmap, decode only) | Synthetic ImageNet-scale, 208 workers | **35.8k** img/s |
 
-Speed to stream Imagenet 1.2M from other cloud storage providers:
+### Raw files (`StreamingRawDataset`)
 
-| Storage Provider | Framework | Images / sec 1st Epoch (float32) | Images / sec 2nd Epoch (float32) |
-|---|---|---|---|
-| Cloudflare R2 | LitData | **5335** | **5630** |
+Streaming raw ImageNet-1.2M files directly without an `optimize()` step:
 
-Speed to stream a synthetic ImageNet-scale set from **Vast NFS** with POSIX-fast (mmap in place, decode only, no transforms):
+| Storage | Without transform | With transform |
+| --- | ---: | ---: |
+| AWS S3 | ~6,400 ± 100 img/s | ~3,200 ± 100 img/s |
+| Google Cloud Storage | ~5,650 ± 100 img/s | ~3,100 ± 100 img/s |
 
-| Workers | Images / sec |
-|---|---|
-| 48 | **18.2k** |
-| 208 | **35.8k** |
+## Time to optimize
 
-### Raw Dataset
+Converting 1.2 million ImageNet images into streaming shards (lower is better):
 
-Speed to stream raw Imagenet 1.2M from different cloud storage providers:
+| Framework | Train conversion | Val conversion | Dataset size | Files |
+| --- | ---: | ---: | ---: | ---: |
+| **LitData** | **10:05 min** | **00:30 min** | **143.1 GB** | 2,339 |
+| WebDataset | 32:36 min | 01:22 min | 147.8 GB | 1,144 |
+| MosaicML | 49:49 min | 01:04 min | 143.1 GB | 2,298 |
 
+---
 
-| Storage | Images / s (without transform) | Images / s (with transform) |
-|---------|-------------------|----------------|
-| AWS S3  | ~6400 +/- 100     | ~3200 +/- 100  |
-| Google Cloud Storage | ~5650 +/- 100     | ~3100 +/- 100  |
+# Parallelize transforms and optimization on cloud machines <a id="parallelize-transforms-and-data-optimization-on-cloud-machines"></a>
 
-> **Also see:** [`StreamingRawDataset`](#stream-raw) streams existing files with **no optimize step** (great default to start). Use `StreamingDataset` after `optimize` when you need the highest sustained training throughput.
-
-&nbsp;
-
-## Time to optimize data
-LitData optimizes the Imagenet dataset for fast training 3-5x faster than other frameworks:
-
-Time to optimize 1.2 million ImageNet images (Faster is better):
-| Framework |Train Conversion Time | Val Conversion Time | Dataset Size | # Files |
-|---|---|---|---|---|
-| LitData  |  **10:05 min** | **00:30 min** | **143.1 GB**  | 2.339  |
-| Web Dataset  | 32:36 min | 01:22 min | 147.8 GB | 1.144 |
-| Mosaic ML  | 49:49 min | 01:04 min | **143.1 GB** | 2.298 |
-
-&nbsp;
-
-----
-
-# Parallelize transforms and data optimization on cloud machines
 <div align="center">
-<img alt="Lightning" src="https://pl-flash-data.s3.amazonaws.com/data-prep.jpg" width="700px">
+  <img alt="Lightning distributed data processing" src="https://pl-flash-data.s3.amazonaws.com/data-prep.jpg" width="640px"/>
 </div>
 
-## Parallelize data transforms
-
-Transformations with LitData are linearly parallelizable across machines on [Lightning Studios](https://lightning.ai/) (see [distributed optimization](#distributed-optimization) for how the job launch works).
-
-For example, let's say that it takes 56 hours to embed a dataset on a single A10G machine. With LitData,
-this can be speed up by adding more machines in parallel
-
-| Number of machines | Hours |
-|-----------------|--------------|
-| 1               | 56           |
-| 2               | 28           |
-| 4               | 14           |
-| ...               | ...            |
-| 64              | 0.875        |
+Both `map()` and `optimize()` scale linearly across machines on [Lightning Studios](https://lightning.ai/?utm_source=litdata&utm_medium=referral&utm_campaign=litdata) ([distributed optimization details](#distributed-optimization)): e.g., an embedding job taking 56 hours on 1 A10G machine drops to 14 hours on 4 machines and 53 minutes on 64 machines.
 
 ```python
-from litdata import map, Machine
+from litdata import Machine, map, optimize
 
+# Distributed transform
 map(
-  ...
-  num_nodes=32,
-  machine=Machine.DATA_PREP,  # or omit to inherit the Studio machine
-  # Prefer output_dir on /teamspace/s3_connections/... or s3://...
+    fn=transform_fn,
+    inputs=inputs,
+    output_dir="/teamspace/s3_connections/my-data/transformed",
+    num_nodes=32,
+    machine=Machine.DATA_PREP,  # omit to inherit the Studio machine
 )
-```
 
-## Parallelize data optimization
-
-Same Studio job launch as `map` — `num_nodes` machines × `num_workers` processes; last node merges the index.
-
-```python
-from litdata import optimize, Machine
-
+# Distributed optimize (last node merges the index automatically)
 optimize(
-  ...
-  num_nodes=32,
-  machine=Machine.DATA_PREP,
-  output_dir="/teamspace/s3_connections/my-data/optimized-v1",
+    fn=prepare_sample,
+    inputs=inputs,
+    output_dir="/teamspace/s3_connections/my-data/optimized-v1",
+    chunk_bytes="64MB",
+    num_nodes=32,
+    machine=Machine.DATA_PREP,
 )
 ```
 
-&nbsp;
+Example: [process LAION-400M in 2 hours across 32 × 32-CPU machines](https://lightning.ai/lightning-ai/studios/use-or-explore-laion-400million-dataset). Need GPUs or clusters? [Lightning Cloud](https://lightning.ai/?utm_source=litdata&utm_medium=referral&utm_campaign=litdata) provides [GPUs from $0.19](https://lightning.ai/pricing?utm_source=litdata&utm_medium=referral&utm_campaign=litdata), [training clusters](https://lightning.ai/clusters?utm_source=litdata&utm_medium=referral&utm_campaign=litdata), [AI Studios](https://lightning.ai/studios?utm_source=litdata&utm_medium=referral&utm_campaign=litdata), [Notebooks](https://lightning.ai/notebooks?utm_source=litdata&utm_medium=referral&utm_campaign=litdata), and [inference endpoints](https://lightning.ai/deploy?utm_source=litdata&utm_medium=referral&utm_campaign=litdata).
 
-Example: [Process the LAION 400 million image dataset in 2 hours on 32 machines, each with 32 CPUs](https://lightning.ai/lightning-ai/studios/use-or-explore-laion-400million-dataset).
-
-&nbsp;
-
-----
+---
 
 # Start from a template
-Below are templates for real-world applications of LitData at scale.
 
-## Templates: Transform datasets
+End-to-end runnable templates on Lightning Studios:
 
-| Studio | Data type | Time (minutes) | Machines | Dataset |
-| ------------------------------------ | ----------------- | ----------------- | -------------- | -------------- |
-| [Download LAION-400MILLION dataset](https://lightning.ai/lightning-ai/studios/use-or-explore-laion-400million-dataset) | Image & Text | 120 | 32 |[LAION-400M](https://laion.ai/blog/laion-400-open-dataset/) |
-| [Tokenize 2M Swedish Wikipedia Articles](https://lightning.ai/lightning-ai/studios/tokenize-2m-swedish-wikipedia-articles) | Text | 7 | 4 | [Swedish Wikipedia](https://huggingface.co/datasets/wikipedia) |
-| [Embed English Wikipedia under 5 dollars](https://lightning.ai/lightning-ai/studios/embed-english-wikipedia-under-5-dollars) | Text | 15 | 3 | [English Wikipedia](https://huggingface.co/datasets/wikipedia) |
+### Transform datasets
 
-## Templates: Optimize + stream data
+| Studio | Data type | Time | Machines | Dataset |
+| --- | --- | ---: | ---: | --- |
+| [Download LAION-400M](https://lightning.ai/lightning-ai/studios/use-or-explore-laion-400million-dataset) | Image &amp; text | 120 min | 32 | [LAION-400M](https://laion.ai/blog/laion-400-open-dataset/) |
+| [Tokenize 2M Swedish Wikipedia articles](https://lightning.ai/lightning-ai/studios/tokenize-2m-swedish-wikipedia-articles) | Text | 7 min | 4 | [Swedish Wikipedia](https://huggingface.co/datasets/wikipedia) |
+| [Embed English Wikipedia under $5](https://lightning.ai/lightning-ai/studios/embed-english-wikipedia-under-5-dollars) | Text | 15 min | 3 | [English Wikipedia](https://huggingface.co/datasets/wikipedia) |
 
-| Studio | Data type | Time (minutes) | Machines | Dataset |
-| -------------------------------- | ----------------- | ----------------- | -------------- | -------------- |
-| [Benchmark cloud data-loading libraries](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries) | Image & Label | 10 | 1 | [Imagenet 1M](https://paperswithcode.com/sota/image-classification-on-imagenet?tag_filter=171) |
-| [Optimize GeoSpatial data for model training](https://lightning.ai/lightning-ai/studios/convert-spatial-data-to-lightning-streaming) | Image & Mask | 120 | 32 | [Chesapeake Roads Spatial Context](https://github.com/isaaccorley/chesapeakersc) |
-| [Optimize TinyLlama 1T dataset for training](https://lightning.ai/lightning-ai/studios/prepare-the-tinyllama-1t-token-dataset) | Text | 240 | 32 | [SlimPajama](https://www.cerebras.ai/blog/slimpajama-a-627b-token-cleaned-and-deduplicated-version-of-redpajama) & [StarCoder](https://huggingface.co/datasets/bigcode/starcoderdata) |
-| [Optimize parquet files for model training](https://lightning.ai/lightning-ai/studios/convert-parquets-to-lightning-streaming) | Parquet Files | 12 | 16 | Randomly Generated data |
+### Optimize and stream
 
-&nbsp;
+| Studio | Data type | Time | Machines | Dataset |
+| --- | --- | ---: | ---: | --- |
+| [Benchmark cloud data-loading libraries](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries) | Image &amp; label | 10 min | 1 | [ImageNet-1M](https://paperswithcode.com/sota/image-classification-on-imagenet?tag_filter=171) |
+| [Optimize geospatial data for training](https://lightning.ai/lightning-ai/studios/convert-spatial-data-to-lightning-streaming) | Image &amp; mask | 120 min | 32 | [Chesapeake Roads Spatial Context](https://github.com/isaaccorley/chesapeakersc) |
+| [Optimize TinyLlama 1T dataset](https://lightning.ai/lightning-ai/studios/prepare-the-tinyllama-1t-token-dataset) | Text | 240 min | 32 | [SlimPajama](https://www.cerebras.ai/blog/slimpajama-a-627b-token-cleaned-and-deduplicated-version-of-redpajama) &amp; [StarCoder](https://huggingface.co/datasets/bigcode/starcoderdata) |
+| [Optimize Parquet files for training](https://lightning.ai/lightning-ai/studios/convert-parquets-to-lightning-streaming) | Parquet | 12 min | 16 | Synthetic |
 
-----
+---
 
 # Used by
 
@@ -3175,76 +3010,78 @@ Below are templates for real-world applications of LitData at scale.
 </tr>
 <tr>
 <td valign="top"><a href="https://github.com/OpenSynth-energy/OpenSynth">OpenSynth</a></td>
-<td>Open toolkit for synthetic smart-meter / energy time series. Generated or historical meter traces are optimized and streamed for model training.</td>
+<td>Open toolkit for synthetic smart-meter and energy time series. Generated and historical meter traces are optimized and streamed for model training.</td>
 </tr>
 <tr>
 <td valign="top"><a href="https://github.com/BiomedSciAI/biomed-multi-view">biomed-multi-view</a></td>
-<td>IBM BiomedSciAI multi-view biomedical models. LitData is used to cache and stream paired modalities during training.</td>
+<td>IBM BiomedSciAI multi-view biomedical models. Uses LitData to cache and stream paired modalities during training.</td>
 </tr>
 <tr>
 <td valign="top"><a href="https://github.com/cma2015/DEM">DEM</a></td>
-<td>Phenotype and gene-mining pipeline (<code>biodem</code>). Large genomic / trait tables are packed into LitData chunks for repeated training passes.</td>
+<td>Phenotype and gene-mining pipeline (<code>biodem</code>). Packs large genomic and trait tables into LitData chunks for repeated training passes.</td>
 </tr>
 <tr>
 <td valign="top"><a href="https://pypi.org/project/deeptan/">deeptan</a></td>
-<td>Graph multi-task models for multi-omics trait-associated networks. Guide graphs and expression tables are converted to LitData chunks before GNN training.</td>
+<td>Graph multi-task models for multi-omics trait-associated networks. Converts guide graphs and expression tables into LitData chunks before GNN training.</td>
 </tr>
 <tr>
 <td valign="top"><a href="https://github.com/avitai/datarax">datarax</a></td>
-<td>Data tooling with an optional cloud-streaming extra that uses LitData to read remote datasets without a full local copy.</td>
+<td>Data tooling with an optional cloud-streaming extra backed by LitData to read remote datasets without a full local copy.</td>
 </tr>
 <tr>
 <td valign="top"><a href="https://pypi.org/project/fasr/">fasr</a></td>
-<td>Speech ASR framework. The LitData extra streams audio and transcripts for training instead of random-access file lists.</td>
+<td>Speech ASR framework using LitData to stream audio and transcripts for training.</td>
 </tr>
 </table>
 
+---
+
 # Skills <a id="skills"></a>
 
-Coding agents (Cursor, Claude Code, and others) should load the LitData skill instead of guessing the API.
+Coding agents (Cursor, Claude Code, and others) can load the LitData skill directly instead of guessing the API:
 
 ```bash
 npx skills add Lightning-AI/litData
 ```
 
-Useful options: `-g` (user-global), `-a cursor` (Cursor only), `-y` (non-interactive). In this repo the skill lives at [`.claude/skills/litdata/`](.claude/skills/litdata/), alongside contributor instructions ([`CLAUDE.md`](CLAUDE.md)), path-scoped rules ([`.claude/rules/`](.claude/rules/)), the manual `/release` skill ([`.claude/skills/release/SKILL.md`](.claude/skills/release/SKILL.md)), and the read-only reviewer subagent ([`.claude/agents/reviewer.md`](.claude/agents/reviewer.md)). Installer: [skills CLI](https://github.com/vercel-labs/skills).
+In this repository, the skill lives at [`.claude/skills/litdata/`](.claude/skills/litdata/), alongside contributor instructions ([`CLAUDE.md`](CLAUDE.md)), path-scoped rules ([`.claude/rules/`](.claude/rules/)), the manual `/release` skill ([`.claude/skills/release/SKILL.md`](.claude/skills/release/SKILL.md)), and the read-only reviewer subagent ([`.claude/agents/reviewer.md`](.claude/agents/reviewer.md)).
 
-Start at [`SKILL.md`](.claude/skills/litdata/SKILL.md), then load [`reference/using-litdata.md`](.claude/skills/litdata/reference/using-litdata.md) (and [`reference/pipeline.md`](.claude/skills/litdata/reference/pipeline.md) for `Pipeline` / `WeightScheduler` / elastic lanes) before writing examples.
+<details>
+  <summary>Skill reference map (17 files)</summary>
 
-| File | When to load |
+| File | Scope |
 | --- | --- |
-| [SKILL.md](.claude/skills/litdata/SKILL.md) | Triggers, public API, traps |
-| [using-litdata.md](.claude/skills/litdata/reference/using-litdata.md) | Optimize / stream / raw / modality cookbook |
-| [pipeline.md](.claude/skills/litdata/reference/pipeline.md) | Composable `Pipeline`, `WeightScheduler`, O(L) elastic lanes, RL |
-| [streaming.md](.claude/skills/litdata/reference/streaming.md) | Read path, shuffle, resume, threaded / SHM / `iceoryx2` backends |
-| [processing.md](.claude/skills/litdata/reference/processing.md) | `optimize` / `map` orchestration |
-| [data-movement.md](.claude/skills/litdata/reference/data-movement.md) | Download / upload / FUSE vs direct I/O |
+| [SKILL.md](.claude/skills/litdata/SKILL.md) | Public API overview and common traps |
+| [using-litdata.md](.claude/skills/litdata/reference/using-litdata.md) | Optimize, stream, raw, and modality cookbook |
+| [pipeline.md](.claude/skills/litdata/reference/pipeline.md) | `Pipeline`, `WeightScheduler`, O(L) elastic lanes, RL |
+| [streaming.md](.claude/skills/litdata/reference/streaming.md) | Read path, shuffle, resume, threaded / SHM / `iceoryx2` |
+| [processing.md](.claude/skills/litdata/reference/processing.md) | `optimize` and `map` orchestration |
+| [data-movement.md](.claude/skills/litdata/reference/data-movement.md) | Download, upload, FUSE vs direct I/O |
 | [multi-node.md](.claude/skills/litdata/reference/multi-node.md) | Studio `num_nodes` jobs |
-| [resolver.md](.claude/skills/litdata/reference/resolver.md) | Paths, URLs, Studio mounts |
-| [storage-format.md](.claude/skills/litdata/reference/storage-format.md) | Chunks, `index.json`, writer / reader |
-| [cache-and-chunk-lifecycle.md](.claude/skills/litdata/reference/cache-and-chunk-lifecycle.md) | Prefetch and eviction |
+| [resolver.md](.claude/skills/litdata/reference/resolver.md) | Paths, cloud URLs, Studio mounts |
+| [storage-format.md](.claude/skills/litdata/reference/storage-format.md) | Chunks, `index.json`, writer and reader |
+| [cache-and-chunk-lifecycle.md](.claude/skills/litdata/reference/cache-and-chunk-lifecycle.md) | Prefetch and cache eviction |
 | [env-vars.md](.claude/skills/litdata/reference/env-vars.md) | `LITDATA_*` and `DATA_OPTIMIZER_*` |
-| [keyed-lookup.md](.claude/skills/litdata/reference/keyed-lookup.md) | `key_fn`, `dataset_update` |
-| [debugging.md](.claude/skills/litdata/reference/debugging.md) | `enable_tracer`, Litracer |
-| [benchmarking.md](.claude/skills/litdata/reference/benchmarking.md) | Fair benches |
-| [lightning-studio.md](.claude/skills/litdata/reference/lightning-studio.md) | Studio env and credentials |
-| [testing.md](.claude/skills/litdata/reference/testing.md) | Pytest / CI |
-| [contributing.md](.claude/skills/litdata/reference/contributing.md) | PR / lint path |
+| [keyed-lookup.md](.claude/skills/litdata/reference/keyed-lookup.md) | `key_fn` and `dataset_update` |
+| [debugging.md](.claude/skills/litdata/reference/debugging.md) | `enable_tracer` and Litracer |
+| [benchmarking.md](.claude/skills/litdata/reference/benchmarking.md) | Fair streaming benchmarks |
+| [lightning-studio.md](.claude/skills/litdata/reference/lightning-studio.md) | Studio environment and credentials |
+| [testing.md](.claude/skills/litdata/reference/testing.md) | Pytest and CI |
+| [contributing.md](.claude/skills/litdata/reference/contributing.md) | PR and lint workflow |
 
-Offline streaming what-if (not the Python package): [simulator/](simulator/) (`litsim`).
+</details>
+
+Offline streaming simulator (not part of the Python package): [simulator/](simulator/) (`litsim`).
+
+---
 
 # Community
-LitData is a community project accepting contributions -  Let's make the world's most advanced AI data processing framework.
 
-💬 [Get help on Discord](https://discord.com/invite/XncpTy7DSt)    
-📋 [License: Apache 2.0](LICENSE)
-
-
-----
+LitData is open source under the [Apache 2.0 License](LICENSE). Contributions are welcome — join us on [Discord](https://discord.com/invite/XncpTy7DSt).
 
 ## Citation
 
-```
+```bibtex
 @misc{litdata2023,
   author       = {Thomas Chaton and Lightning AI},
   title        = {LitData: Transform datasets at scale. Optimize datasets for fast AI model training.},
@@ -3253,39 +3090,34 @@ LitData is a community project accepting contributions -  Let's make the world's
 }
 ```
 
-----
-
-## Papers with LitData
-
-Papers that train or stream with LitData (`optimize` / `StreamingDataset`). Scholar hits for “litdata streaming” are often weather *lightning* data, or mention LitData only as example source code.
+## Papers using LitData
 
 | Paper | Venue | How LitData is used |
-|---|---|---|
+| --- | --- | --- |
 | [Towards Interpretable Protein Structure Prediction with Sparse Autoencoders](https://arxiv.org/abs/2503.08764) ([code](https://github.com/johnyang101/reticular-sae)) | ICLR 2025 GEM | `optimize` shards ESM-2 embeddings; `StreamingDataset` streams from S3 for multi-GPU SAE training |
-| [TinyLlama: An Open-Source Small Language Model](https://arxiv.org/abs/2401.02385) ([code](https://github.com/jzhang38/TinyLlama)) | arXiv 2024 | 1.1B pretrain on SlimPajama + StarCoder via Lit-GPT’s `lightning.data` stack (now LitData): `CombinedStreamingDataset` + `TokensLoader` |
+| [TinyLlama: An Open-Source Small Language Model](https://arxiv.org/abs/2401.02385) ([code](https://github.com/jzhang38/TinyLlama)) | arXiv 2024 | 1.1B pretraining on SlimPajama + StarCoder via `CombinedStreamingDataset` and `TokensLoader` |
 
-----
+---
 
 # Governance
 
 ## Maintainers
 
-* Thomas Chaton ([tchaton](https://github.com/tchaton))
-* Bhimraj Yadav ([bhimrazy](https://github.com/bhimrazy))
-* Deependu ([deependujha](https://github.com/deependujha))
-* Peyton Gardipee ([pwgardipee](https://github.com/pwgardipee))
-* David Edey ([dhedey](https://github.com/dhedey))
+- Thomas Chaton ([tchaton](https://github.com/tchaton))
+- Bhimraj Yadav ([bhimrazy](https://github.com/bhimrazy))
+- Deependu ([deependujha](https://github.com/deependujha))
+- Peyton Gardipee ([pwgardipee](https://github.com/pwgardipee))
+- David Edey ([dhedey](https://github.com/dhedey))
 
+## Emeritus maintainers
 
-## Emeritus Maintainers
-
-* Luca Antiga ([lantiga](https://github.com/lantiga))
-* Justus Schock
-* Jirka Borda ([Borda](https://github.com/Borda))
+- Luca Antiga ([lantiga](https://github.com/lantiga))
+- Justus Schock
+- Jirka Borda ([Borda](https://github.com/Borda))
 
 <details>
   <summary>Alumni</summary>
 
-* Adrian Wälchli ([awaelchli](https://github.com/awaelchli))
+- Adrian Wälchli ([awaelchli](https://github.com/awaelchli))
 
 </details>
