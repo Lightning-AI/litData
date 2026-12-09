@@ -334,8 +334,6 @@ def test_combined_token_aware_mixture_weighting_books_vs_tweets():
 
 
 def test_estimate_tokens_per_byte_with_streaming_dataset_metadata(tmpdir):
-    import tiktoken
-
     data_dir = os.path.join(tmpdir, "text_ds")
     os.makedirs(data_dir)
     cache = Cache(input_dir=data_dir, chunk_size=16)
@@ -345,7 +343,15 @@ def test_estimate_tokens_per_byte_with_streaming_dataset_metadata(tmpdir):
     cache.merge()
 
     ds = StreamingDataset(input_dir=data_dir, shuffle=False)
-    enc = tiktoken.get_encoding("cl100k_base")
+    try:
+        import tiktoken
+
+        enc = tiktoken.get_encoding("cl100k_base")
+    except Exception:
+
+        def enc(s: str) -> list[int]:
+            return [i + 1 for i, _ in enumerate(s.split())]
+
     cal = estimate_tokens_per_byte(ds, tokenizer=enc, num_samples=32)
     assert cal.source == "measured"
     assert cal.samples_measured == 32

@@ -20,7 +20,6 @@ from collections import Counter, defaultdict
 
 import numpy as np
 import pytest
-import tiktoken
 
 from litdata.pipeline import (
     DynamicMixtureController,
@@ -40,6 +39,16 @@ def _whitespace_tok_fn(text: str) -> list[int]:
     import zlib
 
     return [zlib.crc32(w.encode("utf-8")) % 1000 + 1 for w in text.split()]
+
+
+def _get_test_tokenizer():
+    """Return tiktoken cl100k_base if installed and usable, else a fast deterministic callable."""
+    try:
+        import tiktoken
+
+        return tiktoken.get_encoding("cl100k_base")
+    except Exception:
+        return _whitespace_tok_fn
 
 
 def _assert_valid_flat_pack(pack: dict, seq_len: int, pad_token_id: int = 0) -> None:
@@ -115,7 +124,7 @@ def test_pretraining_pipeline_from_path_with_tiktoken_pack_and_batch(tmpdir):
     cache.done()
     cache.merge()
 
-    enc = tiktoken.get_encoding("cl100k_base")
+    enc = _get_test_tokenizer()
     seq_len = 48
 
     pipe = (
@@ -561,7 +570,7 @@ def test_free_threaded_concurrency_stress():
     src_b = [{"text": f"stream_b item {i} " * 4, "id": i} for i in range(300)]
     replay = ReplayBuffer(capacity=512)
     ctrl = DynamicMixtureController({"a": 0.5, "b": 0.5})
-    enc = tiktoken.get_encoding("cl100k_base")
+    enc = _get_test_tokenizer()
 
     pipe = (
         Pipeline.from_mixture(

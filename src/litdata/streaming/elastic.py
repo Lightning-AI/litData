@@ -394,9 +394,7 @@ def restripe_items(
             if prev_chunk == first_chunk:
                 skip_chunk = first_chunk
 
-        remaining_iter: Iterable[tuple[int, int]] = (
-            stream.iter_slice(drop_pos, total) if is_lazy else stream[drop_pos:]
-        )
+        remaining_iter: Iterable[tuple[int, int]] = stream.iter_slice(drop_pos, total) if is_lazy else stream[drop_pos:]
         if skip_chunk is not None:
             remaining_iter = (p for p in remaining_iter if p[0] != skip_chunk)
 
@@ -419,9 +417,7 @@ def restripe_items(
         remaining_len = total - drop_first
         stop = drop_first + (remaining_len // stride) * stride
 
-    pair_iter: Iterable[tuple[int, int]] = (
-        stream.iter_slice(drop_first, stop) if is_lazy else stream[drop_first:stop]
-    )
+    pair_iter: Iterable[tuple[int, int]] = stream.iter_slice(drop_first, stop) if is_lazy else stream[drop_first:stop]
 
     pair_plans: list[list[tuple[int, int]]] = [[] for _ in range(global_workers)]
     # Consecutive batches cycle ranks, then workers within a rank.
@@ -643,13 +639,16 @@ class LogicalLanePlan:
                     lane_segments[lane_id].append((chunk_idx, 0, max(0, roi_end - roi_start)))
 
         self._lane_chunks: tuple[tuple[int, ...], ...] = tuple(tuple(c) for c in lane_chunks)
-        self._lane_segments: tuple[tuple[tuple[int, int, int], ...], ...] = tuple(
-            tuple(segs) for segs in lane_segments
-        )
+        self._lane_segments: tuple[tuple[tuple[int, int, int], ...], ...] = tuple(tuple(segs) for segs in lane_segments)
         self._lane_lengths: tuple[int, ...] = tuple(
             sum(sub_end - sub_start for _, sub_start, sub_end in segs) for segs in self._lane_segments
         )
+        self._uses_subchunk_partitioning: bool = 0 < self._n_chunks < self.num_lanes
         self._total_items = sum(self._lane_lengths)
+
+    @property
+    def uses_subchunk_partitioning(self) -> bool:
+        return self._uses_subchunk_partitioning
 
     @property
     def n_chunks(self) -> int:
@@ -836,6 +835,32 @@ class ElasticLaneScheduler:
     def exhausted(self) -> bool:
         return all(c.exhausted for c in self.cursors.values())
 
+    def remaining_chunk_order(self) -> list[int]:
+        """Return unique remaining chunk indexes across owned lanes in consumption order."""
+        seen: set[int] = set()
+        order: list[int] = []
+        if not self.owned_lanes:
+            return order
+        lane_lists: list[tuple[int, ...]] = []
+        max_len = 0
+        for lid in self.owned_lanes:
+            cur = self.cursors[lid]
+            if cur.exhausted:
+                continue
+            chunks = self.plan.lane_chunks(lid)[cur.chunk_pos :]
+            if chunks:
+                lane_lists.append(chunks)
+                if len(chunks) > max_len:
+                    max_len = len(chunks)
+        for pos in range(max_len):
+            for chunks in lane_lists:
+                if pos < len(chunks):
+                    cid = chunks[pos]
+                    if cid not in seen:
+                        seen.add(cid)
+                        order.append(cid)
+        return order
+
     def peek_cursor(self, lane_id: int) -> LaneCursor:
         return self.cursors[lane_id].copy()
 
@@ -973,15 +998,12 @@ class ElasticLaneScheduler:
         for state in non_empty:
             if int(state["num_lanes"]) != num_lanes:
                 raise ValueError(
-                    f"Cannot merge elastic lane states with mismatched num_lanes: "
-                    f"{state['num_lanes']} != {num_lanes}"
+                    f"Cannot merge elastic lane states with mismatched num_lanes: {state['num_lanes']} != {num_lanes}"
                 )
             if int(state["seed"]) != seed:
                 raise ValueError(f"Cannot merge elastic lane states with mismatched seed: {state['seed']} != {seed}")
             if int(state["epoch"]) != epoch:
-                raise ValueError(
-                    f"Cannot merge elastic lane states with mismatched epoch: {state['epoch']} != {epoch}"
-                )
+                raise ValueError(f"Cannot merge elastic lane states with mismatched epoch: {state['epoch']} != {epoch}")
             for k, v in state.get("rr_by_key", {}).items():
                 merged_rr[str(k)] = int(v)
             for lid_str, raw_cursor in state.get("lanes", {}).items():

@@ -12,12 +12,22 @@
 # limitations under the License.
 
 from litdata.streaming.cache import Cache
-from litdata.streaming.combined import CombinedStreamingDataset
+from litdata.streaming.combined import CombinedStreamingDataset, WeightSchedule
 from litdata.streaming.dataloader import StreamingDataLoader
 from litdata.streaming.dataset import StreamingDataset
 from litdata.streaming.item_loader import TokensLoader
 from litdata.streaming.parallel import ParallelStreamingDataset
 from litdata.streaming.temporal import TemporalArrayLoader
+from litdata.streaming.weight_scheduler import (
+    CooldownWeightScheduler,
+    CosineAnnealingWeightScheduler,
+    LambdaWeightScheduler,
+    LinearWeightScheduler,
+    LossAdaptiveWeightScheduler,
+    MultiStepWeightScheduler,
+    SequentialWeightScheduler,
+    WeightScheduler,
+)
 
 __all__ = [
     "Cache",
@@ -27,4 +37,13 @@ __all__ = [
     "TokensLoader",
     "TemporalArrayLoader",
     "ParallelStreamingDataset",
+    "WeightSchedule",
+    "WeightScheduler",
+    "LambdaWeightScheduler",
+    "MultiStepWeightScheduler",
+    "LinearWeightScheduler",
+    "CosineAnnealingWeightScheduler",
+    "CooldownWeightScheduler",
+    "SequentialWeightScheduler",
+    "LossAdaptiveWeightScheduler",
 ]

@@ -110,6 +110,8 @@ def _clone_serializer(serializer: Serializer) -> Serializer:
         return copy.copy(serializer)
     except Exception:
         return deepcopy(serializer)
+
+
 # Cap for cheap leaves (text / nested JSON). Images/video scale down from avg bytes.
 _DEFAULT_BATCH_ROWS = 256
 _AUTO_WINDOW_BYTES = 16 << 20  # ~16MB of on-disk samples per decode window
@@ -374,8 +376,6 @@ def load_arrow_row_footer(view: bytes | bytearray | memoryview) -> list[Any] | N
     return table.to_pylist()
 
 
-
-
 class _ArrowBatchAccessor:
     """Zero-copy single-row extractor over a PyArrow ``RecordBatch``.
 
@@ -453,9 +453,9 @@ class _ArrowBatchAccessor:
                     extractors.append(
                         (
                             name,
-                            lambda r, omv=omv, dmv=dmv, off=off: bytes(
-                                dmv[omv[off + r] : omv[off + r + 1]]
-                            ).decode("utf-8"),
+                            lambda r, omv=omv, dmv=dmv, off=off: bytes(dmv[omv[off + r] : omv[off + r + 1]]).decode(
+                                "utf-8"
+                            ),
                         )
                     )
                     continue
@@ -722,8 +722,7 @@ class BaseItemLoader(ABC):
         self._bytes_leaf_mask = tuple(isinstance(s, BytesSerializer) for s in self._serializers_list)
         self._any_bytes_leaf = any(self._bytes_leaf_mask)
         self._needs_owned_slice = any(
-            isinstance(s, (BytesSerializer, TensorSerializer, NoHeaderTensorSerializer))
-            for s in self._serializers_list
+            isinstance(s, (BytesSerializer, TensorSerializer, NoHeaderTensorSerializer)) for s in self._serializers_list
         )
         # Compile a specialized unflatten for this dataset's fixed treespec. Falls back to the
         # stock pytree path only when there is no data_spec (e.g. some parquet/MDS shapes).
@@ -1408,7 +1407,7 @@ class PyTreeLoader(BaseItemLoader):
         header, offsets = self._probe_non_mmap_chunk(chunk_index, chunk_filepath)
         if header is not None:
             return self._fill_framed_window_fd(chunk_index, chunk_filepath, table_idx, header)
-        arrow = self._try_arrow_footer_fd(chunk_index, chunk_filepath, table_idx)
+        arrow = self._try_arrow_footer_fd(chunk_index, chunk_filepath, table_idx, offsets=offsets)
         if arrow is not _BATCH_SKIP:
             return arrow
         if _item_only_batch(batch_rows):
@@ -1493,6 +1492,19 @@ class PyTreeLoader(BaseItemLoader):
             return _BATCH_SKIP
         if self._arrow_reader is None or self._arrow_reader_index != chunk_index:
             self._clear_arrow_footer()
+            if not _PYARROW_AVAILABLE:
+                if (
+                    _arrow_footer_span(view) is not None
+                    and self._offsets is not None
+                    and len(self._offsets) >= 2
+                    and self._offsets[0] == self._offsets[-1]
+                ):
+                    raise ModuleNotFoundError(
+                        "Chunk contains an Arrow-only IPC payload (LDARW01) that requires 'pyarrow'. "
+                        "Install it with: pip install pyarrow"
+                    )
+                self._no_arrow_chunks.add(chunk_index)
+                return _BATCH_SKIP
             opened = open_arrow_footer_reader(view)
             if opened is None:
                 self._no_arrow_chunks.add(chunk_index)
@@ -1585,13 +1597,21 @@ class PyTreeLoader(BaseItemLoader):
         rows = self._batch_deserialize_payload(view, offsets, chunk_index, start, end)
         return self._store_decode_window(chunk_index, start, rows, table_idx)
 
-    def _try_arrow_footer_fd(self, chunk_index: int, chunk_filepath: str, table_idx: int) -> Any:
+    def _try_arrow_footer_fd(
+        self,
+        chunk_index: int,
+        chunk_filepath: str,
+        table_idx: int,
+        *,
+        offsets: list[int] | None = None,
+    ) -> Any:
         """Probe only the 12-byte trailer for an Arrow IPC footer on a non-mmap chunk."""
         if chunk_index in self._no_arrow_chunks:
             return _BATCH_SKIP
         if self._arrow_reader is not None and self._arrow_reader_index == chunk_index:
             return self._extract_arrow_row(table_idx)
-        if not _PYARROW_AVAILABLE:
+        arrow_only_offsets = offsets is not None and len(offsets) >= 2 and offsets[0] == offsets[-1]
+        if not _PYARROW_AVAILABLE and not arrow_only_offsets:
             self._no_arrow_chunks.add(chunk_index)
             return _BATCH_SKIP
 
@@ -1620,6 +1640,12 @@ class PyTreeLoader(BaseItemLoader):
             if owned_handle is not None:
                 with contextlib.suppress(OSError):
                     owned_handle.close()
+
+        if not _PYARROW_AVAILABLE:
+            raise ModuleNotFoundError(
+                "Chunk contains an Arrow-only IPC payload (LDARW01) that requires 'pyarrow'. "
+                "Install it with: pip install pyarrow"
+            )
 
         import pyarrow as pa
 
@@ -1652,7 +1678,7 @@ class PyTreeLoader(BaseItemLoader):
             header, offsets = self._probe_non_mmap_chunk(chunk_index, chunk_filepath)
             if header is not None:
                 return self._fill_framed_window_fd(chunk_index, chunk_filepath, table_idx, header)
-        arrow = self._try_arrow_footer_fd(chunk_index, chunk_filepath, table_idx)
+        arrow = self._try_arrow_footer_fd(chunk_index, chunk_filepath, table_idx, offsets=offsets)
         if arrow is not _BATCH_SKIP:
             return arrow
         if offsets is None:
@@ -1965,6 +1991,9 @@ class PyTreeLoader(BaseItemLoader):
     def delete(self, chunk_index: int, chunk_filepath: str) -> None:
         if getattr(self, "_posix_fast", False):
             return
+        if getattr(self, "_open_chunk_index", None) == chunk_index or self._chunk_filepath == chunk_filepath:
+            self._close_open_chunk()
+            self._chunk_filepath = None
         with self._offset_cache_lock:
             self._offset_cache.pop((chunk_index, chunk_filepath), None)
         self._framed_meta.pop(chunk_index, None)

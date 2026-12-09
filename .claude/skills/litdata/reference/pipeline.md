@@ -9,13 +9,16 @@
 - On cluster resize (scale up or down, e.g. 8 → 16 → 32 → 24 ranks), `ElasticLaneScheduler.merge_state_dicts(rank_states)` merges per-rank cursors so every lane resumes at its exact next item with **0 duplicates and 0 skips**.
 - Works on `StreamingDataset` (elastic resume), `CombinedStreamingDataset(..., num_lanes=L, rng_mode="counter")`, and `Pipeline`.
 
-## Dynamic Mixtures & Live Weights
+## Dynamic Mixtures, Live Weights & Fault-Tolerant `WeightScheduler`
 
 - `CombinedStreamingDataset` supports:
-  - `set_weights(weights)` — live in-place weight updates propagated across active thread workers without tearing down the loader (~1.8 ms across 8 workers).
-  - `weight_schedule` — `StepWeightSchedule`, `LinearWeightSchedule`, `CosineWeightSchedule`, or a custom callable keyed by samples or tokens.
+  - Named `datasets` dicts (`{"web": ds_web, "code": ds_code}`) and named `weights` / `exhaustion_policy` / `max_repeats` dicts; auto-detects `world_size` / `global_rank` from `_DistributedEnv`.
+  - `set_weights(weights)` — live in-place weight updates propagated across both `backend="thread"` and `backend="process"` workers (via lock-free seqlock POSIX SHM `_CrossProcessWeightBuffer`) without tearing down the loader.
+  - `weights=` accepts static weights, a `WeightSchedule`, or a milestone dict `{step: {...}}` directly (also `weight_schedule=` with `StepWeightSchedule`, `LinearWeightSchedule`, `CosineWeightSchedule`, or custom callables).
   - `exhaustion_policy` — `"stop"`, `"repeat"`, `"reshuffle_on_repeat"`, `"redistribute"` (global or per-source dict), plus `max_repeats`.
+  - 50+ dataset scaling: parallel plan init, shared `max_cache_size` budget, lazy activation for `weight == 0` sources (closed when weight drops to `0`), and `.close()`.
   - `rng_mode="counter"` — stateless counter-based PRNG for exact O(1) random-access resume.
+- **`WeightScheduler`** (`src/litdata/streaming/weight_scheduler.py`) — PyTorch `lr_scheduler`-inspired family (`MultiStepWeightScheduler`, `LinearWeightScheduler`, `CosineAnnealingWeightScheduler`, `CooldownWeightScheduler`, `LambdaWeightScheduler`, `SequentialWeightScheduler`, `LossAdaptiveWeightScheduler`) attaching to `StreamingDataLoader`, `CombinedStreamingDataset`, `Pipeline`, or `DynamicMixtureController`. State is saved/restored standalone OR automatically embedded in target `state_dict()` / `load_state_dict()` and merged by `CombinedStreamingDataset.merge_elastic_state_dicts()` / `Pipeline.merge_state_dicts()`.
 - `DynamicMixtureController` (`src/litdata/pipeline/mixture.py`) also supports live `update_weights()` / `update_from_losses()` (DoReMi / online loss-adaptive mixing) and token-aware `SmoothWeightedRoundRobin`.
 
 ## Composable `Pipeline` API

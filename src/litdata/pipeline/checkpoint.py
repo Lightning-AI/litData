@@ -19,6 +19,8 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 
+from litdata.streaming.weight_scheduler import merge_weight_scheduler_states
+
 PIPELINE_CHECKPOINT_FORMAT = "litdata.pipeline.v1"
 
 
@@ -91,6 +93,8 @@ def merge_pipeline_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str,
             if existing is None or lane_progress_key(lane_st) >= lane_progress_key(existing):
                 merged_lanes[key] = deepcopy(dict(lane_st))
 
+    merged_ws = merge_weight_scheduler_states([s.get("weight_scheduler") for s in non_empty])
+
     return {
         "format": PIPELINE_CHECKPOINT_FORMAT,
         "num_lanes": num_lanes,
@@ -99,6 +103,7 @@ def merge_pipeline_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str,
         "stage_names": stage_names,
         "rr_by_key": merged_rr,
         "controller": latest_controller,
+        "weight_scheduler": merged_ws,
         "lanes": merged_lanes,
     }
 

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -55,19 +56,22 @@ def _resolve_source_plan(
     virtual_chunk_size: int | None = None,
     item_loader: Any | None = None,
     dataset_kwargs: Mapping[str, Any] | None = None,
-) -> tuple[LogicalLanePlan, Callable[[int, int], Any], Any]:
+) -> tuple[LogicalLanePlan, Callable[[int, int, list[int] | None, bool], Any], Any]:
     """Turn a path, ``StreamingDataset``, sequence, or iterable into a ``LogicalLanePlan`` + reader."""
-    if isinstance(source, str):
+    if isinstance(source, (str, os.PathLike)):
         kwargs = dict(dataset_kwargs or {})
         if item_loader is not None:
             kwargs["item_loader"] = item_loader
-        source = StreamingDataset(input_dir=source, shuffle=shuffle, seed=seed, **kwargs)
+        source = StreamingDataset(input_dir=os.fspath(source), shuffle=shuffle, seed=seed, **kwargs)
 
     if isinstance(source, StreamingDataset):
         if source.cache is None:
             source.worker_env = _WorkerEnv.detect()
             source.cache = source._create_cache(worker_env=source.worker_env)
             source.shuffler = source._create_shuffler(source.cache)
+        source.on_demand_bytes = False
+        if getattr(source.cache, "_reader", None) is not None:
+            source.cache._reader.on_demand_bytes = False
         intervals = source.cache.get_chunk_intervals()
         plan = LogicalLanePlan(
             intervals,
@@ -78,8 +82,20 @@ def _resolve_source_plan(
             chunk_assignment=chunk_assignment,
         )
 
-        def _read_streaming(chunk_index: int, item_index: int) -> Any:
-            return source[ChunkedIndex(index=item_index, chunk_index=chunk_index)]
+        def _read_streaming(
+            chunk_index: int,
+            item_index: int,
+            chunk_indexes: list[int] | None = None,
+            is_last_index: bool = False,
+        ) -> Any:
+            return source[
+                ChunkedIndex(
+                    index=item_index,
+                    chunk_index=chunk_index,
+                    chunk_indexes=chunk_indexes,
+                    is_last_index=is_last_index,
+                )
+            ]
 
         return plan, _read_streaming, source
 
@@ -108,7 +124,12 @@ def _resolve_source_plan(
         chunk_assignment=chunk_assignment,
     )
 
-    def _read_seq(_chunk_index: int, item_index: int) -> Any:
+    def _read_seq(
+        _chunk_index: int,
+        item_index: int,
+        _chunk_indexes: list[int] | None = None,
+        _is_last_index: bool = False,
+    ) -> Any:
         return source[item_index]
 
     return plan, _read_seq, source
@@ -217,10 +238,26 @@ class DatasetLaneSource:
             # Thread-private StreamingDataset clone shares immutable ChunksConfig & index but owns
             # an independent Cache/ItemLoader/mmap state (zero cross-thread lock contention).
             w_ds = self.dataset._make_thread_worker_dataset(worker_id=0, num_workers=1)
+            w_ds._on_demand_bytes = False
+            if w_ds.cache is not None and getattr(w_ds.cache, "_reader", None) is not None:
+                w_ds.cache._reader.on_demand_bytes = False
             clone.dataset = w_ds
 
-            def _read_clone(chunk_index: int, item_index: int, _ds: Any = w_ds) -> Any:
-                return _ds[ChunkedIndex(index=item_index, chunk_index=chunk_index)]
+            def _read_clone(
+                chunk_index: int,
+                item_index: int,
+                chunk_indexes: list[int] | None = None,
+                is_last_index: bool = False,
+                _ds: Any = w_ds,
+            ) -> Any:
+                return _ds[
+                    ChunkedIndex(
+                        index=item_index,
+                        chunk_index=chunk_index,
+                        chunk_indexes=chunk_indexes,
+                        is_last_index=is_last_index,
+                    )
+                ]
 
             clone._reader = _read_clone
         else:
@@ -233,6 +270,17 @@ class DatasetLaneSource:
         clone._flush_rounds = {}
         clone._pending_flush = {}
         return clone
+
+    def initial_lane_state(self, lane_id: int) -> dict[str, Any]:
+        """Return fresh lane state for ``lane_id`` without mutating ``self``."""
+        empty = self.plan.lane_length(lane_id) == 0
+        return {
+            "cursor": LaneCursor(lane_id=lane_id, epoch=self.epoch, exhausted=empty).to_dict(),
+            "seq_id": 0,
+            "chunks_since_flush": 0,
+            "flush_round": 0,
+            "pending_flush": False,
+        }
 
     def lane_state(self, lane_id: int) -> dict[str, Any]:
         cursor = self._ensure_lane(lane_id)
@@ -276,17 +324,21 @@ class DatasetLaneSource:
             return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
 
         chunks = self.plan.lane_chunks(lane_id)
+        can_evict = not self.plan.uses_subchunk_partitioning
+        is_streaming = isinstance(self.dataset, StreamingDataset)
         while cursor.chunk_pos < len(chunks):
             chunk_index = chunks[cursor.chunk_pos]
             cached = self._chunk_items_cache.get(lane_id)
             if cached is not None and cached[0] == cursor.chunk_pos:
                 items = cached[1]
             else:
-                items = self.plan.chunk_items(chunk_index)
+                items = self.plan.lane_chunk_items(lane_id, cursor.chunk_pos)
                 self._chunk_items_cache[lane_id] = (cursor.chunk_pos, items)
             if cursor.item_pos < len(items):
                 item_index = items[cursor.item_pos]
-                payload = self._reader(chunk_index, item_index)
+                is_last = can_evict and (cursor.item_pos + 1 >= len(items))
+                upcoming = list(chunks[cursor.chunk_pos :]) if is_streaming else None
+                payload = self._reader(chunk_index, item_index, upcoming, is_last)
                 seq_id = self._seq_ids[lane_id]
                 self._seq_ids[lane_id] = seq_id + 1
 
@@ -297,8 +349,7 @@ class DatasetLaneSource:
                     cursor.item_pos = 0
                     self._chunk_items_cache.pop(lane_id, None)
                     while cursor.chunk_pos < len(chunks):
-                        roi_start, roi_end = self.plan.chunk_roi(chunks[cursor.chunk_pos])
-                        if roi_end > roi_start:
+                        if self.plan.lane_segment_len(lane_id, cursor.chunk_pos) > 0:
                             break
                         cursor.chunk_pos += 1
                     if cursor.chunk_pos >= len(chunks):

@@ -59,9 +59,21 @@ _SHM_HAS_TRACK: bool = "track" in inspect.signature(SharedMemory.__init__).param
 
 
 def _open_shm(name: str | None = None, *, create: bool = False, size: int = 0) -> SharedMemory:
+    kwargs: dict[str, Any] = {"name": name, "create": create, "size": size}
     if _SHM_HAS_TRACK:
-        return SharedMemory(name=name, create=create, size=size, track=False)
-    return SharedMemory(name=name, create=create, size=size)
+        kwargs["track"] = False
+    shm = SharedMemory(**kwargs)
+    if not _SHM_HAS_TRACK:
+        # Lifecycle is explicitly managed by _WorkerShmPool / _ReceiverShmCache / atexit;
+        # unregister from resource_tracker on Python < 3.13 to avoid premature unlinks on
+        # spawn workers and spurious leak warnings in the parent process.
+        with contextlib.suppress(Exception):
+            from multiprocessing import resource_tracker
+
+            shm_name = getattr(shm, "_name", None)
+            if shm_name:
+                resource_tracker.unregister(shm_name, "shared_memory")
+    return shm
 
 
 def _align_up(n: int, align: int = _ALIGN) -> int:
@@ -101,6 +113,7 @@ def _is_coalescable_tensor(obj: Any) -> bool:
         and obj.device.type == "cpu"
         and obj.layout == torch.strided
         and not obj.is_quantized
+        and not obj.is_complex()
         and not obj.requires_grad
         and obj.numel() > 0
     )
@@ -247,6 +260,8 @@ class _WorkerShmPool:
                     continue
                 self._cursor = (idx + 1) % n
                 if slot.shm is not None and slot.capacity >= payload_bytes:
+                    assert slot.shm.buf is not None
+                    slot.shm.buf[0] = _SLOT_IN_USE
                     return slot.shm, slot.name, slot.slot_id, slot.generation, False
 
                 # Allocate or grow this slot.
@@ -266,7 +281,7 @@ class _WorkerShmPool:
                 _unlink_name(name)
                 shm = _open_shm(name=name, create=True, size=alloc_size)
                 assert shm.buf is not None
-                shm.buf[0] = _SLOT_FREE
+                shm.buf[0] = _SLOT_IN_USE
                 slot.shm = shm
                 slot.name = name
                 slot.capacity = alloc_size - _HEADER_SIZE

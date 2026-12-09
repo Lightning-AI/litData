@@ -12,16 +12,19 @@
 # limitations under the License.
 import asyncio
 import atexit
+import concurrent.futures
 import contextlib
 import cProfile
 import gc
 import inspect
 import logging
+import multiprocessing
 import os
 import pstats
 import queue
 import sys
 import threading
+import time
 import traceback
 import weakref
 from collections import deque
@@ -49,7 +52,7 @@ from litdata.constants import _DEFAULT_CHUNK_BYTES, _VIZ_TRACKER_AVAILABLE
 from litdata.debugger import CAT_BATCH, CAT_EPOCH, emit_trace
 from litdata.streaming import Cache
 from litdata.streaming.collate import litdata_collate
-from litdata.streaming.combined import CombinedStreamingDataset
+from litdata.streaming.combined import _COMBINED_ELASTIC_FORMAT, CombinedStreamingDataset
 from litdata.streaming.dataset import StreamingDataset, set_thread_worker_env
 from litdata.streaming.elastic import _round_down_drop_first, sample_in_epoch_from_state, topology_changed
 from litdata.streaming.parallel import ParallelStreamingDataset
@@ -64,6 +67,8 @@ from litdata.streaming.shm_coalesce import (
 from litdata.streaming.timing import StreamingTimingStats
 from litdata.utilities._pytree import tree_flatten
 from litdata.utilities.base import (
+    __ELASTIC_ITER_KEY__,
+    __ELASTIC_STATE_KEY__,
     __NUM_CYCLES_KEY__,
     __NUM_SAMPLES_YIELDED_KEY__,
     __SAMPLES_KEY__,
@@ -603,11 +608,13 @@ if hasattr(os, "register_at_fork"):
 
 class _StreamingMultiProcessingDataLoaderIter(_MultiProcessingDataLoaderIter):
     def __init__(self, loader: DataLoader) -> None:
-        self._loader = loader
+        # Hold a weakref to `loader` so `loader._iterator <-> iter` never forms a reference
+        # cycle that `gc.freeze()` would pin into the permanent generation (leaking workers).
+        self._loader_ref: weakref.ReferenceType[Any] = weakref.ref(loader)
+        self._profile_dir: str | None = getattr(loader, "_profile_dir", None)
+        self._shm_coalesce_active: bool = bool(getattr(loader, "_shm_coalesce_active", False))
         self._indexes = (
-            list(range(self._loader._latest_worker_idx, self._loader.num_workers))
-            if self._loader._latest_worker_idx > 0
-            else []
+            list(range(loader._latest_worker_idx, loader.num_workers)) if loader._latest_worker_idx > 0 else []
         )
         self._num_workers = loader.num_workers
         self._cprofile: cProfile.Profile | None = None
@@ -618,23 +625,26 @@ class _StreamingMultiProcessingDataLoaderIter(_MultiProcessingDataLoaderIter):
         # all W forked workers inherit them via CoW instead of redoing O(C*W) work W times.
         if isinstance(loader.dataset, StreamingDataset):
             loader.dataset.prepare_shared_plan(loader.num_workers, loader.batch_size or 1, keep_reader=False)
+        elif isinstance(loader.dataset, CombinedStreamingDataset):
+            loader.dataset.prepare_shared_plan(loader.num_workers, loader.batch_size or 1, keep_reader=False)
+            loader.dataset._ensure_cross_process_weights()
 
         distributed_env = _DistributedEnv.detect()
-        profile_cprofile = bool(getattr(self._loader, "_profile_cprofile", False))
+        profile_cprofile = bool(getattr(loader, "_profile_cprofile", False))
         from torch.utils.data._utils import worker
 
         original_worker_loop: Any = None
 
         if distributed_env.global_rank == 0:
-            if self._loader._profile_batches and _VIZ_TRACKER_AVAILABLE:
+            if loader._profile_batches and _VIZ_TRACKER_AVAILABLE:
                 original_worker_loop = worker._worker_loop
                 worker._worker_loop = _ProfileWorkerLoop(  # type: ignore[assignment]
-                    self._loader._profile_batches, self._loader._profile_skip_batches, self._loader._profile_dir
+                    loader._profile_batches, loader._profile_skip_batches, loader._profile_dir
                 )
             elif profile_cprofile:
                 original_worker_loop = worker._worker_loop
                 worker._worker_loop = _CProfileWorkerLoop(  # type: ignore[assignment]
-                    _cprofile_output_dir(self._loader._profile_dir)
+                    _cprofile_output_dir(loader._profile_dir)
                 )
 
         if _is_fork_context(loader.multiprocessing_context):
@@ -655,7 +665,7 @@ class _StreamingMultiProcessingDataLoaderIter(_MultiProcessingDataLoaderIter):
 
         self._worker_pids = [w.pid for w in getattr(self, "_workers", ()) if w.pid is not None]
         self._shm_atexit_cb = None
-        if getattr(self._loader, "_shm_coalesce_active", False) and self._worker_pids:
+        if self._shm_coalesce_active and self._worker_pids:
             register_receiver_worker_pids(self._worker_pids)
             iter_ref = weakref.ref(self)
             pids_copy = list(self._worker_pids)
@@ -674,9 +684,13 @@ class _StreamingMultiProcessingDataLoaderIter(_MultiProcessingDataLoaderIter):
             self._cprofile = cProfile.Profile()
             self._cprofile.enable()
 
+    @property
+    def _loader(self) -> Any:
+        return self._loader_ref()
+
     def _shutdown_workers(self) -> None:
         if self._cprofile is not None:
-            stem = os.path.join(_cprofile_output_dir(self._loader._profile_dir), _CPROFILE_MAIN_STEM)
+            stem = os.path.join(_cprofile_output_dir(self._profile_dir), _CPROFILE_MAIN_STEM)
             _dump_cprofile(self._cprofile, stem)
             self._cprofile = None
         try:
@@ -686,7 +700,7 @@ class _StreamingMultiProcessingDataLoaderIter(_MultiProcessingDataLoaderIter):
             if cb is not None:
                 self._shm_atexit_cb = None
                 atexit.unregister(cb)
-            if getattr(self._loader, "_shm_coalesce_active", False):
+            if self._shm_coalesce_active:
                 cleanup_receiver_shm(self._worker_pids, unlink_dead=True)
             if self._gc_freeze is not None:
                 self._gc_freeze.close()
@@ -694,7 +708,8 @@ class _StreamingMultiProcessingDataLoaderIter(_MultiProcessingDataLoaderIter):
 
     def _try_put_index(self) -> None:
         # Used to restart on the right DataLoader worker
-        if self._loader.restore and self._indexes:
+        loader = self._loader_ref()
+        if loader is not None and loader.restore and self._indexes:
             assert self._tasks_outstanding < self._prefetch_factor * self._num_workers
 
             try:
@@ -763,6 +778,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         self._epoch_datasets: list[Any] = [None] * self._num_workers
         self._shared_reader: Any = None
         self._active_workers: deque[int] = deque()
+        self._last_worker_id: int = 0
 
         self._threads: list[threading.Thread] = []
         self._prepare_epoch(loader)
@@ -796,12 +812,23 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                     w, self._num_workers, shared_reader=self._shared_reader
                 )
         elif isinstance(loader.dataset, CombinedStreamingDataset):
-            shared_readers = [
-                ds.prepare_shared_plan(self._num_workers, self._batch_size, keep_reader=True)
-                if isinstance(ds, StreamingDataset)
-                else None
-                for ds in loader.dataset._datasets
-            ]
+            datasets_list = loader.dataset._datasets
+            if len(datasets_list) > 2:
+
+                def _prep_child(ds: Any) -> Any:
+                    if isinstance(ds, StreamingDataset):
+                        return ds.prepare_shared_plan(self._num_workers, self._batch_size, keep_reader=True)
+                    return None
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(datasets_list))) as pool:
+                    shared_readers = list(pool.map(_prep_child, datasets_list))
+            else:
+                shared_readers = [
+                    ds.prepare_shared_plan(self._num_workers, self._batch_size, keep_reader=True)
+                    if isinstance(ds, StreamingDataset)
+                    else None
+                    for ds in datasets_list
+                ]
             self._shared_reader = shared_readers
             for w in range(self._num_workers):
                 self._epoch_datasets[w] = loader.dataset._make_thread_worker_dataset(
@@ -963,6 +990,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
             if isinstance(item, _ThreadWorkerError):
                 self._raise_worker_error(item)
 
+            self._last_worker_id = w
             self._active_workers.rotate(-1)
             if self._pin_memory_enabled:
                 from torch.utils.data._utils.pin_memory import pin_memory
@@ -1015,10 +1043,14 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         self._threads.clear()
         self._active_workers.clear()
         if self._shared_reader is not None:
-            with contextlib.suppress(Exception):
-                ldr = getattr(self._shared_reader, "_item_loader", None)
-                if ldr is not None and hasattr(ldr, "_close_open_chunk"):
-                    ldr._close_open_chunk()
+            readers = self._shared_reader if isinstance(self._shared_reader, list) else [self._shared_reader]
+            for reader in readers:
+                if reader is None:
+                    continue
+                with contextlib.suppress(Exception):
+                    ldr = getattr(reader, "_item_loader", None)
+                    if ldr is not None and hasattr(ldr, "_close_open_chunk"):
+                        ldr._close_open_chunk()
             self._shared_reader = None
         self._epoch_finished = True
         finalizer = getattr(self, "_loader_finalizer", None)
@@ -1028,7 +1060,6 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
             self._shutdown_workers()
-
 
 
 _NATIVE_BYTEORDERS = ("=", "|", "<" if sys.byteorder == "little" else ">")
@@ -1058,6 +1089,197 @@ def _fast_litdata_collate(items: list[Any]) -> Any:
     return litdata_collate(items)
 
 
+def _iceoryx2_worker_entry(
+    worker_id: int,
+    num_workers: int,
+    dataset: Any,
+    batch_size: int,
+    auto_collation: bool,
+    drop_last: bool,
+    collate_fn: Callable | None,
+    worker_init_fn: Callable | None,
+    channel_cfg: Any,
+) -> None:
+    """Subprocess worker entry point for ``StreamingDataLoader(ipc_backend='iceoryx2')``."""
+    from torch.utils.data._utils import worker as torch_worker
+
+    from litdata.streaming.ipc_iceoryx2 import ChannelClosedError, Iceoryx2SPSCChannel
+
+    info = torch_worker.WorkerInfo(id=worker_id, num_workers=num_workers, seed=torch.initial_seed(), dataset=dataset)
+    torch_worker._worker_info = info
+    if worker_init_fn is not None:
+        worker_init_fn(worker_id)
+
+    ch = Iceoryx2SPSCChannel.from_config(channel_cfg, role="producer")
+    try:
+        it = iter(dataset)
+        if auto_collation:
+            while True:
+                items = []
+                for _ in range(batch_size):
+                    try:
+                        items.append(next(it))
+                    except StopIteration:
+                        break
+                if not items or (drop_last and len(items) < batch_size):
+                    break
+                batch = collate_fn(items) if collate_fn is not None else items
+                if not ch.send(batch):
+                    return
+        else:
+            for item in it:
+                out = collate_fn(item) if collate_fn is not None else item
+                if not ch.send(out):
+                    return
+        ch.send_eof()
+    except ChannelClosedError:
+        return
+    except BaseException as exc:
+        with contextlib.suppress(Exception):
+            ch.send_error(exc)
+    finally:
+        with contextlib.suppress(Exception):
+            ch.close()
+
+
+class _StreamingIceoryx2DataLoaderIter(_BaseDataLoaderIter):
+    """Multiprocess iterator powered by ``iceoryx2`` lock-free shared-memory IPC."""
+
+    def __init__(self, loader: "StreamingDataLoader") -> None:
+        from litdata.streaming.ipc_iceoryx2 import Iceoryx2WorkerTransport
+
+        super().__init__(loader)
+        self._num_workers = int(loader.num_workers)
+        self._batch_size = int(loader.batch_size or 1)
+        self._auto_collation = bool(loader._auto_collation)
+        self._drop_last = bool(loader.drop_last or getattr(loader.dataset, "drop_last", False))
+        self._prefetch_factor = max(1, int(loader._prefetch_factor or 2))
+        self._pin_memory_enabled = bool(loader.pin_memory)
+        self._pin_memory_device = getattr(loader, "pin_memory_device", "")
+        self._timeout = float(loader.timeout or 0.0)
+        self._shutdown = False
+        self._last_worker_id: int = 0
+        self._workers: list[Any] = []
+        self._transport: Any = None
+
+        if isinstance(loader.dataset, StreamingDataset):
+            loader.dataset.prepare_shared_plan(self._num_workers, self._batch_size, keep_reader=False)
+        elif isinstance(loader.dataset, CombinedStreamingDataset):
+            loader.dataset.prepare_shared_plan(self._num_workers, self._batch_size, keep_reader=False)
+            loader.dataset._ensure_cross_process_weights()
+
+        buf_size = max(4, self._prefetch_factor + 2)
+        self._transport = Iceoryx2WorkerTransport(
+            num_workers=self._num_workers,
+            buffer_size=buf_size,
+            max_borrowed_samples=max(16, buf_size * 2),
+            zero_copy=bool(getattr(loader, "_iceoryx2_zero_copy", False)),
+            deterministic=True,
+        )
+
+        # Always use spawn (or explicit non-fork context) so iceoryx2 nodes remain fork-safe across epochs.
+        mp_ctx = loader.multiprocessing_context
+        ctx: Any
+        if mp_ctx is None or _is_fork_context(mp_ctx):
+            ctx = multiprocessing.get_context("spawn")
+        elif isinstance(mp_ctx, str):
+            ctx = multiprocessing.get_context(mp_ctx)
+        else:
+            ctx = mp_ctx
+
+        # Start all worker processes BEFORE opening the parent consumer iceoryx2 Node.
+        try:
+            for worker_id in range(self._num_workers):
+                cfg = self._transport.worker_config(worker_id)
+                proc = ctx.Process(
+                    target=_iceoryx2_worker_entry,
+                    args=(
+                        worker_id,
+                        self._num_workers,
+                        loader.dataset,
+                        self._batch_size,
+                        self._auto_collation,
+                        self._drop_last,
+                        loader.collate_fn,
+                        loader.worker_init_fn,
+                        cfg,
+                    ),
+                    daemon=True,
+                )
+                proc.start()
+                self._workers.append(proc)
+
+            self._transport.open_consumer()
+            if loader.restore and loader._latest_worker_idx > 0:
+                self._transport._cursor = loader._latest_worker_idx % self._num_workers
+        except Exception:
+            self._shutdown_workers()
+            raise
+
+    def _next_data(self) -> Any:
+        from litdata.streaming.ipc_iceoryx2 import EndOfStream
+
+        total_timeout = self._timeout if self._timeout > 0 else 60.0
+        deadline = time.monotonic() + total_timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(f"Iceoryx2DataLoader timed out after {total_timeout:.1f}s waiting for worker batch.")
+            try:
+                batch = self._transport.recv_next(timeout_s=min(remaining, 0.5))
+                break
+            except TimeoutError:
+                crashed = [(p.pid, int(p.exitcode)) for p in self._workers if p.exitcode not in (0, None)]
+                if crashed:
+                    self._shutdown_workers()
+                    raise RuntimeError(
+                        "Iceoryx2 DataLoader worker process(es) exited unexpectedly: "
+                        + ", ".join(f"pid={pid} exitcode={code}" for pid, code in crashed)
+                    ) from None
+                if self._workers and not any(p.is_alive() for p in self._workers):
+                    batch = EndOfStream
+                    break
+        if batch is EndOfStream:
+            crashed = self._shutdown_workers(check_exitcodes=True)
+            if crashed:
+                raise RuntimeError(
+                    "Iceoryx2 DataLoader worker process(es) exited unexpectedly: "
+                    + ", ".join(f"pid={pid} exitcode={code}" for pid, code in crashed)
+                )
+            raise StopIteration
+        last_wid = self._transport.last_worker_id
+        self._last_worker_id = int(last_wid) if last_wid is not None else 0
+        if self._pin_memory_enabled:
+            from torch.utils.data._utils.pin_memory import pin_memory
+
+            batch = pin_memory(batch, self._pin_memory_device)
+        return batch
+
+    def _shutdown_workers(self, *, check_exitcodes: bool = False) -> list[tuple[int | None, int]]:
+        if self._shutdown:
+            return []
+        self._shutdown = True
+        if self._transport is not None:
+            with contextlib.suppress(Exception):
+                self._transport.close()
+            self._transport = None
+        crashed: list[tuple[int | None, int]] = []
+        for p in self._workers:
+            with contextlib.suppress(Exception):
+                p.join(timeout=3.0)
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=2.0)
+                if check_exitcodes and p.exitcode not in (0, None):
+                    crashed.append((p.pid, int(p.exitcode)))
+        self._workers.clear()
+        return crashed
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self._shutdown_workers()
+
+
 class StreamingDataLoaderCollateFn:
     def __init__(
         self,
@@ -1073,7 +1295,7 @@ class StreamingDataLoaderCollateFn:
     def __call__(self, items: list[Any]) -> Any:
         if len(items) > 0 and isinstance(items[0], dict) and __NUM_SAMPLES_YIELDED_KEY__ in items[0]:
             batch = self.collate_fn([item[__SAMPLES_KEY__] for item in items])
-            out = {
+            out: dict[str, Any] = {
                 __SAMPLES_KEY__: batch,
                 __NUM_SAMPLES_YIELDED_KEY__: list(torch.tensor(items[-1][__NUM_SAMPLES_YIELDED_KEY__]).reshape(-1, 1)),
                 **(
@@ -1082,6 +1304,9 @@ class StreamingDataLoaderCollateFn:
                     else {}
                 ),
             }
+            elastic_iter = items[-1].get(__ELASTIC_ITER_KEY__)
+            if elastic_iter is not None:
+                out[__ELASTIC_STATE_KEY__] = elastic_iter.worker_elastic_snapshot()
             if self.shm_coalesce:
                 return maybe_coalesce_batch(out, threshold_bytes=self.shm_coalesce_threshold_bytes)
             return out
@@ -1204,6 +1429,8 @@ class StreamingDataLoader(DataLoader):
         backend: Literal["process", "thread", "auto"] = "process",
         shm_coalesce: bool | str = "auto",
         shm_coalesce_threshold_bytes: int = DEFAULT_SHM_COALESCE_THRESHOLD_BYTES,
+        ipc_backend: Literal["auto", "shm", "iceoryx2", "pickle"] = "auto",
+        iceoryx2_zero_copy: bool = False,
         **kwargs: Any,
     ) -> None:  # pyright: ignore
         if backend not in ("process", "thread", "auto"):
@@ -1211,6 +1438,11 @@ class StreamingDataLoader(DataLoader):
 
         if shm_coalesce not in (True, False, "auto"):
             raise ValueError(f"`shm_coalesce` must be True, False, or 'auto', got {shm_coalesce!r}.")
+
+        if ipc_backend not in ("auto", "shm", "iceoryx2", "pickle"):
+            raise ValueError(
+                f"`ipc_backend` must be one of 'auto', 'shm', 'iceoryx2', or 'pickle', got {ipc_backend!r}."
+            )
 
         if shm_coalesce_threshold_bytes < 0:
             raise ValueError(f"`shm_coalesce_threshold_bytes` must be >= 0, got {shm_coalesce_threshold_bytes!r}.")
@@ -1231,9 +1463,20 @@ class StreamingDataLoader(DataLoader):
         else:
             resolved_backend = backend
 
+        use_iceoryx2 = ipc_backend == "iceoryx2" and resolved_backend == "process" and num_workers > 0
+        if use_iceoryx2:
+            from litdata.streaming.ipc_iceoryx2 import is_iceoryx2_available
+
+            if not is_iceoryx2_available():
+                raise ImportError(
+                    "ipc_backend='iceoryx2' requires `iceoryx2` and `msgpack`. "
+                    "Install with `pip install iceoryx2 msgpack`."
+                )
+
         if (
             resolved_backend == "process"
             and num_workers > 0
+            and not use_iceoryx2
             and _is_fork_context(kwargs.get("multiprocessing_context"))
             and _has_parquet_loader(dataset)
         ):
@@ -1280,7 +1523,13 @@ class StreamingDataLoader(DataLoader):
         if profile_batches and num_workers == 0:
             raise ValueError("Profiling is supported only with num_workers >= 1.")
 
-        shm_active = num_workers > 0 and resolved_backend == "process" and shm_coalesce is not False
+        shm_active = (
+            num_workers > 0
+            and resolved_backend == "process"
+            and not use_iceoryx2
+            and ipc_backend != "pickle"
+            and shm_coalesce is not False
+        )
 
         if collate_fn is None:
             collate_fn = (
@@ -1294,6 +1543,9 @@ class StreamingDataLoader(DataLoader):
 
         self._backend_arg = backend
         self._resolved_backend: Literal["process", "thread"] = resolved_backend
+        self._ipc_backend_arg = ipc_backend
+        self._use_iceoryx2 = use_iceoryx2
+        self._iceoryx2_zero_copy = bool(iceoryx2_zero_copy)
         self._shm_coalesce_active = shm_active
         self._shm_coalesce_threshold_bytes = shm_coalesce_threshold_bytes
 
@@ -1307,6 +1559,8 @@ class StreamingDataLoader(DataLoader):
         self._cprofile_main: cProfile.Profile | None = None
         self._num_samples_yielded_streaming = 0
         self._num_samples_yielded_wrapper: dict[int, list[int]] = {}
+        self._elastic_worker_states: dict[int, dict[str, Any]] = {}
+        self._restored_elastic_state: dict[str, Any] | None = None
         self._num_cycles: dict[int, list[int]] = {}
         self.rng_state: Any | None = None
         self._worker_idx: Any | None = None  # Lazily initialized in __iter__
@@ -1351,6 +1605,8 @@ class StreamingDataLoader(DataLoader):
             self._worker_idx = cycle(list(range(self.num_workers if self.num_workers > 0 else 1)))
             self._worker_idx_iter = iter(self._worker_idx)
             self._num_samples_yielded_wrapper = {}
+            self._elastic_worker_states = {}
+            self._restored_elastic_state = None
             self._num_samples_yielded_streaming = 0
             self._num_cycles = {}
             self.dataset.reset_state_dict()
@@ -1393,12 +1649,18 @@ class StreamingDataLoader(DataLoader):
                 base_iter = super().__iter__()
                 for batch in base_iter:
                     emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
-                    self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
+                    if isinstance(base_iter, (_StreamingIceoryx2DataLoaderIter, _StreamingThreadedDataLoaderIter)):
+                        self._latest_worker_idx = base_iter._last_worker_id
+                    else:
+                        self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
                     if isinstance(batch, dict) and __NUM_SAMPLES_YIELDED_KEY__ in batch:
                         self._num_samples_yielded_wrapper[self._latest_worker_idx] = [
                             sample[-1].item() if self.batch_size > 1 else sample.item()
                             for sample in batch[__NUM_SAMPLES_YIELDED_KEY__]
                         ]
+
+                        if __ELASTIC_STATE_KEY__ in batch:
+                            self._elastic_worker_states[self._latest_worker_idx] = batch[__ELASTIC_STATE_KEY__]
 
                         if __NUM_CYCLES_KEY__ in batch:
                             self._num_cycles[self._latest_worker_idx] = [
@@ -1428,7 +1690,9 @@ class StreamingDataLoader(DataLoader):
                     base_iter._abort_current_epoch()
                 else:
                     base_iter._shutdown_workers()
-            elif isinstance(base_iter, _StreamingMultiProcessingDataLoaderIter) and not self.persistent_workers:
+            elif isinstance(base_iter, _StreamingIceoryx2DataLoaderIter) or (
+                isinstance(base_iter, _StreamingMultiProcessingDataLoaderIter) and not self.persistent_workers
+            ):
                 base_iter._shutdown_workers()
             self._dump_cprofile_main()
 
@@ -1465,14 +1729,35 @@ class StreamingDataLoader(DataLoader):
             }
 
         if isinstance(self.dataset, CombinedStreamingDataset):
+            ws = self.dataset._get_weight_scheduler()
+            ws_state = ws.state_dict() if ws is not None else None
             if getattr(self.dataset, "_num_lanes", None) is not None:
                 assert self.batch_size
-                return {
-                    "dataset": self.dataset.elastic_state_dict(self.num_workers, self.batch_size),
+                candidates: list[dict[str, Any]] = []
+                if self._restored_elastic_state:
+                    candidates.append(self._restored_elastic_state)
+                if self._elastic_worker_states:
+                    candidates.extend(self._elastic_worker_states.values())
+                if candidates:
+                    ds_state = CombinedStreamingDataset.merge_elastic_state_dicts(candidates)
+                    ds_state["current_epoch"] = self.current_epoch
+                    # Ensure main-process live weights & attached WeightScheduler state override worker copies.
+                    if self.dataset._live_target_weights is not None:
+                        ds_state["mixer"]["live_weights"] = list(self.dataset._live_target_weights)
+                        ds_state["mixer"]["live_weights_version"] = int(self.dataset._weights_version)
+                    if ws_state is not None:
+                        ds_state["weight_scheduler"] = ws_state
+                else:
+                    ds_state = self.dataset.elastic_state_dict(self.num_workers, self.batch_size)
+                out: dict[str, Any] = {
+                    "dataset": ds_state,
                     "current_epoch": self.current_epoch,
                     "latest_worker_idx": self._latest_worker_idx,
                     "num_samples_yielded": deepcopy(self._num_samples_yielded_wrapper),
                 }
+                if ws_state is not None:
+                    out["weight_scheduler"] = ws_state
+                return out
             # initialize a list to track the number of samples yielded for each dataset
             num_samples_yielded = [0 for _ in range(len(self.dataset._datasets))]
 
@@ -1492,7 +1777,7 @@ class StreamingDataLoader(DataLoader):
             )
 
         assert self.batch_size
-        return {
+        state_out: dict[str, Any] = {
             "dataset": self.dataset.state_dict(self.num_workers, self.batch_size, num_samples_yielded),
             "current_epoch": self.current_epoch,
             "latest_worker_idx": self._latest_worker_idx,
@@ -1501,6 +1786,11 @@ class StreamingDataLoader(DataLoader):
                 {"num_cycles": deepcopy(self._num_cycles)} if isinstance(self.dataset, ParallelStreamingDataset) else {}
             ),
         }
+        if isinstance(self.dataset, CombinedStreamingDataset):
+            ws = self.dataset._get_weight_scheduler()
+            if ws is not None:
+                state_out["weight_scheduler"] = ws.state_dict()
+        return state_out
 
     def load_state_dict(self, obj: dict[str, Any]) -> None:
         """Load a dict containing training state (called from non-worker process).
@@ -1516,13 +1806,10 @@ class StreamingDataLoader(DataLoader):
         world_size = _DistributedEnv.detect().world_size
         num_workers = self.num_workers or 1
         batch_size = int(self.batch_size or 1)
-        combined_elastic = (
-            isinstance(self.dataset, CombinedStreamingDataset)
-            and (
-                (isinstance(obj.get("dataset"), dict) and obj["dataset"].get("format") == "litdata.combined.elastic.v1")
-                or obj.get("format") == "litdata.combined.elastic.v1"
-                or getattr(self.dataset, "_num_lanes", None) is not None
-            )
+        combined_elastic = isinstance(self.dataset, CombinedStreamingDataset) and (
+            (isinstance(obj.get("dataset"), dict) and obj["dataset"].get("format") == _COMBINED_ELASTIC_FORMAT)
+            or obj.get("format") == _COMBINED_ELASTIC_FORMAT
+            or getattr(self.dataset, "_num_lanes", None) is not None
         )
         if isinstance(self.dataset, (CombinedStreamingDataset, ParallelStreamingDataset)) and not combined_elastic:
             children = obj.get("dataset")
@@ -1562,7 +1849,7 @@ class StreamingDataLoader(DataLoader):
             else:
                 self._num_samples_yielded_streaming = obj["num_samples_yielded"]
         else:
-            self._num_samples_yielded_wrapper = obj["num_samples_yielded"]
+            self._num_samples_yielded_wrapper = {} if combined_elastic else obj["num_samples_yielded"]
 
         if isinstance(self.dataset, ParallelStreamingDataset):
             self._num_cycles = obj["num_cycles"]
@@ -1588,11 +1875,18 @@ class StreamingDataLoader(DataLoader):
             if combined_elastic:
                 raw_ds = obj.get("dataset")
                 ds_payload = raw_ds if isinstance(raw_ds, dict) else obj
+                if "weight_scheduler" not in ds_payload and obj.get("weight_scheduler") is not None:
+                    ds_payload = dict(ds_payload)
+                    ds_payload["weight_scheduler"] = obj["weight_scheduler"]
                 self.dataset.load_elastic_state_dict(ds_payload)
+                self._restored_elastic_state = deepcopy(ds_payload)
+                self._elastic_worker_states = {}
                 self._num_samples_yielded_wrapper = {}
                 self.restore = True
             else:
                 self.dataset.load_state_dict(obj)
+                if obj.get("weight_scheduler") is not None:
+                    self.dataset._apply_restored_weight_scheduler_state(obj["weight_scheduler"])
 
             total_samples_yielded = sum([sum(samples) for samples in self._num_samples_yielded_wrapper.values()])
 
@@ -1652,5 +1946,7 @@ class StreamingDataLoader(DataLoader):
             return _SingleProcessDataLoaderIter(self)
         if self._resolved_backend == "thread":
             return _StreamingThreadedDataLoaderIter(self)
+        if self._use_iceoryx2:
+            return _StreamingIceoryx2DataLoaderIter(self)
         self.check_worker_number_rationality()
         return _StreamingMultiProcessingDataLoaderIter(self)

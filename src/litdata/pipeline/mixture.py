@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import math
 import threading
 from collections import defaultdict
@@ -30,6 +31,7 @@ from litdata.streaming.combined import (
     WeightMode,
     WeightSchedule,
     _avg_bytes_from_chunks_config,
+    _is_milestone_mapping,
     _normalize_weights,
     _token_to_sample_weights,
     estimate_tokens_per_byte,
@@ -333,7 +335,14 @@ class MixtureLaneSource:
         self,
         sources: Sequence[Any] | Mapping[str, Any],
         *,
-        weights: Sequence[float] | Mapping[str, float] | None = None,
+        weights: (
+            Sequence[float]
+            | Mapping[str, float]
+            | WeightSchedule
+            | Mapping[int | float, Sequence[float] | Mapping[str, float]]
+            | DynamicMixtureController
+            | None
+        ) = None,
         schedule: WeightSchedule | None = None,
         controller: DynamicMixtureController | None = None,
         weight_mode: WeightMode = "samples",
@@ -353,9 +362,11 @@ class MixtureLaneSource:
         if isinstance(sources, Mapping):
             names = [str(k) for k in sources]
             raw_sources = list(sources.values())
+            has_named = True
         else:
             raw_sources = list(sources)
             names = [f"source_{i}" for i in range(len(raw_sources))]
+            has_named = False
 
         if not raw_sources:
             raise ValueError("MixtureLaneSource requires at least one source")
@@ -363,19 +374,45 @@ class MixtureLaneSource:
         if weight_mode not in ("samples", "tokens"):
             raise ValueError(f"weight_mode must be 'samples' or 'tokens', got {weight_mode!r}")
 
+        # Allow weights= to directly carry a WeightSchedule, milestone dict, or DynamicMixtureController
+        resolved_schedule: WeightSchedule | None = schedule
+        resolved_controller: DynamicMixtureController | None = controller
+        resolved_weights: Sequence[float] | Mapping[str, float] | None = None
+        if isinstance(weights, DynamicMixtureController):
+            if resolved_controller is not None:
+                raise ValueError("Pass either weights=DynamicMixtureController(...) or controller=..., not both.")
+            resolved_controller = weights
+        elif isinstance(weights, WeightSchedule):
+            if resolved_schedule is not None:
+                raise ValueError("Pass either weights=WeightSchedule(...) or schedule=..., not both.")
+            resolved_schedule = weights
+        elif _is_milestone_mapping(weights):
+            if resolved_schedule is not None:
+                raise ValueError("Pass either weights={step: ...} or schedule=..., not both.")
+            resolved_schedule = WeightSchedule(
+                weights,  # type: ignore[arg-type]
+                source_names=names if has_named else None,
+            )
+        else:
+            resolved_weights = weights  # type: ignore[assignment]
+
+        if resolved_schedule is not None:
+            resolved_schedule = resolved_schedule.bind_source_names(names)
+
         self.num_lanes = int(num_lanes)
         self.seed = int(seed)
         self.epoch = int(epoch)
         self.shuffle = bool(shuffle)
         self.weight_mode: WeightMode = weight_mode
         self.flush_every_k_chunks = max(0, int(flush_every_k_chunks))
-        self.schedule: WeightSchedule | None = schedule
+        self.schedule: WeightSchedule | None = resolved_schedule
         self._source_names: tuple[str, ...] = tuple(names)
         self._name_to_id: dict[str, int] = {n: i for i, n in enumerate(names)}
 
-        # Build child lane sources (with flush disabled at child level; mixture owns lane flush rounds)
-        self._children: list[DatasetLaneSource] = [
-            DatasetLaneSource(
+        # Build child lane sources in parallel for large (e.g. 50+) mixtures
+        def _make_child(item: tuple[int, str, Any]) -> DatasetLaneSource:
+            idx, name, src = item
+            return DatasetLaneSource(
                 src,
                 name=name,
                 source_id=idx,
@@ -386,8 +423,13 @@ class MixtureLaneSource:
                 chunk_assignment=chunk_assignment,
                 flush_every_k_chunks=0,
             )
-            for idx, (name, src) in enumerate(zip(names, raw_sources))
-        ]
+
+        child_args = [(idx, name, src) for idx, (name, src) in enumerate(zip(names, raw_sources))]
+        if len(child_args) > 2:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(child_args))) as pool:
+                self._children = list(pool.map(_make_child, child_args))
+        else:
+            self._children = [_make_child(a) for a in child_args]
 
         n = len(self._children)
 
@@ -396,31 +438,31 @@ class MixtureLaneSource:
         self._max_repeats = self._parse_per_source_repeats(max_repeats, names)
 
         # Resolve weights / controller
-        if controller is not None:
-            controller.bind_source_names(names)
-            controller.mark_live_override(True)
-            self._controller = controller
-            base_weights = controller.get_weights()
+        if resolved_controller is not None:
+            resolved_controller.bind_source_names(names)
+            resolved_controller.mark_live_override(True)
+            self._controller = resolved_controller
+            base_weights = resolved_controller.get_weights()
         else:
-            if schedule is not None:
-                if schedule.num_components != n:
-                    raise ValueError(f"schedule has {schedule.num_components} components, expected {n}")
-                base_weights = schedule.weights_at(0.0)
-            elif weights is None:
+            if resolved_schedule is not None:
+                if resolved_schedule.num_components != n:
+                    raise ValueError(f"schedule has {resolved_schedule.num_components} components, expected {n}")
+                base_weights = resolved_schedule.weights_at(0.0)
+            elif resolved_weights is None:
                 lengths = [max(1, c.total_items) for c in self._children]
                 base_weights = _normalize_weights(lengths)
-            elif isinstance(weights, Mapping):
-                base_weights = _normalize_weights([float(weights[name]) for name in names])
+            elif isinstance(resolved_weights, Mapping):
+                base_weights = _normalize_weights([float(resolved_weights[name]) for name in names])
             else:
-                if len(weights) != n:
-                    raise ValueError(f"weights length ({len(weights)}) must match sources ({n})")
-                base_weights = _normalize_weights(weights)
+                if len(resolved_weights) != n:
+                    raise ValueError(f"weights length ({len(resolved_weights)}) must match sources ({n})")
+                base_weights = _normalize_weights(resolved_weights)
             self._controller = DynamicMixtureController(base_weights, source_names=names)
 
         # Resolve token calibration if weight_mode == "tokens" or token schedule
         self._tokens_per_sample: list[float] = [1.0 for _ in range(n)]
         self._token_calibrations: list[TokenCalibration] | None = None
-        if weight_mode == "tokens" or (schedule is not None and schedule.unit == "tokens"):
+        if weight_mode == "tokens" or (resolved_schedule is not None and resolved_schedule.unit == "tokens"):
             self._tokens_per_sample, self._token_calibrations = self._calibrate_sources(
                 [c.dataset for c in self._children],
                 tokens_per_byte=tokens_per_byte,
@@ -643,6 +685,31 @@ class MixtureLaneSource:
         self._lane_state_map[lane_id] = st
         return st
 
+    def initial_lane_state(self, lane_id: int) -> dict[str, Any]:
+        """Return fresh lane state for ``lane_id`` without mutating ``self``."""
+        n = len(self._children)
+        eff = self._effective_sample_weights(0, 0.0)
+        swrr: SmoothWeightedRoundRobin[int] = SmoothWeightedRoundRobin(
+            {i: eff[i] for i in range(n)},
+            order=list(range(n)),
+        )
+        return {
+            "swrr": swrr.state_dict(),
+            "seq_id": 0,
+            "step": 0,
+            "tokens_yielded": 0.0,
+            "exhausted": [False for _ in range(n)],
+            "repeat_counts": [0 for _ in range(n)],
+            "done": False,
+            "last_chunk": {},
+            "chunks_seen": 0,
+            "flush_round": 0,
+            "pending_flush": False,
+            "last_weights": list(eff),
+            "children": [child.initial_lane_state(lane_id) for child in self._children],
+            "controller": self._controller.state_dict() if self._controller.is_live_override else None,
+        }
+
     def lane_state(self, lane_id: int) -> dict[str, Any]:
         st = self._ensure_lane(lane_id)
         return {
@@ -679,9 +746,15 @@ class MixtureLaneSource:
         for child, child_st in zip(st["child_sources"], state.get("children", [])):
             child.restore_lane_state(lane_id, child_st)
         ctrl_state = state.get("controller")
-        if ctrl_state is not None and (self._controller.is_live_override or ctrl_state.get("live_override")):
-            self._controller.load_state_dict(state["controller"])
-            st["last_controller_version"] = self._controller.version
+        if (
+            ctrl_state is not None
+            and (self._controller.is_live_override or ctrl_state.get("live_override"))
+            and int(ctrl_state.get("version", 0)) > self._controller.version
+        ):
+            self._controller.load_state_dict(ctrl_state)
+        # Always force the next _sync_lane_weights() call to reconcile restored SWRR weights
+        # against the live controller (e.g. after Pipeline.load_state_dict / WeightScheduler restore).
+        st["last_controller_version"] = -1
 
     def _sync_lane_weights(self, st: dict[str, Any]) -> None:
         live = self._controller.is_live_override

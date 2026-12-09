@@ -42,6 +42,7 @@ import ctypes
 import gc
 import os
 import struct
+import threading
 import time
 import traceback
 import uuid
@@ -137,14 +138,23 @@ _EVENT_CONSUMER_CLOSED = 3
 _PyBUF_READ = 0x100
 _PyBUF_WRITE = 0x200
 
-_PyMemoryView_FromMemory = ctypes.pythonapi.PyMemoryView_FromMemory
-_PyMemoryView_FromMemory.restype = ctypes.py_object
-_PyMemoryView_FromMemory.argtypes = (ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int)
+_PyMemoryView_FromMemory_fn = getattr(ctypes.pythonapi, "PyMemoryView_FromMemory", None)
+if _PyMemoryView_FromMemory_fn is not None:
+    _PyMemoryView_FromMemory_fn.restype = ctypes.py_object
+    _PyMemoryView_FromMemory_fn.argtypes = (ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int)
+
+
+def _PyMemoryView_FromMemory(ptr: int, size: int, flags: int) -> memoryview:
+    if _PyMemoryView_FromMemory_fn is None:
+        raise RuntimeError("CPython PyMemoryView_FromMemory C API is unavailable on this Python runtime.")
+    return _PyMemoryView_FromMemory_fn(ptr, size, flags)
+
 
 _MEMMOVE = ctypes.memmove
 _STRING_AT = ctypes.string_at
 
-# Process-level fork-safety tracking
+# Process-level fork-safety tracking (guarded for free-threaded Python 3.14t)
+_IOX2_INIT_LOCK = threading.Lock()
 _FIRST_NODE_PID: int | None = None
 _LOG_LEVEL_CONFIGURED: bool = False
 
@@ -249,18 +259,21 @@ def _configure_iox2_logging() -> None:
     global _LOG_LEVEL_CONFIGURED
     if _LOG_LEVEL_CONFIGURED or iox2 is None:
         return
-    level_name = os.environ.get("LITDATA_IOX2_LOG_LEVEL", "Error").lower()
-    level_map = {
-        "trace": iox2.LogLevel.Trace,
-        "debug": iox2.LogLevel.Debug,
-        "info": iox2.LogLevel.Info,
-        "warn": iox2.LogLevel.Warn,
-        "warning": iox2.LogLevel.Warn,
-        "error": iox2.LogLevel.Error,
-        "fatal": iox2.LogLevel.Fatal,
-    }
-    iox2.set_log_level(level_map.get(level_name, iox2.LogLevel.Error))
-    _LOG_LEVEL_CONFIGURED = True
+    with _IOX2_INIT_LOCK:
+        if _LOG_LEVEL_CONFIGURED or iox2 is None:
+            return
+        level_name = os.environ.get("LITDATA_IOX2_LOG_LEVEL", "Error").lower()
+        level_map = {
+            "trace": iox2.LogLevel.Trace,
+            "debug": iox2.LogLevel.Debug,
+            "info": iox2.LogLevel.Info,
+            "warn": iox2.LogLevel.Warn,
+            "warning": iox2.LogLevel.Warn,
+            "error": iox2.LogLevel.Error,
+            "fatal": iox2.LogLevel.Fatal,
+        }
+        iox2.set_log_level(level_map.get(level_name, iox2.LogLevel.Error))
+        _LOG_LEVEL_CONFIGURED = True
 
 
 def _create_iox2_node() -> Any:
@@ -269,15 +282,16 @@ def _create_iox2_node() -> Any:
     mod = _require_iox2()
     _configure_iox2_logging()
     pid = os.getpid()
-    if _FIRST_NODE_PID is None:
-        _FIRST_NODE_PID = pid
-    elif pid != _FIRST_NODE_PID:
-        raise RuntimeError(
-            "Detected iceoryx2 Node creation in a forked child process after the parent process "
-            f"(pid={_FIRST_NODE_PID}) already initialized iceoryx2. iceoryx2 is NOT fork-safe once "
-            "a Node has been created. Start worker processes BEFORE calling open_consumer(), or use "
-            "the 'spawn' multiprocessing start method."
-        )
+    with _IOX2_INIT_LOCK:
+        if _FIRST_NODE_PID is None:
+            _FIRST_NODE_PID = pid
+        elif pid != _FIRST_NODE_PID:
+            raise RuntimeError(
+                "Detected iceoryx2 Node creation in a forked child process after the parent process "
+                f"(pid={_FIRST_NODE_PID}) already initialized iceoryx2. iceoryx2 is NOT fork-safe once "
+                "a Node has been created. Start worker processes BEFORE calling open_consumer(), or use "
+                "the 'spawn' multiprocessing start method."
+            )
     cfg = mod.config.default()
     return (
         mod.NodeBuilder.new()
@@ -1264,20 +1278,30 @@ class Iceoryx2SPSCChannel:
             return 0
         if not self._connected and not self.wait_for_consumer(timeout_s=1.0):
             return 0
+        if (
+            self.config.allocation_strategy.lower().replace("-", "_") == "static"
+            and len(payload) + _HEADER_SIZE > self.config.initial_max_slice_len
+        ):
+            max_payload = max(0, self.config.initial_max_slice_len - _HEADER_SIZE)
+            payload = payload[:max_payload]
         meta_len = len(payload)
         total = _HEADER_SIZE + meta_len
         while True:
             u = self._pub.loan_slice_uninit(total)
-            dst = _PyMemoryView_FromMemory(u.payload_ptr, total, _PyBUF_WRITE)
             try:
-                dst[0:_HEADER_SIZE] = _HEADER_STRUCT.pack(
-                    _FRAME_MAGIC, _FRAME_VERSION, frame_kind, 0, meta_len, total, 0
-                )
-                if meta_len:
-                    dst[_HEADER_SIZE:total] = payload
-            finally:
-                dst.release()
-            n_recv = int(u.assume_init().send())
+                dst = _PyMemoryView_FromMemory(u.payload_ptr, total, _PyBUF_WRITE)
+                try:
+                    dst[0:_HEADER_SIZE] = _HEADER_STRUCT.pack(
+                        _FRAME_MAGIC, _FRAME_VERSION, frame_kind, 0, meta_len, total, 0
+                    )
+                    if meta_len:
+                        dst[_HEADER_SIZE:total] = payload
+                finally:
+                    dst.release()
+                n_recv = int(u.assume_init().send())
+            except Exception:
+                del u
+                raise
             if n_recv > 0:
                 if self._data_notifier is not None:
                     self._data_notifier.notify()
@@ -1536,10 +1560,16 @@ class Iceoryx2WorkerTransport:
         self._channels: list[Iceoryx2SPSCChannel] = []
         self._active_workers: list[int] = []
         self._cursor: int = 0
+        self._last_worker_id: int | None = None
         self._waitset: Any = None
         self._waitset_guards: dict[int, Any] = {}
         self._opened = False
         self._closed = False
+
+    @property
+    def last_worker_id(self) -> int | None:
+        """Worker index that produced the most recently received batch."""
+        return self._last_worker_id
 
     def worker_config(self, worker_id: int) -> ChannelConfig:
         """Return the picklable :class:`ChannelConfig` for ``worker_id``."""
@@ -1558,22 +1588,38 @@ class Iceoryx2WorkerTransport:
             raise ChannelClosedError("Iceoryx2WorkerTransport is already closed.")
 
         mod = _require_iox2()
-        self._node = _create_iox2_node()
-        self._channels = [
-            Iceoryx2SPSCChannel.from_config(cfg, role="consumer", _node=self._node) for cfg in self._configs
-        ]
-        self._active_workers = list(range(self.num_workers))
-        self._cursor = 0
+        try:
+            self._node = _create_iox2_node()
+            self._channels = []
+            for cfg in self._configs:
+                self._channels.append(Iceoryx2SPSCChannel.from_config(cfg, role="consumer", _node=self._node))
+            self._active_workers = list(range(self.num_workers))
+            self._cursor = 0
 
-        if not self.deterministic and self.use_events:
-            self._waitset = (
-                mod.WaitSetBuilder.new()
-                .signal_handling_mode(mod.SignalHandlingMode.Disabled)
-                .create(mod.ServiceType.Ipc)
-            )
-            for wid, ch in enumerate(self._channels):
-                if ch.data_listener is not None:
-                    self._waitset_guards[wid] = self._waitset.attach_notification(ch.data_listener)
+            if not self.deterministic and self.use_events:
+                self._waitset = (
+                    mod.WaitSetBuilder.new()
+                    .signal_handling_mode(mod.SignalHandlingMode.Disabled)
+                    .create(mod.ServiceType.Ipc)
+                )
+                for wid, ch in enumerate(self._channels):
+                    if ch.data_listener is not None:
+                        self._waitset_guards[wid] = self._waitset.attach_notification(ch.data_listener)
+        except Exception:
+            for guard in self._waitset_guards.values():
+                with contextlib.suppress(Exception):
+                    guard.delete()
+            self._waitset_guards.clear()
+            if self._waitset is not None:
+                with contextlib.suppress(Exception):
+                    self._waitset.delete()
+                self._waitset = None
+            for ch in self._channels:
+                ch.close()
+            self._channels.clear()
+            self._active_workers.clear()
+            self._node = None
+            raise
 
         self._opened = True
         return self
@@ -1601,11 +1647,12 @@ class Iceoryx2WorkerTransport:
                 self._retire_worker(idx)
                 continue
 
+            self._last_worker_id = wid
             self._cursor = (idx + 1) % len(self._active_workers)
             return item
         return EndOfStream
 
-    def _check_disconnected_workers(self, *, zero_copy: bool) -> Any | None:
+    def _check_disconnected_workers(self, *, zero_copy: bool) -> tuple[bool, Any, int | None]:
         for idx in range(len(self._active_workers) - 1, -1, -1):
             wid = self._active_workers[idx]
             ch = self._channels[wid]
@@ -1614,10 +1661,10 @@ class Iceoryx2WorkerTransport:
             elif ch._saw_producer:
                 ok, item = ch.try_recv(zero_copy=zero_copy)
                 if ok and item is not EndOfStream:
-                    return item
+                    return True, item, wid
                 ch._eof_received = True
                 self._retire_worker(idx)
-        return None
+        return False, None, None
 
     def _recv_any_ready(self, *, zero_copy: bool, timeout_s: float | None) -> Any:
         mod = _require_iox2()
@@ -1627,17 +1674,20 @@ class Iceoryx2WorkerTransport:
             n_active = len(self._active_workers)
             for offset in range(n_active):
                 idx = (self._cursor + offset) % n_active
-                ch = self._channels[self._active_workers[idx]]
+                wid = self._active_workers[idx]
+                ch = self._channels[wid]
                 ok, item = ch.try_recv(zero_copy=zero_copy)
                 if ok:
                     if item is EndOfStream:
                         self._retire_worker(idx)
                         break
+                    self._last_worker_id = wid
                     self._cursor = (idx + 1) % n_active
                     return item
             else:
-                late_item = self._check_disconnected_workers(zero_copy=zero_copy)
-                if late_item is not None:
+                found, late_item, late_wid = self._check_disconnected_workers(zero_copy=zero_copy)
+                if found:
+                    self._last_worker_id = late_wid
                     return late_item
                 if not self._active_workers:
                     return EndOfStream

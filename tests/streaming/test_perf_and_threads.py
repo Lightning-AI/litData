@@ -172,7 +172,9 @@ def test_non_mmap_vlm_does_not_reread_full_chunk(tmp_path, monkeypatch):
     open_calls = 0
     pread_sizes: list[int] = []
     orig_open = builtins.open
-    orig_pread = os.pread
+    import litdata.streaming.item_loader as item_loader_mod
+
+    orig_pread_exact = item_loader_mod._pread_exact
 
     def counting_open(file, *args, **kwargs):
         nonlocal open_calls
@@ -180,12 +182,12 @@ def test_non_mmap_vlm_does_not_reread_full_chunk(tmp_path, monkeypatch):
             open_calls += 1
         return orig_open(file, *args, **kwargs)
 
-    def counting_pread(fd, n, offset):
-        pread_sizes.append(n)
-        return orig_pread(fd, n, offset)
+    def counting_pread_exact(fd, size, offset, handle=None):
+        pread_sizes.append(size)
+        return orig_pread_exact(fd, size, offset, handle)
 
     monkeypatch.setattr(builtins, "open", counting_open)
-    monkeypatch.setattr(os, "pread", counting_pread)
+    monkeypatch.setattr(item_loader_mod, "_pread_exact", counting_pread_exact)
 
     items = [ds[i] for i in range(32)]
     assert len(items) == 32

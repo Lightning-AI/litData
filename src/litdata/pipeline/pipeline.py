@@ -22,6 +22,7 @@ import pickle
 import queue
 import sys
 import threading
+import weakref
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
@@ -61,9 +62,18 @@ from litdata.pipeline.packing import PackingHomogeneity, PackingStrategy, PackOp
 from litdata.pipeline.rl import GroupRepeatOp, MixReplayOp, ReplayBuffer
 from litdata.pipeline.types import CursorAdvance, FlushSentinel, LaneEndSentinel, PipelineRecord
 from litdata.streaming.elastic import _balanced_slice
+from litdata.utilities.env import _DistributedEnv
 
-RunnerMode = Literal["inline", "thread", "process"]
+RunnerMode = Literal["inline", "thread", "process", "auto"]
 _LaneSource = DatasetLaneSource | MixtureLaneSource
+
+
+def _resolve_runner_mode(runner: RunnerMode, num_workers: int) -> Literal["inline", "thread", "process"]:
+    if runner == "auto":
+        return "thread" if num_workers > 1 else "inline"
+    if runner not in ("inline", "thread", "process"):
+        raise ValueError(f"runner must be 'inline', 'thread', 'process', or 'auto'; got {runner!r}")
+    return runner
 
 
 def _json_safe_state(obj: Any) -> Any:
@@ -396,32 +406,42 @@ class Pipeline:
         ops: Sequence[Operator] = (),
         num_workers: int = 1,
         runner: RunnerMode = "inline",
-        world_size: int = 1,
-        rank: int = 0,
+        world_size: int | None = None,
+        rank: int | None = None,
         lane_policy: LaneAssignmentPolicy = "contiguous",
         prefetch_factor: int = 2,
     ) -> None:
-        if runner not in ("inline", "thread", "process"):
-            raise ValueError(f"runner must be 'inline', 'thread', or 'process'; got {runner!r}")
         if num_workers < 1:
             raise ValueError(f"num_workers must be >= 1, got {num_workers}")
-        if world_size < 1:
-            raise ValueError(f"world_size must be >= 1, got {world_size}")
-        if rank < 0 or rank >= world_size:
-            raise ValueError(f"rank {rank} out of range for world_size={world_size}")
+        resolved_runner = _resolve_runner_mode(runner, int(num_workers))
+        if world_size is None or rank is None:
+            dist_env = _DistributedEnv.detect()
+            eff_world_size = max(1, int(dist_env.world_size if world_size is None else world_size))
+            eff_rank = int(dist_env.global_rank if rank is None else rank)
+        else:
+            eff_world_size = int(world_size)
+            eff_rank = int(rank)
+        if eff_world_size < 1:
+            raise ValueError(f"world_size must be >= 1, got {eff_world_size}")
+        if eff_rank < 0 or eff_rank >= eff_world_size:
+            raise ValueError(f"rank {eff_rank} out of range for world_size={eff_world_size}")
 
         self._source: _LaneSource = source
         self._ops: list[Operator] = list(ops)
         self._num_workers: int = int(num_workers)
-        self._runner: RunnerMode = runner
-        self._world_size: int = int(world_size)
-        self._rank: int = int(rank)
+        self._runner: Literal["inline", "thread", "process"] = resolved_runner
+        self._world_size: int = eff_world_size
+        self._rank: int = eff_rank
         self._lane_policy: LaneAssignmentPolicy = lane_policy
         self._prefetch_factor: int = max(1, int(prefetch_factor))
 
         # Bind source names onto any name-aware operators (e.g. EnsureMixtureOp)
         for op in self._ops:
             op.bind_source_names(self._source.source_names)
+
+        # Attached PyTorch-style WeightScheduler (weakref to avoid cycles)
+        self._weight_scheduler_ref: weakref.ReferenceType[Any] | None = None
+        self._pending_weight_scheduler_state: dict[str, Any] | None = None
 
         # Checkpoint / execution tracking state
         self._pending_checkpoint: dict[str, Any] | None = None
@@ -446,8 +466,8 @@ class Pipeline:
         flush_every_k_chunks: int = 8,
         num_workers: int = 1,
         runner: RunnerMode = "inline",
-        world_size: int = 1,
-        rank: int = 0,
+        world_size: int | None = None,
+        rank: int | None = None,
         lane_policy: LaneAssignmentPolicy = "contiguous",
         prefetch_factor: int = 2,
         **dataset_kwargs: Any,
@@ -488,8 +508,8 @@ class Pipeline:
         virtual_chunk_size: int | None = None,
         num_workers: int = 1,
         runner: RunnerMode = "inline",
-        world_size: int = 1,
-        rank: int = 0,
+        world_size: int | None = None,
+        rank: int | None = None,
         lane_policy: LaneAssignmentPolicy = "contiguous",
         prefetch_factor: int = 2,
     ) -> Pipeline:
@@ -519,7 +539,14 @@ class Pipeline:
         cls,
         sources: Sequence[Any] | Mapping[str, Any],
         *,
-        weights: Sequence[float] | Mapping[str, float] | None = None,
+        weights: (
+            Sequence[float]
+            | Mapping[str, float]
+            | WeightSchedule
+            | Mapping[int | float, Sequence[float] | Mapping[str, float]]
+            | DynamicMixtureController
+            | None
+        ) = None,
         schedule: WeightSchedule | None = None,
         controller: DynamicMixtureController | None = None,
         weight_mode: WeightMode = "samples",
@@ -536,8 +563,8 @@ class Pipeline:
         flush_every_k_chunks: int = 8,
         num_workers: int = 1,
         runner: RunnerMode = "inline",
-        world_size: int = 1,
-        rank: int = 0,
+        world_size: int | None = None,
+        rank: int | None = None,
         lane_policy: LaneAssignmentPolicy = "contiguous",
         prefetch_factor: int = 2,
     ) -> Pipeline:
@@ -569,6 +596,9 @@ class Pipeline:
             lane_policy=lane_policy,
             prefetch_factor=prefetch_factor,
         )
+
+    # Ergonomic alias
+    mix = from_mixture
 
     # ------------------------------------------------------------------
     # Properties & runtime configuration
@@ -607,6 +637,10 @@ class Pipeline:
         return _assign_rank_lanes(self.num_lanes, self._world_size, self._rank, self._lane_policy)
 
     @property
+    def source_names(self) -> tuple[str, ...]:
+        return self._source.source_names
+
+    @property
     def stage_names(self) -> list[str]:
         return [op.name for op in self._ops]
 
@@ -641,15 +675,19 @@ class Pipeline:
         *,
         num_workers: int | None = None,
         runner: RunnerMode | None = None,
+        backend: RunnerMode | None = None,
         world_size: int | None = None,
         rank: int | None = None,
         lane_policy: LaneAssignmentPolicy | None = None,
         prefetch_factor: int | None = None,
     ) -> Pipeline:
         """Return a Pipeline configured with execution settings (never alters per-lane data output!)."""
+        if runner is not None and backend is not None:
+            raise ValueError("Pass either runner= or backend=, not both.")
+        eff_runner = backend if backend is not None else runner
         return self._clone_with(
             num_workers=num_workers,
-            runner=runner,
+            runner=eff_runner,
             world_size=world_size,
             rank=rank,
             lane_policy=lane_policy,
@@ -812,6 +850,36 @@ class Pipeline:
             raise TypeError("set_weights() requires a Pipeline created via Pipeline.from_mixture(...)")
         return self._source.set_weights(new_weights)
 
+    def get_weights(self) -> list[float]:
+        """Return current mixture weights (requires a mixture Pipeline)."""
+        if not isinstance(self._source, MixtureLaneSource):
+            raise TypeError("get_weights() requires a Pipeline created via Pipeline.from_mixture(...)")
+        return self._source.get_weights()
+
+    def _attach_weight_scheduler(self, scheduler: Any) -> None:
+        self._weight_scheduler_ref = weakref.ref(scheduler)
+
+    def _get_weight_scheduler(self) -> Any | None:
+        ref = getattr(self, "_weight_scheduler_ref", None)
+        return ref() if ref is not None else None
+
+    def _consume_pending_weight_scheduler_state(self) -> dict[str, Any] | None:
+        pending = getattr(self, "_pending_weight_scheduler_state", None)
+        self._pending_weight_scheduler_state = None
+        return pending
+
+    def _apply_restored_weight_scheduler_state(self, ws_state: Mapping[str, Any] | None) -> None:
+        if not isinstance(ws_state, Mapping) or not ws_state:
+            return
+        ws = self._get_weight_scheduler()
+        if ws is not None:
+            ws.load_state_dict(ws_state)
+            self._pending_weight_scheduler_state = None
+        else:
+            self._pending_weight_scheduler_state = deepcopy(dict(ws_state))
+            if isinstance(self._source, MixtureLaneSource) and "last_weights" in ws_state:
+                self._source.set_weights(ws_state["last_weights"])
+
     def mix_replay(
         self,
         replay_buffer: ReplayBuffer,
@@ -891,14 +959,15 @@ class Pipeline:
             else:
                 lanes_out[str(lid)] = {
                     "lane_id": lid,
-                    "source": self._source.lane_state(lid),
-                    "ops": [op.lane_state(lid) for op in self._ops],
+                    "source": self._source.initial_lane_state(lid),
+                    "ops": [op.clone_fresh().lane_state(lid) for op in self._ops],
                     "ready_payloads": [],
                     "outputs_yielded": 0,
                     "source_ended": False,
                     "exhausted": False,
                 }
         ctrl_state = self._source.controller.state_dict() if isinstance(self._source, MixtureLaneSource) else None
+        ws = self._get_weight_scheduler()
         return {
             "format": PIPELINE_CHECKPOINT_FORMAT,
             "num_lanes": self.num_lanes,
@@ -911,6 +980,7 @@ class Pipeline:
             "owned_lanes": list(owned),
             "rr_by_key": {self._topology_key(owned): int(self._active_rr_pos)},
             "controller": ctrl_state,
+            "weight_scheduler": ws.state_dict() if ws is not None else None,
             "lanes": lanes_out,
         }
 
@@ -926,10 +996,16 @@ class Pipeline:
         ckpt_epoch = int(state.get("epoch", self.epoch))
         if ckpt_epoch != self.epoch:
             self._source.set_epoch(ckpt_epoch)
-        if isinstance(self._source, MixtureLaneSource) and isinstance(state.get("controller"), Mapping):
-            self._source.controller.load_state_dict(state["controller"])
+        if isinstance(self._source, MixtureLaneSource):
+            ctrl_st = state.get("controller")
+            if isinstance(ctrl_st, Mapping):
+                self._source.controller.load_state_dict(ctrl_st)
+            else:
+                self._source.controller.mark_live_override(False)
+        self._apply_restored_weight_scheduler_state(state.get("weight_scheduler"))
         self._pending_checkpoint = deepcopy(dict(state))
         self._active_lane_states.clear()
+        self._active_rr_pos = 0
 
     @staticmethod
     def merge_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1063,25 +1139,31 @@ class Pipeline:
         saved_lanes = ckpt.get("lanes", {}) if ckpt else {}
         stage_executor = self._build_stage_executor()
 
-        # Pre-seed initial committed states so early state_dict() captures exact state for untouched lanes.
+        # Pre-clone per-lane sources & ops on the main thread BEFORE spawning workers to
+        # avoid concurrent clone_fresh() races and prevent mutating template self._source.
+        prebuilt_executors: dict[int, _LaneExecutor] = {}
         init_states: dict[int, dict[str, Any]] = {}
         for lid in owned:
+            lane_src = self._source.clone_fresh()
+            lane_ops = [op.clone_fresh() for op in self._ops]
+            for op in lane_ops:
+                op.bind_source_names(lane_src.source_names)
             saved = saved_lanes.get(str(lid)) or saved_lanes.get(lid)
-            if saved is not None:
-                init_states[lid] = deepcopy(dict(saved))
-            else:
-                init_states[lid] = {
-                    "lane_id": lid,
-                    "source": self._source.lane_state(lid),
-                    "ops": [op.lane_state(lid) for op in self._ops],
-                    "ready_payloads": [],
-                    "outputs_yielded": 0,
-                    "source_ended": False,
-                    "exhausted": False,
-                }
+            ex = _LaneExecutor(
+                lid,
+                lane_src,
+                lane_ops,
+                stage_executor=stage_executor,
+                saved_state=saved,
+            )
+            prebuilt_executors[lid] = ex
+            init_states[lid] = ex.snapshot_state()
         self._active_lane_states = init_states
         rr_start = self._initial_rr_pos(owned, ckpt, init_states)
         mux = TailLaneMultiplexer(owned, rr_pos=rr_start)
+        for lid, ex in prebuilt_executors.items():
+            if ex.exhausted:
+                mux.mark_done(lid)
         self._active_rr_pos = mux.rr_pos
 
         # Per-lane bounded queues ensure memory stays O(owned_lanes * prefetch_factor) with clean backpressure.
@@ -1106,22 +1188,8 @@ class Pipeline:
 
         def _worker_fn(worker_lanes: list[int]) -> None:
             try:
-                executors: dict[int, _LaneExecutor] = {}
-                for lid in worker_lanes:
-                    lane_src = self._source.clone_fresh()
-                    lane_ops = [op.clone_fresh() for op in self._ops]
-                    for op in lane_ops:
-                        op.bind_source_names(lane_src.source_names)
-                    saved = saved_lanes.get(str(lid)) or saved_lanes.get(lid)
-                    executors[lid] = _LaneExecutor(
-                        lid,
-                        lane_src,
-                        lane_ops,
-                        stage_executor=stage_executor,
-                        saved_state=saved,
-                    )
-
-                active = list(worker_lanes)
+                executors: dict[int, _LaneExecutor] = {lid: prebuilt_executors[lid] for lid in worker_lanes}
+                active = [lid for lid in worker_lanes if not executors[lid].exhausted]
                 while active and not stop_event.is_set():
                     next_active: list[int] = []
                     for lid in active:

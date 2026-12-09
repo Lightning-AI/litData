@@ -54,10 +54,22 @@ from litdata.pipeline.packing import PackingHomogeneity, PackingStrategy, PackOp
 from litdata.pipeline.pipeline import Pipeline, RunnerMode
 from litdata.pipeline.rl import GroupRepeatOp, MixReplayOp, ReplayBuffer
 from litdata.pipeline.types import FlushSentinel, LaneEndSentinel, PipelineRecord
+from litdata.streaming.weight_scheduler import (
+    CooldownWeightScheduler,
+    CosineAnnealingWeightScheduler,
+    LambdaWeightScheduler,
+    LinearWeightScheduler,
+    LossAdaptiveWeightScheduler,
+    MultiStepWeightScheduler,
+    SequentialWeightScheduler,
+    WeightScheduler,
+)
 
 __all__ = [
     "BatchOp",
     "ChunkAssignmentPolicy",
+    "CooldownWeightScheduler",
+    "CosineAnnealingWeightScheduler",
     "DEFAULT_FALLBACK_TOKENS_PER_BYTE",
     "DatasetLaneSource",
     "DynamicMixtureController",
@@ -67,13 +79,17 @@ __all__ = [
     "FilterOp",
     "FlushSentinel",
     "GroupRepeatOp",
+    "LambdaWeightScheduler",
     "LaneAssignmentPolicy",
     "LaneCursor",
     "LaneEndSentinel",
+    "LinearWeightScheduler",
     "LogicalLanePlan",
+    "LossAdaptiveWeightScheduler",
     "MapOp",
     "MixReplayOp",
     "MixtureLaneSource",
+    "MultiStepWeightScheduler",
     "Operator",
     "PIPELINE_CHECKPOINT_FORMAT",
     "PackOp",
@@ -84,6 +100,7 @@ __all__ = [
     "ReorderBuffer",
     "ReplayBuffer",
     "RunnerMode",
+    "SequentialWeightScheduler",
     "ShuffleOp",
     "SmoothWeightedRoundRobin",
     "TailLaneMultiplexer",
@@ -91,6 +108,7 @@ __all__ = [
     "TokenizeOp",
     "WeightMode",
     "WeightSchedule",
+    "WeightScheduler",
     "default_collate",
     "estimate_tokens_per_byte",
     "merge_pipeline_state_dicts",

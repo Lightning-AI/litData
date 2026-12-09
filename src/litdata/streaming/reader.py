@@ -849,7 +849,7 @@ class BinaryReader:
         self._timing = StreamingTimingStats.instance()
         self._pytree_loader = isinstance(self._item_loader, PyTreeLoader)
         self._needs_download_thread: bool | None = None
-        self._use_on_demand_bytes: bool | None = None
+        self._can_on_demand_bytes: bool | None = None
 
     def _get_chunk_index_from_index(self, index: int) -> tuple[int, int]:
         # Load the config containing the index
@@ -862,17 +862,20 @@ class BinaryReader:
         cfg = self._config
         if cfg is None:
             self._needs_download_thread = None
-            self._use_on_demand_bytes = None
+            self._can_on_demand_bytes = None
             return
         self._needs_download_thread = bool(cfg._remote_dir or cfg._compressor)
-        self._use_on_demand_bytes = bool(
+        self._can_on_demand_bytes = bool(
             self._pytree_loader
-            and self.on_demand_bytes
             and cfg._remote_dir
             and cfg._config
             and not cfg._config.get("encryption", None)
             and not cfg._config.get("compression", None)
         )
+
+    @property
+    def _use_on_demand_bytes(self) -> bool:
+        return bool(self._can_on_demand_bytes and self.on_demand_bytes)
 
     def _try_load_config(self) -> ChunksConfig | None:
         """Try to load the chunks config if the index files are available."""
@@ -1248,14 +1251,17 @@ class BinaryReader:
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
+        state.pop("_use_on_demand_bytes", None)
         self.__dict__.update(state)
         self._timing = StreamingTimingStats.instance()
         if not hasattr(self, "_posix_advised_chunks"):
             self._posix_advised_chunks = set()
         if not hasattr(self, "_needs_download_thread"):
             self._needs_download_thread = None
-        if not hasattr(self, "_use_on_demand_bytes"):
-            self._use_on_demand_bytes = None
+        if not hasattr(self, "_can_on_demand_bytes"):
+            self._can_on_demand_bytes = None
+        if not hasattr(self, "_pytree_loader"):
+            self._pytree_loader = isinstance(self._item_loader, PyTreeLoader)
 
     def __del__(self) -> None:
         window_reader = getattr(self, "_window_reader", None)
