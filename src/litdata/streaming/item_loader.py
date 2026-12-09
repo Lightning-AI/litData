@@ -21,7 +21,7 @@ import threading
 from abc import ABC, abstractmethod
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict, namedtuple
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from datetime import datetime
 from io import BytesIO, FileIO
@@ -706,7 +706,7 @@ class BaseItemLoader(ABC):
     def setup(
         self,
         config: dict,
-        chunks: list,
+        chunks: Sequence[Any],
         serializers: dict[str, Serializer],
         region_of_interest: list[tuple[int, int]] | None = None,
         force_download_queue: "Queue | None" = None,
@@ -1022,6 +1022,16 @@ class PyTreeLoader(BaseItemLoader):
         self._mmap_allowed_chunks = chunk_indexes
 
     def generate_intervals(self) -> list[Interval]:
+        prefix_fn = getattr(self._chunks, "prefix_items_array", None)
+        if callable(prefix_fn):
+            prefix_arr = prefix_fn()
+            if prefix_arr is not None:
+                prefix = prefix_arr.tolist()
+                roi = self.region_of_interest
+                if roi is None:
+                    return [Interval(b, b, e, e) for b, e in zip(prefix[:-1], prefix[1:])]
+                return [Interval(b, b + r[0], b + r[1], e) for b, e, r in zip(prefix[:-1], prefix[1:], roi)]
+
         intervals = []
         begin = 0
         end = 0
@@ -2297,7 +2307,7 @@ class TokensLoader(BaseItemLoader):
     def setup(
         self,
         config: dict,
-        chunks: list,
+        chunks: Sequence[Any],
         serializers: dict[str, Serializer],
         region_of_interest: list[tuple[int, int]] | None = None,
     ) -> None:
@@ -2313,11 +2323,29 @@ class TokensLoader(BaseItemLoader):
             if serializer_name == "no_header_tensor"
             else _NUMPY_DTYPES_MAPPING[int(dtype_index)]
         )
-        if all(chunk["dim"] is None for chunk in self._chunks):
+        has_any_dim = getattr(self._chunks, "has_any_dim", None)
+        if isinstance(has_any_dim, bool):
+            if not has_any_dim:
+                raise ValueError("The provided chunks isn't properly setup.")
+        elif all(chunk["dim"] is None for chunk in self._chunks):
             raise ValueError("The provided chunks isn't properly setup.")
 
     def generate_intervals(self) -> list[Interval]:
         assert self._block_size
+        dims_fn = getattr(self._chunks, "dims_array", None)
+        if callable(dims_fn):
+            dims_arr = dims_fn()
+            if dims_arr is not None:
+                blocks = (dims_arr // self._block_size).astype(np.int64, copy=False)
+                prefix_arr = np.empty(len(blocks) + 1, dtype=np.int64)
+                prefix_arr[0] = 0
+                np.cumsum(blocks, out=prefix_arr[1:])
+                prefix = prefix_arr.tolist()
+                roi = self.region_of_interest
+                if roi is None:
+                    return [Interval(b, b, e, e) for b, e in zip(prefix[:-1], prefix[1:])]
+                return [Interval(b, b + r[0], b + r[1], e) for b, e, r in zip(prefix[:-1], prefix[1:], roi)]
+
         intervals = []
         begin = 0
         end = 0
@@ -2566,7 +2594,7 @@ class ParquetLoader(BaseItemLoader):
     def setup(
         self,
         config: dict,
-        chunks: list,
+        chunks: Sequence[Any],
         serializers: dict[str, Serializer],
         region_of_interest: list[tuple[int, int]] | None = None,
     ) -> None:
@@ -2596,6 +2624,16 @@ class ParquetLoader(BaseItemLoader):
         return pq.ParquetFile(chunk_filepath)
 
     def generate_intervals(self) -> list[Interval]:
+        prefix_fn = getattr(self._chunks, "prefix_items_array", None)
+        if callable(prefix_fn):
+            prefix_arr = prefix_fn()
+            if prefix_arr is not None:
+                prefix = prefix_arr.tolist()
+                roi = self.region_of_interest
+                if roi is None:
+                    return [Interval(b, b, e, e) for b, e in zip(prefix[:-1], prefix[1:])]
+                return [Interval(b, b + r[0], b + r[1], e) for b, e, r in zip(prefix[:-1], prefix[1:], roi)]
+
         intervals = []
         begin = 0
         end = 0

@@ -17,6 +17,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict, defaultdict
+from collections.abc import Sequence
 from contextlib import suppress
 from copy import deepcopy
 from pathlib import Path
@@ -28,6 +29,8 @@ from filelock import FileLock, Timeout
 from litdata.constants import _INDEX_FILENAME, _MAX_WAIT_TIME
 from litdata.debugger import CAT_LOCK, emit_trace
 from litdata.exceptions import ChunkWaitTimeoutError
+from litdata.streaming.cache_state import CacheSharedState, open_cache_shared_state, scan_existing_chunks
+from litdata.streaming.catalog import ShardCatalog, open_shard_catalog
 from litdata.streaming.compression import _COMPRESSORS, Compressor
 from litdata.streaming.downloader import get_downloader
 from litdata.streaming.framed_zstd import is_in_file_compression
@@ -47,13 +50,18 @@ _INDEX_CACHE: OrderedDict[tuple[str, int, int, int, int, int], tuple[list[dict[s
 )
 
 
-def _load_index_cached(cache_dir: str) -> tuple[list[dict[str, Any]], dict[str, Any], Any]:
-    """Load and parse index.json with stat-validated process-local caching.
+def _load_index_cached(cache_dir: str) -> tuple[Any, dict[str, Any], Any]:
+    """Load and parse index.json via node-shared mmap ShardCatalog (with JSON cache fallback).
 
-    Avoids redundant JSON decoding, path-safety validation, and treespec parsing
-    across repeated ChunksConfig loads (e.g. forked/threaded workers or epochs)
-    while automatically invalidating whenever index.json changes on disk.
+    Compiles ``index.json`` once per node into an OS-page-cache-shared binary
+    catalog so all ranks and workers share read-only mmap pages with near-zero
+    per-process RSS. Falls back to stat-validated process-local JSON caching
+    when ``LITDATA_MMAP_CATALOG=0`` or the runtime directory is unavailable.
     """
+    catalog_result = open_shard_catalog(cache_dir)
+    if catalog_result is not None:
+        return catalog_result
+
     index_path = os.path.join(cache_dir, _INDEX_FILENAME)
     stat_key: tuple[str, int, int, int, int, int] | None = None
     try:
@@ -128,6 +136,8 @@ class ChunksConfig:
 
         if subsampled_files is None:
             self._chunks = _original_chunks
+        elif isinstance(_original_chunks, ShardCatalog):
+            self._chunks = _original_chunks.subsample(subsampled_files)
         else:
             self._chunks = load_subsampled_chunks(subsampled_files, _original_chunks)
 
@@ -143,6 +153,11 @@ class ChunksConfig:
         self._length = self._intervals[-1][-1] if len(self._intervals) > 0 else 0
         self._downloader = None
 
+        # Node-wide mmap CacheSharedState (opened lazily only when remote/eviction coordination runs).
+        self._cache_state: CacheSharedState | None = None
+        self._cache_state_checked: bool = False
+        self._local_path_to_chunk_index: dict[str, int] | None = None
+
         # In-process "file is visible" Events, set after atomic publish (download or decompress).
         self._file_published: dict[str, threading.Event] = {}
         self._file_published_lock = threading.Lock()
@@ -152,6 +167,8 @@ class ChunksConfig:
                 remote_dir, cache_dir, self._chunks, self._storage_options, self._session_options
             )
             self._downloader._on_file_published = self.notify_file_published
+            self._downloader._cache_state_provider = self._get_or_open_cache_state
+            self._downloader._to_original_chunk_index = self._to_original_chunk_index
 
         self._compressor_name = self._config["compression"]
         self._compressor: Compressor | None = None
@@ -188,23 +205,77 @@ class ChunksConfig:
         # Optional pre-built read-only list of (local_chunkpath, begin, filesize_bytes) indexed by
         # chunk_index for lock-free O(1) lookup across concurrent threads.
         self._chunk_meta_list: list[tuple[str, int, int]] | None = None
-        self._original_chunks_for_size_map: list[dict[str, Any]] = _original_chunks
+        self._original_chunks_for_size_map: Any = _original_chunks
         self._filename_to_size_map: dict[str, int] | None = None
 
     @property
     def filename_to_size_map(self) -> dict[str, int]:
         if self._filename_to_size_map is None:
             size_map: dict[str, int] = {}
-            for cnk in self._original_chunks_for_size_map:
-                # files downloaded while reading are decompressed, so store the name without compression
-                filename_without_compression = self._decompressed_filename(cnk["filename"])
-                size_map[filename_without_compression] = cnk["chunk_bytes"]
+            orig = self._original_chunks_for_size_map
+            decompressed = self._decompressed_filename
+            if isinstance(orig, ShardCatalog):
+                for i in range(len(orig)):
+                    filename_without_compression = decompressed(orig.filename(i))
+                    size_map[filename_without_compression] = int(orig.chunk_bytes(i) or 0)
+            else:
+                for cnk in orig:
+                    # files downloaded while reading are decompressed, so store the name without compression
+                    filename_without_compression = decompressed(cnk["filename"])
+                    size_map[filename_without_compression] = cnk["chunk_bytes"]
             self._filename_to_size_map = size_map
         return self._filename_to_size_map
 
     @filename_to_size_map.setter
     def filename_to_size_map(self, value: dict[str, int]) -> None:
         self._filename_to_size_map = value
+
+    def _to_original_chunk_index(self, chunk_index: int) -> int:
+        chunks = self._chunks
+        if isinstance(chunks, ShardCatalog):
+            return chunks.to_original_index(chunk_index)
+        return int(chunk_index)
+
+    def _get_or_open_cache_state(self, max_cache_bytes: int = 0) -> CacheSharedState | None:
+        if self._cache_state is not None:
+            return self._cache_state
+        if self._cache_state_checked:
+            return None
+        self._cache_state_checked = True
+        orig = self._original_chunks_for_size_map
+        n_orig = len(orig) if orig is not None else 0
+        self._cache_state = open_cache_shared_state(self._cache_dir, n_orig, max_cache_bytes=max_cache_bytes)
+        return self._cache_state
+
+    @property
+    def cache_state(self) -> CacheSharedState | None:
+        """Lazily opened node-wide mmap ``CacheSharedState`` for ``self._cache_dir``."""
+        return self._get_or_open_cache_state()
+
+    def sync_cache_state_from_disk(self, *, force: bool = False) -> int | None:
+        """Synchronize ``CacheSharedState`` once with chunks already present in ``self._cache_dir``."""
+        cs = self._get_or_open_cache_state()
+        if cs is None:
+            return None
+        if cs.initialized and not force:
+            return cs.used_bytes
+        orig = self._original_chunks_for_size_map
+        decompressed = self._decompressed_filename
+        if isinstance(orig, ShardCatalog):
+            filenames = [decompressed(orig.filename(i)) for i in range(len(orig))]
+            sizes = [int(orig.chunk_bytes(i) or 0) for i in range(len(orig))]
+        else:
+            filenames = [decompressed(c["filename"]) for c in orig]
+            sizes = [int(c.get("chunk_bytes") or 0) for c in orig]
+        present = scan_existing_chunks(self._cache_dir, filenames, sizes)
+        return cs.sync_from_disk(present, force=force)
+
+    def _get_chunk_index_from_local_path(self, local_chunkpath: str) -> int | None:
+        """Resolve a decompressed local chunk path back to its local ``chunk_index``."""
+        if self._local_path_to_chunk_index is None:
+            meta_list = self.prepopulate_chunk_meta()
+            self._local_path_to_chunk_index = {os.path.abspath(meta[0]): idx for idx, meta in enumerate(meta_list)}
+        return self._local_path_to_chunk_index.get(os.path.abspath(local_chunkpath))
 
     def prepopulate_chunk_meta(self) -> list[tuple[str, int, int]]:
         """Build a read-only table of chunk metadata for lock-free concurrent thread reads."""
@@ -215,10 +286,17 @@ class ChunksConfig:
         intervals = self._intervals
         decompressed = self._decompressed_filename
         meta_list: list[tuple[str, int, int]] = []
-        for idx, chunk in enumerate(self._chunks):
-            filename = decompressed(chunk["filename"])
-            local_chunkpath = _join_within_root(cache_dir, filename, "chunk filename")
-            meta_list.append((local_chunkpath, intervals[idx][0], chunk["chunk_bytes"]))
+        if isinstance(self._chunks, ShardCatalog):
+            chunks = self._chunks
+            for idx in range(len(chunks)):
+                filename = decompressed(chunks.filename(idx))
+                local_chunkpath = _join_within_root(cache_dir, filename, "chunk filename")
+                meta_list.append((local_chunkpath, intervals[idx][0], int(chunks.chunk_bytes(idx) or 0)))
+        else:
+            for idx, chunk in enumerate(self._chunks):
+                filename = decompressed(chunk["filename"])
+                local_chunkpath = _join_within_root(cache_dir, filename, "chunk filename")
+                meta_list.append((local_chunkpath, intervals[idx][0], chunk["chunk_bytes"]))
         self._chunk_meta_list = meta_list
         return meta_list
 
@@ -238,6 +316,8 @@ class ChunksConfig:
                 self._remote_dir, self._cache_dir, self._chunks, self._storage_options, self._session_options
             )
             clone._downloader._on_file_published = clone.notify_file_published
+            clone._downloader._cache_state_provider = clone._get_or_open_cache_state
+            clone._downloader._to_original_chunk_index = clone._to_original_chunk_index
         return clone
 
     def can_delete(self, chunk_index: int) -> bool:
@@ -258,6 +338,10 @@ class ChunksConfig:
 
     def remaining_locks(self, chunk_index: int) -> int:
         """Return the current reference count held on a chunk (0 if none)."""
+        cs = self._get_or_open_cache_state()
+        if cs is not None:
+            return cs.refcount(self._to_original_chunk_index(chunk_index))
+
         countpath = self._chunk_lock_filepath(chunk_index) + ".cnt"
         if not os.path.exists(countpath):
             return 0
@@ -280,6 +364,13 @@ class ChunksConfig:
         Moved here (from ``PrepareChunksThread``) so the reader can release eagerly-acquired locks
         during teardown without depending on the prefetch thread still being alive.
         """
+        cs = self._get_or_open_cache_state()
+        if cs is not None:
+            emit_trace("lock", "B", CAT_LOCK, op="decrement", chunk=chunk_index)
+            curr_count = cs.decrement_ref(self._to_original_chunk_index(chunk_index))
+            emit_trace("lock", "E", CAT_LOCK, op="decrement", chunk=chunk_index, count=curr_count)
+            return curr_count
+
         countpath = self._chunk_lock_filepath(chunk_index) + ".cnt"
         lock_path = countpath + ".lock"
         curr_count = 0
@@ -467,6 +558,8 @@ class ChunksConfig:
         if self._config is None:
             raise RuntimeError("The config should be defined.")
         assert self._chunks is not None
+        if isinstance(self._chunks, ShardCatalog):
+            return self._chunks.total_bytes
         return sum(c["chunk_bytes"] for c in self._chunks)
 
     @property
@@ -545,14 +638,18 @@ class ChunksConfig:
             return cached
 
         assert self._chunks is not None
-        chunk = self._chunks[chunk_index]
+        if isinstance(self._chunks, ShardCatalog):
+            raw_filename = self._chunks.filename(chunk_index)
+            filesize_bytes = int(self._chunks.chunk_bytes(chunk_index) or 0)
+        else:
+            chunk = self._chunks[chunk_index]
+            raw_filename = chunk["filename"]
+            filesize_bytes = chunk["chunk_bytes"]
 
-        filename = self._decompressed_filename(chunk["filename"])
+        filename = self._decompressed_filename(raw_filename)
         local_chunkpath = _join_within_root(self._cache_dir, filename, "chunk filename")
 
         begin = self._intervals[chunk_index][0]
-
-        filesize_bytes = chunk["chunk_bytes"]
 
         meta = (local_chunkpath, begin, filesize_bytes)
         self._chunk_meta_cache[chunk_index] = meta
@@ -565,11 +662,21 @@ class ChunksConfig:
     def download_filepath(self, chunk_index: int) -> str:
         """The raw on-disk path that the chunk is downloaded to before any decompression."""
         assert self._chunks is not None
-        return _join_within_root(self._cache_dir, self._chunks[chunk_index]["filename"], "chunk filename")
+        raw_filename = (
+            self._chunks.filename(chunk_index)
+            if isinstance(self._chunks, ShardCatalog)
+            else self._chunks[chunk_index]["filename"]
+        )
+        return _join_within_root(self._cache_dir, raw_filename, "chunk filename")
 
     def _get_chunk_index_from_filename(self, chunk_filename: str) -> int:
         """Retrieves the associated chunk_index for a given chunk filename."""
         assert self._chunks is not None
+        if isinstance(self._chunks, ShardCatalog):
+            found = self._chunks.find_filename(chunk_filename)
+            if found is not None:
+                return found
+            raise ValueError(f"The provided filename doesn't exist {chunk_filename}.")
         for chunk_index, chunk in enumerate(self._chunks):
             if chunk["filename"] == chunk_filename:
                 return chunk_index
@@ -620,14 +727,26 @@ class ChunksConfig:
         # threading.Lock / Event are not picklable (DataLoader spawn / deepcopy).
         state["_file_published"] = {}
         state["_file_published_lock"] = None
+        # Re-open CacheSharedState lazily in the spawned worker (zero FD transfer).
+        state["_cache_state"] = None
+        state["_cache_state_checked"] = False
+        state["_local_path_to_chunk_index"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._file_published = {}
         self._file_published_lock = threading.Lock()
+        if not hasattr(self, "_cache_state"):
+            self._cache_state = None
+        if not hasattr(self, "_cache_state_checked"):
+            self._cache_state_checked = False
+        if not hasattr(self, "_local_path_to_chunk_index"):
+            self._local_path_to_chunk_index = None
         if self._downloader is not None:
             self._downloader._on_file_published = self.notify_file_published
+            self._downloader._cache_state_provider = self._get_or_open_cache_state
+            self._downloader._to_original_chunk_index = self._to_original_chunk_index
 
     def __len__(self) -> int:
         return self._length
@@ -647,8 +766,10 @@ class ChunksConfig:
                 raise ValueError("Please, use Cache(..., item_loader=TokensLoader(block_size=...))")
 
 
-def load_subsampled_chunks(subsampled_files: list[str], original_chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def load_subsampled_chunks(subsampled_files: list[str], original_chunks: Sequence[Any]) -> Any:
     """Loads Chunks based on subsample provided."""
+    if isinstance(original_chunks, ShardCatalog):
+        return original_chunks.subsample(subsampled_files)
     # Fast path for the common case where subsampled_files matches original_chunks in order.
     if len(subsampled_files) == len(original_chunks) and all(
         f == c["filename"] for f, c in zip(subsampled_files, original_chunks)

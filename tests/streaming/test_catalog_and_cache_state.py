@@ -1,0 +1,836 @@
+"""End-to-end and unit tests for mmap-backed ``ShardCatalog`` and ``CacheSharedState``."""
+
+from __future__ import annotations
+
+import json
+import multiprocessing as mp
+import os
+import pickle
+import shutil
+import signal
+import stat
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+import torch
+
+from litdata import CombinedStreamingDataset, StreamingDataLoader, StreamingDataset, TokensLoader
+from litdata.constants import _INDEX_FILENAME
+from litdata.streaming.cache import Cache
+from litdata.streaming.cache_state import (
+    CHUNK_ABSENT,
+    CHUNK_DOWNLOADING,
+    CHUNK_EVICTABLE,
+    CHUNK_EVICTING,
+    CHUNK_READY,
+    CacheSharedState,
+    _state_paths_for_cache_dir,
+    open_cache_shared_state,
+)
+from litdata.streaming.catalog import (
+    ShardCatalog,
+    clear_catalog_caches,
+    open_shard_catalog,
+)
+from litdata.streaming.config import ChunksConfig
+from litdata.streaming.item_loader import PyTreeLoader
+from litdata.streaming.serializers import _get_serializers
+from litdata.utilities._pytree import tree_flatten, treespec_dumps
+
+
+def _make_index_json(
+    directory: str,
+    chunks: list[dict],
+    config: dict | None = None,
+) -> str:
+    os.makedirs(directory, exist_ok=True)
+    if config is None:
+        config = {
+            "chunk_bytes": 67_108_864,
+            "chunk_size": None,
+            "compression": None,
+            "data_format": ["int"],
+            "data_spec": treespec_dumps(tree_flatten(0)[1]),
+            "encryption": None,
+            "item_loader": None,
+            "subsampled_files": None,
+        }
+    index_path = os.path.join(directory, _INDEX_FILENAME)
+    with open(index_path, "w", encoding="utf-8") as f:
+        json.dump({"chunks": chunks, "config": config}, f)
+    return index_path
+
+
+# ---------------------------------------------------------------------------
+# Multiprocessing worker entrypoints (top-level so ``spawn`` can pickle them)
+# ---------------------------------------------------------------------------
+
+
+def _mp_compile_catalog_worker(cache_dir: str, runtime_dir: str, barrier: mp.Barrier, out_queue: mp.Queue) -> None:
+    os.environ["LITDATA_RUNTIME_DIR"] = runtime_dir
+    clear_catalog_caches()
+    barrier.wait()
+    res = open_shard_catalog(cache_dir, min_chunks=0)
+    assert res is not None
+    cat, raw_cfg, _ = res
+    out_queue.put(
+        (cat.catalog_path, len(cat), cat.total_bytes, cat.total_items, cat[0]["filename"], raw_cfg["chunk_bytes"])
+    )
+
+
+def _mp_unpickle_catalog_worker(payload: bytes, out_queue: mp.Queue) -> None:
+    cat: ShardCatalog = pickle.loads(payload)  # noqa: S301
+    out_queue.put((len(cat), cat.total_bytes, cat.total_items, cat[0]["filename"], cat[-1]["filename"]))
+
+
+def _mp_refcount_hammer_worker(
+    cache_dir: str,
+    runtime_dir: str,
+    n_chunks: int,
+    iters: int,
+    barrier: mp.Barrier,
+    out_queue: mp.Queue,
+) -> None:
+    os.environ["LITDATA_RUNTIME_DIR"] = runtime_dir
+    state = CacheSharedState(cache_dir, n_chunks)
+    barrier.wait()
+    for _ in range(iters):
+        for cid in range(n_chunks):
+            state.increment_ref(cid)
+        for cid in range(n_chunks):
+            state.decrement_ref(cid)
+    state.close()
+    out_queue.put("ok")
+
+
+def _mp_sigkill_victim_worker(
+    cache_dir: str,
+    runtime_dir: str,
+    n_chunks: int,
+    ready_event: mp.Event,
+) -> None:
+    os.environ["LITDATA_RUNTIME_DIR"] = runtime_dir
+    state = CacheSharedState(cache_dir, n_chunks)
+    # Acquire multiple refs across distinct chunks, then block until SIGKILL.
+    state.increment_ref(0)
+    state.increment_ref(3)
+    state.increment_ref(3)
+    state.increment_ref(7)
+    ready_event.set()
+    while True:
+        time.sleep(10.0)
+
+
+def _mp_slot_worker(
+    cache_dir: str,
+    runtime_dir: str,
+    n_chunks: int,
+    max_slots: int,
+    barrier: mp.Barrier,
+    out_queue: mp.Queue,
+) -> None:
+    os.environ["LITDATA_RUNTIME_DIR"] = runtime_dir
+    state = CacheSharedState(cache_dir, n_chunks)
+    barrier.wait()
+    acquired = 0
+    for _ in range(max_slots):
+        if state.acquire_slot(max_slots):
+            acquired += 1
+    out_queue.put(acquired)
+    state.close()
+
+
+# ===========================================================================
+# Part A: ShardCatalog tests
+# ===========================================================================
+
+
+def test_shard_catalog_roundtrip_all_fields_and_extras(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "dataset"
+    chunks = [
+        {"filename": "chunk-0-0.bin", "chunk_bytes": 1024, "chunk_size": 10, "dim": None},
+        {"filename": "chunk-0-1.bin", "chunk_bytes": 2048, "chunk_size": 20, "dim": 4096},
+        # Missing optional key ("dim") + extra Parquet/MDS metadata preserved losslessly.
+        {
+            "filename": "chunk-0-2.parquet",
+            "chunk_bytes": 4096,
+            "chunk_size": 30,
+            "column_sizes": [100, 200, 300],
+            "custom_meta": {"codec": "zstd", "rows": 30},
+        },
+        # Explicit None chunk_bytes / chunk_size.
+        {"filename": "chunk-0-3.bin", "chunk_bytes": None, "chunk_size": 5, "dim": None},
+    ]
+    _make_index_json(str(data_dir), chunks)
+
+    res = open_shard_catalog(str(data_dir), min_chunks=0)
+    assert res is not None
+    cat, raw_cfg, _ = res
+
+    assert isinstance(cat, ShardCatalog)
+    assert len(cat) == 4
+    assert cat.total_bytes == 1024 + 2048 + 4096
+    assert cat.total_items == 10 + 20 + 30 + 5
+    assert cat.has_any_dim is True
+    assert raw_cfg["chunk_bytes"] == 67_108_864
+
+    # Lossless dict equality including key presence/absence and extras.
+    for i, expected in enumerate(chunks):
+        rec = cat[i]
+        assert dict(rec) == expected
+        assert rec == expected
+        assert set(rec.keys()) == set(expected.keys())
+        for k, v in expected.items():
+            assert k in rec
+            assert rec[k] == v
+
+    assert "dim" not in cat[2]
+    assert cat[2]["column_sizes"] == [100, 200, 300]
+    assert cat[2]["custom_meta"] == {"codec": "zstd", "rows": 30}
+    assert cat[-1] == chunks[-1]
+    assert [dict(c) for c in cat[1:3]] == chunks[1:3]
+    assert cat.find_filename("chunk-0-2.parquet") == 2
+    assert cat.find_filename("nonexistent.bin") is None
+    assert cat == chunks
+
+    # Zero extra files created inside dataset directory!
+    assert os.listdir(data_dir) == [_INDEX_FILENAME]
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="POSIX non-root chmod test")
+def test_shard_catalog_read_only_input_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "ro_dataset"
+    cache = Cache(str(data_dir), chunk_size=5)
+    for i in range(15):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    index_path = data_dir / _INDEX_FILENAME
+    os.chmod(index_path, stat.S_IRUSR)
+    os.chmod(data_dir, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        ds = StreamingDataset(str(data_dir), shuffle=False)
+        items = [ds[i] for i in range(len(ds))]
+        assert items == list(range(15))
+        assert ds.cache is not None
+        assert isinstance(ds.cache._reader.config._chunks, ShardCatalog)
+    finally:
+        os.chmod(data_dir, 0o700)
+        os.chmod(index_path, 0o600)
+
+
+def test_shard_catalog_copy_on_write_isolation(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "cow"
+    chunks = [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 100, "chunk_size": 10, "dim": None} for i in range(5)]
+    _make_index_json(str(data_dir), chunks)
+
+    cat1, _, _ = open_shard_catalog(str(data_dir), min_chunks=0)  # type: ignore[misc]
+    cat2, _, _ = open_shard_catalog(str(data_dir), min_chunks=0)  # type: ignore[misc]
+
+    # Mutate via item assignment on ShardCatalog AND via dict-like update on a record.
+    cat1[0] = {**cat1[0], "chunk_size": 999, "chunk_bytes": 555}
+    assert cat1[0]["chunk_size"] == 999
+    assert cat1.chunk_size(0) == 999
+    assert cat1.chunk_bytes(0) == 555
+    assert cat1.total_items == 999 + 40
+    assert cat1.total_bytes == 555 + 400
+
+    # Other views sharing the same mmap backing are completely unaffected.
+    assert cat2[0]["chunk_size"] == 10
+    assert cat2.chunk_size(0) == 10
+    assert cat2.total_items == 50
+    assert cat2.total_bytes == 500
+
+    cat3, _, _ = open_shard_catalog(str(data_dir), min_chunks=0)  # type: ignore[misc]
+    assert cat3[0]["chunk_size"] == 10
+
+
+def test_shard_catalog_invalidation_on_index_rewrite(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "rewrite"
+    chunks_v1 = [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 100, "chunk_size": 10, "dim": None} for i in range(10)]
+    _make_index_json(str(data_dir), chunks_v1)
+
+    cat1, _, _ = open_shard_catalog(str(data_dir), min_chunks=0)  # type: ignore[misc]
+    assert len(cat1) == 10
+    path1 = cat1.catalog_path
+
+    # Rewrite index.json with 15 chunks (different size + mtime).
+    chunks_v2 = [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 200, "chunk_size": 12, "dim": None} for i in range(15)]
+    _make_index_json(str(data_dir), chunks_v2)
+
+    cat2, _, _ = open_shard_catalog(str(data_dir), min_chunks=0)  # type: ignore[misc]
+    assert len(cat2) == 15
+    assert cat2.total_bytes == 15 * 200
+    assert cat2.total_items == 15 * 12
+    assert cat2.catalog_path != path1
+
+
+def test_shard_catalog_subsample_and_spawn_pickle(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "subsample"
+    n = 5_000
+    chunks = [
+        {"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1000 + i, "chunk_size": 10 + (i % 7), "dim": None}
+        for i in range(n)
+    ]
+    _make_index_json(str(data_dir), chunks)
+
+    cat, _, _ = open_shard_catalog(str(data_dir), min_chunks=0)  # type: ignore[misc]
+    full_pkl = pickle.dumps(cat)
+    # Full catalog pickle sends only the path, not 5,000 chunk dicts!
+    assert len(full_pkl) < 1024
+
+    chosen = [4200, 3, 1999, 0, 4999, 17]
+    sub_files = [f"chunk-0-{i}.bin" for i in chosen]
+    sub = cat.subsample(sub_files)
+    assert isinstance(sub, ShardCatalog)
+    assert sub.is_subsampled is True
+    assert len(sub) == len(chosen)
+    for local_i, orig_i in enumerate(chosen):
+        assert sub.to_original_index(local_i) == orig_i
+        assert sub[local_i]["filename"] == f"chunk-0-{orig_i}.bin"
+        assert sub.chunk_bytes(local_i) == 1000 + orig_i
+    assert sub.total_bytes == sum(1000 + i for i in chosen)
+    assert sub.total_items == sum(10 + (i % 7) for i in chosen)
+    assert sub.find_filename("chunk-0-1999.bin") == 2
+
+    # Unpickle inside a real ``spawn`` subprocess (verifies zero-copy IPC across processes).
+    ctx = mp.get_context("spawn")
+    q: mp.Queue = ctx.Queue()
+    p = ctx.Process(target=_mp_unpickle_catalog_worker, args=(pickle.dumps(sub), q))
+    p.start()
+    p.join(timeout=30)
+    assert p.exitcode == 0
+    length, total_bytes, total_items, first_fn, last_fn = q.get(timeout=5)
+    assert length == len(chosen)
+    assert total_bytes == sub.total_bytes
+    assert total_items == sub.total_items
+    assert first_fn == "chunk-0-4200.bin"
+    assert last_fn == "chunk-0-17.bin"
+
+
+def test_shard_catalog_multiprocess_concurrent_compile_race(tmp_path):
+    runtime_dir = str(tmp_path / "runtime")
+    data_dir = str(tmp_path / "race_dataset")
+    chunks = [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 4096, "chunk_size": 100, "dim": None} for i in range(600)]
+    _make_index_json(data_dir, chunks)
+
+    n_procs = 6
+    ctx = mp.get_context("spawn")
+    barrier = ctx.Barrier(n_procs)
+    q: mp.Queue = ctx.Queue()
+    procs = [
+        ctx.Process(target=_mp_compile_catalog_worker, args=(data_dir, runtime_dir, barrier, q)) for _ in range(n_procs)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+
+    results = [q.get(timeout=5) for _ in range(n_procs)]
+    paths = {r[0] for r in results}
+    assert len(paths) == 1
+    for r in results:
+        assert r[1:] == (600, 600 * 4096, 600 * 100, "chunk-0-0.bin", 67_108_864)
+
+    # Atomic replace leaves no stray .tmp files in runtime dir.
+    stray_tmp = [f for f in os.listdir(runtime_dir) if ".tmp" in f]
+    assert stray_tmp == []
+
+
+def test_shard_catalog_scale_intervals_and_kill_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "scale"
+    n = 25_000
+    chunks = [
+        {"filename": f"chunk-0-{i}.bin", "chunk_bytes": 67_108_864, "chunk_size": 100 + (i % 5), "dim": 8192}
+        for i in range(n)
+    ]
+    cfg = {
+        "chunk_bytes": 67_108_864,
+        "compression": None,
+        "data_format": ["int"],
+        "data_spec": treespec_dumps(tree_flatten(0)[1]),
+    }
+    _make_index_json(str(data_dir), chunks, config=cfg)
+
+    # Cold compile once.
+    res = open_shard_catalog(str(data_dir))
+    assert res is not None
+    cat_cold = res[0]
+    assert len(cat_cold) == n
+
+    # Warm open from disk after clearing in-process cache must be fast (< 50ms).
+    clear_catalog_caches()
+    t0 = time.perf_counter()
+    res_warm = open_shard_catalog(str(data_dir))
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert res_warm is not None
+    cat = res_warm[0]
+    assert elapsed_ms < 50.0, f"Warm catalog open took {elapsed_ms:.2f}ms"
+
+    # PyTreeLoader & TokensLoader generate_intervals match raw list[dict] exactly.
+    serializers = _get_serializers(None)
+    pt_raw = PyTreeLoader()
+    pt_raw.setup(cfg, chunks, serializers)
+    pt_cat = PyTreeLoader()
+    pt_cat.setup(cfg, cat, serializers)
+    assert pt_cat.generate_intervals() == pt_raw.generate_intervals()
+
+    tok_cfg = {**cfg, "data_format": ["no_header_tensor:8"]}
+    tok_raw = TokensLoader(block_size=1024)
+    tok_raw.setup(tok_cfg, chunks, serializers)
+    tok_cat = TokensLoader(block_size=1024)
+    tok_cat.setup(tok_cfg, cat, serializers)
+    assert tok_cat.generate_intervals() == tok_raw.generate_intervals()
+
+    # Kill switch falls back cleanly to plain list[dict].
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG", "0")
+    assert open_shard_catalog(str(data_dir), min_chunks=0) is None
+    config = ChunksConfig.load(str(data_dir), serializers, None, PyTreeLoader())
+    assert config is not None
+    assert isinstance(config._chunks, list)
+
+
+def test_shard_catalog_min_chunks_threshold(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.delenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", raising=False)
+    clear_catalog_caches()
+
+    tiny_dir = tmp_path / "tiny"
+    _make_index_json(
+        str(tiny_dir),
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 100, "chunk_size": 5, "dim": None} for i in range(10)],
+    )
+    # Default threshold (256) skips compiling tiny index.
+    assert open_shard_catalog(str(tiny_dir)) is None
+    # Explicit min_chunks=0 compiles it.
+    res = open_shard_catalog(str(tiny_dir), min_chunks=0)
+    assert res is not None
+    assert isinstance(res[0], ShardCatalog)
+
+
+# ===========================================================================
+# Part B: CacheSharedState tests
+# ===========================================================================
+
+
+def test_cache_state_multithread_and_multiprocess_refcount_hammer(tmp_path, monkeypatch):
+    runtime_dir = str(tmp_path / "runtime")
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", runtime_dir)
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1024, "chunk_size": 10, "dim": None} for i in range(12)],
+    )
+
+    n_chunks = 12
+    state = CacheSharedState(cache_dir, n_chunks)
+
+    # 1. Multi-thread hammer (8 threads x 100 iterations).
+    def _thread_worker() -> None:
+        for _ in range(100):
+            for cid in range(n_chunks):
+                state.increment_ref(cid)
+            for cid in range(n_chunks):
+                state.decrement_ref(cid)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_thread_worker) for _ in range(8)]
+        for f in futs:
+            f.result()
+
+    for cid in range(n_chunks):
+        assert state.refcount(cid) == 0
+
+    # 2. Multi-process hammer (4 spawned processes x 50 iterations).
+    ctx = mp.get_context("spawn")
+    n_procs = 4
+    barrier = ctx.Barrier(n_procs)
+    q: mp.Queue = ctx.Queue()
+    procs = [
+        ctx.Process(target=_mp_refcount_hammer_worker, args=(cache_dir, runtime_dir, n_chunks, 50, barrier, q))
+        for _ in range(n_procs)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+
+    assert [q.get(timeout=5) for _ in range(n_procs)] == ["ok"] * n_procs
+    for cid in range(n_chunks):
+        assert state.refcount(cid) == 0
+
+    # Zero legacy .cnt files in cache_dir.
+    assert [f for f in os.listdir(cache_dir) if f.endswith(".cnt") or f.endswith(".cnt.lock")] == []
+    state.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL test requires POSIX")
+def test_cache_state_sigkill_lease_recovery(tmp_path, monkeypatch):
+    runtime_dir = str(tmp_path / "runtime")
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", runtime_dir)
+    cache_dir = str(tmp_path / "cache_sigkill")
+    os.makedirs(cache_dir)
+    n_chunks = 10
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1024, "chunk_size": 10, "dim": None} for i in range(n_chunks)],
+    )
+
+    parent_state = CacheSharedState(cache_dir, n_chunks)
+    # Parent (live worker) holds refs on chunks 3 and 5.
+    parent_state.increment_ref(3)
+    parent_state.increment_ref(5)
+
+    ctx = mp.get_context("spawn")
+    ready = ctx.Event()
+    victim = ctx.Process(target=_mp_sigkill_victim_worker, args=(cache_dir, runtime_dir, n_chunks, ready))
+    victim.start()
+    assert ready.wait(timeout=15), "Victim worker failed to acquire refs"
+
+    # Victim holds: chunk 0 (+1), chunk 3 (+2), chunk 7 (+1). Parent holds: chunk 3 (+1), chunk 5 (+1).
+    assert parent_state.refcount(0) == 1
+    assert parent_state.refcount(3) == 3
+    assert parent_state.refcount(5) == 1
+    assert parent_state.refcount(7) == 1
+
+    # Hard kill with SIGKILL (no finally/atexit/__del__ runs!).
+    assert victim.pid is not None
+    os.kill(victim.pid, signal.SIGKILL)
+    victim.join(timeout=10)
+    assert victim.exitcode == -signal.SIGKILL
+
+    # Deterministic reclamation of ONLY the dead worker's leases.
+    reaped = parent_state.reap_dead_leases()
+    assert reaped >= 1
+    assert parent_state.refcount(0) == 0
+    assert parent_state.refcount(3) == 1  # live parent's ref preserved!
+    assert parent_state.refcount(5) == 1  # live parent's ref preserved!
+    assert parent_state.refcount(7) == 0
+
+    parent_state.decrement_ref(3)
+    parent_state.decrement_ref(5)
+    assert all(parent_state.refcount(i) == 0 for i in range(n_chunks))
+    parent_state.close()
+
+
+def test_cache_state_global_lru_eviction_and_pinned_protection(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    cache_dir = str(tmp_path / "cache_lru")
+    os.makedirs(cache_dir)
+    n_chunks = 6
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1000, "chunk_size": 10, "dim": None} for i in range(n_chunks)],
+    )
+
+    state = CacheSharedState(cache_dir, n_chunks, max_cache_bytes=3000)
+    for i in range(5):
+        state.mark_downloading(i, 1000)
+        assert state.chunk_state(i) == CHUNK_DOWNLOADING
+        state.mark_ready(i, 1000)
+        assert state.chunk_state(i) == CHUNK_READY
+    assert state.used_bytes == 5000
+
+    # Unconsumed READY chunks are NEVER stolen by default claim_lru_victims().
+    assert state.claim_lru_victims(max_victims=2) == []
+
+    # Mark chunks 0..3 as consumed/evictable (chunk 4 stays READY/in-use).
+    for i in range(4):
+        state.mark_evictable(i)
+        assert state.chunk_state(i) == CHUNK_EVICTABLE
+
+    # Refresh chunk 0 so access order is: 1 (oldest), 2, 3, 0 (newest).
+    state.touch(0)
+    # Pin chunk 1 with an active reader refcount.
+    state.increment_ref(1)
+
+    victims = state.claim_lru_victims(bytes_to_free=2000, max_victims=2)
+    assert victims == [2, 3]
+    assert state.chunk_state(2) == CHUNK_EVICTING
+    assert state.chunk_state(3) == CHUNK_EVICTING
+
+    # Second concurrent evictor cannot double-claim 2 or 3; gets oldest remaining (0).
+    victims2 = state.claim_lru_victims(max_victims=2)
+    assert victims2 == [0]
+
+    # Finish evicting 2, abort evicting 3, finish evicting 0.
+    freed = state.finish_evict(2, release_slot=False)
+    assert freed == 1000
+    assert state.chunk_state(2) == CHUNK_ABSENT
+    assert state.used_bytes == 4000
+
+    state.abort_evict(3)
+    assert state.chunk_state(3) == CHUNK_EVICTABLE
+    assert state.used_bytes == 4000
+
+    state.finish_evict(0, release_slot=False)
+    assert state.used_bytes == 3000
+
+    # Unpinning 1 makes it eligible again (older than 3).
+    state.decrement_ref(1)
+    assert state.claim_lru_victims(max_victims=1) == [1]
+    state.close()
+
+
+def test_cache_state_slot_budget_and_path_stability(tmp_path, monkeypatch):
+    runtime_dir = str(tmp_path / "runtime")
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", runtime_dir)
+    cache_dir = str(tmp_path / "cache_slots")
+    os.makedirs(cache_dir)
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1000, "chunk_size": 10, "dim": None} for i in range(10)],
+    )
+
+    # Regression check: creating/deleting files inside cache_dir changes cache_dir's
+    # st_ctime_ns/st_mtime_ns, which MUST NOT change the resolved .ldcache path!
+    path_before, _ = _state_paths_for_cache_dir(cache_dir, 10)
+    dummy_chunk = os.path.join(cache_dir, "chunk-0-0.bin")
+    with open(dummy_chunk, "wb") as f:
+        f.write(b"hello")
+    path_after_create, _ = _state_paths_for_cache_dir(cache_dir, 10)
+    os.remove(dummy_chunk)
+    path_after_delete, _ = _state_paths_for_cache_dir(cache_dir, 10)
+    assert path_before == path_after_create == path_after_delete
+
+    # Multi-process atomic slot budgeting: total acquired across 4 processes == max_slots.
+    max_slots = 5
+    state = CacheSharedState(cache_dir, 10)
+    state.reset_slots(0)
+
+    ctx = mp.get_context("spawn")
+    barrier = ctx.Barrier(4)
+    q: mp.Queue = ctx.Queue()
+    procs = [
+        ctx.Process(target=_mp_slot_worker, args=(cache_dir, runtime_dir, 10, max_slots, barrier, q)) for _ in range(4)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+
+    total_acquired = sum(q.get(timeout=5) for _ in range(4))
+    assert total_acquired == max_slots
+    assert state.used_slots == max_slots
+
+    for _ in range(max_slots):
+        state.release_slot()
+    assert state.used_slots == 0
+    state.close()
+
+
+def test_cache_state_kill_switch_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_SHARED_CACHE_STATE", "0")
+    data_dir = tmp_path / "ks_data"
+    cache_dir = tmp_path / "ks_cache"
+    cache = Cache(str(data_dir), chunk_size=5)
+    for i in range(15):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    shutil.copytree(data_dir, cache_dir)
+    assert open_cache_shared_state(str(cache_dir), 3) is None
+
+    config = ChunksConfig.load(str(cache_dir), _get_serializers(None), str(data_dir), PyTreeLoader())
+    assert config is not None
+    assert config.cache_state is None
+    config.increment_local_lock(0)
+    assert config.remaining_locks(0) == 1
+    assert config.decrement_local_lock(0) == 0
+
+
+# ===========================================================================
+# Part C: End-to-End StreamingDataset + StreamingDataLoader tests
+# ===========================================================================
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Multi-worker POSIX E2E test")
+@pytest.mark.parametrize("backend", ["process", "thread"])
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_e2e_streaming_dataloader_process_and_thread_backends(tmp_path, monkeypatch, backend, shuffle):
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(runtime_dir))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "remote_data"
+    cache_dir = tmp_path / "local_cache"
+    os.makedirs(cache_dir)
+
+    num_items = 210
+    cache = Cache(str(data_dir), chunk_size=7)
+    for i in range(num_items):
+        cache[i] = {"idx": i, "val": i * 2}
+    cache.done()
+    cache.merge()
+
+    dataset = StreamingDataset(
+        f"local:{data_dir}",
+        cache_dir=str(cache_dir),
+        shuffle=shuffle,
+        drop_last=False,
+        max_cache_size=512,
+    )
+    assert len(dataset) == num_items
+
+    dataloader = StreamingDataLoader(
+        dataset,
+        batch_size=4,
+        num_workers=3,
+        backend=backend,
+    )
+
+    # Stream 2 full epochs end-to-end.
+    for _epoch in range(2):
+        seen_indices: list[int] = []
+        for batch in dataloader:
+            idxs = batch["idx"].tolist() if isinstance(batch["idx"], torch.Tensor) else list(batch["idx"])
+            vals = batch["val"].tolist() if isinstance(batch["val"], torch.Tensor) else list(batch["val"])
+            for k, v in zip(idxs, vals):
+                assert v == k * 2
+                seen_indices.append(int(k))
+        assert sorted(seen_indices) == list(range(num_items))
+
+    # Zero legacy .cnt / slot lock files and zero .ldcat/.ldcache files inside cache_dir or data_dir!
+    for root_dir in (cache_dir, data_dir):
+        for _dp, _dn, filenames in os.walk(root_dir):
+            for fn in filenames:
+                assert not fn.endswith((".cnt", ".cnt.lock", ".ldcat", ".ldcache"))
+                assert ".litdata_cache_slots" not in fn
+
+    # Inspect the resolved cache dir used by the workers: confirm ShardCatalog + CacheSharedState
+    # were active and all shared-chunk refcounts cleanly released back to 0.
+    resolved_cache_dir = dataset.input_dir.path
+    cfg = ChunksConfig.load(resolved_cache_dir, _get_serializers(None), str(data_dir), PyTreeLoader())
+    assert cfg is not None
+    assert isinstance(cfg._chunks, ShardCatalog)
+    state = cfg.cache_state
+    assert state is not None
+    assert all(state.refcount(i) == 0 for i in range(state.n_chunks))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Multi-worker POSIX E2E test")
+def test_e2e_tokens_loader_and_combined_streaming_dataset(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    # 1. TokensLoader E2E with ShardCatalog (dim column) + CacheSharedState.
+    tok_dir = tmp_path / "tokens_data"
+    tok_cache = tmp_path / "tokens_cache"
+    os.makedirs(tok_cache)
+
+    c_tok = Cache(str(tok_dir), chunk_size=128, item_loader=TokensLoader())
+    for i in range(64):
+        c_tok[i] = torch.arange(i * 16, (i + 1) * 16, dtype=torch.int32)
+    c_tok.done()
+    c_tok.merge()
+
+    tok_ds = StreamingDataset(
+        f"local:{tok_dir}",
+        cache_dir=str(tok_cache),
+        item_loader=TokensLoader(block_size=32),
+        shuffle=False,
+        drop_last=False,
+    )
+    tok_cfg = ChunksConfig.load(
+        tok_ds.input_dir.path, _get_serializers(None), str(tok_dir), TokensLoader(block_size=32)
+    )
+    assert tok_cfg is not None
+    assert isinstance(tok_cfg._chunks, ShardCatalog)
+    assert tok_cfg._chunks.has_any_dim is True
+
+    tok_loader = StreamingDataLoader(tok_ds, batch_size=2, num_workers=2)
+    blocks = []
+    for batch in tok_loader:
+        for row in batch:
+            blocks.append(row.tolist())
+    assert len(blocks) == len(tok_ds)
+    flat = [x for b in blocks for x in b]
+    assert sorted(flat) == list(range(len(flat)))
+
+    # 2. CombinedStreamingDataset E2E over two datasets sharing the runtime dir.
+    d1 = tmp_path / "mix_a"
+    d2 = tmp_path / "mix_b"
+    for d, offset in ((d1, 0), (d2, 1000)):
+        c = Cache(str(d), chunk_size=5)
+        for i in range(40):
+            c[i] = offset + i
+        c.done()
+        c.merge()
+
+    ds_a = StreamingDataset(str(d1), shuffle=False)
+    ds_b = StreamingDataset(str(d2), shuffle=False)
+    combined = CombinedStreamingDataset([ds_a, ds_b], weights=[0.5, 0.5], seed=42)
+    comb_loader = StreamingDataLoader(combined, batch_size=4, num_workers=2)
+    seen = []
+    for batch in comb_loader:
+        seen.extend(int(x) for x in batch)
+    assert len(seen) > 0
+    assert any(x < 1000 for x in seen)
+    assert any(x >= 1000 for x in seen)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Multi-worker POSIX E2E test")
+def test_e2e_large_chunk_count_auto_enables_shard_catalog(tmp_path, monkeypatch):
+    """Dataset with >= 256 chunks automatically uses ShardCatalog with default env settings."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.delenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", raising=False)
+    monkeypatch.delenv("LITDATA_MMAP_CATALOG", raising=False)
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "large_remote"
+    cache_dir = tmp_path / "large_cache"
+    os.makedirs(cache_dir)
+
+    num_items = 560  # 280 chunks of size 2 (> default 256 threshold!)
+    cache = Cache(str(data_dir), chunk_size=2)
+    for i in range(num_items):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    ds = StreamingDataset(
+        f"local:{data_dir}",
+        cache_dir=str(cache_dir),
+        shuffle=False,
+        drop_last=False,
+        max_cache_size=4096,
+    )
+    cfg = ChunksConfig.load(ds.input_dir.path, _get_serializers(None), str(data_dir), PyTreeLoader())
+    assert cfg is not None
+    assert isinstance(cfg._chunks, ShardCatalog)
+    assert len(cfg._chunks) == 280
+
+    loader = StreamingDataLoader(ds, batch_size=8, num_workers=2)
+    seen = []
+    for batch in loader:
+        seen.extend(int(x) for x in batch)
+    assert sorted(seen) == list(range(num_items))

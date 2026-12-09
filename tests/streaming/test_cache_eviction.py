@@ -60,9 +60,13 @@ def _enable_slot_budget(thread: PrepareChunksThread, max_slots: int = 2) -> None
     # Seeded fixture chunks would otherwise clamp used-slots to on-disk count
     # and immediately exhaust a tiny test budget.
     thread._on_disk_chunk_count = lambda: 0  # type: ignore[method-assign]
-    slots_path, _ = thread._budget_paths()
-    with open(slots_path, "w", encoding="utf-8") as f:
-        f.write("0")
+    if thread._cache_state is not None:
+        thread._cache_state.sync_from_disk({}, force=True)
+        thread._cache_state.reset_slots(0)
+    else:
+        slots_path, _ = thread._budget_paths()
+        with open(slots_path, "w", encoding="utf-8") as f:
+            f.write("0")
 
 
 def test_over_budget_allows_eviction_before_prefetch_window_full(tmpdir):

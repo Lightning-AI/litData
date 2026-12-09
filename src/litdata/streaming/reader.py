@@ -37,6 +37,7 @@ from litdata.streaming.async_prefetch import (
     close_thread_event_loop,
     download_chunk_indexes_concurrently,
 )
+from litdata.streaming.cache_state import CacheSharedState
 from litdata.streaming.config import ChunksConfig, Interval
 from litdata.streaming.item_loader import BaseItemLoader, ParquetLoader, PyTreeLoader, TokensLoader
 from litdata.streaming.posix_fast import advise_willneed, mean_chunk_bytes, posix_prefetch_fits_ram, posix_safe_keep
@@ -132,6 +133,15 @@ class PrepareChunksThread(Thread):
         self._deletes_since_reconcile = 0
         self._last_cache_reconcile_s = 0.0
         self._timing = StreamingTimingStats.instance()
+        # Node-wide mmap cache state (refcounting, byte accounting, LRU eviction, slot budgeting).
+        self._cache_state: CacheSharedState | None = None
+        open_state = getattr(config, "_get_or_open_cache_state", None)
+        if callable(open_state):
+            cs = open_state(max_cache_bytes=max_cache_size or 0)
+            if isinstance(cs, CacheSharedState):
+                self._cache_state = cs
+                if not cs.initialized and hasattr(config, "sync_cache_state_from_disk"):
+                    config.sync_cache_state_from_disk(force=False)
         # Keep peak disk near ``max_cache_size`` under multi-worker prefetch.
         self._cap_pre_download_for_cache_budget()
 
@@ -193,7 +203,14 @@ class PrepareChunksThread(Thread):
         for chunk_index in chunk_indexes:
             self._to_delete_queue.put(chunk_index)
 
-    def _remaining_locks(self, chunkpath: str) -> int:
+    def _remaining_locks(self, chunkpath: str, chunk_index: int | None = None) -> int:
+        if self._cache_state is not None:
+            resolved = chunk_index
+            if resolved is None and hasattr(self._config, "_get_chunk_index_from_local_path"):
+                resolved = self._config._get_chunk_index_from_local_path(chunkpath)
+            if resolved is not None:
+                return self._config.remaining_locks(resolved)
+
         countpath = chunkpath + ".cnt"
         if not os.path.exists(countpath):
             return 0
@@ -247,6 +264,8 @@ class PrepareChunksThread(Thread):
             self._approx_cache_bytes = _get_folder_size(self._config._cache_dir, self._config)
             self._cache_bytes_initialized = True
             self._deletes_since_reconcile = 0
+            if self._cache_state is not None and hasattr(self._config, "sync_cache_state_from_disk"):
+                self._config.sync_cache_state_from_disk(force=True)
         except Exception as e:
             # Advisory only — never fail the prefetch loop because of a size scan.
             logger.debug(f"_reconcile_cache_bytes failed: {e}")
@@ -257,6 +276,12 @@ class PrepareChunksThread(Thread):
 
     def _note_chunk_added(self, chunk_index: int) -> None:
         try:
+            if self._cache_state is not None:
+                orig_idx = self._config._to_original_chunk_index(chunk_index)
+                self._cache_state.mark_ready(orig_idx, self._chunk_byte_size(chunk_index))
+                self._approx_cache_bytes = self._cache_state.used_bytes
+                self._cache_bytes_initialized = True
+                return
             self._ensure_cache_bytes()
             self._approx_cache_bytes += self._chunk_byte_size(chunk_index)
         except Exception as e:
@@ -264,6 +289,12 @@ class PrepareChunksThread(Thread):
 
     def _note_chunk_removed(self, chunk_index: int) -> None:
         try:
+            if self._cache_state is not None:
+                orig_idx = self._config._to_original_chunk_index(chunk_index)
+                self._cache_state.mark_absent(orig_idx)
+                self._approx_cache_bytes = self._cache_state.used_bytes
+                self._cache_bytes_initialized = True
+                return
             self._ensure_cache_bytes()
             self._approx_cache_bytes = max(0, self._approx_cache_bytes - self._chunk_byte_size(chunk_index))
             self._deletes_since_reconcile += 1
@@ -288,7 +319,7 @@ class PrepareChunksThread(Thread):
         # where a fast worker deleted a shared chunk a slower co-worker had not yet incremented.
         # `skip_lock` is the force-redownload path (a worker re-fetching its own chunk).
         if not skip_lock:
-            remaining_locks = self._remaining_locks(chunk_filepath)
+            remaining_locks = self._remaining_locks(chunk_filepath, chunk_index=chunk_index)
             if remaining_locks > 0:  # Can't delete this, something has it
                 logger.debug(f"_apply_delete({chunk_index}): skipping data deletion, remaining_locks={remaining_locks}")
                 if _DEBUG:
@@ -341,6 +372,13 @@ class PrepareChunksThread(Thread):
         while self._max_cache_size and self._chunks_index_to_be_deleted and self._can_delete_chunk():
             # Delete the oldest chunk
             self._apply_delete(self._chunks_index_to_be_deleted.popleft())
+
+        # Any finished chunk kept warm in cache becomes eligible for cross-worker LRU
+        # eviction once no worker still holds a shared ref on it.
+        if self._cache_state is not None and chunk_index in self._chunks_index_to_be_deleted:
+            orig_idx = self._config._to_original_chunk_index(chunk_index)
+            if self._cache_state.refcount(orig_idx) == 0:
+                self._cache_state.mark_evictable(orig_idx)
         # Decrement the pre-download counter
         self._pre_download_counter -= 1
         return
@@ -368,6 +406,11 @@ class PrepareChunksThread(Thread):
             if self._delete_chunks_when_processed or self._cache_over_budget():
                 self._apply_delete(self._chunks_index_to_be_deleted.popleft())
             else:
+                if self._cache_state is not None:
+                    for cid in self._chunks_index_to_be_deleted:
+                        orig_idx = self._config._to_original_chunk_index(cid)
+                        if self._cache_state.refcount(orig_idx) == 0:
+                            self._cache_state.mark_evictable(orig_idx)
                 break
 
     def _cap_pre_download_for_cache_budget(self) -> None:
@@ -407,6 +450,11 @@ class PrepareChunksThread(Thread):
         """True when on-disk cache is at/over ``max_cache_size`` (node-wide folder)."""
         if not self._max_cache_size:
             return False
+        if self._cache_state is not None:
+            used = self._cache_state.used_bytes
+            self._approx_cache_bytes = used
+            self._cache_bytes_initialized = True
+            return (used + extra_bytes) >= self._max_cache_size
         if reconcile:
             # Rate-limit directory scans; multi-worker download decisions need a
             # fresh view of the shared cache but not a scandir on every loop tick.
@@ -484,6 +532,55 @@ class PrepareChunksThread(Thread):
         mean_chunk = max(1, int(self._config.num_bytes // max(1, len(chunks))))
         return self._max_cache_size >= max(mean_chunk * 2, 10 * 1024 * 1024)
 
+    def _evict_one_lru_chunk(self) -> bool:
+        """Evict the globally oldest unreferenced ``READY`` chunk via ``CacheSharedState``."""
+        if self._cache_state is None or not self._max_cache_size:
+            return False
+        victims = self._cache_state.claim_lru_victims(max_victims=1)
+        if not victims:
+            return False
+        orig_cid = victims[0]
+        # Resolve chunk path (supports both full and subsampled configs).
+        orig_chunks = getattr(self._config, "_original_chunks_for_size_map", None)
+        if orig_chunks is None or orig_cid >= len(orig_chunks):
+            self._cache_state.abort_evict(orig_cid)
+            return False
+
+        raw_filename = (
+            orig_chunks.filename(orig_cid) if hasattr(orig_chunks, "filename") else orig_chunks[orig_cid]["filename"]
+        )
+        decompressed_name = self._config._decompressed_filename(raw_filename)
+        chunk_filepath = os.path.join(self._config._cache_dir, decompressed_name)
+        compressed_path = os.path.join(self._config._cache_dir, raw_filename)
+
+        local_cid = self._config._get_chunk_index_from_local_path(chunk_filepath)
+        if local_cid is not None and not self._config.can_delete(local_cid):
+            self._cache_state.abort_evict(orig_cid)
+            return False
+
+        file_existed = os.path.exists(chunk_filepath)
+        try:
+            if local_cid is not None:
+                self._item_loader.delete(local_cid, chunk_filepath)
+            elif file_existed:
+                os.remove(chunk_filepath)
+            if compressed_path != chunk_filepath:
+                with suppress(FileNotFoundError, PermissionError):
+                    os.remove(compressed_path)
+            self._cache_state.finish_evict(orig_cid, release_slot=file_existed)
+            self._approx_cache_bytes = self._cache_state.used_bytes
+            if local_cid is not None:
+                self.clear_chunk_ready(local_cid)
+                self._cleanup_download_locks(chunk_filepath, local_cid)
+            return file_existed
+        except FileNotFoundError:
+            self._cache_state.finish_evict(orig_cid, release_slot=False)
+            self._approx_cache_bytes = self._cache_state.used_bytes
+            return False
+        except PermissionError:
+            self._cache_state.abort_evict(orig_cid)
+            return False
+
     def _acquire_cache_slot(self, timeout_s: float = 30.0) -> bool:
         """Reserve one chunk slot in the shared on-disk budget (multi-worker safe).
 
@@ -492,9 +589,22 @@ class PrepareChunksThread(Thread):
         """
         if not self._slot_budget_enabled():
             return True
-        slots_path, lock_path = self._budget_paths()
         max_slots = self._max_chunk_slots()
         deadline = time() + timeout_s
+
+        if self._cache_state is not None:
+            while time() < deadline:
+                if self._cache_state.acquire_slot(max_slots):
+                    return True
+                # Free a slot by deleting a finished local chunk or global LRU victim.
+                self._maybe_delete_chunks(timeout=0.02)
+                if self._cache_state.acquire_slot(max_slots):
+                    return True
+                self._evict_one_lru_chunk()
+                sleep(0.02)
+            return False
+
+        slots_path, lock_path = self._budget_paths()
         while time() < deadline:
             try:
                 with FileLock(lock_path, timeout=0.2):
@@ -513,6 +623,9 @@ class PrepareChunksThread(Thread):
     def _release_cache_slot(self) -> None:
         """Release one chunk slot after a successful delete."""
         if not self._slot_budget_enabled():
+            return
+        if self._cache_state is not None:
+            self._cache_state.release_slot()
             return
         slots_path, lock_path = self._budget_paths()
         try:
@@ -1128,6 +1241,8 @@ class BinaryReader:
                 emit_trace("read", "E", CAT_READ, chunk=self._last_chunk_index, size=self._last_chunk_size)
 
             emit_trace("read", "B", CAT_READ, chunk=index.chunk_index, size=index.chunk_size)
+            if self._config is not None and self._config._cache_state is not None:
+                self._config._cache_state.touch(self._config._to_original_chunk_index(index.chunk_index))
 
             # Close the memory-mapped file for the last chunk index.
             # PyTreeLoader is intentionally excluded: it keeps only one open chunk and already

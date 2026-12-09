@@ -19,7 +19,7 @@ import shutil
 import tempfile
 import threading
 from abc import ABC
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from time import time
 from typing import TYPE_CHECKING, Any, cast
@@ -54,17 +54,24 @@ _PARALLEL_GET_MIN_BYTES = 16 * 1024 * 1024
 _PARALLEL_GET_MAX_PARTS = 8
 
 
-def _indexed_object_bytes(chunks: list[dict[str, Any]] | None, object_path: str) -> int:
+def _indexed_object_bytes(chunks: Any | None, object_path: str) -> int:
     """Indexed ``chunk_bytes`` for ``object_path``, or 0 when unknown."""
+    if not chunks:
+        return 0
     name = os.path.basename(object_path)
-    for chunk in chunks or []:
+    finder = getattr(chunks, "find_filename", None)
+    if callable(finder):
+        idx = finder(name)
+        if idx is not None:
+            return int(chunks.chunk_bytes(idx) or 0)
+    for chunk in chunks:
         filename = os.path.basename(chunk.get("filename") or "")
         if filename == name:
             return int(chunk.get("chunk_bytes") or 0)
     return 0
 
 
-def _tiny_r2_chunk(chunks: list[dict[str, Any]] | None, object_path: str) -> bool:
+def _tiny_r2_chunk(chunks: Any | None, object_path: str) -> bool:
     """True when ``object_path`` is an indexed chunk smaller than ``_TINY_R2_GET_BYTES``."""
     size = _indexed_object_bytes(chunks, object_path)
     return bool(size) and size < _TINY_R2_GET_BYTES
@@ -384,7 +391,7 @@ class Downloader(ABC):
         self,
         remote_dir: str,
         cache_dir: str,
-        chunks: list[dict[str, Any]],
+        chunks: Sequence[Mapping[str, Any]],
         storage_options: dict | None = None,
         **kwargs: Any,
     ):
@@ -395,17 +402,32 @@ class Downloader(ABC):
         # Set by ChunksConfig: called after an atomic publish so waiters can Event.wait
         # instead of polling the filesystem.
         self._on_file_published: Callable[[str], None] | None = None
+        # Set by ChunksConfig: node-wide CacheSharedState provider for lock-free refcounting.
+        self._cache_state_provider: Callable[[], Any] | None = None
+        self._to_original_chunk_index: Callable[[int], int] | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         # Spawn workers must not inherit a live obstore S3Store / tokio runtime.
         state = self.__dict__.copy()
         state.pop("_store", None)
         state.pop("_store_pid", None)
-        # Bound method / lock-holding callback is process-local; rebound in ChunksConfig.__setstate__.
+        # Bound method / lock-holding callbacks are process-local; rebound in ChunksConfig.__setstate__.
         state.pop("_on_file_published", None)
+        state.pop("_cache_state_provider", None)
+        state.pop("_to_original_chunk_index", None)
         return state
 
     def _increment_local_lock(self, chunkpath: str, chunk_index: int) -> None:
+        provider = getattr(self, "_cache_state_provider", None)
+        cache_state = provider() if provider is not None else None
+        if cache_state is not None:
+            mapper = getattr(self, "_to_original_chunk_index", None)
+            orig_idx = mapper(chunk_index) if mapper is not None else chunk_index
+            emit_trace("lock", "B", CAT_LOCK, op="increment", chunk=chunk_index)
+            curr_count = cache_state.increment_ref(orig_idx)
+            emit_trace("lock", "E", CAT_LOCK, op="increment", chunk=chunk_index, count=curr_count)
+            return
+
         countpath = chunkpath + ".cnt"
         with suppress(Timeout, FileNotFoundError), FileLock(countpath + ".lock", timeout=1):
             try:
@@ -548,7 +570,7 @@ class S3Downloader(Downloader):
         self,
         remote_dir: str,
         cache_dir: str,
-        chunks: list[dict[str, Any]],
+        chunks: Sequence[Mapping[str, Any]],
         storage_options: dict | None = None,
         **kwargs: Any,
     ):
@@ -680,7 +702,7 @@ class R2Downloader(Downloader):
         self,
         remote_dir: str,
         cache_dir: str,
-        chunks: list[dict[str, Any]],
+        chunks: Sequence[Mapping[str, Any]],
         storage_options: dict | None = None,
         **kwargs: Any,
     ):
@@ -823,7 +845,7 @@ class GCPDownloader(Downloader):
         self,
         remote_dir: str,
         cache_dir: str,
-        chunks: list[dict[str, Any]],
+        chunks: Sequence[Mapping[str, Any]],
         storage_options: dict | None = None,
         **kwargs: Any,
     ):
@@ -961,7 +983,7 @@ class AzureDownloader(Downloader):
         self,
         remote_dir: str,
         cache_dir: str,
-        chunks: list[dict[str, Any]],
+        chunks: Sequence[Mapping[str, Any]],
         storage_options: dict | None = None,
         **kwargs: Any,
     ):
@@ -1127,7 +1149,7 @@ class HFDownloader(Downloader):
         self,
         remote_dir: str,
         cache_dir: str,
-        chunks: list[dict[str, Any]],
+        chunks: Sequence[Mapping[str, Any]],
         storage_options: dict | None = None,
         **kwargs: Any,
     ):
@@ -1226,7 +1248,7 @@ def unregister_downloader(prefix: str) -> None:
 def get_downloader(
     remote_dir: str,
     cache_dir: str,
-    chunks: list[dict[str, Any]],
+    chunks: Sequence[Mapping[str, Any]],
     storage_options: dict | None = None,
     session_options: dict | None = None,
 ) -> Downloader:
