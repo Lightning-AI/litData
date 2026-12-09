@@ -319,11 +319,15 @@ def _build_obstore_s3_store(bucket: str, s3_client: S3Client) -> Any:
     elif s3_options.get("addressing_style") == "virtual":
         config["virtual_hosted_style_request"] = True
 
+    client_options = dict(_OBSTORE_CLIENT_OPTIONS)
+    if endpoint_url and endpoint_url.startswith("http://"):
+        client_options["allow_http"] = True
+
     return S3Store(
         bucket,
         config=cast("S3Config", config) if config else None,
         credential_provider=_obstore_credential_provider(s3_client),
-        client_options=_OBSTORE_CLIENT_OPTIONS,
+        client_options=cast("ClientConfig", client_options),
     )
 
 
