@@ -176,6 +176,14 @@ def test_import_litdata_does_not_import_lightning_sdk():
     subprocess.run([sys.executable, "-c", code], check=True)  # noqa: S603
 
 
+def test_litdata_pipeline_top_level_export():
+    import litdata
+    from litdata.pipeline import Pipeline
+
+    assert litdata.Pipeline is Pipeline
+    assert "Pipeline" in litdata.__all__
+
+
 def test_litdata_machine_is_lazily_exported():
     pytest.importorskip("lightning_sdk")
     from lightning_sdk import Machine

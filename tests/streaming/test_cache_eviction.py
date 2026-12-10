@@ -60,9 +60,13 @@ def _enable_slot_budget(thread: PrepareChunksThread, max_slots: int = 2) -> None
     # Seeded fixture chunks would otherwise clamp used-slots to on-disk count
     # and immediately exhaust a tiny test budget.
     thread._on_disk_chunk_count = lambda: 0  # type: ignore[method-assign]
-    slots_path, _ = thread._budget_paths()
-    with open(slots_path, "w", encoding="utf-8") as f:
-        f.write("0")
+    if thread._cache_state is not None:
+        thread._cache_state.sync_from_disk({}, force=True)
+        thread._cache_state.reset_slots(0)
+    else:
+        slots_path, _ = thread._budget_paths()
+        with open(slots_path, "w", encoding="utf-8") as f:
+            f.write("0")
 
 
 def test_over_budget_allows_eviction_before_prefetch_window_full(tmpdir):
@@ -153,10 +157,11 @@ def test_download_defers_when_no_slot_available(tmpdir, monkeypatch):
     if os.path.exists(chunk_path):
         os.remove(chunk_path)
 
-    monkeypatch.setattr(thread, "_acquire_cache_slot", lambda timeout_s=30.0: False)
+    if thread._cache_state is None:
+        monkeypatch.setattr(thread, "_acquire_cache_slot", lambda timeout_s=30.0, allow_overcommit=False: False)
     thread._download_chunk_indexes([0])
     assert downloaded == []
-    assert thread._to_download_queue.get_nowait() == 0
+    assert list(thread._deferred_chunks) == [0]
 
 
 def test_apply_delete_releases_slot_only_when_file_existed(tmpdir):
@@ -165,6 +170,8 @@ def test_apply_delete_releases_slot_only_when_file_existed(tmpdir):
     _enable_slot_budget(thread, max_slots=2)
     assert thread._acquire_cache_slot(timeout_s=1.0) is True
     assert thread._acquire_cache_slot(timeout_s=1.0) is True
+    if thread._cache_state is not None:
+        thread._cache_state.mark_ready(0, 100)
 
     path, _, _ = thread._config[ChunkedIndex(index=-1, chunk_index=0)]
     assert os.path.exists(path)

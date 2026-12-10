@@ -11,14 +11,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import copy
 import functools
 import logging
 import mmap
 import os
 import struct
+import threading
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from collections import OrderedDict, defaultdict, namedtuple
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from datetime import datetime
 from io import BytesIO, FileIO
@@ -42,7 +45,11 @@ from litdata.constants import (
 from litdata.debugger import CAT_DELETE, trace_span
 from litdata.exceptions import ChunkWaitTimeoutError
 from litdata.streaming.framed_zstd import (
+    _FRAME_STRUCT,
+    _FRAMED_VERSION,
+    _PREFIX_STRUCT,
     FramedHeader,
+    FrameSpec,
     frame_index_for_item,
     inflate_frame,
     is_framed_chunk,
@@ -51,7 +58,12 @@ from litdata.streaming.framed_zstd import (
     parse_framed_header,
 )
 from litdata.streaming.posix_fast import advise_willneed, madvise_mmap, posix_page_bytes
-from litdata.streaming.serializers import JsonLeaf, Serializer
+from litdata.streaming.serializers import (
+    JsonLeaf,
+    NoHeaderTensorSerializer,
+    Serializer,
+    TensorSerializer,
+)
 from litdata.utilities._pytree import SUPPORTED_NODES, PyTree, TreeSpec, tree_unflatten
 from litdata.utilities.encryption import Encryption, EncryptionLevel
 
@@ -60,6 +72,69 @@ Interval = namedtuple("Interval", ["chunk_start", "roi_start_idx", "roi_end_idx"
 logger = logging.getLogger("litdata.streaming.item_loader")
 
 _BATCH_SKIP = object()
+_UNSET = object()
+_HAS_PREAD = hasattr(os, "pread")
+_DEFAULT_OFFSET_CACHE_MAX = 64
+
+
+_MEMORYVIEW_SAFE_SERIALIZER_NAMES = frozenset(
+    {
+        "IntegerSerializer",
+        "FloatSerializer",
+        "StringSerializer",
+        "BooleanSerializer",
+        "JsonSerializer",
+        "PickleSerializer",
+    }
+)
+_ARROW_ACCESSOR_CACHE_MAX = 4
+
+
+def _pread_exact(fd: int, size: int, offset: int, handle: FileIO | None = None) -> bytes:
+    """Read ``size`` bytes at ``offset`` using lock-free ``os.pread`` on POSIX."""
+    if size <= 0:
+        return b""
+    if _HAS_PREAD and fd >= 0:
+        data = os.pread(fd, size, offset)
+        if len(data) == size or not data:
+            return data
+        parts = [data]
+        total = len(data)
+        while total < size:
+            part = os.pread(fd, size - total, offset + total)
+            if not part:
+                break
+            parts.append(part)
+            total += len(part)
+        return b"".join(parts)
+    if handle is None:
+        raise OSError("Neither a valid file descriptor nor file handle is open.")
+    handle.seek(offset)
+    data = handle.read(size)
+    if len(data) == size or not data:
+        return data
+    parts = [data]
+    total = len(data)
+    while total < size:
+        part = handle.read(size - total)
+        if not part:
+            break
+        parts.append(part)
+        total += len(part)
+    return b"".join(parts)
+
+
+def _clone_serializer(serializer: Serializer) -> Serializer:
+    """Clone a serializer so per-worker/per-thread mutable state is never shared."""
+    try:
+        return copy.copy(serializer)
+    except Exception:
+        try:
+            return deepcopy(serializer)
+        except Exception:
+            return serializer
+
+
 # Cap for cheap leaves (text / nested JSON). Images/video scale down from avg bytes.
 _DEFAULT_BATCH_ROWS = 256
 _AUTO_WINDOW_BYTES = 16 << 20  # ~16MB of on-disk samples per decode window
@@ -118,7 +193,7 @@ def _parse_batch_decode(value: Any) -> int | None:
     return -1 if parsed < 0 else parsed
 
 
-def _avg_sample_bytes(chunks: list | None) -> int:
+def _avg_sample_bytes(chunks: Sequence[Any] | None) -> int:
     if not chunks:
         return 0
     total_b = 0
@@ -141,7 +216,7 @@ def _item_only_batch(batch_rows: int | None) -> bool:
     return batch_rows is not None and 0 <= batch_rows <= 1
 
 
-def _auto_batch_rows(data_format: list[str] | None, chunks: list | None = None) -> int:
+def _auto_batch_rows(data_format: list[str] | None, chunks: Sequence[Any] | None = None) -> int:
     """Pick a window from leaf types and mean on-disk sample size.
 
     Text/nested stay at 256 (measured winner). JPEG / image / audio always use
@@ -168,7 +243,7 @@ def _auto_batch_rows(data_format: list[str] | None, chunks: list | None = None) 
 
 def _batch_rows_for_format(
     data_format: list[str] | None,
-    chunks: list | None = None,
+    chunks: Sequence[Any] | None = None,
     batch_decode: Any = "auto",
 ) -> int:
     """How many items to deserialize together. ``0`` = per item, ``-1`` = whole chunk.
@@ -324,6 +399,187 @@ def load_arrow_row_footer(view: bytes | bytearray | memoryview) -> list[Any] | N
     return table.to_pylist()
 
 
+class _ArrowBatchAccessor:
+    """Zero-copy single-row extractor over a PyArrow ``RecordBatch``.
+
+    Reads directly from Arrow buffers via ``memoryview`` for common non-null
+    types (primitives, bool, string/large_string, binary/large_binary, and
+    list/large_list of binary/string/primitives), falling back to
+    ``arr[row].as_py()`` for any nullable or complex column. Eliminates
+    whole-batch ``to_pylist()`` heap blowups and batch-eviction thrashing.
+    """
+
+    __slots__ = ("_batch", "_extractors", "_views", "num_rows")
+
+    def __init__(self, batch: Any) -> None:
+        import pyarrow as pa
+
+        self._batch = batch
+        self.num_rows = int(batch.num_rows)
+        views: list[memoryview] = []
+        extractors: list[tuple[str, Callable[[int], Any]]] = []
+        schema = batch.schema
+        names = schema.names
+
+        prim_fmts = (
+            (pa.types.is_int64, "q"),
+            (pa.types.is_int32, "i"),
+            (pa.types.is_int16, "h"),
+            (pa.types.is_int8, "b"),
+            (pa.types.is_uint64, "Q"),
+            (pa.types.is_uint32, "I"),
+            (pa.types.is_uint16, "H"),
+            (pa.types.is_uint8, "B"),
+            (pa.types.is_float64, "d"),
+            (pa.types.is_float32, "f"),
+        )
+
+        def _prim_fmt(t: Any) -> str | None:
+            for pred, fmt in prim_fmts:
+                if pred(t):
+                    return fmt
+            return None
+
+        for col_i, field in enumerate(schema):
+            name = names[col_i]
+            arr = batch.column(col_i)
+            t = field.type
+            if arr.null_count == 0:
+                bufs = arr.buffers()
+                off = int(arr.offset)
+                pfmt = _prim_fmt(t)
+                if pfmt is not None and len(bufs) >= 2 and bufs[1] is not None:
+                    raw_mv = memoryview(bufs[1])
+                    mv = raw_mv.cast(pfmt)
+                    views.append(mv)
+                    views.append(raw_mv)
+                    extractors.append((name, lambda r, mv=mv, off=off: mv[off + r]))
+                    continue
+                if pa.types.is_boolean(t) and len(bufs) >= 2 and bufs[1] is not None:
+                    bmv = memoryview(bufs[1])
+                    views.append(bmv)
+                    extractors.append(
+                        (name, lambda r, bmv=bmv, off=off: bool((bmv[(off + r) >> 3] >> ((off + r) & 7)) & 1))
+                    )
+                    continue
+                if (
+                    (pa.types.is_string(t) or pa.types.is_large_string(t))
+                    and len(bufs) >= 3
+                    and bufs[1] is not None
+                    and bufs[2] is not None
+                ):
+                    ofmt = "q" if pa.types.is_large_string(t) else "i"
+                    raw_omv = memoryview(bufs[1])
+                    omv = raw_omv.cast(ofmt)
+                    dmv = memoryview(bufs[2])
+                    views.extend((omv, raw_omv, dmv))
+                    extractors.append(
+                        (
+                            name,
+                            lambda r, omv=omv, dmv=dmv, off=off: bytes(dmv[omv[off + r] : omv[off + r + 1]]).decode(
+                                "utf-8"
+                            ),
+                        )
+                    )
+                    continue
+                if (
+                    (pa.types.is_binary(t) or pa.types.is_large_binary(t))
+                    and len(bufs) >= 3
+                    and bufs[1] is not None
+                    and bufs[2] is not None
+                ):
+                    ofmt = "q" if pa.types.is_large_binary(t) else "i"
+                    raw_omv = memoryview(bufs[1])
+                    omv = raw_omv.cast(ofmt)
+                    dmv = memoryview(bufs[2])
+                    views.extend((omv, raw_omv, dmv))
+                    extractors.append(
+                        (name, lambda r, omv=omv, dmv=dmv, off=off: bytes(dmv[omv[off + r] : omv[off + r + 1]]))
+                    )
+                    continue
+                if (pa.types.is_list(t) or pa.types.is_large_list(t)) and len(bufs) >= 2 and bufs[1] is not None:
+                    val_arr = arr.values
+                    vt = t.value_type
+                    if val_arr.null_count == 0:
+                        lofmt = "q" if pa.types.is_large_list(t) else "i"
+                        vbufs = val_arr.buffers()
+                        voff = int(val_arr.offset)
+                        if (
+                            (pa.types.is_binary(vt) or pa.types.is_large_binary(vt))
+                            and len(vbufs) >= 3
+                            and vbufs[1] is not None
+                            and vbufs[2] is not None
+                        ):
+                            bofmt = "q" if pa.types.is_large_binary(vt) else "i"
+                            raw_lomv = memoryview(bufs[1])
+                            lomv = raw_lomv.cast(lofmt)
+                            raw_bomv = memoryview(vbufs[1])
+                            bomv = raw_bomv.cast(bofmt)
+                            bdmv = memoryview(vbufs[2])
+                            views.extend((lomv, raw_lomv, bomv, raw_bomv, bdmv))
+
+                            def _get_bin_list(
+                                r: int, lomv=lomv, bomv=bomv, bdmv=bdmv, off=off, voff=voff
+                            ) -> list[bytes]:
+                                s = lomv[off + r] + voff
+                                e = lomv[off + r + 1] + voff
+                                return [bytes(bdmv[bomv[k] : bomv[k + 1]]) for k in range(s, e)]
+
+                            extractors.append((name, _get_bin_list))
+                            continue
+                        if (
+                            (pa.types.is_string(vt) or pa.types.is_large_string(vt))
+                            and len(vbufs) >= 3
+                            and vbufs[1] is not None
+                            and vbufs[2] is not None
+                        ):
+                            bofmt = "q" if pa.types.is_large_string(vt) else "i"
+                            raw_lomv = memoryview(bufs[1])
+                            lomv = raw_lomv.cast(lofmt)
+                            raw_bomv = memoryview(vbufs[1])
+                            bomv = raw_bomv.cast(bofmt)
+                            bdmv = memoryview(vbufs[2])
+                            views.extend((lomv, raw_lomv, bomv, raw_bomv, bdmv))
+
+                            def _get_str_list(r: int, lomv=lomv, bomv=bomv, bdmv=bdmv, off=off, voff=voff) -> list[str]:
+                                s = lomv[off + r] + voff
+                                e = lomv[off + r + 1] + voff
+                                return [bytes(bdmv[bomv[k] : bomv[k + 1]]).decode("utf-8") for k in range(s, e)]
+
+                            extractors.append((name, _get_str_list))
+                            continue
+                        vpfmt = _prim_fmt(vt)
+                        if vpfmt is not None and len(vbufs) >= 2 and vbufs[1] is not None:
+                            raw_lomv = memoryview(bufs[1])
+                            lomv = raw_lomv.cast(lofmt)
+                            raw_vmv = memoryview(vbufs[1])
+                            vmv = raw_vmv.cast(vpfmt)
+                            views.extend((lomv, raw_lomv, vmv, raw_vmv))
+
+                            def _get_prim_list(r: int, lomv=lomv, vmv=vmv, off=off, voff=voff) -> list[Any]:
+                                s = lomv[off + r] + voff
+                                e = lomv[off + r + 1] + voff
+                                return vmv[s:e].tolist()
+
+                            extractors.append((name, _get_prim_list))
+                            continue
+            extractors.append((name, lambda r, arr=arr: arr[r].as_py()))
+
+        self._views = views
+        self._extractors = tuple(extractors)
+
+    def get_row(self, rel_idx: int) -> dict[str, Any]:
+        return {name: fn(rel_idx) for name, fn in self._extractors}
+
+    def close(self) -> None:
+        self._extractors = ()
+        for mv in self._views:
+            with contextlib.suppress(BufferError, ValueError):
+                mv.release()
+        self._views.clear()
+        self._batch = None
+
+
 def _as_chunk_index(chunk_index: int) -> int:
     """Normalize sampler / numpy indexes so mmap dict keys stay hash-stable."""
     return int(chunk_index)
@@ -450,7 +706,7 @@ class BaseItemLoader(ABC):
     def setup(
         self,
         config: dict,
-        chunks: list,
+        chunks: Sequence[Any],
         serializers: dict[str, Serializer],
         region_of_interest: list[tuple[int, int]] | None = None,
         force_download_queue: "Queue | None" = None,
@@ -469,9 +725,10 @@ class BaseItemLoader(ABC):
             self, "_prefetch_error_provider", None
         )
 
-        # setup the serializers on restart
+        # setup the serializers on restart (fast shallow clone instead of deepcopy)
         for data_format in self._data_format:
-            serializer = deepcopy(self._serializers[self._data_format_to_key(data_format)])
+            base = self._serializers[self._data_format_to_key(data_format)]
+            serializer = _clone_serializer(base)
             serializer.setup(data_format)
             self._serializers[data_format] = serializer
 
@@ -479,9 +736,17 @@ class BaseItemLoader(ABC):
         # hot path avoids a dict lookup per leaf and a config lookup per item.
         self._serializers_list = [self._serializers[data_format] for data_format in self._data_format]
         self._data_spec = self._config["data_spec"]
-        raw_level = self._config.get("compression_level") if isinstance(self._config, dict) else None
+        is_cfg_dict = isinstance(self._config, dict)
+        raw_level = self._config.get("compression_level") if is_cfg_dict else None
         self._compression_level = parse_compression_level(raw_level)
         self._sample_compression = self._compression_level == "sample"
+        self._is_encrypted = bool(self._config.get("encryption")) if is_cfg_dict else False
+        self._is_mds = is_cfg_dict and self._config.get("format") == "mds"
+        self._bytes_leaf_mask = tuple(
+            type(s).__name__ not in _MEMORYVIEW_SAFE_SERIALIZER_NAMES for s in self._serializers_list
+        )
+        self._any_bytes_leaf = any(self._bytes_leaf_mask)
+        self._needs_owned_slice = self._any_bytes_leaf
         # Compile a specialized unflatten for this dataset's fixed treespec. Falls back to the
         # stock pytree path only when there is no data_spec (e.g. some parquet/MDS shapes).
         self._unflatten = (
@@ -624,6 +889,10 @@ class BaseItemLoader(ABC):
             return serialier
         return data_format
 
+    def shallow_clone_for_thread(self) -> "BaseItemLoader":
+        """Return an independent loader sharing read-only schema/config for threaded workers."""
+        return deepcopy(self)
+
     def state_dict(self) -> dict:
         return {}
 
@@ -707,12 +976,26 @@ class PyTreeLoader(BaseItemLoader):
         self._arrow_reader: Any | None = None
         self._arrow_reader_index: int | None = None
         self._arrow_reader_is_file = False
-        self._framed_meta: dict[int, FramedHeader] = {}
+        self._arrow_accessors: dict[int, _ArrowBatchAccessor] | None = None
+        self._arrow_stream_ends: list[int] | None = None
+        self._arrow_mm_source: Any = None
+        self._framed_meta: dict[int, FramedHeader | None] = {}
         self._framed_decompressor: Any | None = None
         self._framed_inflate_buf: bytes | memoryview | None = None
         self._framed_inflate_key: tuple[int, int] | None = None
         self._compression_level = "chunk"
         self._sample_compression = False
+        self._open_fd: int = -1
+        self._offset_cache: OrderedDict[tuple[int, str], list[int]] = OrderedDict()
+        self._offset_cache_max: int = _DEFAULT_OFFSET_CACHE_MAX
+        self._offset_cache_lock: threading.Lock = threading.Lock()
+        self._no_arrow_chunks: set[int] = set()
+        self._skip_batched_chunk: int | None = None
+        self._is_encrypted: bool = False
+        self._is_mds: bool = False
+        self._bytes_leaf_mask: tuple[bool, ...] = ()
+        self._any_bytes_leaf: bool = False
+        self._needs_owned_slice: bool = False
 
     def set_batch_decode(self, batch_decode: Any) -> None:
         self._batch_decode = batch_decode
@@ -739,6 +1022,18 @@ class PyTreeLoader(BaseItemLoader):
         self._mmap_allowed_chunks = chunk_indexes
 
     def generate_intervals(self) -> list[Interval]:
+        prefix_fn = getattr(self._chunks, "prefix_items_array", None)
+        if callable(prefix_fn):
+            prefix_arr = prefix_fn()
+            if prefix_arr is not None:
+                prefix = prefix_arr.tolist()
+                roi = self.region_of_interest
+                if roi is None:
+                    return [Interval(b, b, e, e) for b, e in zip(prefix[:-1], prefix[1:])]
+                if len(roi) < len(prefix) - 1:
+                    raise IndexError("region_of_interest length is smaller than the number of chunks")
+                return [Interval(b, b + r[0], b + r[1], e) for b, e, r in zip(prefix[:-1], prefix[1:], roi)]
+
         intervals = []
         begin = 0
         end = 0
@@ -761,11 +1056,15 @@ class PyTreeLoader(BaseItemLoader):
             advise_willneed(chunk_filepath)
 
     def warm_posix_chunk(self, chunk_index: int, chunk_filepath: str) -> None:
-        self.pre_load_chunk(chunk_index, chunk_filepath)
+        if chunk_index in self._mapped and self._mapped[chunk_index][2] == chunk_filepath:
+            return
         if not self._posix_fast:
+            self.pre_load_chunk(chunk_index, chunk_filepath)
             return
-        if self._config.get("encryption") or chunk_index not in self._mmap_allowed_chunks:
+        if self._is_encrypted or chunk_index not in self._mmap_allowed_chunks:
+            self.pre_load_chunk(chunk_index, chunk_filepath)
             return
+        # _ensure_chunk_mmap maps and runs madvise_mmap(MADV_WILLNEED) in a single open.
         self._ensure_chunk_mmap(chunk_filepath, chunk_index, make_current=False)
 
     def load_item_from_bytes(
@@ -823,37 +1122,48 @@ class PyTreeLoader(BaseItemLoader):
             if _DEBUG and time() - start_time > 5:
                 print("WAIT TIME", time() - start_time)
 
+            self._skip_batched_chunk = None
             cached = self._mapped.get(chunk_index)
             if cached is not None and cached[2] == chunk_filepath:
+                self._close_non_mmap_handle()
                 self._apply_mapped_chunk(chunk_index, cached)
             else:
-                self._chunk_filepath = chunk_filepath
+                self._chunk_filepath = None
                 if not self._posix_fast:
                     self._close_open_chunk()
-                if self._config.get("encryption") or chunk_index not in self._mmap_allowed_chunks:
+                else:
+                    self._close_non_mmap_handle()
+                    self._clear_arrow_footer()
+                    self._chunk_rows = None
+                    self._chunk_rows_index = None
+                    self._win_start = 0
+                if self._is_encrypted or chunk_index not in self._mmap_allowed_chunks:
                     self._clear_item_page()
                     self._mmap_view = None
                     self._open_handle = _open_chunk_file(chunk_filepath)
+                    self._open_fd = self._open_handle.fileno()
                     self._mmap = None
                     self._offsets = None
+                    self._chunk_filepath = chunk_filepath
                 else:
                     self._ensure_chunk_mmap(chunk_filepath, chunk_index, make_current=True)
 
         table_idx = offset // 4 - 1
-        if self._config.get("encryption"):
+        if self._is_encrypted:
             data = self._load_encrypted_data(chunk_filepath, chunk_index, offset, encryption)
         else:
-            batched = self._load_batched_item(chunk_index, chunk_filepath, table_idx)
-            if batched is not _BATCH_SKIP:
-                return batched
+            if self._skip_batched_chunk != chunk_index:
+                batched = self._load_batched_item(chunk_index, chunk_filepath, table_idx)
+                if batched is not _BATCH_SKIP:
+                    return batched
             if self._mmap is not None:
                 data = self._slice_item_bytes(table_idx, chunk_index)
             else:
-                assert self._open_handle
-                data = self._load_data(self._open_handle, offset)
-            data = self._maybe_inflate_sample(data)
+                data = self._load_item_pread(chunk_index, chunk_filepath, table_idx, offset)
+            if self._sample_compression:
+                data = self._maybe_inflate_sample(data)
 
-        if "format" in self._config and self._config["format"] == "mds":
+        if self._is_mds:
             return self.mds_deserialize(data, chunk_index)
         return self.deserialize(data)
 
@@ -876,16 +1186,143 @@ class PyTreeLoader(BaseItemLoader):
             "Refusing to unpack item bytes."
         )
 
+    def _close_non_mmap_handle(self) -> None:
+        handle = self._open_handle
+        self._open_handle = None
+        self._open_fd = -1
+        if handle is not None:
+            with contextlib.suppress(OSError):
+                handle.close()
+
+    def _get_cached_offsets(self, chunk_index: int, chunk_filepath: str) -> list[int] | None:
+        key = (chunk_index, chunk_filepath)
+        with self._offset_cache_lock:
+            offsets = self._offset_cache.get(key)
+            if offsets is not None:
+                self._offset_cache.move_to_end(key)
+            return offsets
+
+    def _put_cached_offsets(self, chunk_index: int, chunk_filepath: str, offsets: list[int]) -> None:
+        key = (chunk_index, chunk_filepath)
+        with self._offset_cache_lock:
+            self._offset_cache[key] = offsets
+            self._offset_cache.move_to_end(key)
+            while len(self._offset_cache) > self._offset_cache_max:
+                self._offset_cache.popitem(last=False)
+
+    def _probe_non_mmap_chunk(
+        self, chunk_index: int, chunk_filepath: str
+    ) -> tuple[FramedHeader | None, list[int] | None]:
+        """Inspect only the small header of a non-mmap chunk and cache framed meta & offsets."""
+        cached_framed = self._framed_meta.get(chunk_index, _UNSET)
+        if cached_framed is not _UNSET:
+            if cached_framed is not None:
+                return cached_framed, cached_framed.offsets
+            cached_offsets = self._get_cached_offsets(chunk_index, chunk_filepath)
+            if cached_offsets is not None:
+                return None, cached_offsets
+
+        handle = self._open_handle
+        fd = self._open_fd
+        owned_handle: FileIO | None = None
+        if handle is None or self._chunk_filepath != chunk_filepath:
+            owned_handle = _open_chunk_file(chunk_filepath)
+            handle = owned_handle
+            fd = handle.fileno()
+
+        try:
+            file_size = os.fstat(fd).st_size
+            prefix = _pread_exact(fd, _PREFIX_STRUCT.size, 0, handle)
+            if is_framed_chunk(prefix):
+                if len(prefix) < _PREFIX_STRUCT.size:
+                    raise RuntimeError("truncated framed zstd header")
+                _magic, version, flags, n, k, n_frames = _PREFIX_STRUCT.unpack_from(prefix, 0)
+                if version != _FRAMED_VERSION:
+                    raise RuntimeError(f"unsupported framed zstd version {version}")
+                if n <= 0 or n_frames <= 0 or k <= 0:
+                    raise RuntimeError(f"invalid framed zstd header n={n} frames={n_frames} k={k}")
+                offsets_off = _PREFIX_STRUCT.size
+                offsets_end = offsets_off + 4 * (n + 1)
+                table_end = offsets_end + _FRAME_STRUCT.size * n_frames
+                if table_end > file_size:
+                    raise RuntimeError("truncated framed zstd offset/frame table")
+                dir_bytes = _pread_exact(fd, table_end, 0, handle)
+                if len(dir_bytes) < table_end:
+                    raise RuntimeError("truncated framed zstd offset/frame table")
+                f_offsets = list(struct.unpack_from("<" + "I" * (n + 1), dir_bytes, offsets_off))
+                frames: list[FrameSpec] = []
+                pos = offsets_end
+                for _ in range(n_frames):
+                    first, n_items, coff, compressed_len, uncompressed_len = _FRAME_STRUCT.unpack_from(dir_bytes, pos)
+                    if (
+                        n_items <= 0
+                        or compressed_len <= 0
+                        or uncompressed_len <= 0
+                        or coff < table_end
+                        or coff + compressed_len > file_size
+                    ):
+                        raise RuntimeError("framed zstd frame table is invalid or truncated")
+                    frames.append(FrameSpec(first, n_items, coff, compressed_len, uncompressed_len))
+                    pos += _FRAME_STRUCT.size
+                header = FramedHeader(
+                    version=version,
+                    flags=flags,
+                    num_items=n,
+                    frame_rows=k,
+                    offsets=f_offsets,
+                    frames=frames,
+                )
+                self._framed_meta[chunk_index] = header
+                return header, header.offsets
+
+            if self._compression_level == "batch":
+                raise self._missing_framed_magic_error(chunk_filepath)
+
+            self._framed_meta[chunk_index] = None
+            if len(prefix) < 4:
+                return None, None
+            n = struct.unpack_from("<I", prefix, 0)[0]
+            table_size = 4 * (n + 1)
+            if 4 + table_size > file_size:
+                return None, None
+            table_bytes = _pread_exact(fd, table_size, 4, handle)
+            if len(table_bytes) < table_size:
+                return None, None
+            offsets = list(struct.unpack("<" + "I" * (n + 1), table_bytes))
+            self._put_cached_offsets(chunk_index, chunk_filepath, offsets)
+            return None, offsets
+        finally:
+            if owned_handle is not None:
+                with contextlib.suppress(OSError):
+                    owned_handle.close()
+
+    def _load_item_pread(self, chunk_index: int, chunk_filepath: str, table_idx: int, offset: int) -> bytes:
+        """Read one non-mmap item in a single lock-free ``os.pread`` using cached offsets."""
+        offsets = self._get_cached_offsets(chunk_index, chunk_filepath)
+        if offsets is None:
+            _header, offsets = self._probe_non_mmap_chunk(chunk_index, chunk_filepath)
+        if offsets is not None and 0 <= table_idx < len(offsets) - 1:
+            begin = offsets[table_idx]
+            end = offsets[table_idx + 1]
+            if 0 <= begin <= end:
+                nbytes = end - begin
+                data = _pread_exact(self._open_fd, nbytes, begin, self._open_handle)
+                if len(data) == nbytes:
+                    return data
+        assert self._open_handle is not None
+        return self._load_data(self._open_handle, offset)
+
     def _resolve_framed_header(self, chunk_index: int, view: bytes | bytearray | memoryview) -> FramedHeader | None:
-        cached = self._framed_meta.get(chunk_index)
-        if cached is not None:
+        cached = self._framed_meta.get(chunk_index, _UNSET)
+        if cached is not _UNSET:
             return cached
         if is_framed_chunk(view):
             header = parse_framed_header(view)
             self._framed_meta[chunk_index] = header
             return header
-        if parse_compression_level((self._config or {}).get("compression_level")) == "batch":
+        if self._compression_level == "batch":
             raise self._missing_framed_magic_error(self._chunk_filepath or "")
+        self._framed_meta[chunk_index] = None
         return None
 
     def _fill_framed_window(
@@ -923,8 +1360,75 @@ class PyTreeLoader(BaseItemLoader):
         decoded = self._batch_deserialize_payload(raw, local_offsets, chunk_index, 0, n_items)
         return self._store_decode_window(chunk_index, first, decoded, table_idx)
 
+    def _fill_framed_window_fd(
+        self,
+        chunk_index: int,
+        chunk_filepath: str,
+        table_idx: int,
+        header: FramedHeader,
+    ) -> Any:
+        """Inflate only the single zstd frame containing ``table_idx`` via ``os.pread``."""
+        frame_i = frame_index_for_item(header, table_idx)
+        frame = header.frames[frame_i]
+        first = frame.first_item
+        n_items = frame.n_items
+        rows = self._chunk_rows
+        if (
+            rows is not None
+            and self._chunk_rows_index == chunk_index
+            and self._win_start == first
+            and len(rows) == n_items
+        ):
+            return rows[table_idx - first]
+        inflate_key = (chunk_index, frame_i)
+        if self._framed_inflate_key == inflate_key and self._framed_inflate_buf is not None:
+            raw = self._framed_inflate_buf
+        else:
+            handle = self._open_handle
+            fd = self._open_fd
+            owned_handle: FileIO | None = None
+            if handle is None or self._chunk_filepath != chunk_filepath:
+                owned_handle = _open_chunk_file(chunk_filepath)
+                handle = owned_handle
+                fd = handle.fileno()
+            try:
+                compressed = _pread_exact(fd, frame.compressed_len, frame.compressed_off, handle)
+            finally:
+                if owned_handle is not None:
+                    with contextlib.suppress(OSError):
+                        owned_handle.close()
+            if len(compressed) != frame.compressed_len:
+                raise RuntimeError(
+                    f"truncated framed zstd frame {frame_i}: read {len(compressed)} bytes, "
+                    f"expected {frame.compressed_len}"
+                )
+            decompress = self._framed_compressor().decompress
+            try:
+                raw = decompress(compressed, decompressed_size=frame.uncompressed_len)
+            except TypeError:
+                raw = decompress(compressed)
+            if len(raw) != frame.uncompressed_len:
+                raise RuntimeError(
+                    f"framed zstd frame {frame_i} inflated to {len(raw)} bytes, expected {frame.uncompressed_len}"
+                )
+            self._framed_inflate_buf = raw
+            self._framed_inflate_key = inflate_key
+        base = header.offsets[first]
+        local_offsets = [int(off) - base for off in header.offsets[first : first + n_items + 1]]
+        if _item_only_batch(self._batch_rows):
+            local_i = table_idx - first
+            decoded = self._batch_deserialize_payload(raw, local_offsets, chunk_index, local_i, local_i + 1)
+            return decoded[0]
+        decoded = self._batch_deserialize_payload(raw, local_offsets, chunk_index, 0, n_items)
+        return self._store_decode_window(chunk_index, first, decoded, table_idx)
+
     def _load_batched_item(self, chunk_index: int, chunk_filepath: str, table_idx: int) -> Any:
         """Return a cached/windowed row, or ``_BATCH_SKIP`` to decode this item alone."""
+        # Ultra-fast path: active Arrow IPC chunk with direct zero-copy buffer extractors.
+        if self._arrow_reader_index == chunk_index and self._arrow_accessors is not None:
+            row = self._extract_arrow_row(table_idx)
+            if row is not _BATCH_SKIP:
+                return row
         batch_rows = self._batch_rows
         if batch_rows is None:
             batch_rows = _batch_rows_for_format(
@@ -953,64 +1457,138 @@ class PyTreeLoader(BaseItemLoader):
             if arrow is not _BATCH_SKIP:
                 return arrow
             if _item_only_batch(batch_rows):
+                self._skip_batched_chunk = chunk_index
                 return _BATCH_SKIP
             return self._fill_decode_window_mmap(chunk_index, table_idx, batch_rows)
+
+        # Non-mmap path: inspect only the 24-byte header + offset table once per chunk, never full 64 MiB.
+        header, offsets = self._probe_non_mmap_chunk(chunk_index, chunk_filepath)
+        if header is not None:
+            return self._fill_framed_window_fd(chunk_index, chunk_filepath, table_idx, header)
+        arrow = self._try_arrow_footer_fd(chunk_index, chunk_filepath, table_idx, offsets=offsets)
+        if arrow is not _BATCH_SKIP:
+            return arrow
         if _item_only_batch(batch_rows):
-            with open(chunk_filepath, "rb") as handle:
-                blob = handle.read()
-            header = self._resolve_framed_header(chunk_index, blob)
-            if header is not None:
-                return self._fill_framed_window(blob, chunk_index, table_idx, header)
+            self._skip_batched_chunk = chunk_index
             return _BATCH_SKIP
-        return self._fill_decode_window_path(chunk_index, chunk_filepath, table_idx, batch_rows)
+        return self._fill_decode_window_path(chunk_index, chunk_filepath, table_idx, batch_rows, offsets=offsets)
 
     def _clear_arrow_footer(self) -> None:
+        accessors = self._arrow_accessors
+        if accessors is not None:
+            for acc in accessors.values():
+                acc.close()
+            accessors.clear()
+        self._arrow_accessors = None
+        self._arrow_stream_ends = None
         self._arrow_table = None
         self._arrow_table_index = None
         self._arrow_reader = None
         self._arrow_reader_index = None
         self._arrow_reader_is_file = False
+        mm_src = self._arrow_mm_source
+        if mm_src is not None:
+            self._arrow_mm_source = None
+            with contextlib.suppress(OSError, ValueError):
+                mm_src.close()
+
+    def _extract_arrow_row(self, table_idx: int) -> Any:
+        accessors = self._arrow_accessors
+        if accessors is None:
+            return _BATCH_SKIP
+        if self._arrow_reader_is_file:
+            batch_i, rel = divmod(table_idx, _DEFAULT_BATCH_ROWS)
+            acc = accessors.get(batch_i)
+            if acc is None:
+                reader = self._arrow_reader
+                if reader is None or batch_i < 0 or batch_i >= int(reader.num_record_batches):
+                    return _BATCH_SKIP
+                acc = _ArrowBatchAccessor(reader.get_batch(batch_i))
+                if len(accessors) >= _ARROW_ACCESSOR_CACHE_MAX:
+                    oldest_key = next(iter(accessors))
+                    accessors.pop(oldest_key).close()
+                accessors[batch_i] = acc
+            if rel < 0 or rel >= acc.num_rows:
+                # Non-uniform batch sizes: scan batches to locate exact row.
+                reader = self._arrow_reader
+                if reader is None:
+                    return _BATCH_SKIP
+                running = 0
+                for bi in range(int(reader.num_record_batches)):
+                    b_acc = accessors.get(bi)
+                    if b_acc is None:
+                        b_acc = _ArrowBatchAccessor(reader.get_batch(bi))
+                        if len(accessors) >= _ARROW_ACCESSOR_CACHE_MAX:
+                            oldest_key = next(iter(accessors))
+                            accessors.pop(oldest_key).close()
+                        accessors[bi] = b_acc
+                    if running <= table_idx < running + b_acc.num_rows:
+                        return b_acc.get_row(table_idx - running)
+                    running += b_acc.num_rows
+                return _BATCH_SKIP
+            return acc.get_row(rel)
+        ends = self._arrow_stream_ends
+        if not ends or table_idx < 0 or table_idx >= ends[-1]:
+            return _BATCH_SKIP
+        batch_i = bisect_right(ends, table_idx)
+        acc = accessors.get(batch_i)
+        if acc is None:
+            return _BATCH_SKIP
+        base = ends[batch_i - 1] if batch_i > 0 else 0
+        return acc.get_row(table_idx - base)
+
+    def _setup_arrow_accessors(self, reader: Any, is_file: bool, chunk_index: int) -> None:
+        self._arrow_reader = reader
+        self._arrow_reader_is_file = is_file
+        self._arrow_reader_index = chunk_index
+        self._arrow_table = None
+        self._arrow_table_index = None
+        if is_file:
+            self._arrow_accessors = {}
+            self._arrow_stream_ends = None
+        else:
+            table = reader.read_all()
+            self._arrow_table = table
+            self._arrow_table_index = chunk_index
+            batches = table.to_batches()
+            acc_map: dict[int, _ArrowBatchAccessor] = {}
+            ends: list[int] = []
+            running = 0
+            for b in batches:
+                if b.num_rows <= 0:
+                    continue
+                acc_map[len(ends)] = _ArrowBatchAccessor(b)
+                running += int(b.num_rows)
+                ends.append(running)
+            self._arrow_accessors = acc_map
+            self._arrow_stream_ends = ends
 
     def _try_arrow_footer_rows(self, view: bytes | memoryview, chunk_index: int, table_idx: int) -> Any:
-        """Serve one IPC record batch (file) or a sliced stream table (legacy)."""
-        reader = self._arrow_reader
-        is_file = self._arrow_reader_is_file
-        if reader is None or self._arrow_reader_index != chunk_index:
+        """Serve a single row directly from zero-copy Arrow IPC buffers (file or legacy stream)."""
+        if chunk_index in self._no_arrow_chunks:
+            return _BATCH_SKIP
+        if self._arrow_reader is None or self._arrow_reader_index != chunk_index:
+            self._clear_arrow_footer()
+            if not _PYARROW_AVAILABLE:
+                if (
+                    _arrow_footer_span(view) is not None
+                    and self._offsets is not None
+                    and len(self._offsets) >= 2
+                    and self._offsets[0] == self._offsets[-1]
+                ):
+                    raise ModuleNotFoundError(
+                        "Chunk contains an Arrow-only IPC payload (LDARW01) that requires 'pyarrow'. "
+                        "Install it with: pip install pyarrow"
+                    )
+                self._no_arrow_chunks.add(chunk_index)
+                return _BATCH_SKIP
             opened = open_arrow_footer_reader(view)
             if opened is None:
+                self._no_arrow_chunks.add(chunk_index)
                 return _BATCH_SKIP
             reader, is_file = opened
-            self._arrow_reader = reader
-            self._arrow_reader_is_file = is_file
-            self._arrow_reader_index = chunk_index
-            self._arrow_table = None
-            self._arrow_table_index = None
-        if is_file:
-            n_batches = int(reader.num_record_batches)
-            if n_batches <= 0:
-                return _BATCH_SKIP
-            batch_i = table_idx // _DEFAULT_BATCH_ROWS
-            if batch_i < 0 or batch_i >= n_batches:
-                return _BATCH_SKIP
-            rows = reader.get_batch(batch_i).to_pylist()
-            start = batch_i * _DEFAULT_BATCH_ROWS
-            if table_idx < start or table_idx >= start + len(rows):
-                return _BATCH_SKIP
-            return self._store_decode_window(chunk_index, start, rows, table_idx)
-        if self._arrow_table is None or self._arrow_table_index != chunk_index:
-            self._arrow_table = reader.read_all()
-            self._arrow_table_index = chunk_index
-        table = self._arrow_table
-        n = table.num_rows
-        if table_idx < 0 or table_idx >= n:
-            return _BATCH_SKIP
-        batch_rows = self._batch_rows
-        if not batch_rows:
-            start, end = 0, n
-        else:
-            start, end = self._window_bounds(table_idx, n, batch_rows)
-        rows = table.slice(start, end - start).to_pylist()
-        return self._store_decode_window(chunk_index, start, rows, table_idx)
+            self._setup_arrow_accessors(reader, is_file, chunk_index)
+        return self._extract_arrow_row(table_idx)
 
     def _batch_deserialize_payload(
         self,
@@ -1035,15 +1613,25 @@ class PyTreeLoader(BaseItemLoader):
         unflatten = self._unflatten
         n_leaves = len(serializers)
         if sizes_struct is not None and unflatten is not None:
+            needs_bytes_fix = self._needs_owned_slice and isinstance(view, memoryview)
+            bytes_mask = self._bytes_leaf_mask
             for i in range(n):
                 idx = start + i
                 raw = inflate(view[offsets[idx] : offsets[idx + 1]])
                 sizes = sizes_struct.unpack_from(raw, 0)
                 leaves: list[Any] = [None] * n_leaves
                 cursor = shift
-                for j, (size, serializer) in enumerate(zip(sizes, serializers)):
-                    leaves[j] = serializer.deserialize(raw[cursor : cursor + size])
-                    cursor += size
+                if needs_bytes_fix and isinstance(raw, memoryview):
+                    for j, (size, serializer) in enumerate(zip(sizes, serializers)):
+                        leaf_slice = raw[cursor : cursor + size]
+                        if bytes_mask[j] or isinstance(serializer, (TensorSerializer, NoHeaderTensorSerializer)):
+                            leaf_slice = bytes(leaf_slice)
+                        leaves[j] = serializer.deserialize(leaf_slice)
+                        cursor += size
+                else:
+                    for j, (size, serializer) in enumerate(zip(sizes, serializers)):
+                        leaves[j] = serializer.deserialize(raw[cursor : cursor + size])
+                        cursor += size
                 rows[i] = unflatten(leaves)
             return rows
         deserialize = self.deserialize
@@ -1086,19 +1674,115 @@ class PyTreeLoader(BaseItemLoader):
         rows = self._batch_deserialize_payload(view, offsets, chunk_index, start, end)
         return self._store_decode_window(chunk_index, start, rows, table_idx)
 
-    def _fill_decode_window_path(self, chunk_index: int, chunk_filepath: str, table_idx: int, batch_rows: int) -> Any:
-        with open(chunk_filepath, "rb") as handle:
-            blob = handle.read()
-        header = self._resolve_framed_header(chunk_index, blob)
-        if header is not None:
-            return self._fill_framed_window(blob, chunk_index, table_idx, header)
-        n = struct.unpack_from("<I", blob, 0)[0]
-        offsets = list(struct.unpack_from("<" + "I" * (n + 1), blob, 4))
-        start, end = self._window_bounds(table_idx, n, batch_rows)
-        arrow = self._try_arrow_footer_rows(blob, chunk_index, table_idx)
+    def _try_arrow_footer_fd(
+        self,
+        chunk_index: int,
+        chunk_filepath: str,
+        table_idx: int,
+        *,
+        offsets: list[int] | None = None,
+    ) -> Any:
+        """Probe only the 12-byte trailer for an Arrow IPC footer on a non-mmap chunk."""
+        if chunk_index in self._no_arrow_chunks:
+            return _BATCH_SKIP
+        if self._arrow_reader is not None and self._arrow_reader_index == chunk_index:
+            return self._extract_arrow_row(table_idx)
+        arrow_only_offsets = offsets is not None and len(offsets) >= 2 and offsets[0] == offsets[-1]
+        if not _PYARROW_AVAILABLE and not arrow_only_offsets:
+            self._no_arrow_chunks.add(chunk_index)
+            return _BATCH_SKIP
+
+        handle = self._open_handle
+        fd = self._open_fd
+        owned_handle: FileIO | None = None
+        if handle is None or self._chunk_filepath != chunk_filepath:
+            owned_handle = _open_chunk_file(chunk_filepath)
+            handle = owned_handle
+            fd = handle.fileno()
+        ipc_bytes: bytes | None = None
+        try:
+            file_size = os.fstat(fd).st_size
+            if file_size < 12:
+                self._no_arrow_chunks.add(chunk_index)
+                return _BATCH_SKIP
+            trailer = _pread_exact(fd, 12, file_size - 12, handle)
+            if len(trailer) < 12 or trailer[4:] != _ARROW_FOOTER_MAGIC:
+                self._no_arrow_chunks.add(chunk_index)
+                return _BATCH_SKIP
+            ipc_len = struct.unpack_from("<I", trailer, 0)[0]
+            start = file_size - 12 - ipc_len
+            if start < 0 or ipc_len <= 0:
+                self._no_arrow_chunks.add(chunk_index)
+                return _BATCH_SKIP
+            if not _PYARROW_AVAILABLE:
+                raise ModuleNotFoundError(
+                    "Chunk contains an Arrow-only IPC payload (LDARW01) that requires 'pyarrow'. "
+                    "Install it with: pip install pyarrow"
+                )
+            # Read footer into owned bytes via pread instead of pa.memory_map so shared chunks
+            # that a co-worker may unlink/replace never cause SIGSEGV.
+            ipc_bytes = _pread_exact(fd, ipc_len, start, handle)
+            if len(ipc_bytes) != ipc_len:
+                self._no_arrow_chunks.add(chunk_index)
+                return _BATCH_SKIP
+        finally:
+            if owned_handle is not None:
+                with contextlib.suppress(OSError):
+                    owned_handle.close()
+
+        import pyarrow as pa
+
+        self._clear_arrow_footer()
+        try:
+            assert ipc_bytes is not None
+            ipc_buf = pa.py_buffer(ipc_bytes)
+            is_file = len(ipc_bytes) >= 6 and ipc_bytes[:6] == _ARROW_IPC_FILE_MAGIC
+            reader = pa.ipc.open_file(ipc_buf) if is_file else pa.ipc.open_stream(ipc_buf)
+            self._arrow_mm_source = None
+            self._setup_arrow_accessors(reader, is_file, chunk_index)
+        except Exception:
+            self._clear_arrow_footer()
+            self._no_arrow_chunks.add(chunk_index)
+            return _BATCH_SKIP
+        return self._extract_arrow_row(table_idx)
+
+    def _fill_decode_window_path(
+        self,
+        chunk_index: int,
+        chunk_filepath: str,
+        table_idx: int,
+        batch_rows: int,
+        *,
+        offsets: list[int] | None = None,
+    ) -> Any:
+        if offsets is None:
+            header, offsets = self._probe_non_mmap_chunk(chunk_index, chunk_filepath)
+            if header is not None:
+                return self._fill_framed_window_fd(chunk_index, chunk_filepath, table_idx, header)
+        arrow = self._try_arrow_footer_fd(chunk_index, chunk_filepath, table_idx, offsets=offsets)
         if arrow is not _BATCH_SKIP:
             return arrow
-        rows = self._batch_deserialize_payload(blob, offsets, chunk_index, start, end)
+        if offsets is None:
+            return _BATCH_SKIP
+        n = len(offsets) - 1
+        start, end = self._window_bounds(table_idx, n, batch_rows)
+        byte0 = offsets[start]
+        byte1 = offsets[end]
+        handle = self._open_handle
+        fd = self._open_fd
+        owned_handle: FileIO | None = None
+        if handle is None or self._chunk_filepath != chunk_filepath:
+            owned_handle = _open_chunk_file(chunk_filepath)
+            handle = owned_handle
+            fd = handle.fileno()
+        try:
+            window_bytes = _pread_exact(fd, byte1 - byte0, byte0, handle)
+        finally:
+            if owned_handle is not None:
+                with contextlib.suppress(OSError):
+                    owned_handle.close()
+        rel_offsets = [off - byte0 for off in offsets[start : end + 1]]
+        rows = self._batch_deserialize_payload(window_bytes, rel_offsets, chunk_index, 0, end - start)
         return self._store_decode_window(chunk_index, start, rows, table_idx)
 
     def _load_encrypted_data(
@@ -1161,7 +1845,10 @@ class PyTreeLoader(BaseItemLoader):
             assert self._page is not None
             rel0 = start - self._page_byte0
             rel1 = end - self._page_byte0
-            return self._page[rel0:rel1]
+            sliced = self._page[rel0:rel1]
+            return bytes(sliced) if self._needs_owned_slice else sliced
+        if self._needs_owned_slice:
+            return self._mmap[start:end]
         if self._mmap_view is not None:
             return self._mmap_view[start:end]
         return self._mmap[start:end]
@@ -1218,9 +1905,18 @@ class PyTreeLoader(BaseItemLoader):
         else:
             sizes = ()
         data = [None] * len(sizes)
-        for i, (size, serializer) in enumerate(zip(sizes, self._serializers_list)):
-            data[i] = serializer.deserialize(raw_item_data[idx : idx + size])
-            idx += size
+        if self._needs_owned_slice and isinstance(raw_item_data, memoryview):
+            bytes_mask = self._bytes_leaf_mask
+            for i, (size, serializer) in enumerate(zip(sizes, self._serializers_list)):
+                leaf_slice = raw_item_data[idx : idx + size]
+                if bytes_mask[i] or isinstance(serializer, (TensorSerializer, NoHeaderTensorSerializer)):
+                    leaf_slice = bytes(leaf_slice)
+                data[i] = serializer.deserialize(leaf_slice)
+                idx += size
+        else:
+            for i, (size, serializer) in enumerate(zip(sizes, self._serializers_list)):
+                data[i] = serializer.deserialize(raw_item_data[idx : idx + size])
+                idx += size
         if self._unflatten is not None:
             return self._unflatten(data)
         return tree_unflatten(data, self._data_spec)
@@ -1255,12 +1951,13 @@ class PyTreeLoader(BaseItemLoader):
             self._framed_meta[chunk_index] = header
             offsets = header.offsets
         else:
-            if parse_compression_level((self._config or {}).get("compression_level")) == "batch":
+            if self._compression_level == "batch":
                 chunk_mmap.close()
                 handle = self._mmap_handles.pop(chunk_index, None)
                 if handle is not None:
                     handle.close()
                 raise self._missing_framed_magic_error(chunk_filepath)
+            self._framed_meta[chunk_index] = None
             header_num_items = int(np.frombuffer(chunk_mmap, dtype=np.uint32, count=1, offset=0)[0])
             if header_num_items != index_num_items:
                 chunk_mmap.close()
@@ -1286,6 +1983,9 @@ class PyTreeLoader(BaseItemLoader):
             self._chunk_rows_index = None
             self._win_start = 0
             self._clear_arrow_footer()
+        if self._mmap_view is not None:
+            with contextlib.suppress(BufferError, ValueError):
+                self._mmap_view.release()
         chunk_mmap, offsets, chunk_filepath = cached
         self._mmap = chunk_mmap
         self._open_handle = None
@@ -1297,7 +1997,12 @@ class PyTreeLoader(BaseItemLoader):
 
     def _close_mapping(self, chunk_index: int, chunk_mmap: mmap.mmap) -> None:
         """Drop views into ``chunk_mmap`` then close it so the fd is released."""
+        if self._arrow_table_index == chunk_index or self._arrow_reader_index == chunk_index:
+            self._clear_arrow_footer()
         if self._mmap is chunk_mmap:
+            if self._mmap_view is not None:
+                with contextlib.suppress(BufferError, ValueError):
+                    self._mmap_view.release()
             self._mmap = None
             self._mmap_view = None
             self._offsets = None
@@ -1307,8 +2012,6 @@ class PyTreeLoader(BaseItemLoader):
                 self._chunk_rows = None
                 self._chunk_rows_index = None
                 self._win_start = 0
-            if self._arrow_table_index == chunk_index or self._arrow_reader_index == chunk_index:
-                self._clear_arrow_footer()
         if self._page_chunk == chunk_index:
             self._clear_item_page()
         handle = self._mmap_handles.pop(chunk_index, None)
@@ -1333,17 +2036,24 @@ class PyTreeLoader(BaseItemLoader):
 
     def _close_open_chunk(self) -> None:
         """Release every memory-map / file handle this loader still holds."""
+        self._clear_arrow_footer()
         self._clear_item_page()
+        if self._mmap_view is not None:
+            with contextlib.suppress(BufferError, ValueError):
+                self._mmap_view.release()
         self._mmap_view = None
         self._offsets = None
         self._mmap = None
-        self._open_handle = None
+        self._close_non_mmap_handle()
         self._mmap_chunk_index = None
         self._chunk_rows = None
         self._chunk_rows_index = None
         self._win_start = 0
-        self._clear_arrow_footer()
         self._framed_meta.clear()
+        self._no_arrow_chunks.clear()
+        self._skip_batched_chunk = None
+        self._framed_inflate_buf = None
+        self._framed_inflate_key = None
         for idx in list(self._mapped):
             cached = self._mapped.pop(idx, None)
             if cached is not None:
@@ -1362,6 +2072,13 @@ class PyTreeLoader(BaseItemLoader):
     def delete(self, chunk_index: int, chunk_filepath: str) -> None:
         if getattr(self, "_posix_fast", False):
             return
+        if getattr(self, "_open_chunk_index", None) == chunk_index or self._chunk_filepath == chunk_filepath:
+            self._close_open_chunk()
+            self._chunk_filepath = None
+        with self._offset_cache_lock:
+            self._offset_cache.pop((chunk_index, chunk_filepath), None)
+        self._framed_meta.pop(chunk_index, None)
+        self._no_arrow_chunks.discard(chunk_index)
         with trace_span("delete", CAT_DELETE, chunk=chunk_index):
             if os.path.exists(chunk_filepath):
                 if _DEBUG:
@@ -1440,10 +2157,18 @@ class PyTreeLoader(BaseItemLoader):
         state["_arrow_reader"] = None
         state["_arrow_reader_index"] = None
         state["_arrow_reader_is_file"] = False
+        state["_arrow_accessors"] = None
+        state["_arrow_stream_ends"] = None
+        state["_arrow_mm_source"] = None
         state["_framed_meta"] = {}
         state["_framed_decompressor"] = None
         state["_framed_inflate_buf"] = None
         state["_framed_inflate_key"] = None
+        state["_open_fd"] = -1
+        state["_offset_cache"] = OrderedDict()
+        state["_offset_cache_lock"] = None
+        state["_no_arrow_chunks"] = set()
+        state["_skip_batched_chunk"] = None
         # Compiled unflatten closures aren't picklable; rebuild after unpickle.
         state["_unflatten"] = None
         state["_sizes_struct"] = None
@@ -1481,11 +2206,78 @@ class PyTreeLoader(BaseItemLoader):
             self._framed_inflate_buf = None
         if not hasattr(self, "_framed_inflate_key"):
             self._framed_inflate_key = None
+        self._open_fd = -1
+        if not hasattr(self, "_offset_cache") or self._offset_cache is None:
+            self._offset_cache = OrderedDict()
+        if not hasattr(self, "_offset_cache_max"):
+            self._offset_cache_max = _DEFAULT_OFFSET_CACHE_MAX
+        self._offset_cache_lock = threading.Lock()
+        self._no_arrow_chunks = set()
+        self._skip_batched_chunk = None
+        cfg = getattr(self, "_config", None)
+        is_cfg_dict = isinstance(cfg, dict)
+        self._is_encrypted = bool(cfg.get("encryption")) if is_cfg_dict else False
+        self._is_mds = is_cfg_dict and cfg.get("format") == "mds"
+        slist = getattr(self, "_serializers_list", ())
+        self._bytes_leaf_mask = tuple(type(s).__name__ not in _MEMORYVIEW_SAFE_SERIALIZER_NAMES for s in slist)
+        self._any_bytes_leaf = any(self._bytes_leaf_mask)
+        self._needs_owned_slice = self._any_bytes_leaf
         data_spec = getattr(self, "_data_spec", None)
         if isinstance(data_spec, TreeSpec):
             self._unflatten = _compile_treespec_unflatten(data_spec)
         sizes_fmt = getattr(self, "_sizes_fmt", None)
         self._sizes_struct = struct.Struct(sizes_fmt) if sizes_fmt else None
+
+    def shallow_clone_for_thread(self) -> "PyTreeLoader":
+        """Create a thread-private PyTreeLoader sharing immutable schema & thread-safe offset cache."""
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        # Private per-thread I/O handles, prefetch providers, serializers, mmap LRU, decode windows, and cursors.
+        clone._force_download_queue = None
+        clone._chunk_ready_provider = None
+        clone._prefetch_error_provider = None
+        clone._batch_rows = None
+        if hasattr(self, "_serializers") and self._serializers is not None:
+            clone._serializers = {k: _clone_serializer(v) for k, v in self._serializers.items()}
+            if hasattr(self, "_data_format") and self._data_format is not None:
+                clone._serializers_list = [clone._serializers[df] for df in self._data_format]
+        clone._chunk_filepath = None
+        clone._decrypted_chunks = {}
+        clone._open_handle = None
+        clone._open_fd = -1
+        clone._mmap = None
+        clone._offsets = None
+        clone._mmap_allowed_chunks = set(self._mmap_allowed_chunks)
+        clone._mapped = OrderedDict()
+        clone._mmap_handles = {}
+        clone._page = None
+        clone._page_chunk = None
+        clone._page_start = 0
+        clone._page_end = 0
+        clone._page_byte0 = 0
+        clone._mmap_view = None
+        clone._mmap_chunk_index = None
+        clone._chunk_rows = None
+        clone._chunk_rows_index = None
+        clone._win_start = 0
+        clone._arrow_table = None
+        clone._arrow_table_index = None
+        clone._arrow_reader = None
+        clone._arrow_reader_index = None
+        clone._arrow_reader_is_file = False
+        clone._arrow_accessors = None
+        clone._arrow_stream_ends = None
+        clone._arrow_mm_source = None
+        clone._framed_meta = {}
+        clone._framed_decompressor = None
+        clone._framed_inflate_buf = None
+        clone._framed_inflate_key = None
+        clone._no_arrow_chunks = set()
+        clone._skip_batched_chunk = None
+        # Share the thread-safe offset cache across worker threads so each chunk header is read once.
+        clone._offset_cache = self._offset_cache
+        clone._offset_cache_lock = self._offset_cache_lock
+        return clone
 
 
 class TokensLoader(BaseItemLoader):
@@ -1517,7 +2309,7 @@ class TokensLoader(BaseItemLoader):
     def setup(
         self,
         config: dict,
-        chunks: list,
+        chunks: Sequence[Any],
         serializers: dict[str, Serializer],
         region_of_interest: list[tuple[int, int]] | None = None,
     ) -> None:
@@ -1533,11 +2325,31 @@ class TokensLoader(BaseItemLoader):
             if serializer_name == "no_header_tensor"
             else _NUMPY_DTYPES_MAPPING[int(dtype_index)]
         )
-        if all(chunk["dim"] is None for chunk in self._chunks):
+        has_any_dim = getattr(self._chunks, "has_any_dim", None)
+        if isinstance(has_any_dim, bool):
+            if not has_any_dim:
+                raise ValueError("The provided chunks isn't properly setup.")
+        elif all(chunk["dim"] is None for chunk in self._chunks):
             raise ValueError("The provided chunks isn't properly setup.")
 
     def generate_intervals(self) -> list[Interval]:
         assert self._block_size
+        dims_fn = getattr(self._chunks, "dims_array", None)
+        if callable(dims_fn):
+            dims_arr = dims_fn()
+            if dims_arr is not None and not np.any(dims_arr < 0):
+                blocks = (dims_arr // self._block_size).astype(np.int64, copy=False)
+                prefix_arr = np.empty(len(blocks) + 1, dtype=np.int64)
+                prefix_arr[0] = 0
+                np.cumsum(blocks, out=prefix_arr[1:])
+                prefix = prefix_arr.tolist()
+                roi = self.region_of_interest
+                if roi is None:
+                    return [Interval(b, b, e, e) for b, e in zip(prefix[:-1], prefix[1:])]
+                if len(roi) < len(prefix) - 1:
+                    raise IndexError("region_of_interest length is smaller than the number of chunks")
+                return [Interval(b, b + r[0], b + r[1], e) for b, e, r in zip(prefix[:-1], prefix[1:], roi)]
+
         intervals = []
         begin = 0
         end = 0
@@ -1609,6 +2421,19 @@ class TokensLoader(BaseItemLoader):
         if os.path.exists(chunk_filepath) and os.stat(chunk_filepath).st_size > 0:
             self._load_chunk(_as_chunk_index(chunk_index), chunk_filepath)
 
+    def shallow_clone_for_thread(self) -> "TokensLoader":
+        """Create a thread-private TokensLoader sharing immutable schema."""
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        clone._force_download_queue = None
+        clone._chunk_ready_provider = None
+        clone._prefetch_error_provider = None
+        clone._mmaps = {}
+        clone._buffers = {}
+        clone._counter = defaultdict(int)
+        clone._chunk_filepaths = {}
+        return clone
+
     def load_item_from_chunk(
         self,
         index: int,
@@ -1620,21 +2445,24 @@ class TokensLoader(BaseItemLoader):
         assert self._block_size
         chunk_index = _as_chunk_index(chunk_index)
 
-        if chunk_filepath in self._chunk_filepaths and not os.path.isfile(chunk_filepath):
-            del self._chunk_filepaths[chunk_filepath]
-
-        if chunk_filepath not in self._chunk_filepaths:
-            self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
-            self._chunk_filepaths[chunk_filepath] = True
-
-        self._load_chunk(chunk_index, chunk_filepath)
-        assert self._dtype
-
+        # Hot-path hit: buffer is already mapped in memory (skip per-sample os.path.isfile stat!).
         buffer = self._buffers.get(chunk_index)
         if buffer is None:
-            self._mmaps.pop(chunk_index, None)
+            if chunk_filepath in self._chunk_filepaths and not os.path.isfile(chunk_filepath):
+                del self._chunk_filepaths[chunk_filepath]
+
+            if chunk_filepath not in self._chunk_filepaths:
+                self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+                self._chunk_filepaths[chunk_filepath] = True
+
             self._load_chunk(chunk_index, chunk_filepath)
-            buffer = self._buffers[chunk_index]
+            buffer = self._buffers.get(chunk_index)
+            if buffer is None:
+                self._mmaps.pop(chunk_index, None)
+                self._load_chunk(chunk_index, chunk_filepath)
+                buffer = self._buffers[chunk_index]
+
+        assert self._dtype
 
         # offset: how many bytes to skip to get to the item we want to load
         #       -> if chunk begins at 5, and we want to load the item at index 7,
@@ -1770,7 +2598,7 @@ class ParquetLoader(BaseItemLoader):
     def setup(
         self,
         config: dict,
-        chunks: list,
+        chunks: Sequence[Any],
         serializers: dict[str, Serializer],
         region_of_interest: list[tuple[int, int]] | None = None,
     ) -> None:
@@ -1800,6 +2628,18 @@ class ParquetLoader(BaseItemLoader):
         return pq.ParquetFile(chunk_filepath)
 
     def generate_intervals(self) -> list[Interval]:
+        prefix_fn = getattr(self._chunks, "prefix_items_array", None)
+        if callable(prefix_fn):
+            prefix_arr = prefix_fn()
+            if prefix_arr is not None:
+                prefix = prefix_arr.tolist()
+                roi = self.region_of_interest
+                if roi is None:
+                    return [Interval(b, b, e, e) for b, e in zip(prefix[:-1], prefix[1:])]
+                if len(roi) < len(prefix) - 1:
+                    raise IndexError("region_of_interest length is smaller than the number of chunks")
+                return [Interval(b, b + r[0], b + r[1], e) for b, e, r in zip(prefix[:-1], prefix[1:], roi)]
+
         intervals = []
         begin = 0
         end = 0

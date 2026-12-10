@@ -16,6 +16,7 @@ from litdata.streaming.serializers import JsonLeaf
 from litdata.streaming.writer import index_parquet_dataset
 from litdata.types import types_from_arrow, wrap_for_pytree
 from litdata.utilities.dataset_utilities import generate_md5_hash, get_default_cache_dir
+from litdata.utilities.path_safety import _join_within_root
 from litdata.utilities.torch_utils import is_local_rank_0, maybe_barrier
 
 
@@ -317,7 +318,7 @@ def _persist_hf_parquet_files(
     local_paths: list[str] = []
     for chunk in chunks:
         filename = chunk["filename"]
-        local = os.path.join(dest_root, filename)
+        local = _join_within_root(dest_root, filename, "chunk filename")
         expected = chunk.get("chunk_bytes")
         if expected and os.path.isfile(local) and os.path.getsize(local) == expected:
             local_paths.append(local)
@@ -374,7 +375,7 @@ def _materialize_hf_parquet(
 ) -> str:
     local = None
     if persist_dir:
-        local = os.path.join(persist_dir, _persist_relpath(url, index_url))
+        local = _join_within_root(persist_dir, _persist_relpath(url, index_url), "Parquet filename")
         if os.path.isfile(local) and os.path.getsize(local) > 0:
             return local
 

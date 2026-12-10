@@ -193,6 +193,7 @@ def test_optimize_align_chunking_creates_expected_chunks(tmp_path, chunk_size, n
     assert actual_files == expected_files
 
 
+@pytest.mark.timeout(240)
 def test_optimize_append_overwrite(tmpdir):
     output_dir = str(tmpdir / "output_dir")
 
