@@ -735,6 +735,8 @@ def test_pinned_batch_ring_zero_alias_reuse_unit_and_cpu_dataloader(tmp_path: An
     spec = infer_spec_from_batch(sample_batch, batch_size=4)
     assert spec is not None
 
+    has_storage_use_count = pinned_ring_mod._HAS_STORAGE_USE_COUNT
+
     ring = PinnedBatchRing(ring_size=2, spec=spec, pin_memory=True)
     for _ in range(8):
         s_idx, slot = ring.acquire_for_write(check_aliases=True)
@@ -743,7 +745,11 @@ def test_pinned_batch_ring_zero_alias_reuse_unit_and_cpu_dataloader(tmp_path: An
         assert view["tokens"].shape == (4, 8)
         del view, slot
         ring.release(s_idx, None)
-    assert ring.alias_replacements == 0
+    if has_storage_use_count:
+        assert ring.alias_replacements == 0
+    else:
+        # PyTorch < 2.5 without `_storage_Use_Count` intentionally fails closed on CPU alias checks.
+        assert ring.alias_replacements == 8
 
     # End-to-end CPU StreamingDataLoader: 1-step delayed release ensures zero alias replacements
     # even when the caller uses a plain `for _batch in loader: pass` loop over multiple ring wraps.
@@ -763,7 +769,10 @@ def test_pinned_batch_ring_zero_alias_reuse_unit_and_cpu_dataloader(tmp_path: An
             pass
         assert thread_loader._iterator is not None
         assert thread_loader._iterator._ring is not None
-        assert thread_loader._iterator._ring.alias_replacements == 0
+        if has_storage_use_count:
+            assert thread_loader._iterator._ring.alias_replacements == 0
+        else:
+            assert thread_loader._iterator._ring.alias_replacements > 0
     finally:
         if thread_loader._iterator is not None:
             thread_loader._iterator._shutdown_workers()
@@ -779,7 +788,10 @@ def test_pinned_batch_ring_zero_alias_reuse_unit_and_cpu_dataloader(tmp_path: An
     for _batch in zero_loader:
         pass
     assert zero_loader._consumer_ring is not None
-    assert zero_loader._consumer_ring.alias_replacements == 0
+    if has_storage_use_count:
+        assert zero_loader._consumer_ring.alias_replacements == 0
+    else:
+        assert zero_loader._consumer_ring.alias_replacements > 0
 
     ds_pref = StreamingDataset(data_dir, shuffle=False)
     pref_loader = StreamingDataLoader(
@@ -796,7 +808,10 @@ def test_pinned_batch_ring_zero_alias_reuse_unit_and_cpu_dataloader(tmp_path: An
             pass
         assert pref_loader._iterator is not None
         assert pref_loader._iterator._ring is not None
-        assert pref_loader._iterator._ring.alias_replacements == 0
+        if has_storage_use_count:
+            assert pref_loader._iterator._ring.alias_replacements == 0
+        else:
+            assert pref_loader._iterator._ring.alias_replacements > 0
     finally:
         if pref_loader._iterator is not None:
             pref_loader._iterator._shutdown_workers()
@@ -835,7 +850,11 @@ def test_pinned_batch_ring_isolated_view_aliases_and_pytorch24_fail_closed(
 
         s0_again, slot0_new = ring.acquire_for_write(check_aliases=True)
         assert s0_again == s0
-        assert ring.alias_replacements == 1
+        if pinned_ring_mod._HAS_STORAGE_USE_COUNT:
+            assert ring.alias_replacements == 1
+        else:
+            # PyTorch < 2.5 without `_storage_Use_Count` fails closed on every acquire_for_write(check_aliases=True).
+            assert ring.alias_replacements == 3
         slot0_new["tokens"].fill_(999)
         ring.release(s0_again, None)
 
