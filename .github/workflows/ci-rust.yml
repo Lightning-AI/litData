@@ -33,6 +33,7 @@ defaults:
 env:
   UV_TORCH_BACKEND: "cpu"
   UV_EXCLUDE_NEWER: "2 days"
+  CARGO_NET_RETRY: "10"
 
 jobs:
   rust-checks:
@@ -235,7 +236,12 @@ jobs:
 
       - name: Resolve active Python interpreter
         id: py
-        run: echo "exe=$(python -c 'import sys; print(sys.executable.replace(chr(92), "/"))')" >> "$GITHUB_OUTPUT"
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, sys
+          print("exe=" + sys.executable.replace("\\", "/"))
+          print("dir=" + os.path.dirname(sys.executable))
+          PY
 
       - name: Build litdata-rs wheel
         uses: PyO3/maturin-action@v1
@@ -243,6 +249,9 @@ jobs:
           working-directory: rust/litdata-rs
           target: ${{ matrix.target }}
           args: --release --out dist --interpreter "${{ steps.py.outputs.exe }}"
+
+      - name: Restore venv on PATH after maturin-action
+        run: echo "${{ steps.py.outputs.dir }}" >> "$GITHUB_PATH"
 
       - name: Smoke-test built wheel in isolated environment
         env:
@@ -252,7 +261,7 @@ jobs:
           ls -lh rust/litdata-rs/dist/
           uv pip install --no-index --find-links rust/litdata-rs/dist litdata-rs
           uv pip install numpy
-          python - <<'PY'
+          "${{ steps.py.outputs.exe }}" - <<'PY'
           import os, sys, tempfile
           from pathlib import Path
           import numpy as np
@@ -291,11 +300,11 @@ jobs:
         if: (matrix.os == 'macos-26' && (matrix.python-version == '3.12' || matrix.python-version == '3.13')) || (matrix.os == 'windows-2025' && matrix.python-version == '3.12')
         run: |
           uv pip install -e . pytest torch pillow
-          if python -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
+          if "${{ steps.py.outputs.exe }}" -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
             uv pip install zstd
           fi
-          LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py
-          LITDATA_USE_RUST=0 pytest -q tests/streaming/test_rust_accel.py
+          LITDATA_USE_RUST=1 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py
+          LITDATA_USE_RUST=0 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
