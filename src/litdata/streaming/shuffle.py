@@ -167,9 +167,8 @@ class FullShuffle(Shuffle):
         batch_size: int,
         seed_shift: int,
     ) -> tuple[Any, Any]:
-        indexes = range(len(chunk_intervals))
-        shuffled_indexes = np.random.RandomState([self.seed, seed_shift]).permutation(indexes)
-        shuffled_chunk_intervals = np.asarray(chunk_intervals)[shuffled_indexes].tolist()
+        shuffled_indexes = np.random.RandomState([self.seed, seed_shift]).permutation(len(chunk_intervals)).tolist()
+        shuffled_chunk_intervals = [chunk_intervals[i] for i in shuffled_indexes]
         return _associate_chunks_and_intervals_to_workers(
             distributed_env, shuffled_indexes, shuffled_chunk_intervals, self.drop_last, num_workers, batch_size
         )

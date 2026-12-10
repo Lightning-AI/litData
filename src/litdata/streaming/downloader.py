@@ -37,6 +37,7 @@ from litdata.constants import (
 )
 from litdata.debugger import CAT_DOWNLOAD, CAT_LOCK, emit_trace
 from litdata.streaming.client import R2Client, S3Client
+from litdata.utilities.path_safety import _join_within_root
 
 if TYPE_CHECKING:
     from obstore.store import ClientConfig, S3Config
@@ -422,7 +423,7 @@ class Downloader(ABC):
         emit_trace("download", "B", CAT_DOWNLOAD, chunk=chunk_index)
 
         chunk_filename = self._chunks[chunk_index]["filename"]
-        local_chunkpath = os.path.join(self._cache_dir, chunk_filename)
+        local_chunkpath = _join_within_root(self._cache_dir, chunk_filename, "chunk filename")
         remote_chunkpath = os.path.join(self._remote_dir, chunk_filename)
 
         self.download_file(remote_chunkpath, local_chunkpath)
@@ -432,7 +433,7 @@ class Downloader(ABC):
 
     def download_chunk_bytes_from_index(self, chunk_index: int, offset: int, length: int) -> bytes:
         chunk_filename = self._chunks[chunk_index]["filename"]
-        local_chunkpath = os.path.join(self._cache_dir, chunk_filename)
+        local_chunkpath = _join_within_root(self._cache_dir, chunk_filename, "chunk filename")
         remote_chunkpath = os.path.join(self._remote_dir, chunk_filename)
 
         return self.download_bytes(remote_chunkpath, offset, length, local_chunkpath)

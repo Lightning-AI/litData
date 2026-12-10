@@ -11,12 +11,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import bisect
 import contextlib
 import logging
 import os
 import threading
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import suppress
+from copy import deepcopy
+from pathlib import Path
 from time import time
 from typing import Any, Optional
 
@@ -33,8 +36,53 @@ from litdata.streaming.sampler import ChunkedIndex
 from litdata.streaming.serializers import Serializer
 from litdata.utilities._pytree import tree_unflatten, treespec_loads
 from litdata.utilities.dataset_utilities import load_index_file
+from litdata.utilities.path_safety import _join_within_root
 
 logger = logging.getLogger("litdata.streaming.config")
+
+_INDEX_CACHE_MAX_ENTRIES = 64
+_INDEX_CACHE_LOCK = threading.Lock()
+_INDEX_CACHE: OrderedDict[tuple[str, int, int, int, int, int], tuple[list[dict[str, Any]], dict[str, Any], Any]] = (
+    OrderedDict()
+)
+
+
+def _load_index_cached(cache_dir: str) -> tuple[list[dict[str, Any]], dict[str, Any], Any]:
+    """Load and parse index.json with stat-validated process-local caching.
+
+    Avoids redundant JSON decoding, path-safety validation, and treespec parsing
+    across repeated ChunksConfig loads (e.g. forked/threaded workers or epochs)
+    while automatically invalidating whenever index.json changes on disk.
+    """
+    index_path = os.path.join(cache_dir, _INDEX_FILENAME)
+    stat_key: tuple[str, int, int, int, int, int] | None = None
+    try:
+        st = os.stat(index_path)
+        stat_key = (os.path.abspath(cache_dir), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    except OSError:
+        stat_key = None
+
+    if stat_key is not None:
+        with _INDEX_CACHE_LOCK:
+            cached = _INDEX_CACHE.get(stat_key)
+            if cached is not None:
+                _INDEX_CACHE.move_to_end(stat_key)
+                chunks, raw_cfg, parsed_spec = cached
+                return [dict(c) for c in chunks], deepcopy(raw_cfg), parsed_spec
+
+    data = load_index_file(cache_dir)
+    chunks = data["chunks"]
+    raw_cfg = data["config"]
+    parsed_spec = treespec_loads(raw_cfg["data_spec"]) if raw_cfg.get("data_spec") is not None else None
+
+    if stat_key is not None:
+        with _INDEX_CACHE_LOCK:
+            _INDEX_CACHE[stat_key] = ([dict(c) for c in chunks], deepcopy(raw_cfg), parsed_spec)
+            _INDEX_CACHE.move_to_end(stat_key)
+            while len(_INDEX_CACHE) > _INDEX_CACHE_MAX_ENTRIES:
+                _INDEX_CACHE.popitem(last=False)
+
+    return chunks, dict(raw_cfg), parsed_spec
 
 
 class ChunksConfig:
@@ -72,10 +120,8 @@ class ChunksConfig:
         self._storage_options = storage_options
         self._session_options = session_options
 
-        # load data from `index.json` file
-        data = load_index_file(self._cache_dir)
-        _original_chunks = data["chunks"]
-        self._config = data["config"]
+        # load data from `index.json` file (stat-validated process cache)
+        _original_chunks, self._config, _parsed_spec = _load_index_cached(self._cache_dir)
         self._validate_item_loader()
 
         assert _original_chunks is not None
@@ -85,8 +131,8 @@ class ChunksConfig:
         else:
             self._chunks = load_subsampled_chunks(subsampled_files, _original_chunks)
 
-        if self._config["data_spec"] is not None:
-            self._config["data_spec"] = treespec_loads(self._config["data_spec"])
+        if _parsed_spec is not None:
+            self._config["data_spec"] = _parsed_spec
 
         assert self._chunks is not None
         self._item_loader.setup(self._config, self._chunks, serializers, region_of_interest)
@@ -135,14 +181,64 @@ class ChunksConfig:
         # lazy download-time increment is skipped to keep the count balanced. See reader.py.
         self._shared_chunk_indexes: set[int] = set()
         self.zero_based_roi: list[tuple[int, int]] | None = None
+        self._zero_based_roi_ends: list[int] | None = None
         # Memoizes ``__getitem__`` results per chunk_index (invariant once the config is loaded);
         # avoids rebuilding the chunk path on every item read.
         self._chunk_meta_cache: dict[int, tuple[str, int, int]] = {}
-        self.filename_to_size_map: dict[str, int] = {}
-        for cnk in _original_chunks:
-            # since files downloaded while reading will be decompressed, we need to store the name without compression
-            filename_without_compression = cnk["filename"].replace(f".{self._compressor_name}", "")
-            self.filename_to_size_map[filename_without_compression] = cnk["chunk_bytes"]
+        # Optional pre-built read-only list of (local_chunkpath, begin, filesize_bytes) indexed by
+        # chunk_index for lock-free O(1) lookup across concurrent threads.
+        self._chunk_meta_list: list[tuple[str, int, int]] | None = None
+        self._original_chunks_for_size_map: list[dict[str, Any]] = _original_chunks
+        self._filename_to_size_map: dict[str, int] | None = None
+
+    @property
+    def filename_to_size_map(self) -> dict[str, int]:
+        if self._filename_to_size_map is None:
+            size_map: dict[str, int] = {}
+            for cnk in self._original_chunks_for_size_map:
+                # files downloaded while reading are decompressed, so store the name without compression
+                filename_without_compression = self._decompressed_filename(cnk["filename"])
+                size_map[filename_without_compression] = cnk["chunk_bytes"]
+            self._filename_to_size_map = size_map
+        return self._filename_to_size_map
+
+    @filename_to_size_map.setter
+    def filename_to_size_map(self, value: dict[str, int]) -> None:
+        self._filename_to_size_map = value
+
+    def prepopulate_chunk_meta(self) -> list[tuple[str, int, int]]:
+        """Build a read-only table of chunk metadata for lock-free concurrent thread reads."""
+        if self._chunk_meta_list is not None:
+            return self._chunk_meta_list
+        assert self._chunks is not None
+        cache_dir = self._cache_dir
+        intervals = self._intervals
+        decompressed = self._decompressed_filename
+        meta_list: list[tuple[str, int, int]] = []
+        for idx, chunk in enumerate(self._chunks):
+            filename = decompressed(chunk["filename"])
+            local_chunkpath = _join_within_root(cache_dir, filename, "chunk filename")
+            meta_list.append((local_chunkpath, intervals[idx][0], chunk["chunk_bytes"]))
+        self._chunk_meta_list = meta_list
+        return meta_list
+
+    def clone_for_worker(self, item_loader: BaseItemLoader) -> "ChunksConfig":
+        """Create a lightweight worker view sharing immutable chunk index & metadata."""
+        self.prepopulate_chunk_meta()
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        clone._item_loader = item_loader
+        clone._skip_chunk_indexes_deletion = None
+        clone._shared_chunk_indexes = set()
+        clone._chunk_meta_cache = {}
+        clone._file_published = {}
+        clone._file_published_lock = threading.Lock()
+        if self._remote_dir and self._chunks is not None:
+            clone._downloader = get_downloader(
+                self._remote_dir, self._cache_dir, self._chunks, self._storage_options, self._session_options
+            )
+            clone._downloader._on_file_published = clone.notify_file_published
+        return clone
 
     def can_delete(self, chunk_index: int) -> bool:
         if self._skip_chunk_indexes_deletion is None:
@@ -153,6 +249,12 @@ class ChunksConfig:
         """The (decompressed) local chunk path whose ``.cnt``/``.lock`` files hold the refcount."""
         chunk_filepath, _, _ = self[ChunkedIndex(index=-1, chunk_index=chunk_index)]
         return chunk_filepath
+
+    def _decompressed_filename(self, filename: str) -> str:
+        if self._compressor is None:
+            return filename
+        parent, separator, basename = filename.rpartition("/")
+        return parent + separator + basename.replace(f".{self._compressor_name}", "")
 
     def remaining_locks(self, chunk_index: int) -> int:
         """Return the current reference count held on a chunk (0 if none)."""
@@ -223,10 +325,7 @@ class ChunksConfig:
         if getattr(self._item_loader, "uses_direct_remote", False) is True:
             return
 
-        assert self._chunks is not None
-        chunk_filename = self._chunks[chunk_index]["filename"]
-
-        local_chunkpath = os.path.join(self._cache_dir, chunk_filename)
+        local_chunkpath = self.download_filepath(chunk_index)
 
         # Shared chunks are reference-counted eagerly by the reader (before any reading), so their
         # download-time increment is skipped here to avoid double-counting. Non-shared chunks keep
@@ -239,28 +338,21 @@ class ChunksConfig:
             if self._downloader is not None and not skip_lock and lazily_ref_counted:
                 # We don't want to redownload the base, but we should mark
                 # it as having been requested by something
-                self._downloader._increment_local_lock(
-                    local_chunkpath.replace(f".{self._compressor_name}", ""), chunk_index
-                )
+                self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
             return
 
         if self._downloader is None:
             return
 
         if not skip_lock and lazily_ref_counted:
-            self._downloader._increment_local_lock(
-                local_chunkpath.replace(f".{self._compressor_name}", ""), chunk_index
-            )
+            self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
 
         self._downloader.download_chunk_from_index(chunk_index)
 
         self.try_decompress(local_chunkpath)
 
     def download_chunk_bytes_from_index(self, chunk_index: int, offset: int, length: int) -> bytes:
-        assert self._chunks is not None
-        chunk_filename = self._chunks[chunk_index]["filename"]
-
-        local_chunkpath = os.path.join(self._cache_dir, chunk_filename)
+        local_chunkpath = self.download_filepath(chunk_index)
 
         if os.path.exists(local_chunkpath):
             with open(local_chunkpath, "rb") as f:
@@ -311,7 +403,9 @@ class ChunksConfig:
         if self._compressor is None:
             return
 
-        target_local_chunkpath = local_chunkpath.replace(f".{self._compressor_name}", "")
+        relative_path = Path(local_chunkpath).relative_to(self._cache_dir).as_posix()
+        filename = self._decompressed_filename(relative_path)
+        target_local_chunkpath = _join_within_root(self._cache_dir, filename, "decompressed chunk filename")
 
         if os.path.exists(target_local_chunkpath):
             self._remove_compressed_source(local_chunkpath, target_local_chunkpath)
@@ -330,7 +424,7 @@ class ChunksConfig:
             self._remove_compressed_source(local_chunkpath, target_local_chunkpath)
             return
 
-        decompress_lock = target_local_chunkpath + ".decompress.lock"
+        decompress_lock = _join_within_root(self._cache_dir, filename + ".decompress.lock", "decompression lock")
         try:
             with FileLock(decompress_lock, timeout=_MAX_WAIT_TIME):
                 if os.path.exists(target_local_chunkpath):
@@ -338,10 +432,11 @@ class ChunksConfig:
                     return
 
                 assert self._chunks is not None
-                filename = os.path.basename(local_chunkpath)
-                chunk_index = self._get_chunk_index_from_filename(filename)
+                chunk_index = self._get_chunk_index_from_filename(relative_path)
                 expected_bytes = int(self._chunks[chunk_index]["chunk_bytes"])
-                tmp_path = f"{target_local_chunkpath}.tmp.{os.getpid()}"
+                tmp_path = _join_within_root(
+                    self._cache_dir, f"{filename}.tmp.{os.getpid()}", "decompression temporary file"
+                )
                 try:
                     self._compressor.decompress_file(local_chunkpath, tmp_path)
                     if os.stat(tmp_path).st_size < expected_bytes:
@@ -412,53 +507,65 @@ class ChunksConfig:
             #  self._intervals = [(0, 5, 10, 10), (10, 10, 20, 20)]
             #  self.zero_based_roi = [(0, 5), (5, 15)]
 
-            self.zero_based_roi = []
+            zero_based: list[tuple[int, int]] = []
+            ends: list[int] = []
             start = 0
             for curr_interval in self._intervals:
                 diff = curr_interval[2] - curr_interval[1]  # roi_start, roi_end
-                self.zero_based_roi.append((start, start + diff))
-                start += diff
+                end = start + diff
+                zero_based.append((start, end))
+                ends.append(end)
+                start = end
+            # Publish ends BEFORE zero_based_roi so readers never see zero_based_roi without ends.
+            self._zero_based_roi_ends = ends
+            self.zero_based_roi = zero_based
 
-        for chunk_index, internal in enumerate(self.zero_based_roi):
-            if internal[0] <= index < internal[-1]:
-                real_index_to_read_from = self._intervals[chunk_index][1] + (index - internal[0])
-                return real_index_to_read_from, chunk_index
+        ends_opt = self._zero_based_roi_ends
+        zero_based = self.zero_based_roi
+        if index >= 0 and ends_opt is not None and zero_based is not None:
+            chunk_index = bisect.bisect_right(ends_opt, index)
+            if chunk_index < len(zero_based):
+                internal = zero_based[chunk_index]
+                if internal[0] <= index < internal[1]:
+                    real_index_to_read_from = self._intervals[chunk_index][1] + (index - internal[0])
+                    return real_index_to_read_from, chunk_index
+
         raise ValueError(
             f"The provided index {index} didn't find a match within the chunk intervals {self._intervals}."
         )
 
-    def __getitem__(self, index: ChunkedIndex) -> tuple[str, int, int]:
-        """Find the associated chunk metadata.
+    def get_chunk_meta(self, chunk_index: int) -> tuple[str, int, int]:
+        """Return ``(local_chunkpath, begin, filesize_bytes)`` for ``chunk_index``."""
+        meta_list = self._chunk_meta_list
+        if meta_list is not None:
+            return meta_list[chunk_index]
 
-        This is called once per item on the read hot path, but its result depends only on
-        ``index.chunk_index`` (the local path, the chunk's begin offset and its byte size are all
-        fixed once the config is loaded). The per-chunk tuple is therefore memoized to avoid
-        rebuilding the path (``os.path.join`` + decompression-suffix stripping) on every item.
-        """
-        cached = self._chunk_meta_cache.get(index.chunk_index)
+        cached = self._chunk_meta_cache.get(chunk_index)
         if cached is not None:
             return cached
 
         assert self._chunks is not None
-        chunk = self._chunks[index.chunk_index]
+        chunk = self._chunks[chunk_index]
 
-        local_chunkpath = os.path.join(self._cache_dir, chunk["filename"])
+        filename = self._decompressed_filename(chunk["filename"])
+        local_chunkpath = _join_within_root(self._cache_dir, filename, "chunk filename")
 
-        if self._compressor is not None:
-            local_chunkpath = local_chunkpath.replace(f".{self._compressor_name}", "")
-
-        begin = self._intervals[index.chunk_index][0]
+        begin = self._intervals[chunk_index][0]
 
         filesize_bytes = chunk["chunk_bytes"]
 
         meta = (local_chunkpath, begin, filesize_bytes)
-        self._chunk_meta_cache[index.chunk_index] = meta
+        self._chunk_meta_cache[chunk_index] = meta
         return meta
+
+    def __getitem__(self, index: ChunkedIndex) -> tuple[str, int, int]:
+        """Find the associated chunk metadata."""
+        return self.get_chunk_meta(index.chunk_index)
 
     def download_filepath(self, chunk_index: int) -> str:
         """The raw on-disk path that the chunk is downloaded to before any decompression."""
         assert self._chunks is not None
-        return os.path.join(self._cache_dir, self._chunks[chunk_index]["filename"])
+        return _join_within_root(self._cache_dir, self._chunks[chunk_index]["filename"], "chunk filename")
 
     def _get_chunk_index_from_filename(self, chunk_filename: str) -> int:
         """Retrieves the associated chunk_index for a given chunk filename."""
@@ -542,6 +649,12 @@ class ChunksConfig:
 
 def load_subsampled_chunks(subsampled_files: list[str], original_chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Loads Chunks based on subsample provided."""
+    # Fast path for the common case where subsampled_files matches original_chunks in order.
+    if len(subsampled_files) == len(original_chunks) and all(
+        f == c["filename"] for f, c in zip(subsampled_files, original_chunks)
+    ):
+        return original_chunks
+
     _subsampled_chunks: list[dict[str, Any]] = [{} for _ in range(len(subsampled_files))]
 
     assert len(_subsampled_chunks) == len(subsampled_files)

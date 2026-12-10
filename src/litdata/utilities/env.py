@@ -12,10 +12,23 @@
 # limitations under the License.
 
 import os
+import threading
 from collections.abc import Callable
 
 import torch
 from torch.utils.data import get_worker_info as torch_get_worker_info
+
+_THREAD_WORKER_ENV = threading.local()
+
+
+def set_thread_worker_env(worker_env: "_WorkerEnv | None") -> None:
+    """Bind a per-thread ``_WorkerEnv`` for threaded ``StreamingDataLoader`` workers."""
+    _THREAD_WORKER_ENV.worker_env = worker_env
+
+
+def get_thread_worker_env() -> "_WorkerEnv | None":
+    """Return the active thread-local ``_WorkerEnv``, or ``None`` if unset."""
+    return getattr(_THREAD_WORKER_ENV, "worker_env", None)
 
 
 class _DistributedEnv:
@@ -129,6 +142,10 @@ class _WorkerEnv:
         """
         get_worker_info = get_worker_info_fn or torch_get_worker_info
         worker_info = get_worker_info()
+        if worker_info is None and get_worker_info_fn is None:
+            thread_env = get_thread_worker_env()
+            if thread_env is not None:
+                return cls(world_size=thread_env.world_size, rank=thread_env.rank)
         num_workers = worker_info.num_workers if worker_info is not None else 1
         current_worker_rank = worker_info.id if worker_info is not None else 0
 
@@ -217,7 +234,7 @@ class Environment:
 
 
 def _is_in_dataloader_worker() -> bool:
-    return torch_get_worker_info() is not None
+    return torch_get_worker_info() is not None or get_thread_worker_env() is not None
 
 
 def _is_in_map_or_optimize() -> bool:
