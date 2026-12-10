@@ -49,7 +49,7 @@ LitData and [torchdata](https://github.com/meta-pytorch/data) operate at differe
 | --- | --- | --- |
 | Storage format | Chunked binary format via [`optimize()`](#option-2-optimize-for-maximum-performance); also reads Parquet, MDS, HF Hub, and [raw files](#stream-raw) | None (bring your own) |
 | Remote storage | Chunk-level streaming from S3, GCS, Azure, R2, HF Hub; async prefetch, cache eviction, POSIX-fast mmap, retries | Per-file reads (`FileLister` / `FileReader`, fsspec + smart_open); no chunk cache |
-| Execution &amp; IPC | `StreamingDataLoader` with `backend="process" \| "thread" \| "auto"` (Python 3.14t), SHM coalescing, optional `iceoryx2` | Standard PyTorch process workers / `torchdata.nodes` |
+| Execution &amp; IPC | `StreamingDataLoader` with `backend="process" \| "thread" \| "auto"` (Python 3.14t), SHM coalescing, optional `iceoryx2`, preallocated pinned host ring (`pinned_ring_size`), async CUDA H2D prefetch (`prefetch_device="cuda"`), and `FusedJPEGDecoder` | Standard PyTorch process workers / `torchdata.nodes` |
 | Mixtures &amp; curricula | `CombinedStreamingDataset`, `WeightScheduler`, live `set_weights()`, `Pipeline` (`.tokenize`, `.pack`, `.group_repeat`, `.mix_replay`) | Compose manually with `torchdata.nodes` |
 | Mid-epoch resume | `state_dict()` / `load_state_dict()` with O(L) elastic logical lanes across arbitrary rank/worker resizes | `StatefulDataLoader.state_dict()` (per-worker state) |
 | Preprocessing | Distributed [`map()`](#transform-datasets) / `optimize()`, keyed lookup, and local `dataset_update()` | `ParallelMapper` (runs live each epoch) |
@@ -522,6 +522,67 @@ pipe = (
 </details>
 
 <details>
+  <summary>Pinned host ring buffer, async CUDA H2D prefetch, and FusedJPEGDecoder <a id="pinned-ring-and-fused-jpeg"></a></summary>
+
+&nbsp;
+
+For GPU-bound LLM, vision, and VLM training loops, `StreamingDataLoader` and `FusedJPEGDecoder` eliminate per-batch allocator churn, overlap CPU→GPU transfers on a dedicated CUDA stream, and fuse JPEG decode + crop + resize in GIL-free C++17:
+
+- **`pinned_ring_size` (`PinnedBatchRing`):** allocates a fixed ring of page-locked (pinned) host batch buffers lazily on the first batch (reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). For local uncompressed `StreamingDataset` chunks under `backend="thread"` (with no custom `collate_fn` / `transform`), `TokensLoader` and `PyTreeLoader` decode samples **directly into pinned ring slots** (batched `load_batch_into` / `load_item_into`) with zero intermediate `torch.stack` allocation; remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` still use the pinned ring via slot copies (`copy_items_into_slot` / `copy_batch_into_slot`). Slots recycle safely via CUDA events (GPU) or alias checks (CPU, swapping in a freshly allocated buffer instead of overwriting retained tensors; Python 3.10–3.14t compatible, failing closed on PyTorch < 2.5 without `_storage_Use_Count`).
+- **`prefetch_device="cuda"` (`AsyncCUDAPrefetcher`):** overlaps non-blocking `H2D` copies (`device_prefetch_depth=2`) onto a dedicated CUDA transfer stream while the GPU runs forward/backward on the current step, calling `record_stream()` on every transferred tensor and preserving sample-exact `state_dict()` checkpoint parity.
+- **`FusedJPEGDecoder`:** drop-in `Serializer` and standalone decoder that fuses JPEG header parse → crop ROI (`mode="rrc" | "center" | "full" | "explicit"`) → power-of-two `libjpeg-turbo` SIMD IDCT (`{1,2,4,8}/8`) → 2-row fixed-point Q8 bilinear resize into a preallocated `uint8` buffer with the GIL released. Resolves system/wheel `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (zero `<jpeglib.h>` build dependency) and falls back automatically to Pillow (`ImageOps.exif_transpose` + RGB) when unavailable or on rotated EXIF JPEGs. Match the serializer key to how the dataset was written: `"jpeg"` matches `Jpeg(...)` / `PIL.JpegImageFile`, `"jpg"` (or `"image"`) matches `ld.Image(..., format="jpeg")` / `.jpg` files, and `"bytes"` matches raw JPEG byte leaves (e.g. `serializers={"jpeg": dec, "jpg": dec}`).
+
+```python
+from litdata import FusedJPEGDecoder, StreamingDataLoader, StreamingDataset, TokensLoader
+
+# 1. Local text / token streaming directly into pinned host ring + async CUDA H2D prefetch
+#    (remote datasets, backend="process", and num_workers=0 still use the pinned ring via slot copies)
+token_ds = StreamingDataset("/path/to/tokens", item_loader=TokensLoader(block_size=4096), shuffle=True)
+token_loader = StreamingDataLoader(
+    token_ds,
+    batch_size=64,
+    num_workers=16,
+    backend="thread",          # or backend="auto" on Python 3.13t/3.14t
+    pinned_ring_size=32,       # pinned host batch slots, allocated lazily on first batch (>= 2 * num_workers recommended)
+    prefetch_device="cuda",    # dedicated CUDA H2D stream overlapped with training
+    device_prefetch_depth=2,
+)
+for batch in token_loader:
+    # `batch` is already on CUDA and safe to consume on the current stream
+    loss = model(batch)
+
+# 2. Vision / VLM streaming with GIL-free fused JPEG decode + RRC + resize -> pinned ring -> GPU
+decoder = FusedJPEGDecoder(
+    output_size=224,
+    mode="rrc",                # "rrc" (RandomResizedCrop), "center", "full", or "explicit"
+    scale=(0.08, 1.0),
+    ratio=(3.0 / 4.0, 4.0 / 3.0),
+    layout="HWC",              # "HWC" (default uint8) or "CHW"
+    seed=42,
+)
+vision_ds = StreamingDataset(
+    "/path/to/imagenet",       # local uncompressed chunks decode directly into ring slots; remote uses slot copies
+    # "jpeg" matches Jpeg()/PIL.JpegImageFile, "jpg" (or "image") matches ld.Image(..., format="jpeg")/.jpg,
+    # and "bytes" matches raw JPEG byte leaves
+    serializers={"jpeg": decoder, "jpg": decoder},
+    shuffle=True,
+    drop_last=True,
+)
+vision_loader = StreamingDataLoader(
+    vision_ds,
+    batch_size=256,
+    num_workers=16,
+    backend="thread",          # GIL-free C++17 decoder scales across threads on Python 3.10–3.14t
+    pinned_ring_size=32,
+    prefetch_device="cuda",
+)
+for batch in vision_loader:
+    images = batch["image"]    # uint8 (B, 224, 224, 3) already resident on CUDA
+```
+
+</details>
+
+<details>
   <summary>Multi-GPU and multi-node streaming <a id="multi-gpu"></a></summary>
 
 &nbsp;
@@ -753,6 +814,9 @@ On **Vast / NFS / local disk**, POSIX-fast is on by default (`LITDATA_POSIX_FAST
 | `backend` | `"process"` (default), `"thread"` (shared mmaps, zero pickling, fork-free Parquet), or `"auto"` (`"thread"` on free-threaded Python 3.13t/3.14t) |
 | `shm_coalesce` | `"auto"` (default) packs large multi-leaf process batches into a single `/dev/shm` segment (`shm_coalesce_threshold_bytes=64 KiB`) |
 | `ipc_backend` | `"auto"`, `"shm"`, `"iceoryx2"` (`pip install iceoryx2 msgpack`, optional `iceoryx2_zero_copy=True`), or `"pickle"` |
+| `pinned_ring_size` | `0` (default, off) — pinned host batch ring slots allocated lazily on the first batch (`>= 2 * num_workers` recommended, e.g. `32`; reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). Direct-into-slot decode for local uncompressed `StreamingDataset` chunks under `backend="thread"` (no custom `collate_fn` / `transform`); remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` use slot copies |
+| `prefetch_device` | `None` (default) — target CUDA device (`"cuda"`, `"cuda:0"`, `torch.device("cuda")`) for overlapped non-blocking H2D transfers on a dedicated CUDA stream (`AsyncCUDAPrefetcher`) |
+| `device_prefetch_depth` | `2` (default) — number of batches prefetched ahead onto `prefetch_device` when `prefetch_device` is set |
 | `profile_batches` | `int` / `True` / `False` — viztracer worker trace (see [Profile data loading](#profile-loading)) |
 | `profile_cprofile` | `True` — stdlib cProfile of the main process + worker 0 (see [Profile data loading](#profile-loading)) |
 | `profile_skip_batches` / `profile_dir` | Warm-up skip count; output dir for viztracer / cProfile files |
@@ -2894,6 +2958,20 @@ Measured on an 8× H200 / 192-vCPU Lightning Studio (warm cache, DOP=16):
 
 On Cloudflare R2 across 4 physical nodes (32 ranks, `backend="thread"` on Python 3.14t), sustained throughput scales to **2.02 GiB/s** (`542.5 MTok/s`) for 4096-token text and **2.70 GiB/s** for VLM PyTrees, with live elastic cluster resize (`8 → 16 → 32 → 24` ranks) preserving 0 duplicates and 0 skips via O(L) logical-lane checkpoints (~42 KB).
 
+### Pinned batch ring, async CUDA H2D prefetch, and `FusedJPEGDecoder`
+
+Adding `pinned_ring_size=32`, `prefetch_device="cuda"`, and `FusedJPEGDecoder` (`serializers={"jpeg": dec, "jpg": dec}`) accelerates GPU-delivered data loading and end-to-end training on NVIDIA H200 (warm cache, DOP=16, isolated subprocesses):
+
+| Workload (delivered to H200 GPU) | Baseline `thread` (PIL / `tv.io`) | Baseline `process` | **`pinned_ring_size` + `prefetch_device="cuda"` (+ `FusedJPEGDecoder`)** | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| **End-to-end `torch.compile` ResNet-50 `bf16` training** (`bs=256`, Py3.13) | 1,157 / 1,190 img/s | 2,406 img/s | **3,215 img/s** | **2.78×** vs thread, **1.34×** vs process |
+| Vision 640×480 → 224×224 (`bs=256`, Py3.13) | 705 / 931 img/s | 1,882 img/s | **4,790 img/s** | **6.80×** vs thread PIL, **2.54×** vs process |
+| Vision 640×480 → 224×224 (`bs=256`, Py3.14t `GIL=0`) | 2,312 / 2,330 img/s | 1,066 img/s | **4,961 img/s** | **2.15×** vs thread, **4.65×** vs process |
+| VLM MAmmoTH 2× ~487×487 → 224×224 (`bs=16`, Py3.13) | 2,024 / 2,819 img/s | 5,417 img/s | **6,408 img/s** | **3.17×** vs thread PIL, **1.18×** vs process |
+| VLM MAmmoTH 2× ~487×487 → 224×224 (`bs=16`, Py3.14t `GIL=0`) | 4,071 / 4,153 img/s | 4,981 img/s | **7,230 img/s** | **1.78×** vs thread, **1.45×** vs process |
+| Text 4096-token blocks (`bs=64`, Py3.14t `GIL=0`) | 1,591 MTok/s | 439 MTok/s | **2,157 MTok/s** (`8.04 GiB/s`) | **+35.6%** vs thread, **4.92×** vs process |
+| Text 4096-token blocks (`bs=256`, Py3.14t `GIL=0`) | 2,581 MTok/s | — | **2,947 MTok/s** (`10.98 GiB/s`) | **+14.2%** vs thread |
+
 ## Cloud &amp; NFS streaming
 
 ### Optimized chunks (ImageNet-1.2M)
@@ -3054,7 +3132,7 @@ In this repository, the skill lives at [`.claude/skills/litdata/`](.claude/skill
 | [SKILL.md](.claude/skills/litdata/SKILL.md) | Public API overview and common traps |
 | [using-litdata.md](.claude/skills/litdata/reference/using-litdata.md) | Optimize, stream, raw, and modality cookbook |
 | [pipeline.md](.claude/skills/litdata/reference/pipeline.md) | `Pipeline`, `WeightScheduler`, O(L) elastic lanes, RL |
-| [streaming.md](.claude/skills/litdata/reference/streaming.md) | Read path, shuffle, resume, threaded / SHM / `iceoryx2` |
+| [streaming.md](.claude/skills/litdata/reference/streaming.md) | Read path, shuffle, resume, threaded / SHM / `iceoryx2` / pinned ring / H2D / `FusedJPEGDecoder` |
 | [processing.md](.claude/skills/litdata/reference/processing.md) | `optimize` and `map` orchestration |
 | [data-movement.md](.claude/skills/litdata/reference/data-movement.md) | Download, upload, FUSE vs direct I/O |
 | [multi-node.md](.claude/skills/litdata/reference/multi-node.md) | Studio `num_nodes` jobs |

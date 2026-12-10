@@ -4,24 +4,27 @@ All paths under `src/litdata/streaming/` unless noted. Inverse of the write pipe
 
 ## Key classes
 
-| Layer                                      | Class                                                    | File                  |
-| ------------------------------------------ | -------------------------------------------------------- | --------------------- |
-| User dataset (`IterableDataset`)           | `StreamingDataset`                                       | `dataset.py`          |
-| DataLoader (subclasses torch `DataLoader`) | `StreamingDataLoader`                                    | `dataloader.py`       |
-| Read/write facade                          | `Cache`                                                  | `cache.py`            |
-| Reader + background download thread        | `BinaryReader` / `PrepareChunksThread`                   | `reader.py`           |
-| Index/chunk metadata                       | `ChunksConfig`                                           | `config.py`           |
-| Chunk→item decoding                        | `BaseItemLoader` + subclasses                            | `item_loader.py`      |
-| Backend download                           | `Downloader` subclasses                                  | `downloader.py`       |
-| Chunk→worker assignment / shuffle          | `Shuffle` (`NoShuffle`/`FullShuffle`/`WindowShuffle`)    | `shuffle.py`          |
-| Elastic logical lanes                      | `LogicalLanePlan` / `feistel_permute`                    | `elastic.py`          |
-| Weight scheduling                          | `WeightScheduler` subclasses                             | `weight_scheduler.py` |
-| Zero-copy process IPC (optional)           | `Iceoryx2StreamingDataLoader` / `Iceoryx2RolloutChannel` | `ipc_iceoryx2.py`     |
-| Item index                                 | `ChunkedIndex` (dataclass)                               | `sampler.py`          |
+| Layer                                      | Class                                                    | File                              |
+| ------------------------------------------ | -------------------------------------------------------- | --------------------------------- |
+| User dataset (`IterableDataset`)           | `StreamingDataset`                                       | `dataset.py`                      |
+| DataLoader (subclasses torch `DataLoader`) | `StreamingDataLoader`                                    | `dataloader.py`                   |
+| Read/write facade                          | `Cache`                                                  | `cache.py`                        |
+| Reader + background download thread        | `BinaryReader` / `PrepareChunksThread`                   | `reader.py`                       |
+| Index/chunk metadata                       | `ChunksConfig`                                           | `config.py`                       |
+| Chunk→item decoding                        | `BaseItemLoader` + subclasses                            | `item_loader.py`                  |
+| Backend download                           | `Downloader` subclasses                                  | `downloader.py`                   |
+| Chunk→worker assignment / shuffle          | `Shuffle` (`NoShuffle`/`FullShuffle`/`WindowShuffle`)    | `shuffle.py`                      |
+| Elastic logical lanes                      | `LogicalLanePlan` / `feistel_permute`                    | `elastic.py`                      |
+| Weight scheduling                          | `WeightScheduler` subclasses                             | `weight_scheduler.py`             |
+| Zero-copy process IPC (optional)           | `Iceoryx2StreamingDataLoader` / `Iceoryx2RolloutChannel` | `ipc_iceoryx2.py`                 |
+| Preallocated pinned host batch ring        | `PinnedBatchRing`                                        | `pinned_ring.py`                  |
+| Overlapped CUDA H2D stream prefetcher      | `AsyncCUDAPrefetcher`                                    | `prefetch.py`                     |
+| GIL-free fused JPEG ROI + resize decoder   | `FusedJPEGDecoder`                                       | `decoders.py` / `_fused_jpeg.cpp` |
+| Item index                                 | `ChunkedIndex` (dataclass)                               | `sampler.py`                      |
 
 ## Runtime flow (single item)
 
-1. `StreamingDataLoader.__init__` pushes `batch_size`/`num_workers`/`shuffle`/`drop_last` into the dataset via `set_*` methods, then delegates to torch `DataLoader.__init__` (process backend) or wires `_ThreadStreamingDataLoaderIter` (thread backend) / `_StreamingIceoryx2DataLoaderIter` (`ipc_backend="iceoryx2"`). Because `StreamingDataset` is an `IterableDataset`, iteration runs `__iter__`/`__next__` directly (no external sampler).
+1. `StreamingDataLoader.__init__` pushes `batch_size`/`num_workers`/`shuffle`/`drop_last` into the dataset via `set_*` methods, then delegates to torch `DataLoader.__init__` (process backend) or wires `_StreamingThreadedDataLoaderIter` (thread backend) / `_StreamingIceoryx2DataLoaderIter` (`ipc_backend="iceoryx2"`). Because `StreamingDataset` is an `IterableDataset`, iteration runs `__iter__`/`__next__` directly (no external sampler).
 2. `StreamingDataLoader.__iter__` sets the epoch, resets per-epoch counters, and tracks `_num_samples_yielded_streaming` for checkpointing.
 3. `StreamingDataset.__iter__` detects `_WorkerEnv`/`_DistributedEnv`, builds `Cache` (`_create_cache`) and `Shuffle` (`_create_shuffler`), and computes this worker's chunk list + intervals via `shuffler.get_chunks_and_intervals_per_workers(...)`, slicing by `worker_rank = global_rank * worker_world_size + worker_rank`.
 4. `StreamingDataset.__next__` pops the next global index from `upcoming_indexes` (refilled per chunk and shuffled in-chunk by `shuffler.__call__`), wraps it in `ChunkedIndex`, and calls `__getitem__`.
@@ -112,6 +115,9 @@ Both subclass `_BaseStreamingDatasetWrapper` (`utilities/base.py`), fanning `set
   - `"auto"`: picks `"thread"` when `sys._is_gil_enabled() is False`, `"process"` otherwise.
 - **`ipc_backend="auto" | "shm" | "iceoryx2" | "pickle"`** (`ipc_iceoryx2.py`): pass `ipc_backend="iceoryx2"` (and optionally `iceoryx2_zero_copy=True`; requires `pip install iceoryx2 msgpack`) for zero-copy lock-free shared-memory process IPC with full elastic checkpoint/resume and fast worker-crash detection.
 - **Startup & decode optimizations:** `ChunksConfig.load()` caches parsed `index.json` by `(path, mtime, size, inode)` with lazy `filename_to_size_map`; `PyTreeLoader` supports batched decode (`batch_decode="auto"`) and exact byte-range non-mmap reads; `BinaryWriter` supports `list[bytes]` VLM rows natively.
+- **Preallocated pinned host batch ring (`pinned_ring_size`, `pinned_ring.py`, `dataloader.py`):** `PinnedBatchRing` (`pinned_ring.py`) owns slot storage, `reset_for_new_epoch()`, multi-GPU `cuda_device` pinning context, and CPU alias detection. It allocates slots lazily on the first batch (`infer_spec_from_batch` / `infer_spec_from_item`) and reuses them across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`. Direct-into-slot decode (`StreamingDataset._next_batch_into` → `BinaryReader.read_fast_local_batch_into` / `read_fast_local_into` → batched `TokensLoader.load_batch_into` / `PyTreeLoader.load_item_into`) applies to local uncompressed `StreamingDataset` chunks under `backend="thread"` (with no custom `collate_fn` / `transform`); remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` still use the pinned ring via slot copies (`copy_items_into_slot` / `copy_batch_into_slot`). `_StreamingThreadedDataLoaderIter` (`dataloader.py`) owns the O(1) round-robin permit semaphore (`_gate_sems`) so `pinned_ring_size < num_workers` never deadlocks, as well as `_signal_cancel(expected_epoch_id=...)`. On GPU delivery, slots recycle only after the H2D CUDA event completes; on CPU delivery, calibrated `sys.getrefcount` + `_storage_Use_Count()` checks (compatible with Python 3.10–3.14t PEP 703, failing closed on PyTorch < 2.5 without `_storage_Use_Count`) detect user-retained references and swap in a freshly allocated buffer instead of overwriting the retained tensor.
+- **Async CUDA H2D prefetch (`prefetch_device`, `device_prefetch_depth`, `prefetch.py`, `dataloader.py`):** `AsyncCUDAPrefetcher` (`prefetch.py`, kwarg `prefetch_depth`, wired from `StreamingDataLoader`'s `device_prefetch_depth`, default `2`) owns the dedicated CUDA H2D transfer stream, copies ahead with `non_blocking=True`, calls `tensor.record_stream(cur_stream)` before yielding to the training loop, and invokes cooperative `cancel_fn` on close. Works with `backend="thread"`, `backend="process"` (including `iceoryx2`), and `num_workers=0`. `StreamingDataLoader.__iter__` (`dataloader.py`) owns the 1:1 `meta_q` checkpoint metadata queue (including per-batch dataset state snapshots for `num_workers=0`) so `state_dict()` tracks only batches actually yielded to the caller, and wires `_StreamingThreadedDataLoaderIter._signal_cancel(expected_epoch_id=...)` (or the process/`iceoryx2` iterator's `_signal_cancel()`) as `cancel_fn` for clean early `break`.
+- **GIL-free fused JPEG decode (`FusedJPEGDecoder`, `decoders.py` + `_fused_jpeg.cpp`):** `Serializer` subclass and standalone decoder fusing JPEG header parse → crop ROI (`mode="rrc" | "center" | "full" | "explicit"`) → power-of-two `libjpeg-turbo` SIMD IDCT (`{1,2,4,8}/8`) → 2-row fixed-point Q8 bilinear resize into a destination `uint8` tensor (`layout="HWC" | "CHW"`). JIT-compiled once into a cached C++17 shared library (`LITDATA_NATIVE_CACHE_DIR`) that resolves system/wheel `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (no `<jpeglib.h>` build dependency; auto-falls back to Pillow `ImageOps.exif_transpose` + RGB when unavailable or on rotated EXIF JPEGs). Also honored by Arrow IPC chunk deserialization in `PyTreeLoader`. Match serializer keys to how the dataset was written: `"jpeg"` matches `Jpeg(...)`/`PIL.JpegImageFile`, `"jpg"` (or `"image"`) matches `ld.Image(..., format="jpeg")`/`.jpg` files, and `"bytes"` matches raw JPEG byte leaves — e.g. `serializers={"jpeg": dec, "jpg": dec}` (or `"bytes": dec`).
 
 ## Gotchas (read before editing)
 
@@ -156,6 +162,26 @@ combined = CombinedStreamingDataset(
 # Pause & resume (README #pause-resume)
 state = dataloader.state_dict()  # call in main process
 dataloader.load_state_dict(state)  # workers / world_size may change elastically
+
+# Pinned host ring + async CUDA H2D prefetch + GIL-free FusedJPEGDecoder (README #pinned-ring-and-fused-jpeg)
+from litdata import FusedJPEGDecoder
+
+dec = FusedJPEGDecoder(224, mode="rrc", layout="HWC")
+vision_ds = StreamingDataset(
+    "/path/to/imagenet",  # local uncompressed chunks decode directly into ring slots; remote uses slot copies
+    serializers={"jpeg": dec, "jpg": dec},  # pass "bytes": dec for raw JPEG byte leaves
+    shuffle=True,
+    drop_last=True,
+)
+vision_loader = StreamingDataLoader(
+    vision_ds,
+    batch_size=256,
+    num_workers=16,
+    backend="thread",
+    pinned_ring_size=32,
+    prefetch_device="cuda",
+    device_prefetch_depth=2,
+)
 ```
 
-README anchors: `#pipeline-and-threads`, `#multi-gpu`, `#cloud-providers`, `#pause-resume`, `#combine-datasets`, `#parallel-streaming`, `#cycle-datasets`, `#load-subset`, `#stream-parquet`, `#compression`, `#access-samples`, `#data-transforms`, `#limit-cache`.
+README anchors: `#pipeline-and-threads`, `#pinned-ring-and-fused-jpeg`, `#multi-gpu`, `#cloud-providers`, `#pause-resume`, `#combine-datasets`, `#parallel-streaming`, `#cycle-datasets`, `#load-subset`, `#stream-parquet`, `#compression`, `#access-samples`, `#data-transforms`, `#limit-cache`.

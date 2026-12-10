@@ -26,8 +26,11 @@ from litdata.streaming.combined import CombinedStreamingDataset, WeightSchedule
 from litdata.streaming.dataloader import StreamingDataLoader
 from litdata.streaming.dataset import StreamingDataset
 from litdata.streaming.dataset_update import dataset_update
+from litdata.streaming.decoders import FusedJPEGDecoder
 from litdata.streaming.item_loader import TokensLoader
 from litdata.streaming.parallel import ParallelStreamingDataset
+from litdata.streaming.pinned_ring import PinnedBatchRing
+from litdata.streaming.prefetch import AsyncCUDAPrefetcher
 from litdata.streaming.temporal import TemporalArrayLoader
 from litdata.streaming.weight_scheduler import (
     CooldownWeightScheduler,
@@ -65,6 +68,9 @@ __all__ = [
     "TokensLoader",
     "TemporalArrayLoader",
     "ParallelStreamingDataset",
+    "PinnedBatchRing",
+    "AsyncCUDAPrefetcher",
+    "FusedJPEGDecoder",
     "Pipeline",
     "WeightSchedule",
     "WeightScheduler",

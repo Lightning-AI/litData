@@ -59,12 +59,18 @@ from litdata.streaming.framed_zstd import (
 )
 from litdata.streaming.posix_fast import advise_willneed, madvise_mmap, posix_page_bytes
 from litdata.streaming.serializers import (
+    _SERIALIZERS,
+    BooleanSerializer,
+    FloatSerializer,
+    IntegerSerializer,
     JsonLeaf,
+    NoHeaderNumpySerializer,
     NoHeaderTensorSerializer,
+    NumpySerializer,
     Serializer,
     TensorSerializer,
 )
-from litdata.utilities._pytree import SUPPORTED_NODES, PyTree, TreeSpec, tree_unflatten
+from litdata.utilities._pytree import SUPPORTED_NODES, PyTree, TreeSpec, tree_flatten, tree_unflatten
 from litdata.utilities.encryption import Encryption, EncryptionLevel
 
 Interval = namedtuple("Interval", ["chunk_start", "roi_start_idx", "roi_end_idx", "chunk_end"])
@@ -76,6 +82,27 @@ _UNSET = object()
 _HAS_PREAD = hasattr(os, "pread")
 _DEFAULT_OFFSET_CACHE_MAX = 64
 
+_NUMPY_TO_TORCH_DTYPE: dict[np.dtype, torch.dtype] = {}
+for _np_name, _torch_name in (
+    ("bool", "bool"),
+    ("uint8", "uint8"),
+    ("int8", "int8"),
+    ("int16", "int16"),
+    ("int32", "int32"),
+    ("int64", "int64"),
+    ("uint16", "uint16"),
+    ("uint32", "uint32"),
+    ("uint64", "uint64"),
+    ("float16", "float16"),
+    ("float32", "float32"),
+    ("float64", "float64"),
+    ("complex64", "complex64"),
+    ("complex128", "complex128"),
+):
+    _tdt = getattr(torch, _torch_name, None)
+    if _tdt is not None:
+        _NUMPY_TO_TORCH_DTYPE[np.dtype(_np_name)] = _tdt
+
 
 _MEMORYVIEW_SAFE_SERIALIZER_NAMES = frozenset(
     {
@@ -85,9 +112,76 @@ _MEMORYVIEW_SAFE_SERIALIZER_NAMES = frozenset(
         "BooleanSerializer",
         "JsonSerializer",
         "PickleSerializer",
+        "FusedJPEGDecoder",
     }
 )
 _ARROW_ACCESSOR_CACHE_MAX = 4
+_TENSOR_HEADER_STRUCT = struct.Struct(">II")
+_NUMPY_HEADER_STRUCT = struct.Struct("=II")
+_I64_STRUCT = struct.Struct("<q")
+_F64_STRUCT = struct.Struct("<d")
+_U8_STRUCT = struct.Struct("<B")
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+
+
+def _is_custom_serializer(ser: Serializer, default_ser: Serializer | None) -> bool:
+    """True when ``ser`` differs from the built-in default (subclass or modified public config)."""
+    if default_ser is None or type(ser) is not type(default_ser):
+        return True
+    ser_dict = getattr(ser, "__dict__", None)
+    def_dict = getattr(default_ser, "__dict__", None)
+    if ser_dict is None and def_dict is None:
+        return False
+    if ser_dict is None or def_dict is None:
+        return True
+    ser_cfg = {k: v for k, v in ser_dict.items() if not k.startswith("_")}
+    def_cfg = {k: v for k, v in def_dict.items() if not k.startswith("_")}
+    return ser_cfg != def_cfg
+
+
+def _treespec_leaf_paths(spec: TreeSpec) -> list[tuple[Any, ...]] | None:
+    """Return key/index paths from root to each leaf for dict/list/tuple specs, else ``None``."""
+    if spec.is_leaf():
+        return [()]
+    paths: list[tuple[Any, ...]] = []
+    if spec.type is dict:
+        for key, child in zip(spec.context, spec.children_specs):
+            sub = _treespec_leaf_paths(child)
+            if sub is None:
+                return None
+            for tail in sub:
+                paths.append((key, *tail))
+        return paths
+    if spec.type in (list, tuple):
+        for idx, child in enumerate(spec.children_specs):
+            sub = _treespec_leaf_paths(child)
+            if sub is None:
+                return None
+            for tail in sub:
+                paths.append((idx, *tail))
+        return paths
+    return None
+
+
+def _deserialize_arrow_leaf_value(ser: Serializer, val: Any) -> Any:
+    """Apply a custom serializer to a value extracted from an Arrow-only IPC column."""
+    if isinstance(val, bytes):
+        return ser.deserialize(val)
+    if isinstance(val, bytearray):
+        return ser.deserialize(bytes(val))
+    if isinstance(val, memoryview):
+        raw: Any = val if type(ser).__name__ in _MEMORYVIEW_SAFE_SERIALIZER_NAMES else bytes(val)
+        return ser.deserialize(raw)
+    if isinstance(val, str):
+        return ser.deserialize(val.encode("utf-8"))
+    if isinstance(val, bool):
+        return ser.deserialize(b"\x01" if val else b"\x00")
+    if isinstance(val, int) and _I64_MIN <= val <= _I64_MAX:
+        return ser.deserialize(_I64_STRUCT.pack(val))
+    if isinstance(val, float):
+        return ser.deserialize(_F64_STRUCT.pack(val))
+    return val
 
 
 def _pread_exact(fd: int, size: int, offset: int, handle: FileIO | None = None) -> bytes:
@@ -409,7 +503,7 @@ class _ArrowBatchAccessor:
     whole-batch ``to_pylist()`` heap blowups and batch-eviction thrashing.
     """
 
-    __slots__ = ("_batch", "_extractors", "_views", "num_rows")
+    __slots__ = ("_batch", "_extractors", "_views", "_zero_copy_cols", "num_rows")
 
     def __init__(self, batch: Any) -> None:
         import pyarrow as pa
@@ -418,6 +512,7 @@ class _ArrowBatchAccessor:
         self.num_rows = int(batch.num_rows)
         views: list[memoryview] = []
         extractors: list[tuple[str, Callable[[int], Any]]] = []
+        zero_copy_cols: dict[str, tuple[str, Any]] = {}
         schema = batch.schema
         names = schema.names
 
@@ -453,11 +548,13 @@ class _ArrowBatchAccessor:
                     mv = raw_mv.cast(pfmt)
                     views.append(mv)
                     views.append(raw_mv)
+                    zero_copy_cols[name] = ("float" if pfmt in ("d", "f") else "int", (mv, off))
                     extractors.append((name, lambda r, mv=mv, off=off: mv[off + r]))
                     continue
                 if pa.types.is_boolean(t) and len(bufs) >= 2 and bufs[1] is not None:
                     bmv = memoryview(bufs[1])
                     views.append(bmv)
+                    zero_copy_cols[name] = ("bool", (bmv, off))
                     extractors.append(
                         (name, lambda r, bmv=bmv, off=off: bool((bmv[(off + r) >> 3] >> ((off + r) & 7)) & 1))
                     )
@@ -493,6 +590,7 @@ class _ArrowBatchAccessor:
                     omv = raw_omv.cast(ofmt)
                     dmv = memoryview(bufs[2])
                     views.extend((omv, raw_omv, dmv))
+                    zero_copy_cols[name] = ("binary", (omv, dmv, off))
                     extractors.append(
                         (name, lambda r, omv=omv, dmv=dmv, off=off: bytes(dmv[omv[off + r] : omv[off + r + 1]]))
                     )
@@ -567,12 +665,14 @@ class _ArrowBatchAccessor:
 
         self._views = views
         self._extractors = tuple(extractors)
+        self._zero_copy_cols = zero_copy_cols
 
     def get_row(self, rel_idx: int) -> dict[str, Any]:
         return {name: fn(rel_idx) for name, fn in self._extractors}
 
     def close(self) -> None:
         self._extractors = ()
+        self._zero_copy_cols = {}
         for mv in self._views:
             with contextlib.suppress(BufferError, ValueError):
                 mv.release()
@@ -726,8 +826,12 @@ class BaseItemLoader(ABC):
         )
 
         # setup the serializers on restart (fast shallow clone instead of deepcopy)
-        for data_format in self._data_format:
-            base = self._serializers[self._data_format_to_key(data_format)]
+        custom_indices: list[int] = []
+        for idx, data_format in enumerate(self._data_format):
+            key = self._data_format_to_key(data_format)
+            base = self._serializers[key]
+            if _is_custom_serializer(base, _SERIALIZERS.get(key)):
+                custom_indices.append(idx)
             serializer = _clone_serializer(base)
             serializer.setup(data_format)
             self._serializers[data_format] = serializer
@@ -735,7 +839,14 @@ class BaseItemLoader(ABC):
         # Precompute the per-leaf serializer list and the data spec so the per-item `deserialize`
         # hot path avoids a dict lookup per leaf and a config lookup per item.
         self._serializers_list = [self._serializers[data_format] for data_format in self._data_format]
+        self._custom_serializer_indices = tuple(custom_indices)
+        self._has_custom_serializers = bool(self._custom_serializer_indices)
         self._data_spec = self._config["data_spec"]
+        self._custom_arrow_paths: tuple[tuple[tuple[Any, ...], int], ...] | None = None
+        if self._has_custom_serializers and isinstance(self._data_spec, TreeSpec):
+            all_paths = _treespec_leaf_paths(self._data_spec)
+            if all_paths is not None and len(all_paths) == len(self._serializers_list):
+                self._custom_arrow_paths = tuple((all_paths[i], i) for i in self._custom_serializer_indices)
         is_cfg_dict = isinstance(self._config, dict)
         raw_level = self._config.get("compression_level") if is_cfg_dict else None
         self._compression_level = parse_compression_level(raw_level)
@@ -1492,17 +1603,56 @@ class PyTreeLoader(BaseItemLoader):
             with contextlib.suppress(OSError, ValueError):
                 mm_src.close()
 
-    def _extract_arrow_row(self, table_idx: int) -> Any:
+    def _apply_custom_serializers_to_arrow_row(self, row: Any) -> Any:
+        if not getattr(self, "_has_custom_serializers", False):
+            return row
+        slist = self._serializers_list
+        custom_paths = getattr(self, "_custom_arrow_paths", None)
+        if custom_paths is not None and isinstance(row, dict):
+            for path, leaf_idx in custom_paths:
+                ser = slist[leaf_idx]
+                if len(path) == 1:
+                    col = path[0]
+                    if col in row:
+                        row[col] = _deserialize_arrow_leaf_value(ser, row[col])
+                    continue
+                cur: Any = row
+                found = True
+                for key in path[:-1]:
+                    if (isinstance(cur, dict) and key in cur) or (
+                        isinstance(cur, list) and isinstance(key, int) and 0 <= key < len(cur)
+                    ):
+                        cur = cur[key]
+                    else:
+                        found = False
+                        break
+                if not found:
+                    continue
+                last_key = path[-1]
+                if (isinstance(cur, dict) and last_key in cur) or (
+                    isinstance(cur, list) and isinstance(last_key, int) and 0 <= last_key < len(cur)
+                ):
+                    cur[last_key] = _deserialize_arrow_leaf_value(ser, cur[last_key])
+            return row
+
+        leaves, spec = tree_flatten(row)
+        if spec != self._data_spec or len(leaves) != len(slist):
+            return row
+        for idx in self._custom_serializer_indices:
+            leaves[idx] = _deserialize_arrow_leaf_value(slist[idx], leaves[idx])
+        return self._unflatten(leaves) if self._unflatten is not None else tree_unflatten(leaves, spec)
+
+    def _locate_arrow_batch_row(self, table_idx: int) -> tuple[_ArrowBatchAccessor, int] | None:
         accessors = self._arrow_accessors
         if accessors is None:
-            return _BATCH_SKIP
+            return None
         if self._arrow_reader_is_file:
             batch_i, rel = divmod(table_idx, _DEFAULT_BATCH_ROWS)
             acc = accessors.get(batch_i)
             if acc is None:
                 reader = self._arrow_reader
                 if reader is None or batch_i < 0 or batch_i >= int(reader.num_record_batches):
-                    return _BATCH_SKIP
+                    return None
                 acc = _ArrowBatchAccessor(reader.get_batch(batch_i))
                 if len(accessors) >= _ARROW_ACCESSOR_CACHE_MAX:
                     oldest_key = next(iter(accessors))
@@ -1512,7 +1662,7 @@ class PyTreeLoader(BaseItemLoader):
                 # Non-uniform batch sizes: scan batches to locate exact row.
                 reader = self._arrow_reader
                 if reader is None:
-                    return _BATCH_SKIP
+                    return None
                 running = 0
                 for bi in range(int(reader.num_record_batches)):
                     b_acc = accessors.get(bi)
@@ -1523,19 +1673,26 @@ class PyTreeLoader(BaseItemLoader):
                             accessors.pop(oldest_key).close()
                         accessors[bi] = b_acc
                     if running <= table_idx < running + b_acc.num_rows:
-                        return b_acc.get_row(table_idx - running)
+                        return b_acc, table_idx - running
                     running += b_acc.num_rows
-                return _BATCH_SKIP
-            return acc.get_row(rel)
+                return None
+            return acc, rel
         ends = self._arrow_stream_ends
         if not ends or table_idx < 0 or table_idx >= ends[-1]:
-            return _BATCH_SKIP
+            return None
         batch_i = bisect_right(ends, table_idx)
         acc = accessors.get(batch_i)
         if acc is None:
-            return _BATCH_SKIP
+            return None
         base = ends[batch_i - 1] if batch_i > 0 else 0
-        return acc.get_row(table_idx - base)
+        return acc, table_idx - base
+
+    def _extract_arrow_row(self, table_idx: int) -> Any:
+        located = self._locate_arrow_batch_row(table_idx)
+        if located is None:
+            return _BATCH_SKIP
+        acc, rel = located
+        return self._apply_custom_serializers_to_arrow_row(acc.get_row(rel))
 
     def _setup_arrow_accessors(self, reader: Any, is_file: bool, chunk_index: int) -> None:
         self._arrow_reader = reader
@@ -1567,15 +1724,15 @@ class PyTreeLoader(BaseItemLoader):
         """Serve a single row directly from zero-copy Arrow IPC buffers (file or legacy stream)."""
         if chunk_index in self._no_arrow_chunks:
             return _BATCH_SKIP
+        has_custom = getattr(self, "_has_custom_serializers", False)
+        is_arrow_only = self._offsets is not None and len(self._offsets) >= 2 and self._offsets[0] == self._offsets[-1]
+        if has_custom and not is_arrow_only:
+            self._no_arrow_chunks.add(chunk_index)
+            return _BATCH_SKIP
         if self._arrow_reader is None or self._arrow_reader_index != chunk_index:
             self._clear_arrow_footer()
             if not _PYARROW_AVAILABLE:
-                if (
-                    _arrow_footer_span(view) is not None
-                    and self._offsets is not None
-                    and len(self._offsets) >= 2
-                    and self._offsets[0] == self._offsets[-1]
-                ):
+                if _arrow_footer_span(view) is not None and is_arrow_only:
                     raise ModuleNotFoundError(
                         "Chunk contains an Arrow-only IPC payload (LDARW01) that requires 'pyarrow'. "
                         "Install it with: pip install pyarrow"
@@ -1685,9 +1842,13 @@ class PyTreeLoader(BaseItemLoader):
         """Probe only the 12-byte trailer for an Arrow IPC footer on a non-mmap chunk."""
         if chunk_index in self._no_arrow_chunks:
             return _BATCH_SKIP
+        has_custom = getattr(self, "_has_custom_serializers", False)
+        arrow_only_offsets = offsets is not None and len(offsets) >= 2 and offsets[0] == offsets[-1]
+        if has_custom and not arrow_only_offsets:
+            self._no_arrow_chunks.add(chunk_index)
+            return _BATCH_SKIP
         if self._arrow_reader is not None and self._arrow_reader_index == chunk_index:
             return self._extract_arrow_row(table_idx)
-        arrow_only_offsets = offsets is not None and len(offsets) >= 2 and offsets[0] == offsets[-1]
         if not _PYARROW_AVAILABLE and not arrow_only_offsets:
             self._no_arrow_chunks.add(chunk_index)
             return _BATCH_SKIP
@@ -1921,6 +2082,350 @@ class PyTreeLoader(BaseItemLoader):
             return self._unflatten(data)
         return tree_unflatten(data, self._data_spec)
 
+    def _load_arrow_item_into(self, slot: Any, row_idx: int, chunk_index: int, table_idx: int) -> bool:
+        """Zero-copy direct decode of one Arrow-only IPC row into ``slot`` at ``row_idx``."""
+        if chunk_index in self._no_arrow_chunks or not _PYARROW_AVAILABLE:
+            return False
+        data_spec = self._data_spec
+        if (
+            not isinstance(slot, dict)
+            or not isinstance(data_spec, TreeSpec)
+            or data_spec.type is not dict
+            or not all(c.is_leaf() for c in data_spec.children_specs)
+        ):
+            return False
+        keys = data_spec.context
+        slist = self._serializers_list
+        if len(slot) != len(keys) or len(keys) != len(slist):
+            return False
+        for col_name in keys:
+            if col_name not in slot:
+                return False
+
+        if self._arrow_reader is None or self._arrow_reader_index != chunk_index:
+            self._clear_arrow_footer()
+            view = self._mmap_view
+            if view is None:
+                if self._mmap is None:
+                    return False
+                view = memoryview(self._mmap)
+                self._mmap_view = view
+            opened = open_arrow_footer_reader(view)
+            if opened is None:
+                self._no_arrow_chunks.add(chunk_index)
+                return False
+            reader, is_file = opened
+            self._setup_arrow_accessors(reader, is_file, chunk_index)
+
+        located = self._locate_arrow_batch_row(table_idx)
+        if located is None:
+            return False
+        acc, rel = located
+        zero_copy_cols = acc._zero_copy_cols
+
+        # Pass 1: pre-validate every column BEFORE mutating any slot tensor or invoking decoders.
+        deser_ops: list[tuple[Callable[[Any, torch.Tensor], bool], torch.Tensor, Any, Any, int]] = []
+        scalar_ops: list[tuple[str, torch.Tensor, Any, int]] = []
+        for col_name, serializer in zip(keys, slist):
+            leaf_tensor = slot[col_name]
+            if (
+                not isinstance(leaf_tensor, torch.Tensor)
+                or leaf_tensor.device.type != "cpu"
+                or leaf_tensor.ndim < 1
+                or row_idx < 0
+                or row_idx >= leaf_tensor.shape[0]
+            ):
+                return False
+            col_info = zero_copy_cols.get(col_name)
+            if col_info is None:
+                return False
+            kind, payload = col_info
+            dst = leaf_tensor[row_idx]
+
+            deser_into = getattr(serializer, "deserialize_into", None)
+            if callable(deser_into):
+                if kind != "binary" or dst.dtype != torch.uint8 or not dst.is_contiguous():
+                    return False
+                expected_shape = getattr(serializer, "output_shape", None)
+                if expected_shape is not None and tuple(dst.shape) != tuple(expected_shape):
+                    return False
+                omv, dmv, off = payload
+                deser_ops.append((deser_into, dst, omv, dmv, off))
+                continue
+
+            ser_type = type(serializer)
+            if ser_type is IntegerSerializer:
+                if kind != "int" or leaf_tensor.ndim != 1 or leaf_tensor.dtype != torch.int64:
+                    return False
+                mv, off = payload
+                scalar_ops.append(("int", leaf_tensor, mv, off))
+                continue
+
+            if ser_type is FloatSerializer:
+                if kind != "float" or leaf_tensor.ndim != 1 or leaf_tensor.dtype != torch.float64:
+                    return False
+                mv, off = payload
+                scalar_ops.append(("float", leaf_tensor, mv, off))
+                continue
+
+            if ser_type is BooleanSerializer:
+                if kind != "bool" or leaf_tensor.ndim != 1 or leaf_tensor.dtype != torch.bool:
+                    return False
+                bmv, off = payload
+                scalar_ops.append(("bool", leaf_tensor, bmv, off))
+                continue
+
+            return False
+
+        # Pass 2: write directly into slot (decoders first so a False return avoids partial scalar writes).
+        for deser_into, dst, omv, dmv, off in deser_ops:
+            b_start = omv[off + rel]
+            b_end = omv[off + rel + 1]
+            with dmv[b_start:b_end] as leaf_mv:
+                if not deser_into(leaf_mv, dst):
+                    return False
+        for kind, leaf_tensor, mv, off in scalar_ops:
+            pos = off + rel
+            if kind == "int":
+                leaf_tensor[row_idx] = mv[pos]
+            elif kind == "float":
+                leaf_tensor[row_idx] = float(mv[pos])
+            else:
+                leaf_tensor[row_idx] = bool((mv[pos >> 3] >> (pos & 7)) & 1)
+        return True
+
+    def load_item_into(
+        self,
+        slot: Any,
+        row_idx: int,
+        index: int,
+        chunk_index: int,
+        chunk_filepath: str,
+        begin: int,
+        filesize_bytes: int,
+        encryption: Encryption | None = None,
+    ) -> bool:
+        """Decode one item directly from mmap into preallocated batch ``slot`` at ``row_idx``.
+
+        Returns ``True`` on success, or ``False`` (leaving ``slot`` untouched / signaling the
+        caller to fall back to ``load_item_from_chunk`` + ``copy_items_into_slot``) when the
+        chunk or schema requires buffered deserialization (e.g. encryption, framed zstd, MDS,
+        or variable-shape fields).
+        """
+        if self._is_encrypted or self._is_mds or self._sample_compression or encryption is not None:
+            return False
+
+        offset = (1 + (index - begin) if index >= begin else index + 1) * 4
+        if chunk_filepath != self._chunk_filepath:
+            self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+            self._skip_batched_chunk = None
+            cached = self._mapped.get(chunk_index)
+            if cached is not None and cached[2] == chunk_filepath:
+                self._close_non_mmap_handle()
+                self._apply_mapped_chunk(chunk_index, cached)
+            elif chunk_index in self._mmap_allowed_chunks:
+                self._chunk_filepath = None
+                if not self._posix_fast:
+                    self._close_open_chunk()
+                else:
+                    self._close_non_mmap_handle()
+                    self._clear_arrow_footer()
+                    self._chunk_rows = None
+                    self._chunk_rows_index = None
+                    self._win_start = 0
+                self._ensure_chunk_mmap(chunk_filepath, chunk_index, make_current=True)
+            else:
+                return False
+
+        if self._mmap is None or self._offsets is None:
+            return False
+        if chunk_index in self._framed_meta and self._framed_meta[chunk_index] is not None:
+            return False
+
+        table_idx = offset // 4 - 1
+        start = self._offsets[table_idx]
+        end = self._offsets[table_idx + 1]
+        if start == end:
+            if len(self._offsets) >= 2 and self._offsets[0] == self._offsets[-1]:
+                return self._load_arrow_item_into(slot, row_idx, chunk_index, table_idx)
+            return False
+
+        leaves, spec = tree_flatten(slot)
+        slist = self._serializers_list
+        if spec != self._data_spec or len(leaves) != len(slist):
+            return False
+
+        view = self._mmap_view
+        if view is None:
+            view = memoryview(self._mmap)
+            self._mmap_view = view
+
+        with view[start:end] as raw_item_data:
+            raw_len = len(raw_item_data)
+            if raw_len < self._shift_idx:
+                return False
+
+            sizes_struct = getattr(self, "_sizes_struct", None)
+            if sizes_struct is not None:
+                sizes = sizes_struct.unpack_from(raw_item_data, 0)
+            elif self._sizes_fmt is not None:
+                sizes = struct.unpack_from(self._sizes_fmt, raw_item_data, 0)
+            else:
+                return False
+
+            if len(sizes) != len(leaves):
+                return False
+
+            # Pass 1: pre-validate EVERY leaf BEFORE mutating ANY slot tensor or invoking decoders.
+            deser_ops: list[tuple[Callable[[Any, torch.Tensor], bool], torch.Tensor, int, int]] = []
+            copy_ops: list[tuple[torch.Tensor, int, int]] = []
+            scalar_ops: list[tuple[int, torch.Tensor, int]] = []
+            idx = self._shift_idx
+
+            for size, serializer, leaf_tensor in zip(sizes, slist, leaves):
+                leaf_start = idx
+                leaf_end = idx + size
+                if leaf_end > raw_len:
+                    return False
+                idx = leaf_end
+
+                if (
+                    not isinstance(leaf_tensor, torch.Tensor)
+                    or leaf_tensor.device.type != "cpu"
+                    or leaf_tensor.ndim < 1
+                    or row_idx < 0
+                    or row_idx >= leaf_tensor.shape[0]
+                ):
+                    return False
+
+                dst = leaf_tensor[row_idx]
+                deser_into = getattr(serializer, "deserialize_into", None)
+                if callable(deser_into):
+                    if dst.dtype != torch.uint8 or not dst.is_contiguous():
+                        return False
+                    expected_shape = getattr(serializer, "output_shape", None)
+                    if expected_shape is not None and tuple(dst.shape) != tuple(expected_shape):
+                        return False
+                    deser_ops.append((deser_into, dst, leaf_start, leaf_end))
+                    continue
+
+                ser_type = type(serializer)
+                if ser_type is NoHeaderTensorSerializer:
+                    dt = serializer._dtype
+                    if (
+                        dt is None
+                        or dst.ndim != 1
+                        or dst.dtype != dt
+                        or not dst.is_contiguous()
+                        or dst.numel() * dst.element_size() != size
+                    ):
+                        return False
+                    copy_ops.append((dst, leaf_start, size))
+                    continue
+
+                if ser_type is NoHeaderNumpySerializer:
+                    np_dt = serializer._dtype
+                    if np_dt is None:
+                        return False
+                    expected_torch_dt = _NUMPY_TO_TORCH_DTYPE.get(np.dtype(np_dt))
+                    if (
+                        expected_torch_dt is None
+                        or dst.ndim != 1
+                        or dst.dtype != expected_torch_dt
+                        or not dst.is_contiguous()
+                        or dst.numel() * dst.element_size() != size
+                    ):
+                        return False
+                    copy_ops.append((dst, leaf_start, size))
+                    continue
+
+                if ser_type is TensorSerializer:
+                    if size < 8:
+                        return False
+                    dtype_idx, rank = _TENSOR_HEADER_STRUCT.unpack_from(raw_item_data, leaf_start)
+                    dt = _TORCH_DTYPES_MAPPING.get(dtype_idx)
+                    data_offset = 8 + rank * 4
+                    if (
+                        dt is None
+                        or rank != dst.ndim
+                        or data_offset > size
+                        or dst.dtype != dt
+                        or not dst.is_contiguous()
+                    ):
+                        return False
+                    shape = struct.unpack_from(f">{rank}I", raw_item_data, leaf_start + 8) if rank > 0 else ()
+                    payload_size = size - data_offset
+                    if shape != tuple(dst.shape) or dst.numel() * dst.element_size() != payload_size:
+                        return False
+                    copy_ops.append((dst, leaf_start + data_offset, payload_size))
+                    continue
+
+                if ser_type is NumpySerializer:
+                    if size < 8:
+                        return False
+                    dtype_idx, rank = _NUMPY_HEADER_STRUCT.unpack_from(raw_item_data, leaf_start)
+                    np_dt = _NUMPY_DTYPES_MAPPING.get(dtype_idx)
+                    if np_dt is None:
+                        return False
+                    expected_torch_dt = _NUMPY_TO_TORCH_DTYPE.get(np.dtype(np_dt))
+                    data_offset = 8 + rank * 4
+                    if (
+                        expected_torch_dt is None
+                        or rank != dst.ndim
+                        or data_offset > size
+                        or dst.dtype != expected_torch_dt
+                        or not dst.is_contiguous()
+                    ):
+                        return False
+                    shape = struct.unpack_from(f"={rank}I", raw_item_data, leaf_start + 8) if rank > 0 else ()
+                    payload_size = size - data_offset
+                    if shape != tuple(dst.shape) or dst.numel() * dst.element_size() != payload_size:
+                        return False
+                    copy_ops.append((dst, leaf_start + data_offset, payload_size))
+                    continue
+
+                if ser_type is IntegerSerializer:
+                    if leaf_tensor.ndim != 1 or leaf_tensor.dtype != torch.int64 or size != 8:
+                        return False
+                    scalar_ops.append((0, leaf_tensor, leaf_start))
+                    continue
+
+                if ser_type is FloatSerializer:
+                    if leaf_tensor.ndim != 1 or leaf_tensor.dtype != torch.float64 or size != 8:
+                        return False
+                    scalar_ops.append((1, leaf_tensor, leaf_start))
+                    continue
+
+                if ser_type is BooleanSerializer:
+                    if leaf_tensor.ndim != 1 or leaf_tensor.dtype != torch.bool or size != 1:
+                        return False
+                    scalar_ops.append((2, leaf_tensor, leaf_start))
+                    continue
+
+                return False
+
+            # Pass 2: execute validated writes (zero warnings on read-only mmap, 0-D safe).
+            for deser_into, dst, leaf_start, leaf_end in deser_ops:
+                with raw_item_data[leaf_start:leaf_end] as leaf_mv:
+                    if not deser_into(leaf_mv, dst):
+                        return False
+
+            for dst, p_start, nbytes in copy_ops:
+                if nbytes > 0:
+                    dst.reshape(-1).view(torch.uint8).numpy()[:] = np.frombuffer(
+                        raw_item_data, dtype=np.uint8, count=nbytes, offset=p_start
+                    )
+
+            for kind, leaf_tensor, leaf_start in scalar_ops:
+                if kind == 0:
+                    leaf_tensor[row_idx] = _I64_STRUCT.unpack_from(raw_item_data, leaf_start)[0]
+                elif kind == 1:
+                    leaf_tensor[row_idx] = _F64_STRUCT.unpack_from(raw_item_data, leaf_start)[0]
+                else:
+                    leaf_tensor[row_idx] = _U8_STRUCT.unpack_from(raw_item_data, leaf_start)[0] != 0
+
+        return True
+
     def _ensure_chunk_mmap(self, chunk_filepath: str, chunk_index: int, *, make_current: bool) -> None:
         """Map ``chunk_filepath`` into the LRU; optionally make it the active item mapping."""
         cached = self._mapped.get(chunk_index)
@@ -1972,9 +2477,9 @@ class PyTreeLoader(BaseItemLoader):
         madvise_mmap(chunk_mmap, willneed=self._posix_willneed)
         self._mapped[chunk_index] = (chunk_mmap, offsets, chunk_filepath)
         self._mapped.move_to_end(chunk_index)
-        self._evict_mapped_chunks(protect=None if make_current else chunk_index)
         if make_current:
             self._apply_mapped_chunk(chunk_index, self._mapped[chunk_index])
+        self._evict_mapped_chunks(protect=chunk_index)
 
     def _apply_mapped_chunk(self, chunk_index: int, cached: tuple[mmap.mmap, list[int], str]) -> None:
         self._clear_item_page()
@@ -2225,6 +2730,12 @@ class PyTreeLoader(BaseItemLoader):
         data_spec = getattr(self, "_data_spec", None)
         if isinstance(data_spec, TreeSpec):
             self._unflatten = _compile_treespec_unflatten(data_spec)
+        if not hasattr(self, "_custom_arrow_paths"):
+            self._custom_arrow_paths = None
+            if getattr(self, "_has_custom_serializers", False) and isinstance(data_spec, TreeSpec):
+                all_paths = _treespec_leaf_paths(data_spec)
+                if all_paths is not None and len(all_paths) == len(slist):
+                    self._custom_arrow_paths = tuple((all_paths[i], i) for i in self._custom_serializer_indices)
         sizes_fmt = getattr(self, "_sizes_fmt", None)
         self._sizes_struct = struct.Struct(sizes_fmt) if sizes_fmt else None
 
@@ -2481,6 +2992,97 @@ class TokensLoader(BaseItemLoader):
             data = np.frombuffer(buffer, dtype=self._dtype, count=self._block_size, offset=offset).copy()  # type: ignore
 
         return data
+
+    def _tokens_dtype_matches(self, tensor_dtype: torch.dtype) -> bool:
+        dtype: Any = self._dtype
+        assert dtype is not None
+        if self._serializer_name == "no_header_tensor":
+            return bool(tensor_dtype == dtype)
+        expected = _NUMPY_TO_TORCH_DTYPE.get(dtype if isinstance(dtype, np.dtype) else np.dtype(dtype))
+        return expected is not None and tensor_dtype == expected
+
+    def _ensure_chunk_memmap(self, chunk_index: int, chunk_filepath: str, filesize_bytes: int) -> np.memmap:
+        mm = self._mmaps.get(chunk_index)
+        if mm is None or chunk_index not in self._buffers:
+            if chunk_filepath in self._chunk_filepaths and not os.path.isfile(chunk_filepath):
+                del self._chunk_filepaths[chunk_filepath]
+
+            if chunk_filepath not in self._chunk_filepaths:
+                self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+                self._chunk_filepaths[chunk_filepath] = True
+
+            self._load_chunk(chunk_index, chunk_filepath)
+            mm = self._mmaps.get(chunk_index)
+            if mm is None:
+                self._mmaps.pop(chunk_index, None)
+                self._load_chunk(chunk_index, chunk_filepath)
+                mm = self._mmaps[chunk_index]
+        return mm
+
+    def load_item_into(
+        self,
+        dst: torch.Tensor,
+        index: int,
+        chunk_index: int,
+        chunk_filepath: str,
+        begin: int,
+        filesize_bytes: int,
+    ) -> bool:
+        """Copy one token block directly from the chunk memmap into preallocated ``dst``."""
+        assert self._block_size
+        assert self._dtype is not None
+        if (
+            not isinstance(dst, torch.Tensor)
+            or dst.device.type != "cpu"
+            or not dst.is_contiguous()
+            or dst.shape != (self._block_size,)
+            or not self._tokens_dtype_matches(dst.dtype)
+        ):
+            return False
+
+        chunk_index = _as_chunk_index(chunk_index)
+        mm = self._ensure_chunk_memmap(chunk_index, chunk_filepath, filesize_bytes)
+        block_bytes = self._dtype.itemsize * self._block_size
+        offset = (index - begin) * block_bytes
+        dst.view(torch.uint8).numpy().reshape(-1)[:] = mm[offset : offset + block_bytes]
+        return True
+
+    def load_batch_into(
+        self,
+        dst_slot: torch.Tensor,
+        start_row: int,
+        indices: list[int],
+        chunk_index: int,
+        chunk_filepath: str,
+        begin: int,
+        filesize_bytes: int,
+    ) -> bool:
+        """Copy multiple token blocks from one chunk directly into ``dst_slot[start_row:]`` in C."""
+        assert self._block_size
+        assert self._dtype is not None
+        if (
+            not isinstance(dst_slot, torch.Tensor)
+            or dst_slot.device.type != "cpu"
+            or not dst_slot.is_contiguous()
+            or dst_slot.ndim != 2
+            or dst_slot.shape[1] != self._block_size
+            or start_row < 0
+            or start_row + len(indices) > dst_slot.shape[0]
+            or not self._tokens_dtype_matches(dst_slot.dtype)
+        ):
+            return False
+
+        chunk_index = _as_chunk_index(chunk_index)
+        mm = self._ensure_chunk_memmap(chunk_index, chunk_filepath, filesize_bytes)
+        block_bytes = self._dtype.itemsize * self._block_size
+        n_blocks = mm.size // block_bytes
+        src_2d = mm[: n_blocks * block_bytes].reshape(n_blocks, block_bytes)
+        dst_2d = dst_slot.view(torch.uint8).numpy().reshape(dst_slot.shape[0], block_bytes)
+        row = start_row
+        for idx in indices:
+            dst_2d[row] = src_2d[idx - begin]
+            row += 1
+        return True
 
     def delete(self, chunk_index: int, chunk_filepath: str) -> None:
         chunk_index = _as_chunk_index(chunk_index)
