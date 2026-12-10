@@ -703,7 +703,13 @@ class CacheSharedState:
                 generation=gen,
             )
 
-    def mark_ready(self, chunk_index: int, actual_bytes: int) -> None:
+    def mark_ready(
+        self,
+        chunk_index: int,
+        actual_bytes: int,
+        *,
+        claim_slot_if_absent: bool = False,
+    ) -> None:
         self._ensure_fork_safe()
         if not (0 <= chunk_index < self._n_chunks):
             return
@@ -716,12 +722,13 @@ class CacheSharedState:
                 if prev_state in (CHUNK_DOWNLOADING, CHUNK_READY, CHUNK_EVICTABLE, CHUNK_EVICTING)
                 else 0
             )
+            new_slots = rslots + 1 if (claim_slot_if_absent and prev_state == CHUNK_ABSENT) else rslots
             self._state[chunk_index] = CHUNK_READY
             self._size_bytes[chunk_index] = actual
             clock += 1
             self._last_access[chunk_index] = clock
             self._write_header_locked(
-                reserved_slots=rslots,
+                reserved_slots=new_slots,
                 used_bytes=max(0, ubytes - prev_bytes + actual),
                 max_cache_bytes=max_b,
                 access_clock=clock,
@@ -772,7 +779,7 @@ class CacheSharedState:
                 generation=gen,
             )
 
-    def mark_absent(self, chunk_index: int) -> int:
+    def mark_absent(self, chunk_index: int, *, release_slot: bool = False) -> int:
         """Mark ``chunk_index`` removed from disk and subtract its bytes from ``used_bytes``."""
         self._ensure_fork_safe()
         if not (0 <= chunk_index < self._n_chunks):
@@ -787,8 +794,9 @@ class CacheSharedState:
             )
             self._state[chunk_index] = CHUNK_ABSENT
             self._size_bytes[chunk_index] = 0
+            new_slots = max(0, rslots - 1) if (release_slot and prev_state != CHUNK_ABSENT) else rslots
             self._write_header_locked(
-                reserved_slots=rslots,
+                reserved_slots=new_slots,
                 used_bytes=max(0, ubytes - prev_bytes),
                 max_cache_bytes=max_b,
                 access_clock=clock,
@@ -801,12 +809,80 @@ class CacheSharedState:
     # Atomic slot budgeting (replaces .litdata_cache_slots + scandir)
     # ------------------------------------------------------------------
 
-    def acquire_slot(self, max_slots: int) -> bool:
+    def try_claim_download(
+        self,
+        chunk_index: int,
+        expected_bytes: int,
+        max_slots: int,
+        *,
+        force: bool = False,
+    ) -> str:
+        """Atomically claim a download slot tied to ``chunk_index``'s lifecycle.
+
+        Returns one of:
+        - ``"acquired"``: transitioned ``ABSENT -> DOWNLOADING`` and reserved 1 slot.
+        - ``"present"``: chunk is already ``READY`` or ``EVICTABLE`` (0 slots acquired).
+        - ``"in_flight"``: another worker already owns the slot and is downloading it.
+        - ``"busy"``: chunk is currently ``EVICTING``; caller should retry briefly.
+        - ``"full"``: ``reserved_slots >= max_slots`` and ``force=False``.
+        """
+        self._ensure_fork_safe()
+        if not (0 <= chunk_index < self._n_chunks):
+            return "full"
+        limit = max(1, int(max_slots))
+        expected = max(0, int(expected_bytes))
+        with self._lock.acquire():
+            _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
+            prev_state = int(self._state[chunk_index])
+            if prev_state in (CHUNK_READY, CHUNK_EVICTABLE):
+                return "present"
+            if prev_state == CHUNK_DOWNLOADING:
+                return "in_flight"
+            if prev_state == CHUNK_EVICTING:
+                return "busy"
+            if not force and rslots >= limit:
+                return "full"
+            self._state[chunk_index] = CHUNK_DOWNLOADING
+            self._size_bytes[chunk_index] = expected
+            clock += 1
+            self._last_access[chunk_index] = clock
+            self._write_header_locked(
+                reserved_slots=rslots + 1,
+                used_bytes=ubytes + expected,
+                max_cache_bytes=max_b,
+                access_clock=clock,
+                initialized=1,
+                generation=gen,
+            )
+            return "acquired"
+
+    def abort_download(self, chunk_index: int) -> None:
+        """Release a slot claimed by ``try_claim_download`` if download failed."""
+        self._ensure_fork_safe()
+        if not (0 <= chunk_index < self._n_chunks):
+            return
+        with self._lock.acquire():
+            _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
+            if int(self._state[chunk_index]) != CHUNK_DOWNLOADING:
+                return
+            prev_bytes = int(self._size_bytes[chunk_index])
+            self._state[chunk_index] = CHUNK_ABSENT
+            self._size_bytes[chunk_index] = 0
+            self._write_header_locked(
+                reserved_slots=max(0, rslots - 1),
+                used_bytes=max(0, ubytes - prev_bytes),
+                max_cache_bytes=max_b,
+                access_clock=clock,
+                initialized=init_flag,
+                generation=gen,
+            )
+
+    def acquire_slot(self, max_slots: int, *, force: bool = False) -> bool:
         self._ensure_fork_safe()
         limit = max(1, int(max_slots))
         with self._lock.acquire():
             _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
-            if rslots < limit:
+            if force or rslots < limit:
                 self._write_header_locked(
                     reserved_slots=rslots + 1,
                     used_bytes=ubytes,
@@ -904,10 +980,11 @@ class CacheSharedState:
             return 0
         with self._lock.acquire():
             _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
-            prev_bytes = int(self._size_bytes[chunk_index])
+            prev_state = int(self._state[chunk_index])
+            prev_bytes = int(self._size_bytes[chunk_index]) if prev_state != CHUNK_ABSENT else 0
             self._state[chunk_index] = CHUNK_ABSENT
             self._size_bytes[chunk_index] = 0
-            new_slots = max(0, rslots - 1) if release_slot else rslots
+            new_slots = max(0, rslots - 1) if (release_slot and prev_state != CHUNK_ABSENT) else rslots
             self._write_header_locked(
                 reserved_slots=new_slots,
                 used_bytes=max(0, ubytes - prev_bytes),

@@ -157,10 +157,11 @@ def test_download_defers_when_no_slot_available(tmpdir, monkeypatch):
     if os.path.exists(chunk_path):
         os.remove(chunk_path)
 
-    monkeypatch.setattr(thread, "_acquire_cache_slot", lambda timeout_s=30.0: False)
+    if thread._cache_state is None:
+        monkeypatch.setattr(thread, "_acquire_cache_slot", lambda timeout_s=30.0, allow_overcommit=False: False)
     thread._download_chunk_indexes([0])
     assert downloaded == []
-    assert thread._to_download_queue.get_nowait() == 0
+    assert list(thread._deferred_chunks) == [0]
 
 
 def test_apply_delete_releases_slot_only_when_file_existed(tmpdir):
@@ -169,6 +170,8 @@ def test_apply_delete_releases_slot_only_when_file_existed(tmpdir):
     _enable_slot_budget(thread, max_slots=2)
     assert thread._acquire_cache_slot(timeout_s=1.0) is True
     assert thread._acquire_cache_slot(timeout_s=1.0) is True
+    if thread._cache_state is not None:
+        thread._cache_state.mark_ready(0, 100)
 
     path, _, _ = thread._config[ChunkedIndex(index=-1, chunk_index=0)]
     assert os.path.exists(path)

@@ -100,6 +100,7 @@ class PrepareChunksThread(Thread):
         self._worker_env = worker_env if worker_env is not None else _WorkerEnv.detect()
 
         self._chunks_index_to_be_deleted: deque[int] = deque()
+        self._deferred_chunks: deque[int] = deque()
         self._max_cache_size = max_cache_size
         self._parent_cache_dir = os.path.dirname(self._config._cache_dir)
         self._to_download_queue: Queue = Queue()
@@ -278,7 +279,11 @@ class PrepareChunksThread(Thread):
         try:
             if self._cache_state is not None:
                 orig_idx = self._config._to_original_chunk_index(chunk_index)
-                self._cache_state.mark_ready(orig_idx, self._chunk_byte_size(chunk_index))
+                self._cache_state.mark_ready(
+                    orig_idx,
+                    self._chunk_byte_size(chunk_index),
+                    claim_slot_if_absent=self._slot_budget_enabled(),
+                )
                 self._approx_cache_bytes = self._cache_state.used_bytes
                 self._cache_bytes_initialized = True
                 return
@@ -287,11 +292,14 @@ class PrepareChunksThread(Thread):
         except Exception as e:
             logger.debug(f"_note_chunk_added({chunk_index}) failed: {e}")
 
-    def _note_chunk_removed(self, chunk_index: int) -> None:
+    def _note_chunk_removed(self, chunk_index: int, *, release_slot: bool = False) -> None:
         try:
             if self._cache_state is not None:
                 orig_idx = self._config._to_original_chunk_index(chunk_index)
-                self._cache_state.mark_absent(orig_idx)
+                self._cache_state.mark_absent(
+                    orig_idx,
+                    release_slot=release_slot and self._slot_budget_enabled(),
+                )
                 self._approx_cache_bytes = self._cache_state.used_bytes
                 self._cache_bytes_initialized = True
                 return
@@ -338,11 +346,15 @@ class PrepareChunksThread(Thread):
             if compressed != chunk_filepath:
                 with suppress(FileNotFoundError, PermissionError):
                     os.remove(compressed)
-            self._note_chunk_removed(chunk_index)
-            # Only free a slot when we removed a real file that was counted toward
-            # the budget. Force-redownload keeps the reservation for the replacement.
-            if release_slot and file_existed:
-                self._release_cache_slot()
+            if self._cache_state is not None:
+                # Atomically transitions state -> ABSENT and frees the slot iff previously occupied.
+                self._note_chunk_removed(chunk_index, release_slot=release_slot)
+            else:
+                self._note_chunk_removed(chunk_index)
+                # Only free a slot when we removed a real file that was counted toward
+                # the budget. Force-redownload keeps the reservation for the replacement.
+                if release_slot and file_existed:
+                    self._release_cache_slot()
         except (FileNotFoundError, PermissionError) as e:
             logger.debug(f"_apply_delete({chunk_index}): could not remove data file: {e}")
 
@@ -430,7 +442,8 @@ class PrepareChunksThread(Thread):
         max_cache_size = self._max_cache_size
         chunks = self._config._chunks or []
         mean_chunk = max(1, int(self._config.num_bytes // max(1, len(chunks))))
-        n_workers = max(1, self._worker_env.world_size)
+        local_ranks = max(1, self._distributed_env.world_size // max(1, self._distributed_env.num_nodes))
+        n_workers = max(1, local_ranks * max(1, self._worker_env.world_size))
         budget_chunks = max(1, int(max_cache_size // mean_chunk))
         per_worker = max(1, budget_chunks // n_workers)
         # Floor at 2 so tiny budgets still allow one in-flight + one retained chunk.
@@ -567,25 +580,60 @@ class PrepareChunksThread(Thread):
             if compressed_path != chunk_filepath:
                 with suppress(FileNotFoundError, PermissionError):
                     os.remove(compressed_path)
-            self._cache_state.finish_evict(orig_cid, release_slot=file_existed)
+            self._cache_state.finish_evict(orig_cid, release_slot=True)
             self._approx_cache_bytes = self._cache_state.used_bytes
             if local_cid is not None:
                 self.clear_chunk_ready(local_cid)
                 self._cleanup_download_locks(chunk_filepath, local_cid)
             return file_existed
         except FileNotFoundError:
-            self._cache_state.finish_evict(orig_cid, release_slot=False)
+            self._cache_state.finish_evict(orig_cid, release_slot=True)
             self._approx_cache_bytes = self._cache_state.used_bytes
             return False
         except PermissionError:
             self._cache_state.abort_evict(orig_cid)
             return False
 
-    def _acquire_cache_slot(self, timeout_s: float = 30.0) -> bool:
+    def _claim_cache_slot_for_chunk(
+        self,
+        chunk_index: int,
+        *,
+        timeout_s: float = 0.25,
+        allow_overcommit: bool = False,
+    ) -> str:
+        """Atomically claim a ``CacheSharedState`` slot tied to ``chunk_index``."""
+        assert self._cache_state is not None
+        orig_idx = self._config._to_original_chunk_index(chunk_index)
+        expected = self._chunk_byte_size(chunk_index)
+        max_slots = self._max_chunk_slots()
+        deadline = time() + timeout_s
+
+        while True:
+            status = self._cache_state.try_claim_download(orig_idx, expected, max_slots, force=False)
+            if status in ("acquired", "present", "in_flight"):
+                return status
+            # Try freeing a slot via finished local chunks or global LRU eviction.
+            self._maybe_delete_chunks(timeout=0.01)
+            self._evict_one_lru_chunk()
+            status = self._cache_state.try_claim_download(orig_idx, expected, max_slots, force=False)
+            if status in ("acquired", "present", "in_flight"):
+                return status
+            if time() >= deadline:
+                break
+            sleep(0.02)
+
+        if allow_overcommit:
+            return self._cache_state.try_claim_download(orig_idx, expected, max_slots, force=True)
+        return "full"
+
+    def _acquire_cache_slot(self, timeout_s: float = 0.25, *, allow_overcommit: bool = False) -> bool:
         """Reserve one chunk slot in the shared on-disk budget (multi-worker safe).
 
         Returns False if no slot could be reserved — caller must **not** download
-        and should re-queue the chunk index instead.
+        and should re-queue the chunk index instead. When ``allow_overcommit=True``
+        (only for a worker with zero ready chunks whose reader is blocked waiting
+        for forward progress), forces a single slot after trying eviction so
+        multi-rank DataLoader round-robin cannot deadlock when ``workers >= slots``.
         """
         if not self._slot_budget_enabled():
             return True
@@ -593,19 +641,25 @@ class PrepareChunksThread(Thread):
         deadline = time() + timeout_s
 
         if self._cache_state is not None:
-            while time() < deadline:
+            while True:
                 if self._cache_state.acquire_slot(max_slots):
                     return True
                 # Free a slot by deleting a finished local chunk or global LRU victim.
-                self._maybe_delete_chunks(timeout=0.02)
+                self._maybe_delete_chunks(timeout=0.01)
                 if self._cache_state.acquire_slot(max_slots):
                     return True
                 self._evict_one_lru_chunk()
+                if self._cache_state.acquire_slot(max_slots):
+                    return True
+                if time() >= deadline:
+                    break
                 sleep(0.02)
+            if allow_overcommit:
+                return self._cache_state.acquire_slot(max_slots, force=True)
             return False
 
         slots_path, lock_path = self._budget_paths()
-        while time() < deadline:
+        while True:
             try:
                 with FileLock(lock_path, timeout=0.2):
                     used = self._read_used_slots_unlocked(slots_path)
@@ -616,8 +670,19 @@ class PrepareChunksThread(Thread):
             except Timeout:
                 pass
             # Free a slot by deleting a fully-consumed chunk, then retry.
-            self._maybe_delete_chunks(timeout=0.05)
-            sleep(0.05)
+            self._maybe_delete_chunks(timeout=0.02)
+            if time() >= deadline:
+                break
+            sleep(0.02)
+        if allow_overcommit:
+            try:
+                with FileLock(lock_path, timeout=1.0):
+                    used = self._read_used_slots_unlocked(slots_path)
+                    with open(slots_path, "w", encoding="utf-8") as f:
+                        f.write(str(used + 1))
+            except Exception as e:
+                logger.debug(f"_acquire_cache_slot(overcommit) failed: {e}")
+            return True
         return False
 
     def _release_cache_slot(self) -> None:
@@ -648,6 +713,12 @@ class PrepareChunksThread(Thread):
         # refcount); ~5% overshoot from in-flight downloads is accepted.
         if self._cache_over_budget():
             return True
+        if (
+            self._cache_state is not None
+            and self._slot_budget_enabled()
+            and self._cache_state.used_slots >= self._max_chunk_slots()
+        ):
+            return True
         if self._delete_chunks_when_processed:
             return self._pre_download_counter >= self._max_pre_download - 1
         return False
@@ -665,6 +736,7 @@ class PrepareChunksThread(Thread):
 
         chunk_filepath, _, filesize_bytes = self._config[ChunkedIndex(index=-1, chunk_index=chunk_index)]
         download_lock_path = self._config.download_filepath(chunk_index) + ".lock"
+        claimed_slot = False
         try:
             with FileLock(download_lock_path, timeout=0):
                 # The chunk may have been fully downloaded by the time this
@@ -674,24 +746,29 @@ class PrepareChunksThread(Thread):
                     self.mark_chunk_ready(chunk_index)
                     return
 
-                had_file = os.path.exists(chunk_filepath)
-                # Replace in place: keep the existing disk-slot reservation when
-                # a partial/corrupt file occupied one. Missing files need a new
-                # slot before we download.
-                self._apply_delete(chunk_index, skip_lock=True, release_slot=False)
+                self._apply_delete(chunk_index, skip_lock=True, release_slot=True)
                 if _DEBUG:
                     print(
                         f"[Reader] Requested force download for {chunk_filepath} "
                         f"by {self._rank} at {datetime.now().isoformat()}"
                     )
 
-            if not had_file and not self._acquire_cache_slot():
-                # No budget left — retry later instead of exceeding max_cache_size.
-                self._force_download_queue.put(chunk_index)
-                sleep(0.05)
-                return
+            if self._slot_budget_enabled():
+                if self._cache_state is not None:
+                    status = self._claim_cache_slot_for_chunk(chunk_index, timeout_s=1.0, allow_overcommit=True)
+                    claimed_slot = status == "acquired"
+                else:
+                    claimed_slot = self._acquire_cache_slot(timeout_s=1.0, allow_overcommit=True)
 
-            self._config.download_chunk_from_index(chunk_index, skip_lock=True)
+            try:
+                self._config.download_chunk_from_index(chunk_index, skip_lock=True)
+            except BaseException:
+                if claimed_slot:
+                    if self._cache_state is not None:
+                        self._cache_state.abort_download(self._config._to_original_chunk_index(chunk_index))
+                    else:
+                        self._release_cache_slot()
+                raise
             self.mark_chunk_ready(chunk_index)
             self._note_chunk_added(chunk_index)
         except Timeout:
@@ -730,46 +807,111 @@ class PrepareChunksThread(Thread):
         chunk_indexes = list(dict.fromkeys(int(idx) for idx in chunk_indexes))
         # Respect the shared disk budget before bringing new bytes onto disk.
         pending: list[int] = []
+        claimed_slots: list[int] = []
         deferred: list[int] = []
         existed: dict[int, bool] = {}
-        for idx in chunk_indexes:
+        use_slot_budget = self._slot_budget_enabled()
+
+        for pos, idx in enumerate(chunk_indexes):
             path = self._config[ChunkedIndex(index=-1, chunk_index=idx)][0]
             already = os.path.exists(path)
             existed[idx] = already
             if already:
                 continue
-            if self._acquire_cache_slot():
-                # Another worker may have finished between the exists check and
-                # the slot reservation — drop the spare slot and skip download.
-                if os.path.exists(path):
-                    self._release_cache_slot()
-                    existed[idx] = True
-                    continue
+
+            if not use_slot_budget:
                 pending.append(idx)
+                continue
+
+            # Only the very first chunk when this worker has ZERO ready chunks in a
+            # multi-worker / multi-rank node is progress-critical (prevents DataLoader
+            # round-robin deadlock when sibling workers hold all disk slots).
+            local_ranks = max(1, self._distributed_env.world_size // max(1, self._distributed_env.num_nodes))
+            node_workers = local_ranks * max(1, self._worker_env.world_size)
+            is_critical = node_workers > 1 and self._pre_download_counter == 0 and pos == 0 and not pending
+
+            if self._cache_state is not None:
+                status = self._claim_cache_slot_for_chunk(
+                    idx,
+                    timeout_s=1.5 if is_critical else 0.25,
+                    allow_overcommit=is_critical,
+                )
+                if status == "present":
+                    if os.path.exists(path):
+                        existed[idx] = True
+                        continue
+                    # Stale state (file deleted externally): reset and re-claim once.
+                    orig_idx = self._config._to_original_chunk_index(idx)
+                    self._cache_state.mark_absent(orig_idx, release_slot=True)
+                    status = self._claim_cache_slot_for_chunk(
+                        idx,
+                        timeout_s=1.0 if is_critical else 0.25,
+                        allow_overcommit=is_critical,
+                    )
+                if status == "acquired":
+                    if os.path.exists(path):
+                        self._note_chunk_added(idx)
+                        existed[idx] = True
+                        continue
+                    pending.append(idx)
+                    claimed_slots.append(idx)
+                elif status == "in_flight":
+                    # Another worker already holds the slot and is downloading this chunk;
+                    # coordinate via download_chunk_from_index without double-counting slots.
+                    pending.append(idx)
+                else:
+                    # Preserve strict FIFO order: never skip ahead to download a later chunk
+                    # before an earlier chunk that the reader will need first.
+                    deferred.extend(chunk_indexes[pos:])
+                    break
             else:
-                # No disk slot — retry later instead of blowing past max_cache_size.
-                deferred.append(idx)
+                if self._acquire_cache_slot(
+                    timeout_s=1.5 if is_critical else 0.25,
+                    allow_overcommit=is_critical,
+                ):
+                    if os.path.exists(path):
+                        self._release_cache_slot()
+                        existed[idx] = True
+                        continue
+                    pending.append(idx)
+                    claimed_slots.append(idx)
+                else:
+                    deferred.extend(chunk_indexes[pos:])
+                    break
 
         t0 = self._timing.start()
-        with trace_span("prefetch", CAT_DOWNLOAD, chunks=len(pending)):
-            if pending:
-                if self._async_prefetch() and len(pending) > 1:
-                    download_chunk_indexes_concurrently(self._config, pending)
-                else:
-                    for chunk_index in pending:
-                        self._config.download_chunk_from_index(chunk_index)
+        try:
+            with trace_span("prefetch", CAT_DOWNLOAD, chunks=len(pending)):
+                if pending:
+                    if self._async_prefetch() and len(pending) > 1:
+                        download_chunk_indexes_concurrently(self._config, pending)
+                    else:
+                        for chunk_index in pending:
+                            self._config.download_chunk_from_index(chunk_index)
+        except BaseException:
+            # Release any slots claimed by this batch whose files were not written.
+            for cid in claimed_slots:
+                path = self._config[ChunkedIndex(index=-1, chunk_index=cid)][0]
+                if not os.path.exists(path):
+                    if self._cache_state is not None:
+                        self._cache_state.abort_download(self._config._to_original_chunk_index(cid))
+                    else:
+                        self._release_cache_slot()
+            raise
         self._timing.record("chunk_download_s", t0)
         # Finalize only chunks we own / already had — not deferred ones.
+        deferred_set = set(deferred)
         for chunk_index, was_there in existed.items():
-            if chunk_index in deferred:
+            if chunk_index in deferred_set:
                 continue
             self._finalize_downloaded_chunk(chunk_index, existed=was_there)
         if deferred:
-            # Avoid a tight requeue spin when every worker is waiting on a slot.
+            # Requeue at the FRONT of `_deferred_chunks` in exact original order so the
+            # reader's next-needed chunk is never inverted behind future prefetch chunks.
             if not pending:
-                sleep(0.05)
-            for chunk_index in deferred:
-                self._to_download_queue.put(chunk_index)
+                sleep(0.02)
+            for chunk_index in reversed(deferred):
+                self._deferred_chunks.appendleft(chunk_index)
 
     def prefetch_error(self) -> BaseException | None:
         """Exception that killed this thread, if any."""
@@ -844,9 +986,18 @@ class PrepareChunksThread(Thread):
 
             self._force_download(timeout=side_timeout)
 
+            had_deferred = False
             if can_download_more:
-                chunk_index = _get_from_queue(self._to_download_queue)
+                if self._end_requested:
+                    self._deferred_chunks.clear()
+                    chunk_index = _END_TOKEN
+                elif self._deferred_chunks:
+                    had_deferred = True
+                    chunk_index = self._deferred_chunks.popleft()
+                else:
+                    chunk_index = _get_from_queue(self._to_download_queue)
             elif self._end_requested:
+                self._deferred_chunks.clear()
                 chunk_index = _END_TOKEN
             else:
                 chunk_index = None
@@ -862,11 +1013,16 @@ class PrepareChunksThread(Thread):
                 if chunk_index is not None:
                     batch: list[int] = [int(chunk_index)]
                     # Drain more pending indexes so asyncio.gather can overlap remote
-                    # downloads. When over disk budget, download one at a time.
-                    if self._async_prefetch() and not over_budget:
+                    # downloads. When over disk budget or retrying deferred chunks,
+                    # download one at a time to avoid grabbing multiple slots ahead.
+                    if self._async_prefetch() and not over_budget and not had_deferred:
                         target = min(self._free_prefetch_slots(), self._async_gather_width())
                         while len(batch) < target:
-                            nxt = _get_from_queue(self._to_download_queue, timeout=0.0)
+                            nxt = (
+                                self._deferred_chunks.popleft()
+                                if self._deferred_chunks
+                                else _get_from_queue(self._to_download_queue, timeout=0.0)
+                            )
                             if nxt is None:
                                 break
                             if nxt == _END_TOKEN:
@@ -1198,6 +1354,23 @@ class BinaryReader:
         if self._needs_download_thread is None:
             self._refresh_config_flags()
 
+        # Release the previous finished chunk BEFORE waiting on the next chunk so a worker
+        # blocked downloading `index.chunk_index` never holds its finished `_last_chunk_index`
+        # disk slot hostage under tight multi-rank / multi-worker cache budgets.
+        if (
+            self._needs_download_thread
+            and self._prepare_thread is not None
+            and self._last_chunk_index is not None
+            and index.chunk_index != self._last_chunk_index
+        ):
+            prev_chunk = self._last_chunk_index
+            emit_trace("read", "E", CAT_READ, chunk=prev_chunk, size=self._last_chunk_size)
+            self._item_loader.close(prev_chunk)
+            self._prepare_thread._decrement_local_lock(prev_chunk)
+            self._held_shared.discard(prev_chunk)
+            self._prepare_thread.delete([prev_chunk])
+            self._last_chunk_index = None
+
         # Fetch the element
         chunk_filepath, begin, filesize_bytes = cfg.get_chunk_meta(index.chunk_index)
         timing = self._timing
@@ -1222,8 +1395,6 @@ class BinaryReader:
         if decode_t0 is not None:
             timing.record("item_decode_s", decode_t0)
 
-        # We need to request deletion after the latest element has been loaded.
-        # Otherwise, this could trigger segmentation fault error depending on the item loader used.
         if (
             self._config
             and (self._config._remote_dir or self._config._compressor)

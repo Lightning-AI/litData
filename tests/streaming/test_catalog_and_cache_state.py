@@ -834,3 +834,47 @@ def test_e2e_large_chunk_count_auto_enables_shard_catalog(tmp_path, monkeypatch)
     for batch in loader:
         seen.extend(int(x) for x in batch)
     assert sorted(seen) == list(range(num_items))
+
+
+def test_cache_state_try_claim_download_slot_invariant(tmp_path, monkeypatch):
+    """Per-chunk atomic download claims never double-count slots or double-decrement on races."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    cache_dir = str(tmp_path / "claim_cache")
+    os.makedirs(cache_dir)
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1000, "chunk_size": 10, "dim": None} for i in range(6)],
+    )
+
+    state = CacheSharedState(cache_dir, 6, max_cache_bytes=2000)
+    # Claim chunk 0 -> acquired (1 slot); concurrent second worker sees in_flight (still 1 slot!).
+    assert state.try_claim_download(0, 1000, max_slots=2) == "acquired"
+    assert state.try_claim_download(0, 1000, max_slots=2) == "in_flight"
+    assert state.used_slots == 1
+
+    # Claim chunk 1 -> acquired (2 slots == max_slots); chunk 2 -> full!
+    assert state.try_claim_download(1, 1000, max_slots=2) == "acquired"
+    assert state.used_slots == 2
+    assert state.try_claim_download(2, 1000, max_slots=2) == "full"
+    # Progress overcommit (force=True) allows starved worker 1 slot while keeping accounting exact.
+    assert state.try_claim_download(2, 1000, max_slots=2, force=True) == "acquired"
+    assert state.used_slots == 3
+
+    # Abort chunk 2 -> cleanly reverts DOWNLOADING -> ABSENT and decrements 1 slot.
+    state.abort_download(2)
+    state.abort_download(2)  # idempotent
+    assert state.chunk_state(2) == CHUNK_ABSENT
+    assert state.used_slots == 2
+
+    # Mark 0 ready; second claim sees present (0 slots acquired).
+    state.mark_ready(0, 1000)
+    assert state.try_claim_download(0, 1000, max_slots=2) == "present"
+    assert state.used_slots == 2
+
+    # Concurrent double mark_absent(release_slot=True) decrements slot only ONCE.
+    assert state.mark_absent(0, release_slot=True) == 1000
+    assert state.mark_absent(0, release_slot=True) == 0
+    assert state.used_slots == 1
+    assert state.mark_absent(1, release_slot=True) == 1000
+    assert state.used_slots == 0
+    state.close()
