@@ -1411,6 +1411,84 @@ class StreamingDataset(IterableDataset):
 
         return items
 
+    def _next_batch_into(self, slot: Any, batch_size: int, drop_last: bool) -> int:
+        """Fill up to ``batch_size`` items directly into preallocated ``slot`` with zero per-sample allocation.
+
+        Returns the number of items written (``1..batch_size``), or ``-1`` (without consuming any
+        item) if direct-into-slot decoding is unsupported for this dataset/item loader.
+        Raises ``StopIteration`` when the epoch is exhausted.
+        """
+        if not getattr(self, "_fast_local_ready", False) or self._has_transform:
+            return -1
+
+        assert self.cache is not None
+        reader = self.cache._reader
+        read_into = reader.read_fast_local_into
+        has_batch_into = hasattr(reader._item_loader, "load_batch_into")
+        read_batch_into = reader.read_fast_local_batch_into if has_batch_into else None
+        worker_chunks = self.worker_chunks
+
+        written = 0
+        while written < batch_size:
+            upcoming = self.upcoming_indexes
+            while not upcoming:
+                if not self._advance_chunk_for_batch():
+                    if written == 0 or (drop_last and written < batch_size):
+                        self.current_epoch += 1
+                        self.reset_state_dict()
+                        self.on_demand_bytes = True
+                        raise StopIteration
+                    return written
+                upcoming = self.upcoming_indexes
+
+            chunk_index = worker_chunks[self.worker_next_chunk_index - 1]
+            take = min(batch_size - written, len(upcoming))
+            popleft = upcoming.popleft
+
+            if read_batch_into is not None:
+                batch_indices = [upcoming[i] for i in range(take)]
+                if read_batch_into(slot, written, batch_indices, chunk_index):
+                    for _ in range(take):
+                        popleft()
+                    written += take
+                    self.has_triggered_download = True
+                    self.global_index += take
+                    self.consumed_sample_count_in_curr_chunk += take
+                    continue
+                if written == 0:
+                    return -1
+
+            chunk_written = 0
+            for _ in range(take):
+                idx = upcoming[0]
+                if not read_into(slot, written, idx, chunk_index):
+                    if written == 0:
+                        return -1
+                    # Mid-batch schema/chunk change (e.g. switch to Arrow/compressed chunk):
+                    # fall back for this single item via read_fast_local + copy_items_into_slot.
+                    from litdata.streaming.pinned_ring import copy_items_into_slot, slice_slot_range
+
+                    item = reader.read_fast_local(idx, chunk_index)
+                    row_slice = slice_slot_range(slot, written, written + 1)
+                    _, ok = copy_items_into_slot(row_slice, [item])
+                    if not ok:
+                        # Incompatible dynamic shape mid-batch: return the items collected so far + rest.
+                        if chunk_written > 0:
+                            self.has_triggered_download = True
+                            self.global_index += chunk_written
+                            self.consumed_sample_count_in_curr_chunk += chunk_written
+                        return -2 - written
+                popleft()
+                written += 1
+                chunk_written += 1
+
+            if chunk_written > 0:
+                self.has_triggered_download = True
+                self.global_index += chunk_written
+                self.consumed_sample_count_in_curr_chunk += chunk_written
+
+        return written
+
     def state_dict(self, num_samples_yielded: int, num_workers: int, batch_size: int) -> dict[str, Any]:
         if _is_in_dataloader_worker():
             raise RuntimeError("The method `state_dict` should only be called in the main process.")

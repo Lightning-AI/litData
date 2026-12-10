@@ -56,7 +56,9 @@ from litdata.streaming.combined import _COMBINED_ELASTIC_FORMAT, CombinedStreami
 from litdata.streaming.dataset import StreamingDataset, set_thread_worker_env
 from litdata.streaming.elastic import _round_down_drop_first, sample_in_epoch_from_state, topology_changed
 from litdata.streaming.parallel import ParallelStreamingDataset
+from litdata.streaming.pinned_ring import PinnedBatchRing, copy_batch_into_slot, copy_items_into_slot, slice_slot
 from litdata.streaming.posix_fast import posix_max_data_workers, raise_nofile_limit
+from litdata.streaming.prefetch import AsyncCUDAPrefetcher
 from litdata.streaming.sampler import CacheBatchSampler
 from litdata.streaming.shm_coalesce import (
     DEFAULT_SHM_COALESCE_THRESHOLD_BYTES,
@@ -738,6 +740,22 @@ class _ThreadWorkerError:
         self.tb_str = tb_str
 
 
+class _RingBatchItem:
+    __slots__ = ("slot_idx", "batch", "worker_id", "wrapper_meta")
+
+    def __init__(
+        self,
+        slot_idx: int,
+        batch: Any,
+        worker_id: int,
+        wrapper_meta: dict[str, Any] | None = None,
+    ) -> None:
+        self.slot_idx = slot_idx
+        self.batch = batch
+        self.worker_id = worker_id
+        self.wrapper_meta = wrapper_meta
+
+
 def _shutdown_iter_from_ref(ref: "weakref.ReferenceType[_StreamingThreadedDataLoaderIter]") -> None:
     it = ref()
     if it is not None:
@@ -761,10 +779,30 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         self._drop_last = bool(loader.drop_last or getattr(loader.dataset, "drop_last", False))
         self._prefetch_factor = max(1, int(loader._prefetch_factor or 2))
         self._collate_fn = loader.collate_fn
+        self._has_custom_collate = bool(getattr(loader, "_has_custom_collate", False))
         self._worker_init_fn = loader.worker_init_fn
         self._timeout = float(loader.timeout or 0.0)
         self._persistent_workers = bool(loader.persistent_workers)
         self._is_streaming_ds = isinstance(loader.dataset, StreamingDataset)
+
+        self._pinned_ring_size = int(getattr(loader, "_pinned_ring_size", 0))
+        self._ring: PinnedBatchRing | None = (
+            PinnedBatchRing(
+                self._pinned_ring_size,
+                pin_memory=True,
+                pin_memory_device=self._pin_memory_device or "",
+            )
+            if self._pinned_ring_size > 0
+            else None
+        )
+        prefetch_dev = getattr(loader, "_prefetch_device", None)
+        self._ring_check_aliases = prefetch_dev is None or torch.device(prefetch_dev).type == "cpu"
+        self._ring_yield_handle = self._ring is not None
+        self._ring_unsupported = False
+        self._gate_lock = threading.Lock()
+        self._gate_order: list[int] = []
+        self._gate_cursor: int = 0
+        self._gate_sems: list[threading.Semaphore] = [threading.Semaphore(0) for _ in range(self._num_workers)]
 
         self._shutdown = False
         self._epoch_finished = False
@@ -865,6 +903,17 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
         start_worker = (loader._latest_worker_idx % self._num_workers) if loader.restore else 0
         self._active_workers = deque((start_worker + i) % self._num_workers for i in range(self._num_workers))
+        if self._ring is not None:
+            with self._gate_lock:
+                self._gate_order = list(self._active_workers)
+                self._gate_sems = [threading.Semaphore(0) for _ in range(self._num_workers)]
+                n_act = len(self._gate_order)
+                if n_act > 0:
+                    for k in range(self._pinned_ring_size):
+                        self._gate_sems[self._gate_order[k % n_act]].release()
+                    self._gate_cursor = self._pinned_ring_size % n_act
+                else:
+                    self._gate_cursor = 0
 
         for w in range(self._num_workers):
             self._drain_queue(self._queues[w])
@@ -878,13 +927,74 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         self._abort_current_epoch()
         self._prepare_epoch(loader)
 
-    @staticmethod
-    def _drain_queue(q: queue.Queue[Any]) -> None:
+    def _drain_queue(self, q: queue.Queue[Any]) -> None:
+        ring = self._ring
         while True:
             try:
-                q.get_nowait()
+                item = q.get_nowait()
             except queue.Empty:
                 return
+            if ring is not None and isinstance(item, _RingBatchItem):
+                ring.release(item.slot_idx, None)
+
+    def _wake_all_gate_waiters(self) -> None:
+        for sem in self._gate_sems:
+            sem.release()
+
+    def _signal_cancel(self) -> None:
+        """Signal workers and any consumer waiting in ``_next_data`` to exit promptly."""
+        self._epoch_cancel_event.set()
+        if self._ring is not None:
+            self._wake_all_gate_waiters()
+
+    def _grant_one_permit_locked(self) -> None:
+        if not self._gate_order:
+            return
+        self._gate_cursor %= len(self._gate_order)
+        target_wid = self._gate_order[self._gate_cursor]
+        self._gate_cursor = (self._gate_cursor + 1) % len(self._gate_order)
+        self._gate_sems[target_wid].release()
+
+    def _acquire_ring_permit(self, worker_id: int) -> bool:
+        sem = self._gate_sems[worker_id]
+        cancel_ev = self._epoch_cancel_event
+        stop_ev = self._stop_event
+        while not cancel_ev.is_set() and not stop_ev.is_set():
+            if sem.acquire(timeout=0.05):
+                return not (cancel_ev.is_set() or stop_ev.is_set())
+        return False
+
+    def _release_ring_permit(self) -> None:
+        with self._gate_lock:
+            self._grant_one_permit_locked()
+
+    def _remove_gate_worker(self, worker_id: int) -> None:
+        with self._gate_lock:
+            if worker_id in self._gate_order:
+                idx = self._gate_order.index(worker_id)
+                self._gate_order.pop(idx)
+                if idx < self._gate_cursor:
+                    self._gate_cursor -= 1
+                if self._gate_order:
+                    self._gate_cursor %= len(self._gate_order)
+                else:
+                    self._gate_cursor = 0
+            sem = self._gate_sems[worker_id]
+            unspent = 0
+            while sem.acquire(blocking=False):
+                unspent += 1
+            for _ in range(unspent):
+                self._grant_one_permit_locked()
+
+    def _acquire_ring_slot(self) -> tuple[int, Any]:
+        ring = self._ring
+        assert ring is not None
+        while not self._epoch_cancel_event.is_set() and not self._stop_event.is_set():
+            try:
+                return ring.acquire_for_write(timeout=0.05, check_aliases=self._ring_check_aliases)
+            except queue.Empty:
+                continue
+        return -1, None
 
     def _put_item(self, q: queue.Queue[Any], item: Any, *, must_deliver: bool = False) -> bool:
         while True:
@@ -962,6 +1072,17 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         worker_iter = iter(worker_ds)
         use_fast_batch = auto_collation and worker_iter is worker_ds and type(worker_ds) is StreamingDataset
 
+        ring = self._ring
+        if ring is not None and auto_collation:
+            self._run_worker_epoch_ring(
+                worker_id,
+                worker_ds,
+                worker_iter,
+                q,
+                use_fast_batch=use_fast_batch,
+            )
+            return
+
         if use_fast_batch:
             next_batch = worker_ds._next_batch
             while not cancel_ev.is_set() and not stop_ev.is_set():
@@ -996,6 +1117,155 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                 if not self._put_item(q, item):
                     break
 
+    def _run_worker_epoch_ring(
+        self,
+        worker_id: int,
+        worker_ds: Any,
+        worker_iter: Any,
+        q: queue.Queue[Any],
+        *,
+        use_fast_batch: bool,
+    ) -> None:
+        ring = self._ring
+        assert ring is not None
+        batch_size = self._batch_size
+        drop_last = self._drop_last
+        collate_fn = self._collate_fn
+        has_custom_collate = self._has_custom_collate
+        cancel_ev = self._epoch_cancel_event
+        stop_ev = self._stop_event
+
+        direct_into_ok = use_fast_batch and not has_custom_collate
+
+        def _fetch_items() -> list[Any]:
+            if use_fast_batch:
+                return worker_ds._next_batch(batch_size, drop_last)
+            items_out: list[Any] = []
+            for _ in range(batch_size):
+                try:
+                    items_out.append(next(worker_iter))
+                except StopIteration:
+                    break
+            if not items_out or (drop_last and len(items_out) < batch_size):
+                raise StopIteration
+            return items_out
+
+        def _split_wrapper(batch_obj: Any) -> tuple[Any, dict[str, Any] | None]:
+            if isinstance(batch_obj, dict) and __NUM_SAMPLES_YIELDED_KEY__ in batch_obj:
+                meta = {k: v for k, v in batch_obj.items() if k != __SAMPLES_KEY__}
+                return batch_obj[__SAMPLES_KEY__], meta
+            return batch_obj, None
+
+        while not cancel_ev.is_set() and not stop_ev.is_set():
+            if not self._acquire_ring_permit(worker_id):
+                break
+
+            if self._ring_unsupported or not ring.initialized:
+                try:
+                    items = _fetch_items()
+                except StopIteration:
+                    self._release_ring_permit()
+                    break
+                except Exception:
+                    self._release_ring_permit()
+                    raise
+                batch = collate_fn(items) if collate_fn is not None else items
+                if not self._ring_unsupported:
+                    sample_batch, _ = _split_wrapper(batch)
+                    if not ring.ensure_initialized_from_batch(sample_batch, batch_size):
+                        self._ring_unsupported = True
+                if not self._put_item(q, batch):
+                    self._release_ring_permit()
+                    break
+                continue
+
+            slot_idx, slot = self._acquire_ring_slot()
+            if slot_idx < 0:
+                self._release_ring_permit()
+                break
+
+            if direct_into_ok:
+                try:
+                    n_written = worker_ds._next_batch_into(slot, batch_size, drop_last)
+                except StopIteration:
+                    ring.release(slot_idx, None)
+                    self._release_ring_permit()
+                    break
+                except Exception:
+                    ring.release(slot_idx, None)
+                    self._release_ring_permit()
+                    raise
+
+                if n_written > 0:
+                    batch_view = slice_slot(slot, n_written, batch_size)
+                    ring_item = _RingBatchItem(slot_idx, batch_view, worker_id)
+                    if not self._put_item(q, ring_item):
+                        ring.release(slot_idx, None)
+                        self._release_ring_permit()
+                        break
+                    continue
+
+                if n_written <= -2:
+                    written = -2 - n_written
+                    direct_into_ok = False
+                    self._ring_unsupported = True
+                    # Clone already-written rows out of the slot before releasing it, then read remainder.
+                    prefix_items = [
+                        torch.utils._pytree.tree_map(lambda t, i=idx: t[i].clone(), slot) for idx in range(written)
+                    ]
+                    ring.release(slot_idx, None)
+                    rem = batch_size - written
+                    tail_items: list[Any] = []
+                    if rem > 0:
+                        with contextlib.suppress(StopIteration):
+                            tail_items = worker_ds._next_batch(rem, False)
+                    all_items = prefix_items + tail_items
+                    if not all_items or (drop_last and len(all_items) < batch_size):
+                        self._release_ring_permit()
+                        break
+                    batch = collate_fn(all_items) if collate_fn is not None else all_items
+                    if not self._put_item(q, batch):
+                        self._release_ring_permit()
+                        break
+                    continue
+
+                # n_written == -1: dataset does not support direct-into; no items consumed.
+                direct_into_ok = False
+
+            try:
+                items = _fetch_items()
+            except StopIteration:
+                ring.release(slot_idx, None)
+                self._release_ring_permit()
+                break
+            except Exception:
+                ring.release(slot_idx, None)
+                self._release_ring_permit()
+                raise
+
+            if use_fast_batch and not has_custom_collate:
+                batch_view, ok = copy_items_into_slot(slot, items)
+                wrapper_meta = None
+                if not ok:
+                    batch = collate_fn(items) if collate_fn is not None else items
+                    batch_view, ok = copy_batch_into_slot(slot, batch)
+            else:
+                batch = collate_fn(items) if collate_fn is not None else items
+                sample_batch, wrapper_meta = _split_wrapper(batch)
+                batch_view, ok = copy_batch_into_slot(slot, sample_batch)
+
+            if ok:
+                ring_item = _RingBatchItem(slot_idx, batch_view, worker_id, wrapper_meta=wrapper_meta)
+                if not self._put_item(q, ring_item):
+                    ring.release(slot_idx, None)
+                    self._release_ring_permit()
+                    break
+            else:
+                ring.release(slot_idx, None)
+                if not self._put_item(q, batch):
+                    self._release_ring_permit()
+                    break
+
     def _raise_worker_error(self, err: _ThreadWorkerError) -> None:
         self._abort_current_epoch()
         if not self._persistent_workers:
@@ -1007,7 +1277,15 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
     def _next_data(self) -> Any:
         deadline = (time.monotonic() + self._timeout) if self._timeout > 0 else None
+        cancel_ev = self._epoch_cancel_event
+        stop_ev = self._stop_event
         while self._active_workers:
+            if cancel_ev.is_set() or stop_ev.is_set():
+                with self._error_lock:
+                    err = self._worker_error
+                if err is not None:
+                    self._raise_worker_error(err)
+                raise StopIteration
             w = self._active_workers[0]
             q = self._queues[w]
             try:
@@ -1015,15 +1293,25 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         raise queue.Empty
-                    item = q.get(timeout=remaining)
+                    item = q.get(timeout=min(remaining, 0.05))
                 else:
-                    item = q.get()
+                    item = q.get(timeout=0.05)
             except queue.Empty as exc:
-                self._abort_current_epoch(wait_timeout_s=0.5)
-                raise RuntimeError(f"DataLoader timed out after {self._timeout} seconds") from exc
+                if cancel_ev.is_set() or stop_ev.is_set():
+                    with self._error_lock:
+                        err = self._worker_error
+                    if err is not None:
+                        self._raise_worker_error(err)
+                    raise StopIteration from None
+                if deadline is not None and time.monotonic() >= deadline:
+                    self._abort_current_epoch(wait_timeout_s=0.5)
+                    raise RuntimeError(f"DataLoader timed out after {self._timeout} seconds") from exc
+                continue
 
             if item is _THREAD_WORKER_DONE:
                 self._active_workers.popleft()
+                if self._ring is not None:
+                    self._remove_gate_worker(w)
                 continue
 
             if isinstance(item, _ThreadWorkerError):
@@ -1031,6 +1319,54 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
             self._last_worker_id = w
             self._active_workers.rotate(-1)
+
+            if self._ring is not None:
+                if isinstance(item, _RingBatchItem):
+                    slot_idx = item.slot_idx
+                    batch_out: Any = item.batch
+                    if item.wrapper_meta is not None:
+                        batch_out = {**item.wrapper_meta, __SAMPLES_KEY__: batch_out}
+                    ring = self._ring
+                    released = False
+
+                    def _release_slot_and_gate(
+                        ev: Any = None,
+                        _ring: PinnedBatchRing = ring,
+                        _slot: int = slot_idx,
+                    ) -> None:
+                        nonlocal released
+                        if released:
+                            return
+                        released = True
+                        _ring.release(_slot, ev)
+                        self._release_ring_permit()
+
+                    if self._ring_yield_handle:
+                        return (slot_idx, batch_out, _release_slot_and_gate)
+                    # Fallback if consumed directly without StreamingDataLoader.__iter__.
+                    _release_slot_and_gate(None)
+                    return batch_out
+
+                if self._pin_memory:
+                    from torch.utils.data._utils.pin_memory import pin_memory
+
+                    device = self._pin_memory_device or None
+                    item = pin_memory(item, device) if device is not None else pin_memory(item)
+
+                released_plain = False
+
+                def _release_permit_only(_ev: Any = None) -> None:
+                    nonlocal released_plain
+                    if released_plain:
+                        return
+                    released_plain = True
+                    self._release_ring_permit()
+
+                if self._ring_yield_handle:
+                    return (-1, item, _release_permit_only)
+                _release_permit_only(None)
+                return item
+
             if self._pin_memory:
                 from torch.utils.data._utils.pin_memory import pin_memory
 
@@ -1059,6 +1395,8 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         if self._epoch_finished:
             return
         self._epoch_cancel_event.set()
+        if self._ring is not None:
+            self._wake_all_gate_waiters()
         for q in self._queues:
             self._drain_queue(q)
         self._wait_epoch_done(wait_timeout_s=wait_timeout_s)
@@ -1073,6 +1411,8 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         self._shutdown = True
         self._epoch_cancel_event.set()
         self._stop_event.set()
+        if self._ring is not None:
+            self._wake_all_gate_waiters()
         for ev in self._epoch_events:
             ev.set()
         for q in self._queues:
@@ -1472,10 +1812,19 @@ class StreamingDataLoader(DataLoader):
         shm_coalesce_threshold_bytes: int = DEFAULT_SHM_COALESCE_THRESHOLD_BYTES,
         ipc_backend: Literal["auto", "shm", "iceoryx2", "pickle"] = "auto",
         iceoryx2_zero_copy: bool = False,
+        pinned_ring_size: int = 0,
+        prefetch_device: torch.device | str | None = None,
+        device_prefetch_depth: int = 2,
         **kwargs: Any,
     ) -> None:  # pyright: ignore
         if backend not in ("process", "thread", "auto"):
             raise ValueError(f"`backend` must be one of 'process', 'thread', or 'auto', got {backend!r}.")
+
+        if pinned_ring_size < 0:
+            raise ValueError(f"`pinned_ring_size` must be >= 0, got {pinned_ring_size!r}.")
+
+        if device_prefetch_depth < 1:
+            raise ValueError(f"`device_prefetch_depth` must be >= 1, got {device_prefetch_depth!r}.")
 
         if not (isinstance(shm_coalesce, bool) or shm_coalesce == "auto"):
             raise ValueError(f"`shm_coalesce` must be True, False, or 'auto', got {shm_coalesce!r}.")
@@ -1573,6 +1922,7 @@ class StreamingDataLoader(DataLoader):
             and (shm_coalesce is True or (shm_coalesce == "auto" and shm_auto_supported))
         )
 
+        has_custom_collate = collate_fn is not None
         if collate_fn is None:
             collate_fn = (
                 _fast_litdata_collate if (resolved_backend == "thread" or num_workers == 0) else litdata_collate
@@ -1590,6 +1940,12 @@ class StreamingDataLoader(DataLoader):
         self._iceoryx2_zero_copy = bool(iceoryx2_zero_copy)
         self._shm_coalesce_active = shm_active
         self._shm_coalesce_threshold_bytes = shm_coalesce_threshold_bytes
+        self._has_custom_collate = has_custom_collate
+        self._pinned_ring_size = int(pinned_ring_size)
+        self._prefetch_device = prefetch_device
+        self._device_prefetch_depth = int(device_prefetch_depth)
+        self._consumer_ring: PinnedBatchRing | None = None
+        self._consumer_ring_unsupported = False
 
         self.current_epoch = 0
         self.batch_size = batch_size
@@ -1663,8 +2019,196 @@ class StreamingDataLoader(DataLoader):
 
         base_iter: Any = None
         thread_epoch_id: int | None = None
+        prefetch_iter: Any = None
         try:
-            if isinstance(self.dataset, StreamingDataset):
+            if self._pinned_ring_size > 0 or self._prefetch_device is not None:
+                is_streaming_ds = isinstance(self.dataset, StreamingDataset)
+                if not is_streaming_ds:
+                    self.dataset._set_use_streaming_dataloader(True)
+                assert self.batch_size
+                bs = self.batch_size
+                timing = StreamingTimingStats.instance()
+                trace_on = bool(os.environ.get("LITDATA_TRACE"))
+                base_iter = super().__iter__()
+                is_threaded = isinstance(base_iter, _StreamingThreadedDataLoaderIter)
+                if is_threaded:
+                    thread_epoch_id = base_iter._epoch_id
+                threaded_ring_active = is_threaded and base_iter._ring is not None
+                consumer_ring_active = self._pinned_ring_size > 0 and not threaded_ring_active
+                if consumer_ring_active and self._consumer_ring is None:
+                    self._consumer_ring = PinnedBatchRing(
+                        self._pinned_ring_size,
+                        pin_memory=True,
+                        pin_memory_device=self.pin_memory_device,
+                    )
+
+                def _split_wrapper(raw_batch: Any) -> tuple[Any, dict[str, Any] | None]:
+                    if not is_streaming_ds and isinstance(raw_batch, dict) and __NUM_SAMPLES_YIELDED_KEY__ in raw_batch:
+                        meta = {k: v for k, v in raw_batch.items() if k != __SAMPLES_KEY__}
+                        return raw_batch[__SAMPLES_KEY__], meta
+                    return raw_batch, None
+
+                def _apply_consumer_state(worker_id: int | None, wrapper_meta: dict[str, Any] | None) -> None:
+                    if is_streaming_ds:
+                        self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
+                        self._num_samples_yielded_streaming += bs
+                        return
+                    self._latest_worker_idx = (
+                        worker_id if worker_id is not None else next(self._worker_idx_iter)  # type: ignore
+                    )
+                    if wrapper_meta is not None:
+                        self._num_samples_yielded_wrapper[self._latest_worker_idx] = [
+                            sample[-1].item() if bs > 1 else sample.item()
+                            for sample in wrapper_meta[__NUM_SAMPLES_YIELDED_KEY__]
+                        ]
+                        if __ELASTIC_STATE_KEY__ in wrapper_meta:
+                            self._elastic_worker_states[self._latest_worker_idx] = wrapper_meta[__ELASTIC_STATE_KEY__]
+                        if __NUM_CYCLES_KEY__ in wrapper_meta:
+                            self._num_cycles[self._latest_worker_idx] = [
+                                cycle[-1].item() if bs > 1 else cycle.item()
+                                for cycle in wrapper_meta[__NUM_CYCLES_KEY__]
+                            ]
+                            self.dataset.update_epoch_counters(self._num_cycles[self._latest_worker_idx])
+
+                if self._prefetch_device is not None:
+                    prefetch_device = self._prefetch_device
+                    prefetch_is_cpu = torch.device(prefetch_device).type == "cpu"
+                    meta_q: deque[tuple[int | None, dict[str, Any] | None]] = deque()
+                    ring_aware = threaded_ring_active or consumer_ring_active
+
+                    def _feed_prefetcher() -> Any:
+                        if threaded_ring_active:
+                            for slot_idx, raw_batch, release_cb in base_iter:
+                                wid = base_iter._last_worker_id
+                                sample_batch, wrapper_meta = _split_wrapper(raw_batch)
+                                meta_q.append((wid, wrapper_meta))
+                                yield (slot_idx, sample_batch, release_cb)
+                        elif consumer_ring_active:
+                            c_ring = self._consumer_ring
+                            assert c_ring is not None
+                            for raw_batch in base_iter:
+                                wid = (
+                                    base_iter._last_worker_id
+                                    if isinstance(
+                                        base_iter, (_StreamingIceoryx2DataLoaderIter, _StreamingThreadedDataLoaderIter)
+                                    )
+                                    else None
+                                )
+                                sample_batch, wrapper_meta = _split_wrapper(raw_batch)
+                                meta_q.append((wid, wrapper_meta))
+                                if self._consumer_ring_unsupported or not c_ring.initialized:
+                                    if not self._consumer_ring_unsupported and not c_ring.ensure_initialized_from_batch(
+                                        sample_batch, bs
+                                    ):
+                                        self._consumer_ring_unsupported = True
+                                    yield (-1, sample_batch, lambda _ev=None: None)
+                                else:
+                                    s_idx, slot = c_ring.acquire_for_write(check_aliases=prefetch_is_cpu)
+                                    view, ok = copy_batch_into_slot(slot, sample_batch)
+                                    if ok:
+                                        yield (s_idx, view, c_ring.make_release_callback(s_idx))
+                                    else:
+                                        c_ring.release(s_idx, None)
+                                        yield (-1, sample_batch, lambda _ev=None: None)
+                        else:
+                            for raw_batch in base_iter:
+                                wid = (
+                                    base_iter._last_worker_id
+                                    if isinstance(
+                                        base_iter, (_StreamingIceoryx2DataLoaderIter, _StreamingThreadedDataLoaderIter)
+                                    )
+                                    else None
+                                )
+                                sample_batch, wrapper_meta = _split_wrapper(raw_batch)
+                                meta_q.append((wid, wrapper_meta))
+                                yield sample_batch
+
+                    active_prefetcher = AsyncCUDAPrefetcher(
+                        _feed_prefetcher(),
+                        device=prefetch_device,
+                        prefetch_depth=self._device_prefetch_depth,
+                        ring_aware=ring_aware,
+                    )
+                    prefetch_iter = iter(active_prefetcher)
+                    for gpu_batch in prefetch_iter:
+                        wid, wrapper_meta = meta_q.popleft()
+                        if trace_on:
+                            emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
+                        t0 = timing.start() if timing.enabled else 0.0
+                        _apply_consumer_state(wid, wrapper_meta)
+                        if timing.enabled:
+                            timing.record("dataloader_yield_s", t0)
+                        yield gpu_batch
+                        if trace_on:
+                            emit_trace("batch", "E", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
+                            batch_idx += 1
+                else:
+                    # CPU-only pinned ring path (no prefetch_device).
+                    pending_release: Callable[[Any], None] | None = None
+                    try:
+                        if threaded_ring_active:
+                            for _slot_idx, raw_batch, release_cb in base_iter:
+                                wid = base_iter._last_worker_id
+                                sample_batch, wrapper_meta = _split_wrapper(raw_batch)
+                                if trace_on:
+                                    emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
+                                t0 = timing.start() if timing.enabled else 0.0
+                                _apply_consumer_state(wid, wrapper_meta)
+                                if timing.enabled:
+                                    timing.record("dataloader_yield_s", t0)
+                                pending_release = release_cb
+                                yield sample_batch
+                                release_cb(None)
+                                pending_release = None
+                                if trace_on:
+                                    emit_trace("batch", "E", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
+                                    batch_idx += 1
+                        else:
+                            c_ring = self._consumer_ring
+                            for raw_batch in base_iter:
+                                wid = (
+                                    base_iter._last_worker_id
+                                    if isinstance(
+                                        base_iter, (_StreamingIceoryx2DataLoaderIter, _StreamingThreadedDataLoaderIter)
+                                    )
+                                    else None
+                                )
+                                sample_batch, wrapper_meta = _split_wrapper(raw_batch)
+                                out_batch = sample_batch
+                                release_cb_opt: Callable[[Any], None] | None = None
+                                if c_ring is not None:
+                                    if self._consumer_ring_unsupported or not c_ring.initialized:
+                                        if (
+                                            not self._consumer_ring_unsupported
+                                            and not c_ring.ensure_initialized_from_batch(sample_batch, bs)
+                                        ):
+                                            self._consumer_ring_unsupported = True
+                                    else:
+                                        s_idx, slot = c_ring.acquire_for_write(check_aliases=True)
+                                        view, ok = copy_batch_into_slot(slot, sample_batch)
+                                        if ok:
+                                            out_batch = view
+                                            release_cb_opt = c_ring.make_release_callback(s_idx)
+                                        else:
+                                            c_ring.release(s_idx, None)
+                                if trace_on:
+                                    emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
+                                t0 = timing.start() if timing.enabled else 0.0
+                                _apply_consumer_state(wid, wrapper_meta)
+                                if timing.enabled:
+                                    timing.record("dataloader_yield_s", t0)
+                                pending_release = release_cb_opt
+                                yield out_batch
+                                if pending_release is not None:
+                                    pending_release(None)
+                                    pending_release = None
+                                if trace_on:
+                                    emit_trace("batch", "E", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
+                                    batch_idx += 1
+                    finally:
+                        if pending_release is not None:
+                            pending_release(None)
+            elif isinstance(self.dataset, StreamingDataset):
                 assert self.batch_size
                 timing = StreamingTimingStats.instance()
                 base_iter = super().__iter__()
@@ -1732,6 +2276,13 @@ class StreamingDataLoader(DataLoader):
             emit_trace("dataloader", "E", CAT_EPOCH, epoch=self.current_epoch)
             self.restore = False
         finally:
+            if isinstance(base_iter, _StreamingThreadedDataLoaderIter) and prefetch_iter is not None:
+                base_iter._signal_cancel()
+            if prefetch_iter is not None:
+                close_fn = getattr(prefetch_iter, "close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn()
             if isinstance(base_iter, _StreamingThreadedDataLoaderIter):
                 if self.persistent_workers:
                     base_iter._abort_current_epoch(expected_epoch_id=thread_epoch_id)
