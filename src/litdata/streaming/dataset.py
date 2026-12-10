@@ -1470,6 +1470,30 @@ class StreamingDataset(IterableDataset):
                     if take == 0:
                         continue
 
+            if take >= 2:
+                read_batch = getattr(reader, "read_fast_local_batch", None)
+                if read_batch is not None:
+                    batch_indices = [upcoming[i] for i in range(take)]
+                    batch_items = read_batch(batch_indices, chunk_index)
+                    if batch_items is not None:
+                        for _ in range(take):
+                            popleft()
+                        if not has_transform:
+                            items.extend(batch_items)
+                        elif is_transform_list:
+                            for item in batch_items:
+                                for fn in transform:  # type: ignore[union-attr]
+                                    item = fn(item)
+                                append(item)
+                        else:
+                            for item in batch_items:
+                                append(transform(item))  # type: ignore[misc,operator]
+                        self.has_triggered_download = True
+                        self.global_index += take
+                        self.consumed_sample_count_in_curr_chunk += take
+                        remaining -= take
+                        continue
+
             if not has_transform:
                 for _ in range(take):
                     append(read_fast(popleft(), chunk_index))
@@ -1552,8 +1576,6 @@ class StreamingDataset(IterableDataset):
                     self.global_index += take
                     self.consumed_sample_count_in_curr_chunk += take
                     continue
-                if written == 0:
-                    return -1
 
             chunk_written = 0
             for _ in range(take):

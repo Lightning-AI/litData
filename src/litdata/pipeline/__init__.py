@@ -26,6 +26,10 @@ from litdata.pipeline.lanes import (
     LaneCursor,
     LogicalLanePlan,
     TailLaneMultiplexer,
+    feistel_permute,
+    feistel_permute_batch,
+    feistel_permute_inverse,
+    feistel_permute_range,
     recommended_num_lanes,
 )
 from litdata.pipeline.mixture import (
@@ -50,7 +54,7 @@ from litdata.pipeline.operators import (
     TokenizeOp,
     default_collate,
 )
-from litdata.pipeline.packing import PackingHomogeneity, PackingStrategy, PackOp
+from litdata.pipeline.packing import PackingHomogeneity, PackingStrategy, PackOp, SequencePacker
 from litdata.pipeline.pipeline import Pipeline, RunnerMode
 from litdata.pipeline.rl import GroupRepeatOp, MixReplayOp, ReplayBuffer
 from litdata.pipeline.types import FlushSentinel, LaneEndSentinel, PipelineRecord
@@ -100,6 +104,7 @@ __all__ = [
     "ReorderBuffer",
     "ReplayBuffer",
     "RunnerMode",
+    "SequencePacker",
     "SequentialWeightScheduler",
     "ShuffleOp",
     "SmoothWeightedRoundRobin",
@@ -111,6 +116,10 @@ __all__ = [
     "WeightScheduler",
     "default_collate",
     "estimate_tokens_per_byte",
+    "feistel_permute",
+    "feistel_permute_batch",
+    "feistel_permute_inverse",
+    "feistel_permute_range",
     "merge_pipeline_state_dicts",
     "recommended_num_lanes",
     "validate_pipeline_checkpoint",
