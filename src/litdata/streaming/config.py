@@ -134,12 +134,17 @@ class ChunksConfig:
 
         assert _original_chunks is not None
 
+        self._local_to_orig_chunk_index: list[int] | None = None
         if subsampled_files is None:
             self._chunks = _original_chunks
         elif isinstance(_original_chunks, ShardCatalog):
             self._chunks = _original_chunks.subsample(subsampled_files)
         else:
             self._chunks = load_subsampled_chunks(subsampled_files, _original_chunks)
+            # Map subsampled local chunk index -> original chunk index so CacheSharedState
+            # (indexed over all original chunks) tracks refcounts & eviction on the right chunk.
+            orig_by_name = {c["filename"]: i for i, c in enumerate(_original_chunks)}
+            self._local_to_orig_chunk_index = [orig_by_name[c["filename"]] for c in self._chunks]
 
         if _parsed_spec is not None:
             self._config["data_spec"] = _parsed_spec
@@ -239,6 +244,9 @@ class ChunksConfig:
         chunks = self._chunks
         if isinstance(chunks, ShardCatalog):
             return chunks.to_original_index(chunk_index)
+        idx_map = getattr(self, "_local_to_orig_chunk_index", None)
+        if idx_map is not None:
+            return int(idx_map[chunk_index])
         return int(chunk_index)
 
     def _get_or_open_cache_state(self, max_cache_bytes: int = 0) -> CacheSharedState | None:
@@ -461,11 +469,20 @@ class ChunksConfig:
             return
 
         local_chunkpath = self.download_filepath(chunk_index)
+        lock_chunkpath = self._chunk_lock_filepath(chunk_index)
 
         # Shared chunks are reference-counted eagerly by the reader (before any reading), so their
         # download-time increment is skipped here to avoid double-counting. Non-shared chunks keep
         # the original pay-as-you-download refcounting.
         lazily_ref_counted = chunk_index not in self._shared_chunk_indexes
+
+        # Compressed chunks remove their `.zstd` source once inflated; if the decompressed `.bin`
+        # is already on disk, avoid re-downloading the compressed archive from remote storage.
+        if lock_chunkpath != local_chunkpath and os.path.exists(lock_chunkpath):
+            if self._downloader is not None and not skip_lock and lazily_ref_counted:
+                self._downloader._increment_local_lock(lock_chunkpath, chunk_index)
+                self.record_lazy_ref(chunk_index)
+            return
 
         if os.path.exists(local_chunkpath):
             self.try_decompress(local_chunkpath)
@@ -473,20 +490,26 @@ class ChunksConfig:
             if self._downloader is not None and not skip_lock and lazily_ref_counted:
                 # We don't want to redownload the base, but we should mark
                 # it as having been requested by something
-                self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
+                self._downloader._increment_local_lock(lock_chunkpath, chunk_index)
                 self.record_lazy_ref(chunk_index)
             return
 
         if self._downloader is None:
             return
 
+        did_lazy_inc = False
         if not skip_lock and lazily_ref_counted:
-            self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
+            self._downloader._increment_local_lock(lock_chunkpath, chunk_index)
             self.record_lazy_ref(chunk_index)
+            did_lazy_inc = True
 
-        self._downloader.download_chunk_from_index(chunk_index)
-
-        self.try_decompress(local_chunkpath)
+        try:
+            self._downloader.download_chunk_from_index(chunk_index)
+            self.try_decompress(local_chunkpath)
+        except BaseException:
+            if did_lazy_inc:
+                self.decrement_local_lock(chunk_index)
+            raise
 
     def download_chunk_bytes_from_index(self, chunk_index: int, offset: int, length: int) -> bytes:
         local_chunkpath = self.download_filepath(chunk_index)

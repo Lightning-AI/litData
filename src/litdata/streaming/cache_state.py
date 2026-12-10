@@ -69,7 +69,7 @@ CHUNK_EVICTABLE = 3
 CHUNK_EVICTING = 4
 
 _MAX_LEASES = 256
-_MAX_TRACKED_PER_LEASE = 64
+_MAX_TRACKED_PER_LEASE = 256
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
@@ -553,17 +553,16 @@ class CacheSharedState:
             reaped += 1
             if int(self._lease_overflow[slot]) != 0:
                 any_overflow_dead = True
-            else:
-                chunks_row = self._lease_chunks[slot]
-                counts_row = self._lease_counts[slot]
-                for k in range(_MAX_TRACKED_PER_LEASE):
-                    cid = int(chunks_row[k])
-                    cnt = int(counts_row[k])
-                    if 0 <= cid < self._n_chunks and cnt > 0:
-                        new_rc = max(0, int(self._refcount[cid]) - cnt)
-                        self._refcount[cid] = new_rc
-                        if new_rc == 0 and int(self._state[cid]) == CHUNK_READY:
-                            self._state[cid] = CHUNK_EVICTABLE
+            chunks_row = self._lease_chunks[slot]
+            counts_row = self._lease_counts[slot]
+            for k in range(_MAX_TRACKED_PER_LEASE):
+                cid = int(chunks_row[k])
+                cnt = int(counts_row[k])
+                if 0 <= cid < self._n_chunks and cnt > 0:
+                    new_rc = max(0, int(self._refcount[cid]) - cnt)
+                    self._refcount[cid] = new_rc
+                    if new_rc == 0 and int(self._state[cid]) == CHUNK_READY:
+                        self._state[cid] = CHUNK_EVICTABLE
             self._lease_pids[slot] = 0
             self._lease_overflow[slot] = 0
             self._lease_chunks[slot, :] = -1
@@ -705,12 +704,16 @@ class CacheSharedState:
             if init_flag and not force:
                 return int(ubytes)
             total = 0
-            ready_count = 0
+            occupied_count = 0
             for i in range(self._n_chunks):
                 sz = present_chunks.get(i)
-                if sz is not None:
-                    prev_state = int(self._state[i])
-                    if prev_state not in (CHUNK_READY, CHUNK_EVICTABLE):
+                prev_state = int(self._state[i])
+                if prev_state in (CHUNK_DOWNLOADING, CHUNK_EVICTING):
+                    # Never clobber an active in-flight download or eviction transition.
+                    total += int(self._size_bytes[i])
+                    occupied_count += 1
+                elif sz is not None:
+                    if prev_state == CHUNK_ABSENT:
                         self._state[i] = CHUNK_READY if int(self._refcount[i]) > 0 else CHUNK_EVICTABLE
                         self._download_owner_pid[i] = 0
                     self._size_bytes[i] = max(0, int(sz))
@@ -718,14 +721,12 @@ class CacheSharedState:
                         clock += 1
                         self._last_access[i] = clock
                     total += max(0, int(sz))
-                    ready_count += 1
-                elif int(self._state[i]) != CHUNK_DOWNLOADING:
+                    occupied_count += 1
+                else:
                     self._state[i] = CHUNK_ABSENT
                     self._size_bytes[i] = 0
                     self._download_owner_pid[i] = 0
-                else:
-                    total += int(self._size_bytes[i])
-            new_slots = max(rslots, ready_count) if not force else ready_count
+            new_slots = max(rslots, occupied_count) if not force else occupied_count
             self._write_header_locked(
                 reserved_slots=new_slots,
                 used_bytes=total,

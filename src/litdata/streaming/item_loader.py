@@ -193,7 +193,7 @@ def _parse_batch_decode(value: Any) -> int | None:
     return -1 if parsed < 0 else parsed
 
 
-def _avg_sample_bytes(chunks: list | None) -> int:
+def _avg_sample_bytes(chunks: Sequence[Any] | None) -> int:
     if not chunks:
         return 0
     total_b = 0
@@ -216,7 +216,7 @@ def _item_only_batch(batch_rows: int | None) -> bool:
     return batch_rows is not None and 0 <= batch_rows <= 1
 
 
-def _auto_batch_rows(data_format: list[str] | None, chunks: list | None = None) -> int:
+def _auto_batch_rows(data_format: list[str] | None, chunks: Sequence[Any] | None = None) -> int:
     """Pick a window from leaf types and mean on-disk sample size.
 
     Text/nested stay at 256 (measured winner). JPEG / image / audio always use
@@ -243,7 +243,7 @@ def _auto_batch_rows(data_format: list[str] | None, chunks: list | None = None) 
 
 def _batch_rows_for_format(
     data_format: list[str] | None,
-    chunks: list | None = None,
+    chunks: Sequence[Any] | None = None,
     batch_decode: Any = "auto",
 ) -> int:
     """How many items to deserialize together. ``0`` = per item, ``-1`` = whole chunk.
@@ -2335,7 +2335,7 @@ class TokensLoader(BaseItemLoader):
         dims_fn = getattr(self._chunks, "dims_array", None)
         if callable(dims_fn):
             dims_arr = dims_fn()
-            if dims_arr is not None:
+            if dims_arr is not None and not np.any(dims_arr < 0):
                 blocks = (dims_arr // self._block_size).astype(np.int64, copy=False)
                 prefix_arr = np.empty(len(blocks) + 1, dtype=np.int64)
                 prefix_arr[0] = 0

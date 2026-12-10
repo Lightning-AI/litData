@@ -906,13 +906,13 @@ class _LaneBackedDatasetIter(Iterator[Any]):
             # Eagerly acquire shared locks for chunks shared with sibling workers on this node
             # (e.g. sub-chunk partitioning when n_chunks < num_lanes).
             dist = dataset.distributed_env
-            node_size = max(1, dist.world_size // max(1, dist.num_nodes))
+            node_size = max(1, world_size // max(1, dist.num_nodes))
             my_chunks = set(remaining_item_counts.keys())
             my_shared: set[int] = set()
             if plan.uses_subchunk_partitioning and (node_size * num_workers > 1):
                 first_rank_this_node = (global_rank // node_size) * node_size
                 chunk_workers: dict[int, int] = {}
-                for r in range(first_rank_this_node, first_rank_this_node + node_size):
+                for r in range(first_rank_this_node, min(world_size, first_rank_this_node + node_size)):
                     for w in range(num_workers):
                         w_lanes = plan.assign_lanes(world_size, r, num_workers, w, policy=lane_policy)
                         w_chunks: set[int] = set()
@@ -1661,6 +1661,8 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
 
     def __iter__(self) -> Iterator[Any]:
         assert self._weights
+        # Release any threads/locks left over from an earlier aborted epoch on this worker.
+        self._close_reader()
 
         from litdata.streaming.dataset import get_thread_worker_env
 
@@ -2358,6 +2360,14 @@ class _CombinedDatasetIterator(Iterator):
             ds.set_epoch(repeat_epoch)
         self._dataset_iters[dataset_index] = iter(ds)
 
+    def _close_all_children(self) -> None:
+        """Close all child dataset readers/threads when the combined iterator terminates early."""
+        for ds in self._datasets:
+            closer = getattr(ds, "_close_reader", None)
+            if closer is not None:
+                with contextlib.suppress(Exception):
+                    closer()
+
     def _uses_legacy_fast_path(self) -> bool:
         return self._parent is None or (
             not self._parent._explicit_exhaustion_policy
@@ -2396,20 +2406,27 @@ class _CombinedDatasetIterator(Iterator):
 
         if self._uses_legacy_fast_path() and not self._iterate_over_all:
             if not any(index is not None for index in self._dataset_indexes):
+                self._close_all_children()
                 emit_trace("combined", "E", CAT_EPOCH)
                 raise StopIteration
-            return self._get_sample(self._get_dataset_index())
+            try:
+                return self._get_sample(self._get_dataset_index())
+            except StopIteration:
+                self._close_all_children()
+                raise
 
         # General upgraded loop supporting per-dataset exhaustion policies, schedules, and live weights.
         while True:
             self._sync_dynamic_weights()
             indexes_left = [index for index in self._dataset_indexes if index is not None]
             if not indexes_left:
+                self._close_all_children()
                 emit_trace("combined", "E", CAT_EPOCH)
                 raise StopIteration
 
             active_positive = [i for i in indexes_left if i < len(self._weights) and (self._weights[i] or 0.0) > 0.0]
             if not active_positive:
+                self._close_all_children()
                 emit_trace("combined", "E", CAT_EPOCH)
                 raise StopIteration
 
@@ -2420,6 +2437,7 @@ class _CombinedDatasetIterator(Iterator):
             except StopIteration:
                 policy = self._exhaustion_policies[dataset_index]
                 if policy == "stop":
+                    self._close_all_children()
                     emit_trace("combined", "E", CAT_EPOCH)
                     raise
 

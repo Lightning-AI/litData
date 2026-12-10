@@ -1265,3 +1265,247 @@ def test_e2e_pipeline_elastic_resize_and_mixture_remote_tight_cache(tmp_path, mo
         assert isinstance(cfg._chunks, ShardCatalog)
         assert cfg.cache_state is not None
         assert all(cfg.cache_state.refcount(i) == 0 for i in range(cfg.cache_state.n_chunks))
+
+
+def test_subsampled_non_catalog_cache_state_maps_original_chunk_indices(tmp_path, monkeypatch):
+    """Subsampled ChunksConfig without ShardCatalog still maps local->original chunk indices in CacheSharedState."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG", "0")
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "sub_remote"
+    cache_dir = tmp_path / "sub_cache"
+    os.makedirs(cache_dir)
+    c = Cache(str(data_dir), chunk_size=4)
+    for i in range(40):  # 10 chunks
+        c[i] = i
+    c.done()
+    c.merge()
+    shutil.copy2(data_dir / _INDEX_FILENAME, cache_dir / _INDEX_FILENAME)
+
+    subset = ["chunk-0-5.bin", "chunk-0-7.bin", "chunk-0-9.bin"]
+    cfg = ChunksConfig.load(
+        str(cache_dir),
+        _get_serializers(None),
+        f"local:{data_dir}",
+        PyTreeLoader(),
+        subsampled_files=subset,
+    )
+    assert cfg is not None
+    assert isinstance(cfg._chunks, list)
+    assert cfg._to_original_chunk_index(0) == 5
+    assert cfg._to_original_chunk_index(1) == 7
+    assert cfg._to_original_chunk_index(2) == 9
+
+    state = cfg.cache_state
+    assert state is not None
+    assert state.n_chunks == 10
+    cfg.increment_local_lock(0)
+    assert state.refcount(5) == 1
+    assert state.refcount(0) == 0
+    assert cfg.decrement_local_lock(0) == 0
+    assert state.refcount(5) == 0
+
+    # Chained ShardCatalog.subsample() rejects chunks already filtered out.
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG", "1")
+    res = open_shard_catalog(str(cache_dir), min_chunks=0)
+    assert res is not None
+    sub1 = res[0].subsample(["chunk-0-5.bin", "chunk-0-7.bin"])
+    sub2 = sub1.subsample(["chunk-0-7.bin"])
+    assert len(sub2) == 1
+    assert sub2.to_original_index(0) == 7
+    with pytest.raises(ValueError, match="Mismatch in subsampled files"):
+        sub1.subsample(["chunk-0-0.bin"])
+
+
+def test_cache_state_sync_from_disk_force_preserves_downloading_and_evicting(tmp_path, monkeypatch):
+    """sync_from_disk(force=True) never clobbers in-flight DOWNLOADING/EVICTING states or their slots."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    cache_dir = str(tmp_path / "sync_cache")
+    os.makedirs(cache_dir)
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1000, "chunk_size": 10, "dim": None} for i in range(5)],
+    )
+
+    state = CacheSharedState(cache_dir, 5, max_cache_bytes=4000)
+    assert state.try_claim_download(0, 1000, max_slots=4) == "acquired"
+    state.mark_ready(1, 1000, claim_slot_if_absent=True)
+    state.mark_evictable(1)
+    assert state.claim_lru_victims(max_victims=1) == [1]
+    assert state.chunk_state(1) == CHUNK_EVICTING
+    state.mark_ready(2, 1000, claim_slot_if_absent=True)
+    assert state.used_slots == 3
+
+    # Reconcile while chunk 0 is DOWNLOADING (not on disk yet) and chunk 1 is EVICTING (still on disk).
+    state.sync_from_disk({1: 1000, 2: 1000}, force=True)
+    assert state.chunk_state(0) == CHUNK_DOWNLOADING
+    assert state.chunk_state(1) == CHUNK_EVICTING
+    assert state.chunk_state(2) == CHUNK_READY
+    assert state.used_slots == 3
+    assert state.used_bytes == 3000
+    state.close()
+
+
+def test_tokens_loader_dims_array_none_sentinel_falls_back(tmp_path, monkeypatch):
+    """TokensLoader with a chunk having dim=None falls back cleanly instead of dividing -1 sentinel."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "tok_mixed"
+    cfg = {
+        "chunk_bytes": 1024,
+        "compression": None,
+        "data_format": ["no_header_tensor:8"],
+        "data_spec": treespec_dumps(tree_flatten(0)[1]),
+    }
+    _make_index_json(
+        str(data_dir),
+        [
+            {"filename": "chunk-0-0.bin", "chunk_bytes": 1024, "chunk_size": 10, "dim": 128},
+            {"filename": "chunk-0-1.bin", "chunk_bytes": 1024, "chunk_size": 10, "dim": None},
+        ],
+        config=cfg,
+    )
+    res = open_shard_catalog(str(data_dir), min_chunks=0)
+    assert res is not None
+    cat = res[0]
+    loader = TokensLoader(block_size=32)
+    loader.setup(cfg, cat, _get_serializers(None))
+    with pytest.raises(TypeError):
+        loader.generate_intervals()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Multi-worker POSIX E2E test")
+def test_e2e_combined_exhaustion_stop_and_compressed_remote_tight_cache(tmp_path, monkeypatch):
+    """Combined exhaustion_policy='stop' releases sibling dataset locks immediately, and compressed remote works."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    d_short = tmp_path / "stop_short"
+    d_long = tmp_path / "stop_long"
+    c_short = tmp_path / "cache_short"
+    c_long = tmp_path / "cache_long"
+    os.makedirs(c_short)
+    os.makedirs(c_long)
+
+    w_s = Cache(str(d_short), chunk_size=4)
+    for i in range(16):
+        w_s[i] = i
+    w_s.done()
+    w_s.merge()
+
+    w_l = Cache(str(d_long), chunk_size=4)
+    for i in range(80):
+        w_l[i] = 1000 + i
+    w_l.done()
+    w_l.merge()
+
+    ds_s = StreamingDataset(f"local:{d_short}", cache_dir=str(c_short), shuffle=False, max_cache_size=256)
+    ds_l = StreamingDataset(f"local:{d_long}", cache_dir=str(c_long), shuffle=False, max_cache_size=256)
+    comb = CombinedStreamingDataset([ds_s, ds_l], weights=[0.5, 0.5], seed=7, num_lanes=4, exhaustion_policy="stop")
+    loader = StreamingDataLoader(comb, batch_size=2, num_workers=0)
+    seen = [int(x) for batch in loader for x in batch]
+    assert len(seen) > 0
+    # Even though ds_l did not finish, stopping on ds_s must immediately release ALL locks on both!
+    for ds_check, rdir in ((ds_s, d_short), (ds_l, d_long)):
+        cfg = ChunksConfig.load(ds_check.input_dir.path, _get_serializers(None), str(rdir), PyTreeLoader())
+        assert cfg is not None
+        assert cfg.cache_state is not None
+        assert all(cfg.cache_state.refcount(i) == 0 for i in range(cfg.cache_state.n_chunks))
+
+    # Compressed remote dataset over 2 full epochs with tight cache + ShardCatalog + CacheSharedState.
+    from litdata.streaming.compression import _COMPRESSORS
+
+    if "zstd" in _COMPRESSORS:
+        d_cmp = tmp_path / "cmp_remote"
+        c_cmp = tmp_path / "cmp_cache"
+        os.makedirs(c_cmp)
+        w_c = Cache(str(d_cmp), chunk_size=8, compression="zstd", compression_level="chunk")
+        for i in range(64):
+            w_c[i] = i
+        w_c.done()
+        w_c.merge()
+
+        ds_cmp = StreamingDataset(f"local:{d_cmp}", cache_dir=str(c_cmp), shuffle=True, seed=3, max_cache_size=512)
+        loader_cmp = StreamingDataLoader(ds_cmp, batch_size=4, num_workers=2, backend="thread")
+        for _ep in range(2):
+            vals = []
+            for batch in loader_cmp:
+                ks = batch.tolist() if isinstance(batch, torch.Tensor) else list(batch)
+                vals.extend(int(k) for k in ks)
+            assert sorted(vals) == list(range(64))
+
+        cfg_cmp = ChunksConfig.load(ds_cmp.input_dir.path, _get_serializers(None), str(d_cmp), PyTreeLoader())
+        assert cfg_cmp is not None
+        assert isinstance(cfg_cmp._chunks, ShardCatalog)
+        assert cfg_cmp.cache_state is not None
+        assert all(cfg_cmp.cache_state.refcount(i) == 0 for i in range(cfg_cmp.cache_state.n_chunks))
+
+
+def test_download_chunk_rollback_on_error_and_compressed_skip_redownload(tmp_path, monkeypatch):
+    """Failed download rolls back lazy refcount, and already-decompressed chunks skip remote re-download."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    # 1. Rollback lazy refcount if downloader raises.
+    d_remote = tmp_path / "err_remote"
+    c_local = tmp_path / "err_cache"
+    os.makedirs(c_local)
+    w = Cache(str(d_remote), chunk_size=4)
+    for i in range(8):
+        w[i] = i
+    w.done()
+    w.merge()
+
+    cfg = ChunksConfig.load(str(c_local), _get_serializers(None), f"local:{d_remote}", PyTreeLoader())
+    assert cfg is not None
+    assert cfg._downloader is not None
+    assert cfg.cache_state is not None
+
+    def _boom(_chunk_index: int) -> None:
+        raise RuntimeError("transient network failure")
+
+    monkeypatch.setattr(cfg._downloader, "download_chunk_from_index", _boom)
+    with pytest.raises(RuntimeError, match="transient network failure"):
+        cfg.download_chunk_from_index(0)
+    assert cfg.cache_state.refcount(0) == 0
+    assert cfg._held_lazy_refs == {}
+
+    # 2. Compressed dataset: once decompressed `.bin` is on disk and `.zstd` deleted, skip remote GET.
+    from litdata.streaming.compression import _COMPRESSORS
+
+    if "zstd" in _COMPRESSORS:
+        d_z = tmp_path / "z_remote"
+        c_z = tmp_path / "z_cache"
+        os.makedirs(c_z)
+        wz = Cache(str(d_z), chunk_size=4, compression="zstd", compression_level="chunk")
+        for i in range(8):
+            wz[i] = i
+        wz.done()
+        wz.merge()
+
+        cfg_z = ChunksConfig.load(str(c_z), _get_serializers(None), f"local:{d_z}", PyTreeLoader())
+        assert cfg_z is not None
+        assert cfg_z._downloader is not None
+        assert cfg_z.cache_state is not None
+        assert cfg_z.download_filepath(0) != cfg_z._chunk_lock_filepath(0)
+        cfg_z.download_chunk_from_index(0)
+        assert not os.path.exists(cfg_z.download_filepath(0))
+        assert os.path.exists(cfg_z._chunk_lock_filepath(0))
+        assert cfg_z.cache_state.refcount(0) == 1
+
+        called = []
+
+        def _unexpected_get(cid: int) -> None:
+            called.append(cid)
+            raise AssertionError("Should not re-download when decompressed chunk is already on disk")
+
+        monkeypatch.setattr(cfg_z._downloader, "download_chunk_from_index", _unexpected_get)
+        cfg_z.download_chunk_from_index(0)
+        assert called == []
+        assert cfg_z.cache_state.refcount(0) == 2
+        cfg_z.release_held_lazy_refs()
+        assert cfg_z.cache_state.refcount(0) == 0

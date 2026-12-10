@@ -37,7 +37,7 @@ from litdata.streaming.async_prefetch import (
     close_thread_event_loop,
     download_chunk_indexes_concurrently,
 )
-from litdata.streaming.cache_state import CacheSharedState
+from litdata.streaming.cache_state import CHUNK_EVICTING, CacheSharedState
 from litdata.streaming.config import ChunksConfig, Interval
 from litdata.streaming.item_loader import BaseItemLoader, ParquetLoader, PyTreeLoader, TokensLoader
 from litdata.streaming.posix_fast import advise_willneed, mean_chunk_bytes, posix_prefetch_fits_ram, posix_safe_keep
@@ -360,6 +360,10 @@ class PrepareChunksThread(Thread):
                     self._release_cache_slot()
         except (FileNotFoundError, PermissionError) as e:
             logger.debug(f"_apply_delete({chunk_index}): could not remove data file: {e}")
+            if isinstance(e, PermissionError) and self._cache_state is not None:
+                orig_idx = self._config._to_original_chunk_index(chunk_index)
+                if self._cache_state.refcount(orig_idx) == 0:
+                    self._cache_state.mark_evictable(orig_idx)
 
         self.clear_chunk_ready(chunk_index)
         self._cleanup_download_locks(chunk_filepath, chunk_index)
@@ -851,7 +855,13 @@ class PrepareChunksThread(Thread):
                         self._cache_state.mark_absent(orig_idx, release_slot=use_slot_budget)
                         already = False
                     else:
-                        # Another worker is mid-eviction or mid-download; coordinate below.
+                        # Another worker is mid-eviction or mid-download. If slot budgeting is
+                        # disabled and the chunk is actively EVICTING, wait briefly for unlink to
+                        # complete so download_chunk_from_index() does not race with os.remove().
+                        if pin_status == "evicting" and not use_slot_budget:
+                            evict_deadline = time() + 0.5
+                            while self._cache_state.chunk_state(orig_idx) == CHUNK_EVICTING and time() < evict_deadline:
+                                sleep(0.01)
                         already = False
                 else:
                     existed[idx] = True
@@ -893,10 +903,11 @@ class PrepareChunksThread(Thread):
                             self._config.record_lazy_ref(idx)
                         existed[idx] = True
                         continue
-                    if pin_status == "pinned" and lazily_ref:
-                        self._cache_state.decrement_ref(orig_idx)
-                    # Stale state (file deleted externally): reset and re-claim once.
-                    self._cache_state.mark_absent(orig_idx, release_slot=True)
+                    if pin_status == "pinned":
+                        # Stale state (file deleted externally): undo pin, mark absent, and re-claim once.
+                        if lazily_ref:
+                            self._cache_state.decrement_ref(orig_idx)
+                        self._cache_state.mark_absent(orig_idx, release_slot=True)
                     status = self._claim_cache_slot_for_chunk(
                         idx,
                         timeout_s=1.0 if is_critical else 0.25,
@@ -905,7 +916,8 @@ class PrepareChunksThread(Thread):
                 if status == "acquired":
                     if os.path.exists(path):
                         if lazily_ref:
-                            self._config.download_chunk_from_index(idx)
+                            self._config.increment_local_lock(idx)
+                            self._config.record_lazy_ref(idx)
                         self._note_chunk_added(idx)
                         existed[idx] = True
                         continue
@@ -1550,7 +1562,9 @@ class BinaryReader:
                 self._prepare_thread._decrement_local_lock(index.chunk_index)
                 self._held_shared.discard(index.chunk_index)
                 self._prepare_thread.delete([index.chunk_index])
-            # Release any shared or unread prefetched lazy locks still held.
+            # Release any shared or unread prefetched lazy locks still held before stopping so
+            # `_drain_and_flush_deletes()` observes refcount == 0, then re-release after join
+            # to cover any in-flight prefetch that acquired a lazy ref before noticing stop.
             self._release_all_locks()
             self._prepare_thread.stop()
             if self._max_cache_size and self._prepare_thread.is_alive():
@@ -1561,6 +1575,7 @@ class BinaryReader:
                         "The prepare chunks thread didn't exit properly. "
                         "This can happen if the chunk files are too large."
                     )
+            self._release_all_locks()
             self._prepare_thread = None
             self._last_chunk_index = None
             self._last_chunk_size = None

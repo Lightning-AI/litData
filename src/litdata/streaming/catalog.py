@@ -31,6 +31,7 @@ import json
 import logging
 import mmap
 import os
+import stat
 import struct
 import tempfile
 import threading
@@ -102,9 +103,16 @@ def get_runtime_dir() -> str:
         base = os.path.join(tempfile.gettempdir(), f"litdata-runtime-{user_tag}")
 
     os.makedirs(base, exist_ok=True)
-    if hasattr(os, "chmod") and os.name != "nt":
-        with suppress(OSError):
-            os.chmod(base, 0o700)
+    if os.name != "nt":
+        # Verify the directory is a real directory owned by the current user (defends
+        # against symlink / pre-creation tampering in shared /tmp on multi-user hosts).
+        if not override and hasattr(os, "getuid"):
+            st = os.lstat(base)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                raise PermissionError(f"Refusing to use untrusted runtime directory: {base}")
+        if hasattr(os, "chmod"):
+            with suppress(OSError):
+                os.chmod(base, 0o700)
     return base
 
 
@@ -719,9 +727,10 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
             return ShardCatalog(self._backing)
 
         indices = np.empty(n_sub, dtype=np.int64)
+        allowed: set[int] | None = {int(x) for x in self._index_map} if self._index_map is not None else None
         for i, fname in enumerate(subsampled_files):
             found = self._backing.find_filename(fname)
-            if found is None:
+            if found is None or (allowed is not None and found not in allowed):
                 raise ValueError(
                     "Mismatch in subsampled files and the chunks loaded",
                     "Make sure subsampled chunks are actually part of the original chunk",
@@ -899,3 +908,16 @@ def clear_catalog_caches() -> None:
         _CATALOG_CACHE.clear()
     with _PATH_BACKING_LOCK:
         _PATH_BACKING_CACHE.clear()
+
+
+def _reset_after_fork() -> None:
+    """Reset module-level locks in forked children so no lock is inherited held."""
+    global _CATALOG_CACHE_LOCK, _PATH_BACKING_LOCK
+    _CATALOG_CACHE_LOCK = threading.Lock()
+    _CATALOG_CACHE.clear()
+    _PATH_BACKING_LOCK = threading.Lock()
+    _PATH_BACKING_CACHE.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
