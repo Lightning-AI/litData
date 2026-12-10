@@ -1180,6 +1180,14 @@ def _iceoryx2_worker_entry(
         with contextlib.suppress(Exception):
             ch.send_error(exc)
     finally:
+        if hasattr(dataset, "_close_reader"):
+            with contextlib.suppress(Exception):
+                dataset._close_reader()
+        elif isinstance(dataset, CombinedStreamingDataset):
+            for child_ds in getattr(dataset, "_datasets", ()):
+                if hasattr(child_ds, "_close_reader"):
+                    with contextlib.suppress(Exception):
+                        child_ds._close_reader()
         with contextlib.suppress(Exception):
             ch.close()
 
@@ -1741,6 +1749,15 @@ class StreamingDataLoader(DataLoader):
                 isinstance(base_iter, _StreamingMultiProcessingDataLoaderIter) and not self.persistent_workers
             ):
                 base_iter._shutdown_workers()
+            if self.num_workers == 0:
+                if hasattr(self.dataset, "_close_reader"):
+                    with contextlib.suppress(Exception):
+                        self.dataset._close_reader()
+                elif isinstance(self.dataset, CombinedStreamingDataset):
+                    for child_ds in getattr(self.dataset, "_datasets", ()):
+                        if hasattr(child_ds, "_close_reader"):
+                            with contextlib.suppress(Exception):
+                                child_ds._close_reader()
             self._dump_cprofile_main()
 
     def _dump_cprofile_main(self) -> None:

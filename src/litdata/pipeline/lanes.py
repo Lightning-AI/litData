@@ -186,6 +186,8 @@ class DatasetLaneSource:
         self._chunks_since_flush: dict[int, int] = {}
         self._flush_rounds: dict[int, int] = {}
         self._pending_flush: dict[int, bool] = {}
+        self._download_triggered: dict[int, bool] = {}
+        self._node_lanes_for_locks: tuple[int, ...] | None = None
 
     @property
     def source_names(self) -> tuple[str, ...]:
@@ -215,6 +217,7 @@ class DatasetLaneSource:
         return cursor
 
     def set_epoch(self, epoch: int) -> None:
+        self.close()
         self.epoch = int(epoch)
         self.plan = self._plan_for_epoch(self.epoch)
         self._cursors.clear()
@@ -223,6 +226,7 @@ class DatasetLaneSource:
         self._chunks_since_flush.clear()
         self._flush_rounds.clear()
         self._pending_flush.clear()
+        self._download_triggered.clear()
 
     def set_flush_every_k_chunks(self, k: int) -> None:
         self.flush_every_k_chunks = max(0, int(k))
@@ -231,7 +235,37 @@ class DatasetLaneSource:
         if isinstance(self.dataset, StreamingDataset) and hasattr(self.dataset, "_close_reader"):
             self.dataset._close_reader()
 
-    def clone_fresh(self) -> DatasetLaneSource:
+    def acquire_lane_shared_locks(self, lane_id: int, all_node_lanes: Sequence[int]) -> None:
+        """Eagerly acquire shared locks for chunks shared across lanes on this node."""
+        self._node_lanes_for_locks = tuple(int(lid) for lid in all_node_lanes)
+        if not isinstance(self.dataset, StreamingDataset):
+            return
+        cursor = self._ensure_lane(lane_id)
+        if cursor.exhausted:
+            return
+        plan = self._plan_for_epoch(cursor.epoch)
+        my_chunks = {int(c) for c in plan.lane_chunks(lane_id)[cursor.chunk_pos :]}
+        if not my_chunks:
+            return
+        if self.dataset.cache is None:
+            forced_env = getattr(self.dataset, "_forced_worker_env", None)
+            self.dataset.worker_env = forced_env if forced_env is not None else _WorkerEnv.detect()
+            self.dataset.cache = self.dataset._create_cache(worker_env=self.dataset.worker_env)
+            self.dataset.shuffler = self.dataset._create_shuffler(self.dataset.cache)
+        reader = self.dataset.cache._reader
+        if getattr(reader, "_posix_fast", False):
+            return
+        my_shared: set[int] = set()
+        if plan.uses_subchunk_partitioning and len(all_node_lanes) > 1:
+            chunk_counts: dict[int, int] = {}
+            for lid in all_node_lanes:
+                for cid in set(plan.lane_chunks(int(lid))):
+                    chunk_counts[int(cid)] = chunk_counts.get(int(cid), 0) + 1
+            my_shared = {cid for cid in my_chunks if chunk_counts.get(cid, 0) > 1}
+        reader.acquire_shared_locks(my_shared)
+        reader.enable_mmap_for_chunks(my_chunks - my_shared)
+
+    def clone_fresh(self, *, worker_id: int = 0, num_workers: int = 1) -> DatasetLaneSource:
         """Create a lightweight clone sharing the immutable dataset & plan but fresh cursors."""
         clone = DatasetLaneSource.__new__(DatasetLaneSource)
         clone.name = self.name
@@ -250,8 +284,14 @@ class DatasetLaneSource:
         if isinstance(self.dataset, StreamingDataset) and hasattr(self.dataset, "_make_thread_worker_dataset"):
             # Thread-private StreamingDataset clone shares immutable ChunksConfig & index but owns
             # an independent Cache/ItemLoader/mmap state (zero cross-thread lock contention).
-            shared_reader = getattr(self.dataset.cache, "_reader", None) if self.dataset.cache is not None else None
-            w_ds = self.dataset._make_thread_worker_dataset(worker_id=0, num_workers=1, shared_reader=shared_reader)
+            shared_reader = (
+                getattr(self.dataset.cache, "_reader", None)
+                if self.dataset.cache is not None
+                else getattr(self.dataset, "_thread_shared_reader", None)
+            )
+            w_ds = self.dataset._make_thread_worker_dataset(
+                worker_id=worker_id, num_workers=max(1, int(num_workers)), shared_reader=shared_reader
+            )
             w_ds._on_demand_bytes = False
             if w_ds.cache is not None and getattr(w_ds.cache, "_reader", None) is not None:
                 w_ds.cache._reader.on_demand_bytes = False
@@ -283,6 +323,8 @@ class DatasetLaneSource:
         clone._chunks_since_flush = {}
         clone._flush_rounds = {}
         clone._pending_flush = {}
+        clone._download_triggered = {}
+        clone._node_lanes_for_locks = None
         return clone
 
     def initial_lane_state(self, lane_id: int) -> dict[str, Any]:
@@ -318,6 +360,7 @@ class DatasetLaneSource:
         self._chunks_since_flush[lane_id] = int(state.get("chunks_since_flush", 0))
         self._flush_rounds[lane_id] = int(state.get("flush_round", 0))
         self._pending_flush[lane_id] = bool(state.get("pending_flush", False))
+        self._download_triggered.pop(lane_id, None)
 
     def next_event_for_lane(self, lane_id: int) -> PipelineRecord | FlushSentinel | LaneEndSentinel:
         """Pull the next record or sentinel for ``lane_id`` with O(1) cursor update."""
@@ -338,7 +381,6 @@ class DatasetLaneSource:
 
         plan = self._plan_for_epoch(cursor.epoch)
         chunks = plan.lane_chunks(lane_id)
-        can_evict = not plan.uses_subchunk_partitioning
         is_streaming = isinstance(self.dataset, StreamingDataset)
         while cursor.chunk_pos < len(chunks):
             chunk_index = chunks[cursor.chunk_pos]
@@ -350,9 +392,22 @@ class DatasetLaneSource:
                 self._chunk_items_cache[lane_id] = (cursor.chunk_pos, items)
             if cursor.item_pos < len(items):
                 item_index = items[cursor.item_pos]
-                is_last = can_evict and (cursor.item_pos + 1 >= len(items))
-                upcoming = list(chunks[cursor.chunk_pos :]) if is_streaming else None
-                payload = self._reader(chunk_index, item_index, upcoming, is_last)
+                is_chunk_end = (cursor.item_pos + 1) >= len(items)
+                is_lane_last = is_chunk_end and not any(
+                    plan.lane_segment_len(lane_id, p) > 0 for p in range(cursor.chunk_pos + 1, len(chunks))
+                )
+                first_read = not self._download_triggered.get(lane_id, False)
+                if (
+                    first_read
+                    and self._node_lanes_for_locks is not None
+                    and isinstance(self.dataset, StreamingDataset)
+                    and (self.dataset.cache is None or not self.dataset.cache._reader._held_shared)
+                ):
+                    # Re-arm shared locks if a repeat policy advanced the epoch mid-run.
+                    self.acquire_lane_shared_locks(lane_id, self._node_lanes_for_locks)
+                upcoming = list(chunks[cursor.chunk_pos :]) if (is_streaming and first_read) else None
+                self._download_triggered[lane_id] = True
+                payload = self._reader(chunk_index, item_index, upcoming, is_lane_last)
                 seq_id = self._seq_ids[lane_id]
                 self._seq_ids[lane_id] = seq_id + 1
 

@@ -374,14 +374,19 @@ def test_reader_teardown_releases_held_shared_locks(tmpdir):
     assert reader._try_load_config() is not None
 
     reader.acquire_shared_locks({0, 1, 2})  # pretend this worker shares chunks 0,1,2
-    assert _count_files(cache_dir, ".cnt") == 3
+    assert all(reader.config.remaining_locks(i) == 1 for i in (0, 1, 2))
+    assert _count_files(cache_dir, ".cnt") == 0
 
     # Simulate: worker consumed chunk 0 only, then the loop was broken.
     reader.config.decrement_local_lock(0)
     reader._held_shared.discard(0)
 
+    config_ref = reader.config
     del reader
     gc.collect()  # triggers BinaryReader.__del__ -> _release_shared_locks()
 
+    assert all(config_ref.remaining_locks(i) == 0 for i in (0, 1, 2)), (
+        "Held shared-chunk locks leaked after reader teardown"
+    )
     leftover = _count_files(cache_dir, ".cnt")
     assert leftover == 0, f"Held shared-chunk locks leaked after reader teardown: {leftover}"

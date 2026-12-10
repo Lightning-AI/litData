@@ -698,12 +698,15 @@ class MixtureLaneSource:
         self.flush_every_k_chunks = max(0, int(k))
 
     def set_epoch(self, epoch: int) -> None:
+        for st in self._lane_state_map.values():
+            for child in st.get("child_sources", ()):
+                child.close()
         self.epoch = int(epoch)
         for child in self._children:
             child.set_epoch(self.epoch)
         self._lane_state_map.clear()
 
-    def clone_fresh(self) -> MixtureLaneSource:
+    def clone_fresh(self, *, worker_id: int = 0, num_workers: int = 1) -> MixtureLaneSource:
         clone = MixtureLaneSource.__new__(MixtureLaneSource)
         clone.num_lanes = self.num_lanes
         clone.seed = self.seed
@@ -714,7 +717,11 @@ class MixtureLaneSource:
         clone.schedule = self.schedule
         clone._source_names = self._source_names
         clone._name_to_id = dict(self._name_to_id)
-        clone._children = [c.clone_fresh() for c in self._children]
+        clone._worker_id = int(worker_id)
+        clone._num_workers = max(1, int(num_workers))
+        clone._children = [
+            c.clone_fresh(worker_id=clone._worker_id, num_workers=clone._num_workers) for c in self._children
+        ]
         clone._exhaustion_policies = list(self._exhaustion_policies)
         clone._max_repeats = list(self._max_repeats)
         clone._controller = self._controller  # Share live controller intentionally!
@@ -722,6 +729,12 @@ class MixtureLaneSource:
         clone._token_calibrations = self._token_calibrations
         clone._lane_state_map = {}
         return clone
+
+    def acquire_lane_shared_locks(self, lane_id: int, all_node_lanes: Sequence[int]) -> None:
+        """Eagerly acquire shared locks on every child DatasetLaneSource for ``lane_id``."""
+        st = self._ensure_lane(lane_id)
+        for child in st["child_sources"]:
+            child.acquire_lane_shared_locks(lane_id, all_node_lanes)
 
     def _effective_sample_weights(self, lane_step: int, lane_tokens: float) -> list[float]:
         if self._controller.is_live_override or self.schedule is None:
@@ -758,7 +771,13 @@ class MixtureLaneSource:
             "pending_flush": False,
             "last_weights": list(eff),
             "last_controller_version": self._controller.version,
-            "child_sources": [c.clone_fresh() for c in self._children],
+            "child_sources": [
+                c.clone_fresh(
+                    worker_id=getattr(self, "_worker_id", 0),
+                    num_workers=getattr(self, "_num_workers", 1),
+                )
+                for c in self._children
+            ],
         }
         self._lane_state_map[lane_id] = st
         return st
@@ -881,11 +900,15 @@ class MixtureLaneSource:
             available = {i for i in range(n) if not st["exhausted"][i]}
             if not available:
                 st["done"] = True
+                for ch in st.get("child_sources", ()):
+                    ch.close()
                 return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
 
             chosen = swrr.select(available)
             if chosen is None:
                 st["done"] = True
+                for ch in st.get("child_sources", ()):
+                    ch.close()
                 return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
 
             child: DatasetLaneSource = st["child_sources"][chosen]
@@ -921,6 +944,8 @@ class MixtureLaneSource:
             policy = self._exhaustion_policies[chosen]
             if policy == "stop":
                 st["done"] = True
+                for ch in st.get("child_sources", ()):
+                    ch.close()
                 return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
 
             if policy in ("repeat", "reshuffle_on_repeat"):
@@ -958,11 +983,14 @@ class MixtureLaneSource:
 
             # Exhausted -> redistribute or finish if no remaining active sources
             st["exhausted"][chosen] = True
+            child.close()
             remaining_target = {
                 i: st["last_weights"][i] for i in range(n) if not st["exhausted"][i] and st["last_weights"][i] > 0.0
             }
             if not remaining_target:
                 st["done"] = True
+                for ch in st.get("child_sources", ()):
+                    ch.close()
                 return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
             swrr.update_target(remaining_target, forget_history=False)
 

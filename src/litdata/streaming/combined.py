@@ -289,7 +289,11 @@ def _avg_bytes_from_chunks_config(dataset: Any) -> float | None:
         chunks = getattr(config, "_chunks", None)
         intervals = config.intervals
         total_items = int(intervals[-1][-1]) if intervals else 0
-        total_bytes = sum(int(c.get("chunk_bytes", 0)) for c in (chunks or []))
+        catalog_total = getattr(chunks, "total_bytes", None)
+        if isinstance(catalog_total, int):
+            total_bytes = catalog_total
+        else:
+            total_bytes = sum(int(c.get("chunk_bytes", 0)) for c in (chunks or []))
         if total_items > 0 and total_bytes > 0:
             return total_bytes / total_items
     except Exception:
@@ -877,16 +881,65 @@ class _LaneBackedDatasetIter(Iterator[Any]):
         self._chunk_indexes: list[int] | None = (
             self.scheduler.remaining_chunk_order() if isinstance(dataset, StreamingDataset) else None
         )
-        self._can_evict_chunk: bool = not plan.uses_subchunk_partitioning
+        self._download_triggered = False
+        if isinstance(dataset, StreamingDataset) and dataset.cache is not None:
+            reader_obj = dataset.cache._reader
+            # Compute remaining item counts per chunk across all owned lanes so BinaryReader
+            # keeps chunks pinned across round-robin lane interleaving and deletes/unrefs
+            # each chunk only after its very last item in this worker has been read.
+            remaining_item_counts: dict[int, int] = {}
+            for lid in self.scheduler.owned_lanes:
+                cur = self.scheduler.cursors[lid]
+                if cur.exhausted:
+                    continue
+                lane_plan = self.scheduler._plan_for_lane(lid)
+                chunks = lane_plan.lane_chunks(lid)
+                for pos in range(cur.chunk_pos, len(chunks)):
+                    cid = int(chunks[pos])
+                    seg_len = lane_plan.lane_segment_len(lid, pos)
+                    if pos == cur.chunk_pos:
+                        seg_len = max(0, seg_len - cur.item_pos)
+                    if seg_len > 0:
+                        remaining_item_counts[cid] = remaining_item_counts.get(cid, 0) + seg_len
+            active_lanes = sum(1 for c in self.scheduler.cursors.values() if not c.exhausted)
+            reader_obj.set_chunk_item_counts(
+                remaining_item_counts,
+                min_active_chunks=max(2, active_lanes),
+            )
+
+            # Eagerly acquire shared locks for chunks shared with sibling workers on this node
+            # (e.g. sub-chunk partitioning when n_chunks < num_lanes or mixed-epoch cursors).
+            if not getattr(reader_obj, "_posix_fast", False):
+                dist = dataset.distributed_env
+                num_nodes = max(1, dist.num_nodes) if world_size == dist.world_size else 1
+                node_size = max(1, world_size // num_nodes)
+                my_chunks = set(remaining_item_counts.keys())
+                cursor_epochs = {c.epoch for c in self.scheduler.cursors.values() if not c.exhausted}
+                my_shared: set[int] = set()
+                if (plan.uses_subchunk_partitioning or len(cursor_epochs) > 1) and (node_size * num_workers > 1):
+                    first_rank_this_node = (global_rank // node_size) * node_size
+                    chunk_workers: dict[int, int] = {}
+                    for r in range(first_rank_this_node, min(world_size, first_rank_this_node + node_size)):
+                        for w in range(num_workers):
+                            w_lanes = plan.assign_lanes(world_size, r, num_workers, w, policy=lane_policy)
+                            w_chunks: set[int] = set()
+                            for ep in cursor_epochs:
+                                ep_plan = self.scheduler._plan_for_epoch(ep)
+                                for wlid in w_lanes:
+                                    w_chunks.update(int(c) for c in ep_plan.lane_chunks(wlid))
+                            for cid in w_chunks:
+                                chunk_workers[cid] = chunk_workers.get(cid, 0) + 1
+                    my_shared = {cid for cid in my_chunks if chunk_workers.get(cid, 0) > 1}
+                reader_obj.acquire_shared_locks(my_shared)
+                reader_obj.enable_mmap_for_chunks(my_chunks - my_shared)
         self._iter = iter(self.scheduler)
 
     def __next__(self) -> Any:
-        lane_id, chunk_index, item_index = next(self._iter)
-        # When chunks are disjoint across lanes (n_chunks >= num_lanes), a chunk is finished as soon
-        # as this lane's cursor rolls to the next chunk (item_pos == 0) or exhausts.
-        cur = self.scheduler.cursors[lane_id]
-        is_last = self._can_evict_chunk and (cur.item_pos == 0 or cur.exhausted)
-        return self._reader(chunk_index, item_index, self._chunk_indexes, is_last)
+        _lane_id, chunk_index, item_index = next(self._iter)
+        chunk_indexes = None if self._download_triggered else self._chunk_indexes
+        self._download_triggered = True
+        is_last = self.scheduler.exhausted
+        return self._reader(chunk_index, item_index, chunk_indexes, is_last)
 
     def close(self) -> None:
         closer = getattr(self._dataset, "_close_reader", None)
@@ -1276,6 +1329,10 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
             with contextlib.suppress(Exception):
                 xproc.close()
         for ds in getattr(self, "_datasets", ()):
+            if hasattr(ds, "_close_reader"):
+                with contextlib.suppress(Exception):
+                    ds._close_reader()
+                continue
             cache = getattr(ds, "cache", None)
             reader = getattr(cache, "_reader", None) if cache is not None else None
             item_loader = getattr(reader, "_item_loader", None) if reader is not None else None
@@ -1617,6 +1674,8 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
 
     def __iter__(self) -> Iterator[Any]:
         assert self._weights
+        # Release any threads/locks left over from an earlier aborted epoch on this worker.
+        self._close_reader()
 
         from litdata.streaming.dataset import get_thread_worker_env
 
@@ -2290,6 +2349,9 @@ class _CombinedDatasetIterator(Iterator):
         )
         ds = self._datasets[dataset_index]
         if self._num_lanes is not None:
+            prev_lane_iter = self._lane_iters[dataset_index]
+            if prev_lane_iter is not None:
+                prev_lane_iter.close()
             shuffle_flag = bool(getattr(ds, "shuffle", True))
             lane_iter = _LaneBackedDatasetIter(
                 ds,
@@ -2310,6 +2372,14 @@ class _CombinedDatasetIterator(Iterator):
         if hasattr(ds, "set_epoch"):
             ds.set_epoch(repeat_epoch)
         self._dataset_iters[dataset_index] = iter(ds)
+
+    def _close_all_children(self) -> None:
+        """Close all child dataset readers/threads when the combined iterator terminates early."""
+        for ds in self._datasets:
+            closer = getattr(ds, "_close_reader", None)
+            if closer is not None:
+                with contextlib.suppress(Exception):
+                    closer()
 
     def _uses_legacy_fast_path(self) -> bool:
         return self._parent is None or (
@@ -2349,20 +2419,27 @@ class _CombinedDatasetIterator(Iterator):
 
         if self._uses_legacy_fast_path() and not self._iterate_over_all:
             if not any(index is not None for index in self._dataset_indexes):
+                self._close_all_children()
                 emit_trace("combined", "E", CAT_EPOCH)
                 raise StopIteration
-            return self._get_sample(self._get_dataset_index())
+            try:
+                return self._get_sample(self._get_dataset_index())
+            except StopIteration:
+                self._close_all_children()
+                raise
 
         # General upgraded loop supporting per-dataset exhaustion policies, schedules, and live weights.
         while True:
             self._sync_dynamic_weights()
             indexes_left = [index for index in self._dataset_indexes if index is not None]
             if not indexes_left:
+                self._close_all_children()
                 emit_trace("combined", "E", CAT_EPOCH)
                 raise StopIteration
 
             active_positive = [i for i in indexes_left if i < len(self._weights) and (self._weights[i] or 0.0) > 0.0]
             if not active_positive:
+                self._close_all_children()
                 emit_trace("combined", "E", CAT_EPOCH)
                 raise StopIteration
 
@@ -2373,6 +2450,7 @@ class _CombinedDatasetIterator(Iterator):
             except StopIteration:
                 policy = self._exhaustion_policies[dataset_index]
                 if policy == "stop":
+                    self._close_all_children()
                     emit_trace("combined", "E", CAT_EPOCH)
                     raise
 

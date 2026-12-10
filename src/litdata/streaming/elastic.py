@@ -869,30 +869,37 @@ class ElasticLaneScheduler:
         return all(c.exhausted for c in self.cursors.values())
 
     def remaining_chunk_order(self) -> list[int]:
-        """Return unique remaining chunk indexes across owned lanes in consumption order."""
+        """Return unique remaining chunk indexes across owned lanes in round-robin arrival order."""
+        if not self.owned_lanes:
+            return []
+        # Compute each chunk's earliest arrival step under round-robin across active lanes so
+        # lanes with short chunks don't starve behind lanes with huge chunks during prefetch.
+        events: list[tuple[int, int, int]] = []
+        active_lanes = [lid for lid in self.owned_lanes if not self.cursors[lid].exhausted]
+        n_active = len(active_lanes)
+        if n_active == 0:
+            return []
+        for lane_ord, lid in enumerate(active_lanes):
+            cur = self.cursors[lid]
+            lane_plan = self._plan_for_lane(lid)
+            chunks = lane_plan.lane_chunks(lid)
+            offset_in_lane = 0
+            for pos in range(cur.chunk_pos, len(chunks)):
+                seg_len = lane_plan.lane_segment_len(lid, pos)
+                if pos == cur.chunk_pos:
+                    seg_len = max(0, seg_len - cur.item_pos)
+                if seg_len <= 0:
+                    continue
+                arrival_step = offset_in_lane * n_active + lane_ord
+                events.append((arrival_step, lane_ord, int(chunks[pos])))
+                offset_in_lane += seg_len
+        events.sort()
         seen: set[int] = set()
         order: list[int] = []
-        if not self.owned_lanes:
-            return order
-        lane_lists: list[tuple[int, ...]] = []
-        max_len = 0
-        for lid in self.owned_lanes:
-            cur = self.cursors[lid]
-            if cur.exhausted:
-                continue
-            lane_plan = self._plan_for_lane(lid)
-            chunks = lane_plan.lane_chunks(lid)[cur.chunk_pos :]
-            if chunks:
-                lane_lists.append(chunks)
-                if len(chunks) > max_len:
-                    max_len = len(chunks)
-        for pos in range(max_len):
-            for chunks in lane_lists:
-                if pos < len(chunks):
-                    cid = chunks[pos]
-                    if cid not in seen:
-                        seen.add(cid)
-                        order.append(cid)
+        for _, _, cid in events:
+            if cid not in seen:
+                seen.add(cid)
+                order.append(cid)
         return order
 
     def peek_cursor(self, lane_id: int) -> LaneCursor:
