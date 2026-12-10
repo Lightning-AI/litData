@@ -289,7 +289,11 @@ def _avg_bytes_from_chunks_config(dataset: Any) -> float | None:
         chunks = getattr(config, "_chunks", None)
         intervals = config.intervals
         total_items = int(intervals[-1][-1]) if intervals else 0
-        total_bytes = sum(int(c.get("chunk_bytes", 0)) for c in (chunks or []))
+        catalog_total = getattr(chunks, "total_bytes", None)
+        if isinstance(catalog_total, int):
+            total_bytes = catalog_total
+        else:
+            total_bytes = sum(int(c.get("chunk_bytes", 0)) for c in (chunks or []))
         if total_items > 0 and total_bytes > 0:
             return total_bytes / total_items
     except Exception:
@@ -904,25 +908,30 @@ class _LaneBackedDatasetIter(Iterator[Any]):
             )
 
             # Eagerly acquire shared locks for chunks shared with sibling workers on this node
-            # (e.g. sub-chunk partitioning when n_chunks < num_lanes).
-            dist = dataset.distributed_env
-            node_size = max(1, world_size // max(1, dist.num_nodes))
-            my_chunks = set(remaining_item_counts.keys())
-            my_shared: set[int] = set()
-            if plan.uses_subchunk_partitioning and (node_size * num_workers > 1):
-                first_rank_this_node = (global_rank // node_size) * node_size
-                chunk_workers: dict[int, int] = {}
-                for r in range(first_rank_this_node, min(world_size, first_rank_this_node + node_size)):
-                    for w in range(num_workers):
-                        w_lanes = plan.assign_lanes(world_size, r, num_workers, w, policy=lane_policy)
-                        w_chunks: set[int] = set()
-                        for wlid in w_lanes:
-                            w_chunks.update(int(c) for c in plan.lane_chunks(wlid))
-                        for cid in w_chunks:
-                            chunk_workers[cid] = chunk_workers.get(cid, 0) + 1
-                my_shared = {cid for cid in my_chunks if chunk_workers.get(cid, 0) > 1}
-            reader_obj.acquire_shared_locks(my_shared)
-            reader_obj.enable_mmap_for_chunks(my_chunks - my_shared)
+            # (e.g. sub-chunk partitioning when n_chunks < num_lanes or mixed-epoch cursors).
+            if not getattr(reader_obj, "_posix_fast", False):
+                dist = dataset.distributed_env
+                num_nodes = max(1, dist.num_nodes) if world_size == dist.world_size else 1
+                node_size = max(1, world_size // num_nodes)
+                my_chunks = set(remaining_item_counts.keys())
+                cursor_epochs = {c.epoch for c in self.scheduler.cursors.values() if not c.exhausted}
+                my_shared: set[int] = set()
+                if (plan.uses_subchunk_partitioning or len(cursor_epochs) > 1) and (node_size * num_workers > 1):
+                    first_rank_this_node = (global_rank // node_size) * node_size
+                    chunk_workers: dict[int, int] = {}
+                    for r in range(first_rank_this_node, min(world_size, first_rank_this_node + node_size)):
+                        for w in range(num_workers):
+                            w_lanes = plan.assign_lanes(world_size, r, num_workers, w, policy=lane_policy)
+                            w_chunks: set[int] = set()
+                            for ep in cursor_epochs:
+                                ep_plan = self.scheduler._plan_for_epoch(ep)
+                                for wlid in w_lanes:
+                                    w_chunks.update(int(c) for c in ep_plan.lane_chunks(wlid))
+                            for cid in w_chunks:
+                                chunk_workers[cid] = chunk_workers.get(cid, 0) + 1
+                    my_shared = {cid for cid in my_chunks if chunk_workers.get(cid, 0) > 1}
+                reader_obj.acquire_shared_locks(my_shared)
+                reader_obj.enable_mmap_for_chunks(my_chunks - my_shared)
         self._iter = iter(self.scheduler)
 
     def __next__(self) -> Any:
@@ -1320,6 +1329,10 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
             with contextlib.suppress(Exception):
                 xproc.close()
         for ds in getattr(self, "_datasets", ()):
+            if hasattr(ds, "_close_reader"):
+                with contextlib.suppress(Exception):
+                    ds._close_reader()
+                continue
             cache = getattr(ds, "cache", None)
             reader = getattr(cache, "_reader", None) if cache is not None else None
             item_loader = getattr(reader, "_item_loader", None) if reader is not None else None

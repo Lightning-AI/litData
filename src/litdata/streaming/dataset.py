@@ -13,6 +13,7 @@
 
 import contextlib
 import copy
+import itertools
 import logging
 import os
 import threading
@@ -727,8 +728,10 @@ class StreamingDataset(IterableDataset):
         reader = getattr(cache, "_reader", None)
         if reader is None:
             return
-        # Stop & join background PrepareChunksThread BEFORE closing mmaps or releasing .cnt locks
-        # so the prefetch thread cannot concurrently touch a closing loader or delete a chunk in use.
+        if hasattr(reader, "close"):
+            with contextlib.suppress(Exception):
+                reader.close()
+            return
         prep = getattr(reader, "_prepare_thread", None)
         if prep is not None:
             reader._prepare_thread = None
@@ -837,8 +840,6 @@ class StreamingDataset(IterableDataset):
             worker_start = first_rank_this_node * workers_per_rank
             worker_end = worker_start + num_workers_per_node
             shared_chunks = _get_shared_chunks(workers_chunks[worker_start:worker_end])
-        my_shared_chunks = {chunk_index for chunk_index in self.worker_chunks if chunk_index in shared_chunks}
-
         posix = self.posix_fast is not None and self.posix_fast.in_place
         if posix:
             # Source chunks are never deleted, so shared mmap is safe (FFCV OS-cache model).
@@ -849,14 +850,10 @@ class StreamingDataset(IterableDataset):
                 keep=max(4, self.max_pre_download),
                 prefetch=False,
             )
-        else:
-            self.cache._reader.acquire_shared_locks(my_shared_chunks)
-            my_nonshared_chunks = {
-                chunk_index for chunk_index in self.worker_chunks if chunk_index not in shared_chunks
-            }
-            self.cache._reader.enable_mmap_for_chunks(my_nonshared_chunks)
 
-        # Handle restart (strict replay). Elastic already applied drop_first in _setup_elastic_resume.
+        # Handle restart (strict replay) BEFORE acquiring shared locks so only chunks this
+        # worker will actually still visit are locked and counted. Elastic already applied
+        # drop_first in _setup_elastic_resume.
         if self._state_dict and not use_canonical:
             assert workers_intervals is not None
             self._resume(workers_chunks, workers_intervals)
@@ -867,24 +864,29 @@ class StreamingDataset(IterableDataset):
             self.global_index = 0
             self.consumed_sample_count_in_curr_chunk = 0
 
-        # When elastic restripe visits the same chunk non-consecutively within one worker
-        # (e.g. [A, C, A, C]), track remaining visits so BinaryReader keeps the chunk pinned
-        # until its final visit instead of deleting or over-decrementing locks on visit 1.
         if not posix and self.cache is not None:
             start_pos = max(0, self.worker_next_chunk_index - (1 if self.upcoming_indexes else 0))
             rem_chunks = [int(c) for c in self.worker_chunks[start_pos:]]
-            if len(rem_chunks) > len(set(rem_chunks)):
+            rem_set = set(rem_chunks)
+            my_shared_chunks = {chunk_index for chunk_index in rem_set if chunk_index in shared_chunks}
+            self.cache._reader.acquire_shared_locks(my_shared_chunks)
+            my_nonshared_chunks = rem_set - shared_chunks.keys()
+            self.cache._reader.enable_mmap_for_chunks(my_nonshared_chunks)
+
+            # Collapse consecutive identical chunks (BinaryReader only releases on chunk change).
+            collapsed_visits = [cid for cid, _ in itertools.groupby(rem_chunks)]
+            if len(collapsed_visits) > len(rem_set):
                 # Peak simultaneously-live chunks across repeated visits sets the min prefetch floor.
-                last_pos = {cid: i for i, cid in enumerate(rem_chunks)}
+                last_pos = {cid: i for i, cid in enumerate(collapsed_visits)}
                 live: set[int] = set()
                 peak_live = 2
-                for i, cid in enumerate(rem_chunks):
+                for i, cid in enumerate(collapsed_visits):
                     live.add(cid)
                     if len(live) > peak_live:
                         peak_live = len(live)
                     if i == last_pos[cid]:
                         live.discard(cid)
-                self.cache._reader.set_chunk_visit_counts(dict(Counter(rem_chunks)), min_active_chunks=peak_live)
+                self.cache._reader.set_chunk_visit_counts(dict(Counter(collapsed_visits)), min_active_chunks=peak_live)
             else:
                 self.cache._reader.set_chunk_visit_counts(None)
 
@@ -936,6 +938,9 @@ class StreamingDataset(IterableDataset):
             # This can happen when interrupting and resuming after some but not all workers are done.
             # Proceeding would result in an indexing error when attempting to access the next chunk.
             # To prevent this we exit early and let the worker raise a StopIteration in __next__.
+            self.upcoming_indexes = deque()
+            self.global_index = 0
+            self.consumed_sample_count_in_curr_chunk = 0
             return
 
         assert self.cache is not None
@@ -1059,7 +1064,8 @@ class StreamingDataset(IterableDataset):
         if self.window_direct_io:
             raise RuntimeError("Use read_window/aread_window when window_direct_io=True.")
         if self.cache is None:
-            self.worker_env = _WorkerEnv.detect()
+            forced_worker_env = getattr(self, "_forced_worker_env", None) or get_thread_worker_env()
+            self.worker_env = forced_worker_env if forced_worker_env is not None else _WorkerEnv.detect()
             self.cache = self._create_cache(worker_env=self.worker_env)
             self.shuffler = self._create_shuffler(self.cache)
         # String keys go through the keys/ store. Int remains a global sample index;
@@ -1633,6 +1639,7 @@ class StreamingDataset(IterableDataset):
         return subset_dataset(self, indices)
 
     def reset(self) -> None:
+        self._close_reader()
         # undo all the properties associated with original dataset
         default_properties: dict[str, Any] = {
             "cache": None,

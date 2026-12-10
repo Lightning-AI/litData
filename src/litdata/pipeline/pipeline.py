@@ -1101,7 +1101,7 @@ class Pipeline:
     def _node_lanes_for_shared_locks(self) -> list[int]:
         """Return all lanes active on this physical node for shared-chunk lock coordination."""
         dist = _DistributedEnv.detect()
-        num_nodes = max(1, dist.num_nodes)
+        num_nodes = max(1, dist.num_nodes) if self._world_size == dist.world_size else 1
         node_size = max(1, self._world_size // num_nodes)
         first_rank = (self._rank // node_size) * node_size
         lanes: list[int] = []
@@ -1191,92 +1191,101 @@ class Pipeline:
         """
         n_workers = min(self._num_workers, len(owned))
         saved_lanes = ckpt.get("lanes", {}) if ckpt else {}
-        stage_executor = self._build_stage_executor()
-
-        # Pre-clone per-lane sources & ops on the main thread BEFORE spawning workers to
-        # avoid concurrent clone_fresh() races and prevent mutating template self._source.
+        stage_executor: Any = None
         prebuilt_executors: dict[int, _LaneExecutor] = {}
-        init_states: dict[int, dict[str, Any]] = {}
-        node_lanes = self._node_lanes_for_shared_locks()
-        for idx, lid in enumerate(owned):
-            lane_src = self._source.clone_fresh(worker_id=idx, num_workers=len(owned))
-            lane_ops = [op.clone_fresh() for op in self._ops]
-            for op in lane_ops:
-                op.bind_source_names(lane_src.source_names)
-            saved = saved_lanes.get(str(lid)) or saved_lanes.get(lid)
-            ex = _LaneExecutor(
-                lid,
-                lane_src,
-                lane_ops,
-                stage_executor=stage_executor,
-                saved_state=saved,
-            )
-            if not ex.exhausted:
-                lane_src.acquire_lane_shared_locks(lid, node_lanes)
-            prebuilt_executors[lid] = ex
-            init_states[lid] = ex.snapshot_state()
-        self._active_lane_states = init_states
-        rr_start = self._initial_rr_pos(owned, ckpt, init_states)
-        mux = TailLaneMultiplexer(owned, rr_pos=rr_start)
-        for lid, ex in prebuilt_executors.items():
-            if ex.exhausted:
-                mux.mark_done(lid)
-        self._active_rr_pos = mux.rr_pos
-
-        # Per-lane bounded queues ensure memory stays O(owned_lanes * prefetch_factor) with clean backpressure.
-        lane_queues: dict[int, queue.Queue[tuple[str, Any, dict[str, Any] | None]]] = {
-            lid: queue.Queue(maxsize=self._prefetch_factor) for lid in owned
-        }
-        stop_event = threading.Event()
-        errors: list[BaseException] = []
-        error_lock = threading.Lock()
-
-        def _put_with_stop(
-            q: queue.Queue[tuple[str, Any, dict[str, Any] | None]],
-            item: tuple[str, Any, dict[str, Any] | None],
-        ) -> bool:
-            while not stop_event.is_set():
-                try:
-                    q.put(item, timeout=0.05)
-                    return True
-                except queue.Full:
-                    continue
-            return False
-
-        def _worker_fn(worker_lanes: list[int]) -> None:
-            try:
-                executors: dict[int, _LaneExecutor] = {lid: prebuilt_executors[lid] for lid in worker_lanes}
-                active = [lid for lid in worker_lanes if not executors[lid].exhausted]
-                while active and not stop_event.is_set():
-                    next_active: list[int] = []
-                    for lid in active:
-                        if stop_event.is_set():
-                            return
-                        ex = executors[lid]
-                        has_item, payload, snap = ex.pull_next(capture_snapshot=True)
-                        if has_item:
-                            if not _put_with_stop(lane_queues[lid], ("item", payload, snap)):
-                                return
-                            next_active.append(lid)
-                        else:
-                            if not _put_with_stop(lane_queues[lid], ("end", None, snap)):
-                                return
-                    active = next_active
-            except BaseException as exc:
-                with error_lock:
-                    errors.append(exc)
-                stop_event.set()
-
         threads: list[threading.Thread] = []
-        for w_idx in range(n_workers):
-            w_lanes = _balanced_slice(owned, n_workers, w_idx)
-            if not w_lanes:
-                continue
-            t = threading.Thread(target=_worker_fn, args=(w_lanes,), name=f"litdata-pipe-w{w_idx}", daemon=True)
-            t.start()
-            threads.append(t)
-
+        stop_event = threading.Event()
+        closed_lanes: set[int] = set()
+        closed_lock = threading.Lock()
         try:
+            stage_executor = self._build_stage_executor()
+
+            # Pre-clone per-lane sources & ops on the main thread BEFORE spawning workers to
+            # avoid concurrent clone_fresh() races and prevent mutating template self._source.
+            init_states: dict[int, dict[str, Any]] = {}
+            node_lanes = self._node_lanes_for_shared_locks()
+            for idx, lid in enumerate(owned):
+                lane_src = self._source.clone_fresh(worker_id=idx, num_workers=len(owned))
+                lane_ops = [op.clone_fresh() for op in self._ops]
+                for op in lane_ops:
+                    op.bind_source_names(lane_src.source_names)
+                saved = saved_lanes.get(str(lid)) or saved_lanes.get(lid)
+                ex = _LaneExecutor(
+                    lid,
+                    lane_src,
+                    lane_ops,
+                    stage_executor=stage_executor,
+                    saved_state=saved,
+                )
+                if not ex.exhausted:
+                    lane_src.acquire_lane_shared_locks(lid, node_lanes)
+                prebuilt_executors[lid] = ex
+                init_states[lid] = ex.snapshot_state()
+            self._active_lane_states = init_states
+            rr_start = self._initial_rr_pos(owned, ckpt, init_states)
+            mux = TailLaneMultiplexer(owned, rr_pos=rr_start)
+            for lid, ex in prebuilt_executors.items():
+                if ex.exhausted:
+                    mux.mark_done(lid)
+            self._active_rr_pos = mux.rr_pos
+
+            # Per-lane bounded queues ensure memory stays O(owned_lanes * prefetch_factor) with clean backpressure.
+            lane_queues: dict[int, queue.Queue[tuple[str, Any, dict[str, Any] | None]]] = {
+                lid: queue.Queue(maxsize=self._prefetch_factor) for lid in owned
+            }
+            errors: list[BaseException] = []
+            error_lock = threading.Lock()
+
+            def _put_with_stop(
+                q: queue.Queue[tuple[str, Any, dict[str, Any] | None]],
+                item: tuple[str, Any, dict[str, Any] | None],
+            ) -> bool:
+                while not stop_event.is_set():
+                    try:
+                        q.put(item, timeout=0.05)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
+
+            def _worker_fn(worker_lanes: list[int]) -> None:
+                executors: dict[int, _LaneExecutor] = {lid: prebuilt_executors[lid] for lid in worker_lanes}
+                try:
+                    active = [lid for lid in worker_lanes if not executors[lid].exhausted]
+                    while active and not stop_event.is_set():
+                        next_active: list[int] = []
+                        for lid in active:
+                            if stop_event.is_set():
+                                return
+                            ex = executors[lid]
+                            has_item, payload, snap = ex.pull_next(capture_snapshot=True)
+                            if has_item:
+                                if not _put_with_stop(lane_queues[lid], ("item", payload, snap)):
+                                    return
+                                next_active.append(lid)
+                            else:
+                                if not _put_with_stop(lane_queues[lid], ("end", None, snap)):
+                                    return
+                        active = next_active
+                except BaseException as exc:
+                    with error_lock:
+                        errors.append(exc)
+                    stop_event.set()
+                finally:
+                    for lid, ex in executors.items():
+                        with contextlib.suppress(Exception):
+                            ex.source.close()
+                        with closed_lock:
+                            closed_lanes.add(lid)
+
+            for w_idx in range(n_workers):
+                w_lanes = _balanced_slice(owned, n_workers, w_idx)
+                if not w_lanes:
+                    continue
+                t = threading.Thread(target=_worker_fn, args=(w_lanes,), name=f"litdata-pipe-w{w_idx}", daemon=True)
+                t.start()
+                threads.append(t)
+
             while not mux.all_done():
                 lid = mux.next_needed_lane()
                 if lid is None:
@@ -1309,12 +1318,19 @@ class Pipeline:
                     self._active_rr_pos = mux.rr_pos
         finally:
             stop_event.set()
+            alive_after_join = False
             if not sys.is_finalizing():
                 for t in threads:
                     with contextlib.suppress(Exception):
                         t.join(timeout=5.0)
-            for ex in prebuilt_executors.values():
-                with contextlib.suppress(Exception):
-                    ex.source.close()
+                    if t.is_alive():
+                        alive_after_join = True
+            if not alive_after_join:
+                for lid, ex in prebuilt_executors.items():
+                    with closed_lock:
+                        already_closed = lid in closed_lanes
+                    if not already_closed:
+                        with contextlib.suppress(Exception):
+                            ex.source.close()
             if stage_executor is not None:
                 stage_executor.shutdown(wait=True)

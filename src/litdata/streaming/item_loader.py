@@ -1030,6 +1030,8 @@ class PyTreeLoader(BaseItemLoader):
                 roi = self.region_of_interest
                 if roi is None:
                     return [Interval(b, b, e, e) for b, e in zip(prefix[:-1], prefix[1:])]
+                if len(roi) < len(prefix) - 1:
+                    raise IndexError("region_of_interest length is smaller than the number of chunks")
                 return [Interval(b, b + r[0], b + r[1], e) for b, e, r in zip(prefix[:-1], prefix[1:], roi)]
 
         intervals = []
@@ -2344,6 +2346,8 @@ class TokensLoader(BaseItemLoader):
                 roi = self.region_of_interest
                 if roi is None:
                     return [Interval(b, b, e, e) for b, e in zip(prefix[:-1], prefix[1:])]
+                if len(roi) < len(prefix) - 1:
+                    raise IndexError("region_of_interest length is smaller than the number of chunks")
                 return [Interval(b, b + r[0], b + r[1], e) for b, e, r in zip(prefix[:-1], prefix[1:], roi)]
 
         intervals = []
@@ -2632,6 +2636,8 @@ class ParquetLoader(BaseItemLoader):
                 roi = self.region_of_interest
                 if roi is None:
                     return [Interval(b, b, e, e) for b, e in zip(prefix[:-1], prefix[1:])]
+                if len(roi) < len(prefix) - 1:
+                    raise IndexError("region_of_interest length is smaller than the number of chunks")
                 return [Interval(b, b + r[0], b + r[1], e) for b, e, r in zip(prefix[:-1], prefix[1:], roi)]
 
         intervals = []

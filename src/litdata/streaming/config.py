@@ -161,7 +161,8 @@ class ChunksConfig:
         # Node-wide mmap CacheSharedState (opened lazily only when remote/eviction coordination runs).
         self._cache_state: CacheSharedState | None = None
         self._cache_state_checked: bool = False
-        self._local_path_to_chunk_index: dict[str, int] | None = None
+        self._cache_state_lock = threading.Lock()
+        self._local_path_to_chunk_indexes: dict[str, list[int]] | None = None
 
         # In-process "file is visible" Events, set after atomic publish (download or decompress).
         self._file_published: dict[str, threading.Event] = {}
@@ -203,10 +204,12 @@ class ChunksConfig:
         # lazy download-time increment is skipped to keep the count balanced. See reader.py.
         self._shared_chunk_indexes: set[int] = set()
         # Non-shared chunks incremented lazily at prefetch/download time by this worker.
-        # Tracked so early-break / aborted-epoch / same-process resume can release every
-        # unread prefetched refcount instead of leaving chunks permanently pinned.
+        # Tracked (PID-scoped for fork safety) so early-break / aborted-epoch / same-process
+        # resume can release every unread prefetched refcount without children double-decrementing
+        # refs owned by a parent process.
         self._held_lazy_refs: dict[int, int] = {}
         self._held_lazy_refs_lock = threading.Lock()
+        self._held_lazy_refs_owner_pid: int = os.getpid()
         self.zero_based_roi: list[tuple[int, int]] | None = None
         self._zero_based_roi_ends: list[int] | None = None
         # Memoizes ``__getitem__`` results per chunk_index (invariant once the config is loaded);
@@ -254,11 +257,18 @@ class ChunksConfig:
             return self._cache_state
         if self._cache_state_checked:
             return None
-        self._cache_state_checked = True
-        orig = self._original_chunks_for_size_map
-        n_orig = len(orig) if orig is not None else 0
-        self._cache_state = open_cache_shared_state(self._cache_dir, n_orig, max_cache_bytes=max_cache_bytes)
-        return self._cache_state
+        with self._cache_state_lock:
+            if self._cache_state is not None:
+                return self._cache_state
+            if self._cache_state_checked:
+                return None
+            orig = self._original_chunks_for_size_map
+            n_orig = len(orig) if orig is not None else 0
+            try:
+                self._cache_state = open_cache_shared_state(self._cache_dir, n_orig, max_cache_bytes=max_cache_bytes)
+            finally:
+                self._cache_state_checked = True
+            return self._cache_state
 
     @property
     def cache_state(self) -> CacheSharedState | None:
@@ -272,6 +282,14 @@ class ChunksConfig:
             return None
         if cs.initialized and not force:
             return cs.used_bytes
+        # O(1) fast path for cold empty cache directories (avoids materializing N filenames).
+        try:
+            with os.scandir(self._cache_dir) as entries:
+                has_any = any(e.name != _INDEX_FILENAME for e in entries)
+        except OSError:
+            has_any = False
+        if not has_any:
+            return cs.sync_from_disk({}, force=force)
         orig = self._original_chunks_for_size_map
         decompressed = self._decompressed_filename
         if isinstance(orig, ShardCatalog):
@@ -283,12 +301,20 @@ class ChunksConfig:
         present = scan_existing_chunks(self._cache_dir, filenames, sizes)
         return cs.sync_from_disk(present, force=force)
 
+    def _get_chunk_indexes_from_local_path(self, local_chunkpath: str) -> list[int]:
+        """Resolve a decompressed local chunk path back to all matching local chunk indexes."""
+        if self._local_path_to_chunk_indexes is None:
+            meta_list = self.prepopulate_chunk_meta()
+            mapping: dict[str, list[int]] = {}
+            for idx, meta in enumerate(meta_list):
+                mapping.setdefault(os.path.abspath(meta[0]), []).append(idx)
+            self._local_path_to_chunk_indexes = mapping
+        return self._local_path_to_chunk_indexes.get(os.path.abspath(local_chunkpath), [])
+
     def _get_chunk_index_from_local_path(self, local_chunkpath: str) -> int | None:
         """Resolve a decompressed local chunk path back to its local ``chunk_index``."""
-        if self._local_path_to_chunk_index is None:
-            meta_list = self.prepopulate_chunk_meta()
-            self._local_path_to_chunk_index = {os.path.abspath(meta[0]): idx for idx, meta in enumerate(meta_list)}
-        return self._local_path_to_chunk_index.get(os.path.abspath(local_chunkpath))
+        matches = self._get_chunk_indexes_from_local_path(local_chunkpath)
+        return matches[0] if matches else None
 
     def prepopulate_chunk_meta(self) -> list[tuple[str, int, int]]:
         """Build a read-only table of chunk metadata for lock-free concurrent thread reads."""
@@ -318,17 +344,21 @@ class ChunksConfig:
         self.prepopulate_chunk_meta()
         clone = object.__new__(type(self))
         clone.__dict__.update(self.__dict__)
+        if isinstance(self._chunks, ShardCatalog):
+            clone._chunks = self._chunks.clone_view()
         clone._item_loader = item_loader
         clone._skip_chunk_indexes_deletion = None
         clone._shared_chunk_indexes = set()
         clone._held_lazy_refs = {}
         clone._held_lazy_refs_lock = threading.Lock()
+        clone._held_lazy_refs_owner_pid = os.getpid()
+        clone._cache_state_lock = threading.Lock()
         clone._chunk_meta_cache = {}
         clone._file_published = {}
         clone._file_published_lock = threading.Lock()
-        if self._remote_dir and self._chunks is not None:
+        if self._remote_dir and clone._chunks is not None:
             clone._downloader = get_downloader(
-                self._remote_dir, self._cache_dir, self._chunks, self._storage_options, self._session_options
+                self._remote_dir, self._cache_dir, clone._chunks, self._storage_options, self._session_options
             )
             clone._downloader._on_file_published = clone.notify_file_published
             clone._downloader._cache_state_provider = clone._get_or_open_cache_state
@@ -369,12 +399,21 @@ class ChunksConfig:
 
     def record_lazy_ref(self, chunk_index: int) -> None:
         """Record a non-shared lazy refcount acquired by this worker."""
+        cur_pid = os.getpid()
         with self._held_lazy_refs_lock:
+            if cur_pid != self._held_lazy_refs_owner_pid:
+                self._held_lazy_refs.clear()
+                self._held_lazy_refs_owner_pid = cur_pid
             self._held_lazy_refs[chunk_index] = self._held_lazy_refs.get(chunk_index, 0) + 1
 
     def consume_lazy_ref(self, chunk_index: int) -> bool:
         """Consume one recorded non-shared lazy refcount for ``chunk_index``."""
+        cur_pid = os.getpid()
         with self._held_lazy_refs_lock:
+            if cur_pid != self._held_lazy_refs_owner_pid:
+                self._held_lazy_refs.clear()
+                self._held_lazy_refs_owner_pid = cur_pid
+                return False
             cur = self._held_lazy_refs.get(chunk_index, 0)
             if cur <= 0:
                 return False
@@ -386,7 +425,13 @@ class ChunksConfig:
 
     def release_held_lazy_refs(self) -> None:
         """Release all remaining non-shared lazy refcounts held by this worker (e.g. on early break)."""
+        cur_pid = os.getpid()
         with self._held_lazy_refs_lock:
+            if cur_pid != self._held_lazy_refs_owner_pid:
+                # Never release refcounts inherited from a parent across fork().
+                self._held_lazy_refs.clear()
+                self._held_lazy_refs_owner_pid = cur_pid
+                return
             if not self._held_lazy_refs:
                 return
             remaining = dict(self._held_lazy_refs)
@@ -401,9 +446,27 @@ class ChunksConfig:
 
     def increment_local_lock(self, chunk_index: int) -> None:
         """Add one reference to a chunk's local lock (a co-reader intends to use it)."""
-        if self._downloader is None:
+        if self._downloader is None and self._compressor is None:
             return
-        self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
+        cs = self._get_or_open_cache_state()
+        if cs is not None:
+            emit_trace("lock", "B", CAT_LOCK, op="increment", chunk=chunk_index)
+            curr_count = cs.increment_ref(self._to_original_chunk_index(chunk_index))
+            emit_trace("lock", "E", CAT_LOCK, op="increment", chunk=chunk_index, count=curr_count)
+            return
+        if self._downloader is not None:
+            self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
+            return
+        # Local compressed dataset with legacy .cnt fallback.
+        countpath = self._chunk_lock_filepath(chunk_index) + ".cnt"
+        with suppress(Timeout, FileNotFoundError, PermissionError), FileLock(countpath + ".lock", timeout=1):
+            try:
+                with open(countpath) as count_f:
+                    curr_count = int(count_f.read().strip())
+            except Exception:
+                curr_count = 0
+            with open(countpath, "w+") as count_f:
+                count_f.write(str(curr_count + 1))
 
     def decrement_local_lock(self, chunk_index: int) -> int:
         """Remove one reference from a chunk's local lock; return the remaining count.
@@ -411,6 +474,8 @@ class ChunksConfig:
         Moved here (from ``PrepareChunksThread``) so the reader can release eagerly-acquired locks
         during teardown without depending on the prefetch thread still being alive.
         """
+        if self._downloader is None and self._compressor is None:
+            return 0
         if chunk_index not in self._shared_chunk_indexes:
             self.consume_lazy_ref(chunk_index)
         return self._decrement_local_lock_raw(chunk_index)
@@ -427,7 +492,7 @@ class ChunksConfig:
         lock_path = countpath + ".lock"
         curr_count = 0
         remove_lock = False
-        with suppress(Timeout, FileNotFoundError), FileLock(lock_path, timeout=3):
+        with suppress(Timeout, FileNotFoundError, PermissionError), FileLock(lock_path, timeout=3):
             if os.path.exists(countpath):
                 with open(countpath) as count_f:
                     try:
@@ -478,19 +543,20 @@ class ChunksConfig:
 
         # Compressed chunks remove their `.zstd` source once inflated; if the decompressed `.bin`
         # is already on disk, avoid re-downloading the compressed archive from remote storage.
+        has_managed_cache = self._downloader is not None or self._compressor is not None
         if lock_chunkpath != local_chunkpath and os.path.exists(lock_chunkpath):
-            if self._downloader is not None and not skip_lock and lazily_ref_counted:
-                self._downloader._increment_local_lock(lock_chunkpath, chunk_index)
+            if has_managed_cache and not skip_lock and lazily_ref_counted:
+                self.increment_local_lock(chunk_index)
                 self.record_lazy_ref(chunk_index)
             return
 
         if os.path.exists(local_chunkpath):
             self.try_decompress(local_chunkpath)
 
-            if self._downloader is not None and not skip_lock and lazily_ref_counted:
+            if has_managed_cache and not skip_lock and lazily_ref_counted:
                 # We don't want to redownload the base, but we should mark
                 # it as having been requested by something
-                self._downloader._increment_local_lock(lock_chunkpath, chunk_index)
+                self.increment_local_lock(chunk_index)
                 self.record_lazy_ref(chunk_index)
             return
 
@@ -499,7 +565,7 @@ class ChunksConfig:
 
         did_lazy_inc = False
         if not skip_lock and lazily_ref_counted:
-            self._downloader._increment_local_lock(lock_chunkpath, chunk_index)
+            self.increment_local_lock(chunk_index)
             self.record_lazy_ref(chunk_index)
             did_lazy_inc = True
 
@@ -595,7 +661,9 @@ class ChunksConfig:
                 chunk_index = self._get_chunk_index_from_filename(relative_path)
                 expected_bytes = int(self._chunks[chunk_index]["chunk_bytes"])
                 tmp_path = _join_within_root(
-                    self._cache_dir, f"{filename}.tmp.{os.getpid()}", "decompression temporary file"
+                    self._cache_dir,
+                    f"{filename}.tmp.{os.getpid()}.{threading.get_ident()}",
+                    "decompression temporary file",
                 )
                 try:
                     self._compressor.decompress_file(local_chunkpath, tmp_path)
@@ -798,10 +866,16 @@ class ChunksConfig:
         state["_file_published_lock"] = None
         state["_held_lazy_refs"] = {}
         state["_held_lazy_refs_lock"] = None
+        state["_shared_chunk_indexes"] = set()
         # Re-open CacheSharedState lazily in the spawned worker (zero FD transfer).
         state["_cache_state"] = None
         state["_cache_state_checked"] = False
-        state["_local_path_to_chunk_index"] = None
+        state["_cache_state_lock"] = None
+        # Drop lazily-rebuilt O(N) metadata caches so spawn pickles stay tiny with ShardCatalog.
+        state["_local_path_to_chunk_indexes"] = None
+        state["_chunk_meta_list"] = None
+        state["_chunk_meta_cache"] = {}
+        state["_filename_to_size_map"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -810,12 +884,16 @@ class ChunksConfig:
         self._file_published_lock = threading.Lock()
         self._held_lazy_refs = {}
         self._held_lazy_refs_lock = threading.Lock()
+        self._held_lazy_refs_owner_pid = os.getpid()
+        self._cache_state_lock = threading.Lock()
+        if not hasattr(self, "_shared_chunk_indexes") or self._shared_chunk_indexes is None:
+            self._shared_chunk_indexes = set()
         if not hasattr(self, "_cache_state"):
             self._cache_state = None
         if not hasattr(self, "_cache_state_checked"):
             self._cache_state_checked = False
-        if not hasattr(self, "_local_path_to_chunk_index"):
-            self._local_path_to_chunk_index = None
+        if not hasattr(self, "_local_path_to_chunk_indexes"):
+            self._local_path_to_chunk_indexes = None
         if self._downloader is not None:
             self._downloader._on_file_published = self.notify_file_published
             self._downloader._cache_state_provider = self._get_or_open_cache_state

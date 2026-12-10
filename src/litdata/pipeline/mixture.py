@@ -698,6 +698,9 @@ class MixtureLaneSource:
         self.flush_every_k_chunks = max(0, int(k))
 
     def set_epoch(self, epoch: int) -> None:
+        for st in self._lane_state_map.values():
+            for child in st.get("child_sources", ()):
+                child.close()
         self.epoch = int(epoch)
         for child in self._children:
             child.set_epoch(self.epoch)
@@ -897,11 +900,15 @@ class MixtureLaneSource:
             available = {i for i in range(n) if not st["exhausted"][i]}
             if not available:
                 st["done"] = True
+                for ch in st.get("child_sources", ()):
+                    ch.close()
                 return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
 
             chosen = swrr.select(available)
             if chosen is None:
                 st["done"] = True
+                for ch in st.get("child_sources", ()):
+                    ch.close()
                 return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
 
             child: DatasetLaneSource = st["child_sources"][chosen]
@@ -937,6 +944,8 @@ class MixtureLaneSource:
             policy = self._exhaustion_policies[chosen]
             if policy == "stop":
                 st["done"] = True
+                for ch in st.get("child_sources", ()):
+                    ch.close()
                 return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
 
             if policy in ("repeat", "reshuffle_on_repeat"):
@@ -974,11 +983,14 @@ class MixtureLaneSource:
 
             # Exhausted -> redistribute or finish if no remaining active sources
             st["exhausted"][chosen] = True
+            child.close()
             remaining_target = {
                 i: st["last_weights"][i] for i in range(n) if not st["exhausted"][i] and st["last_weights"][i] > 0.0
             }
             if not remaining_target:
                 st["done"] = True
+                for ch in st.get("child_sources", ()):
+                    ch.close()
                 return LaneEndSentinel(lane_id=lane_id, source_cursor_after=self.lane_state(lane_id))
             swrr.update_target(remaining_target, forget_history=False)
 

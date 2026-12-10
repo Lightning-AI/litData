@@ -448,7 +448,7 @@ def _get_shared_chunks(workers_chunks: list[list[int]]) -> dict[int, list[int]]:
     """Returns a dictionary mapping a chunk index to a list of workers that share that same chunk."""
     shared_chunks = {}
     for worker, chunks in enumerate(workers_chunks):
-        for chunk in chunks:
+        for chunk in set(chunks):
             if chunk not in shared_chunks:
                 shared_chunks[chunk] = [worker]
             else:

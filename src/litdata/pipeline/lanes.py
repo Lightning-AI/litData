@@ -217,6 +217,7 @@ class DatasetLaneSource:
         return cursor
 
     def set_epoch(self, epoch: int) -> None:
+        self.close()
         self.epoch = int(epoch)
         self.plan = self._plan_for_epoch(self.epoch)
         self._cursors.clear()
@@ -252,6 +253,8 @@ class DatasetLaneSource:
             self.dataset.cache = self.dataset._create_cache(worker_env=self.dataset.worker_env)
             self.dataset.shuffler = self.dataset._create_shuffler(self.dataset.cache)
         reader = self.dataset.cache._reader
+        if getattr(reader, "_posix_fast", False):
+            return
         my_shared: set[int] = set()
         if plan.uses_subchunk_partitioning and len(all_node_lanes) > 1:
             chunk_counts: dict[int, int] = {}
@@ -281,7 +284,11 @@ class DatasetLaneSource:
         if isinstance(self.dataset, StreamingDataset) and hasattr(self.dataset, "_make_thread_worker_dataset"):
             # Thread-private StreamingDataset clone shares immutable ChunksConfig & index but owns
             # an independent Cache/ItemLoader/mmap state (zero cross-thread lock contention).
-            shared_reader = getattr(self.dataset.cache, "_reader", None) if self.dataset.cache is not None else None
+            shared_reader = (
+                getattr(self.dataset.cache, "_reader", None)
+                if self.dataset.cache is not None
+                else getattr(self.dataset, "_thread_shared_reader", None)
+            )
             w_ds = self.dataset._make_thread_worker_dataset(
                 worker_id=worker_id, num_workers=max(1, int(num_workers)), shared_reader=shared_reader
             )
@@ -394,8 +401,7 @@ class DatasetLaneSource:
                     first_read
                     and self._node_lanes_for_locks is not None
                     and isinstance(self.dataset, StreamingDataset)
-                    and self.dataset.cache is not None
-                    and not self.dataset.cache._reader._held_shared
+                    and (self.dataset.cache is None or not self.dataset.cache._reader._held_shared)
                 ):
                     # Re-arm shared locks if a repeat policy advanced the epoch mid-run.
                     self.acquire_lane_shared_locks(lane_id, self._node_lanes_for_locks)

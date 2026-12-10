@@ -30,6 +30,7 @@ import hashlib
 import json
 import logging
 import mmap
+import operator
 import os
 import stat
 import struct
@@ -38,7 +39,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from contextlib import suppress
 from copy import deepcopy
 from typing import Any, overload
@@ -63,9 +64,15 @@ _KEY_FILENAME = 1 << 0
 _KEY_CHUNK_BYTES = 1 << 1
 _KEY_CHUNK_SIZE = 1 << 2
 _KEY_DIM = 1 << 3
+_NONE_CHUNK_BYTES = 1 << 4
+_NONE_CHUNK_SIZE = 1 << 5
+_NONE_DIM = 1 << 6
 _STANDARD_KEYS = frozenset({"filename", "chunk_bytes", "chunk_size", "dim"})
 
 _NONE_SENTINEL = -1
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+_U64_MAX = (1 << 64) - 1
 
 _CATALOG_CACHE_MAX_ENTRIES = 64
 _CATALOG_CACHE_LOCK = threading.Lock()
@@ -73,6 +80,7 @@ _CATALOG_CACHE: OrderedDict[
     tuple[str, int, int, int, int, int],
     tuple[_MmapShardCatalogBacking, dict[str, Any], Any],
 ] = OrderedDict()
+_LIVE_BACKINGS: weakref.WeakSet[_MmapShardCatalogBacking] = weakref.WeakSet()
 
 
 def _align8(n: int) -> int:
@@ -95,20 +103,24 @@ def get_runtime_dir() -> str:
     if override:
         base = os.path.abspath(override)
     else:
-        if hasattr(os, "getuid"):
+        if hasattr(os, "geteuid"):
+            user_tag = str(os.geteuid())
+        elif hasattr(os, "getuid"):
             user_tag = str(os.getuid())
         else:
             user_tag = os.environ.get("USERNAME", "user")
             user_tag = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in user_tag) or "user"
         base = os.path.join(tempfile.gettempdir(), f"litdata-runtime-{user_tag}")
 
-    os.makedirs(base, exist_ok=True)
-    if os.name != "nt":
-        # Verify the directory is a real directory owned by the current user (defends
-        # against symlink / pre-creation tampering in shared /tmp on multi-user hosts).
-        if not override and hasattr(os, "getuid"):
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    if os.name != "nt" and not override:
+        # Verify the directory is a real directory owned by the current effective user
+        # (defends against symlink / pre-creation tampering in shared /tmp on multi-user hosts).
+        # Never chmod a user-supplied LITDATA_RUNTIME_DIR (e.g. /tmp or a shared dir).
+        euid = os.geteuid() if hasattr(os, "geteuid") else (os.getuid() if hasattr(os, "getuid") else None)
+        if euid is not None:
             st = os.lstat(base)
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid:
                 raise PermissionError(f"Refusing to use untrusted runtime directory: {base}")
         if hasattr(os, "chmod"):
             with suppress(OSError):
@@ -140,6 +152,14 @@ def _close_mmap_and_fd(mm: mmap.mmap | None, fd: int | None) -> None:
     if fd is not None:
         with suppress(OSError):
             os.close(fd)
+
+
+def _as_i64(val: Any, field_name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Unsupported non-integer {field_name!r} value in index.json: {val!r}")
+    if val < _I64_MIN or val > _I64_MAX:
+        raise ValueError(f"Out-of-range int64 {field_name!r} value in index.json: {val}")
+    return val
 
 
 def _compile_catalog_bytes(chunks: Sequence[Mapping[str, Any]], raw_cfg: Mapping[str, Any]) -> bytes:
@@ -176,28 +196,42 @@ def _compile_catalog_bytes(chunks: Sequence[Mapping[str, Any]], raw_cfg: Mapping
         if "chunk_bytes" in ch:
             mask |= _KEY_CHUNK_BYTES
             cb = ch["chunk_bytes"]
-            if cb is not None:
-                cb_int = int(cb)
+            if cb is None:
+                mask |= _NONE_CHUNK_BYTES
+            else:
+                cb_int = _as_i64(cb, "chunk_bytes")
                 chunk_bytes_arr[i] = cb_int
                 if cb_int > 0:
                     total_chunk_bytes += cb_int
+        else:
+            mask |= _NONE_CHUNK_BYTES
 
         if "chunk_size" in ch:
             mask |= _KEY_CHUNK_SIZE
             cs = ch["chunk_size"]
-            if cs is not None:
-                cs_int = int(cs)
+            if cs is None:
+                mask |= _NONE_CHUNK_SIZE
+            else:
+                cs_int = _as_i64(cs, "chunk_size")
                 chunk_size_arr[i] = cs_int
                 if cs_int > 0:
                     running_items += cs_int
+        else:
+            mask |= _NONE_CHUNK_SIZE
+        if running_items > _U64_MAX:
+            raise ValueError(f"total_items overflow uint64: {running_items}")
         prefix_items_arr[i + 1] = running_items
 
         if "dim" in ch:
             mask |= _KEY_DIM
             dim_val = ch["dim"]
-            if dim_val is not None:
-                dim_arr[i] = int(dim_val)
+            if dim_val is None:
+                mask |= _NONE_DIM
+            else:
+                dim_arr[i] = _as_i64(dim_val, "dim")
                 has_any_dim = True
+        else:
+            mask |= _NONE_DIM
 
         key_mask_arr[i] = mask
 
@@ -209,6 +243,9 @@ def _compile_catalog_bytes(chunks: Sequence[Mapping[str, Any]], raw_cfg: Mapping
                 extra_parts.append(eb)
                 extra_cursor += len(eb)
         extra_offsets_list.append(extra_cursor)
+
+    if total_chunk_bytes > _U64_MAX:
+        raise ValueError(f"total_chunk_bytes overflow uint64: {total_chunk_bytes}")
 
     strings_bytes = b"".join(name_parts)
     extras_bytes = b"".join(extra_parts) if has_extras else b""
@@ -266,21 +303,35 @@ def _compile_catalog_bytes(chunks: Sequence[Mapping[str, Any]], raw_cfg: Mapping
     return bytes(out)
 
 
+def _has_valid_catalog_magic(catalog_path: str) -> bool:
+    try:
+        if os.path.getsize(catalog_path) < _HEADER_SIZE:
+            return False
+        with open(catalog_path, "rb") as f:
+            return f.read(len(_CATALOG_MAGIC)) == _CATALOG_MAGIC
+    except OSError:
+        return False
+
+
 def _write_catalog_atomic(catalog_path: str, payload: bytes) -> None:
-    """Write ``payload`` to ``catalog_path`` via temp file + atomic replace."""
+    """Write ``payload`` to ``catalog_path`` via unique temp file + atomic replace."""
     directory = os.path.dirname(catalog_path)
     os.makedirs(directory, exist_ok=True)
     # On Windows, replacing an already-mapped target published by a racing process
     # raises PermissionError and can briefly block concurrent os.open() readers.
     # Because catalog_path is content-addressed by the full index.json stat key,
-    # an existing file of valid length already holds identical immutable bytes.
-    if os.name == "nt":
-        with suppress(OSError):
-            if os.path.getsize(catalog_path) >= _HEADER_SIZE:
-                return
-    tmp_path = f"{catalog_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    # an existing file with a valid magic header already holds identical immutable bytes.
+    if os.name == "nt" and _has_valid_catalog_magic(catalog_path):
+        return
+    tmp_path: str | None = None
     try:
-        with open(tmp_path, "wb") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=directory,
+            prefix=f"{os.path.basename(catalog_path)}.tmp.",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
             f.write(payload)
             f.flush()
         try:
@@ -288,13 +339,14 @@ def _write_catalog_atomic(catalog_path: str, payload: bytes) -> None:
                 os.rename(tmp_path, catalog_path)
             else:
                 os.replace(tmp_path, catalog_path)
+            tmp_path = None
         except OSError:
-            if os.path.exists(catalog_path) and os.path.getsize(catalog_path) >= _HEADER_SIZE:
+            if _has_valid_catalog_magic(catalog_path):
                 return
             raise
     finally:
-        with suppress(OSError):
-            if os.path.exists(tmp_path):
+        if tmp_path is not None:
+            with suppress(OSError):
                 os.remove(tmp_path)
 
 
@@ -323,6 +375,11 @@ class _MmapShardCatalogBacking:
             if file_size < _HEADER_SIZE:
                 raise ValueError(f"Corrupt shard catalog {catalog_path}: size {file_size} < {_HEADER_SIZE}")
             mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            if os.name != "nt":
+                # On POSIX, closing the file descriptor after mmap() keeps the mapping
+                # alive without holding an idle FD (avoids EMFILE and fork FD inheritance).
+                os.close(fd)
+                fd = None
             (
                 magic,
                 version,
@@ -341,7 +398,11 @@ class _MmapShardCatalogBacking:
             if magic != _CATALOG_MAGIC or version != _CATALOG_VERSION:
                 raise ValueError(f"Invalid shard catalog header in {catalog_path}: magic={magic!r}, version={version}")
             if (
-                config_offset + config_len > file_size
+                config_offset < _HEADER_SIZE
+                or arrays_offset < _HEADER_SIZE
+                or strings_offset < _HEADER_SIZE
+                or extras_offset < _HEADER_SIZE
+                or config_offset + config_len > file_size
                 or strings_offset + strings_len > file_size
                 or extras_offset + extras_len > file_size
             ):
@@ -377,12 +438,20 @@ class _MmapShardCatalogBacking:
                 self._extra_offsets = None
             self._key_mask = np.frombuffer(mm, dtype=np.uint8, count=n, offset=off)
 
+            if int(self._name_offsets[n]) > strings_len:
+                raise ValueError(f"Corrupt name offsets in shard catalog {catalog_path}")
+            if self._extra_offsets is not None and int(self._extra_offsets[n]) > extras_len:
+                raise ValueError(f"Corrupt extra offsets in shard catalog {catalog_path}")
+
             self._strings_offset = int(strings_offset)
             self._extras_offset = int(extras_offset)
             self._filename_index_lock = threading.Lock()
             self._filename_to_idx: dict[str, int] | None = None
+            self._extras_cache_lock = threading.Lock()
+            self._extras_cache: OrderedDict[int, dict[str, Any] | None] = OrderedDict()
             self._closed = False
             self._finalizer = weakref.finalize(self, _close_mmap_and_fd, mm, fd)
+            _LIVE_BACKINGS.add(self)
         except Exception:
             _close_mmap_and_fd(mm, fd)
             raise
@@ -404,34 +473,58 @@ class _MmapShardCatalogBacking:
         self._finalizer()
 
     def filename(self, index: int) -> str:
+        if index < 0 or index >= self.n_chunks:
+            raise IndexError(f"ShardCatalog backing index out of range: {index}")
         assert self._mm is not None
         start = self._strings_offset + int(self._name_offsets[index])
         end = self._strings_offset + int(self._name_offsets[index + 1])
         return self._mm[start:end].decode("utf-8")
 
     def chunk_bytes(self, index: int) -> int | None:
-        val = int(self._chunk_bytes[index])
-        return None if val == _NONE_SENTINEL else val
+        if index < 0 or index >= self.n_chunks:
+            raise IndexError(f"ShardCatalog backing index out of range: {index}")
+        if int(self._key_mask[index]) & _NONE_CHUNK_BYTES:
+            return None
+        return int(self._chunk_bytes[index])
 
     def chunk_size(self, index: int) -> int | None:
-        val = int(self._chunk_size[index])
-        return None if val == _NONE_SENTINEL else val
+        if index < 0 or index >= self.n_chunks:
+            raise IndexError(f"ShardCatalog backing index out of range: {index}")
+        if int(self._key_mask[index]) & _NONE_CHUNK_SIZE:
+            return None
+        return int(self._chunk_size[index])
 
     def dim(self, index: int) -> int | None:
-        val = int(self._dim[index])
-        return None if val == _NONE_SENTINEL else val
+        if index < 0 or index >= self.n_chunks:
+            raise IndexError(f"ShardCatalog backing index out of range: {index}")
+        if int(self._key_mask[index]) & _NONE_DIM:
+            return None
+        return int(self._dim[index])
 
     def extras(self, index: int) -> dict[str, Any] | None:
+        if index < 0 or index >= self.n_chunks:
+            raise IndexError(f"ShardCatalog backing index out of range: {index}")
         if self._extra_offsets is None:
             return None
         start_rel = int(self._extra_offsets[index])
         end_rel = int(self._extra_offsets[index + 1])
         if start_rel == end_rel:
             return None
+        with self._extras_cache_lock:
+            cached = self._extras_cache.get(index)
+            if cached is not None:
+                self._extras_cache.move_to_end(index)
+                return cached
         assert self._mm is not None
         start = self._extras_offset + start_rel
         end = self._extras_offset + end_rel
-        return json.loads(self._mm[start:end].decode("utf-8"))
+        parsed: dict[str, Any] = json.loads(self._mm[start:end].decode("utf-8"))
+        with self._extras_cache_lock:
+            self._extras_cache[index] = parsed
+            self._extras_cache.move_to_end(index)
+            while len(self._extras_cache) > 16:
+                self._extras_cache.popitem(last=False)
+        return parsed
 
     def record_to_dict(self, index: int) -> dict[str, Any]:
         mask = int(self._key_mask[index])
@@ -446,7 +539,7 @@ class _MmapShardCatalogBacking:
             out["filename"] = self.filename(index)
         ext = self.extras(index)
         if ext:
-            out.update(ext)
+            out.update(deepcopy(ext))
         return out
 
     def find_filename(self, name: str) -> int | None:
@@ -460,7 +553,7 @@ class _MmapShardCatalogBacking:
         return idx_map.get(name)
 
 
-class _ChunkRecord(Mapping[str, Any]):
+class _ChunkRecord(MutableMapping[str, Any]):
     """Lightweight read-through view of one chunk entry with copy-on-write mutation isolation."""
 
     __slots__ = ("_catalog", "_local_idx", "_orig_idx")
@@ -479,6 +572,15 @@ class _ChunkRecord(Mapping[str, Any]):
         if ov is not None:
             return ov
         return self._catalog._backing.record_to_dict(self._orig_idx)
+
+    def _ensure_override(self) -> dict[str, Any]:
+        if self._catalog._overrides is None:
+            self._catalog._overrides = {}
+        d = self._catalog._overrides.get(self._local_idx)
+        if d is None:
+            d = self._catalog._backing.record_to_dict(self._orig_idx)
+            self._catalog._overrides[self._local_idx] = d
+        return d
 
     def __getitem__(self, key: str) -> Any:
         ov = self._override()
@@ -502,13 +604,12 @@ class _ChunkRecord(Mapping[str, Any]):
 
     def __setitem__(self, key: str, value: Any) -> None:
         # Copy-on-write into this ShardCatalog view only; shared mmap stays immutable.
-        if self._catalog._overrides is None:
-            self._catalog._overrides = {}
-        d = self._catalog._overrides.get(self._local_idx)
-        if d is None:
-            d = self._catalog._backing.record_to_dict(self._orig_idx)
-            self._catalog._overrides[self._local_idx] = d
+        d = self._ensure_override()
         d[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        d = self._ensure_override()
+        del d[key]
 
     def __contains__(self, key: object) -> bool:
         if not isinstance(key, str):
@@ -571,11 +672,14 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
         backing: _MmapShardCatalogBacking,
         *,
         index_map: np.ndarray | None = None,
+        cache_dir: str | None = None,
+        overrides: dict[int, dict[str, Any]] | None = None,
     ) -> None:
         self._backing = backing
         # Optional uint32/int64 mapping local_idx -> original_idx when subsampled.
         self._index_map: np.ndarray | None = index_map
-        self._overrides: dict[int, dict[str, Any]] | None = None
+        self._cache_dir: str | None = cache_dir
+        self._overrides: dict[int, dict[str, Any]] | None = overrides
 
     @property
     def catalog_path(self) -> str:
@@ -589,10 +693,20 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
     def is_subsampled(self) -> bool:
         return self._index_map is not None
 
+    def _normalize_index(self, index: int) -> int:
+        n = len(self)
+        idx = operator.index(index)
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError(f"ShardCatalog index out of range: {index}")
+        return idx
+
     def to_original_index(self, chunk_index: int) -> int:
+        idx = self._normalize_index(chunk_index)
         if self._index_map is None:
-            return int(chunk_index)
-        return int(self._index_map[chunk_index])
+            return idx
+        return int(self._index_map[idx])
 
     def __len__(self) -> int:
         if self._index_map is not None:
@@ -609,12 +723,7 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
         if isinstance(index, slice):
             start, stop, step = index.indices(len(self))
             return [self[i] for i in range(start, stop, step)]
-        n = len(self)
-        idx = int(index)
-        if idx < 0:
-            idx += n
-        if idx < 0 or idx >= n:
-            raise IndexError(f"ShardCatalog index out of range: {index}")
+        idx = self._normalize_index(index)
         if self._overrides is not None and idx in self._overrides:
             return self._overrides[idx]
         orig_idx = int(self._index_map[idx]) if self._index_map is not None else idx
@@ -622,12 +731,7 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
 
     def __setitem__(self, index: int, value: Mapping[str, Any]) -> None:
         """Copy-on-write per-view replacement keeping the shared mmap read-only."""
-        n = len(self)
-        idx = int(index)
-        if idx < 0:
-            idx += n
-        if idx < 0 or idx >= n:
-            raise IndexError(f"ShardCatalog index out of range: {index}")
+        idx = self._normalize_index(index)
         if self._overrides is None:
             self._overrides = {}
         self._overrides[idx] = dict(value)
@@ -640,45 +744,72 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
             return None
         if self._index_map is None:
             return self._backing._prefix_items
-        sizes = np.maximum(self._backing._chunk_size[self._index_map], 0).astype(np.uint64, copy=False)
+        raw = self._backing._chunk_size[self._index_map]
+        masks = self._backing._key_mask[self._index_map]
+        valid = (masks & _NONE_CHUNK_SIZE) == 0
+        sizes = np.where(valid & (raw > 0), raw, 0).astype(np.uint64, copy=False)
         prefix = np.empty(len(sizes) + 1, dtype=np.uint64)
         prefix[0] = 0
         np.cumsum(sizes, out=prefix[1:])
         return prefix
 
-    def dims_array(self) -> np.ndarray | None:
-        """Return int64 array of per-chunk ``dim`` values (``-1`` for ``None``), or ``None`` if overridden."""
+    def chunk_bytes_array(self) -> np.ndarray | None:
+        """Return int64 array of per-chunk ``chunk_bytes`` (0 for missing/None), or ``None`` if overridden."""
         if self._overrides:
             return None
         if self._index_map is None:
+            raw = self._backing._chunk_bytes
+            masks = self._backing._key_mask
+        else:
+            raw = self._backing._chunk_bytes[self._index_map]
+            masks = self._backing._key_mask[self._index_map]
+        if np.any(masks & _NONE_CHUNK_BYTES):
+            return np.where((masks & _NONE_CHUNK_BYTES) == 0, raw, 0)
+        return raw
+
+    def dims_array(self) -> np.ndarray | None:
+        """Return int64 array of per-chunk ``dim`` values, or ``None`` if any entry is overridden or ``None``."""
+        if self._overrides:
+            return None
+        if self._index_map is None:
+            masks = self._backing._key_mask
+            if np.any(masks & _NONE_DIM):
+                return None
             return self._backing._dim
+        masks = self._backing._key_mask[self._index_map]
+        if np.any(masks & _NONE_DIM):
+            return None
         return self._backing._dim[self._index_map]
 
     def filename(self, index: int) -> str:
-        if self._overrides is not None and index in self._overrides:
-            return str(self._overrides[index]["filename"])
-        orig_idx = int(self._index_map[index]) if self._index_map is not None else index
+        idx = self._normalize_index(index)
+        if self._overrides is not None and idx in self._overrides:
+            return str(self._overrides[idx]["filename"])
+        orig_idx = int(self._index_map[idx]) if self._index_map is not None else idx
         return self._backing.filename(orig_idx)
 
     def chunk_bytes(self, index: int) -> int | None:
-        if self._overrides is not None and index in self._overrides:
-            val = self._overrides[index].get("chunk_bytes")
+        idx = self._normalize_index(index)
+        if self._overrides is not None and idx in self._overrides:
+            val = self._overrides[idx].get("chunk_bytes")
             return None if val is None else int(val)
-        orig_idx = int(self._index_map[index]) if self._index_map is not None else index
+        orig_idx = int(self._index_map[idx]) if self._index_map is not None else idx
         return self._backing.chunk_bytes(orig_idx)
 
     def chunk_size(self, index: int) -> int | None:
-        if self._overrides is not None and index in self._overrides:
-            val = self._overrides[index].get("chunk_size")
+        idx = self._normalize_index(index)
+        if self._overrides is not None and idx in self._overrides:
+            val = self._overrides[idx].get("chunk_size")
             return None if val is None else int(val)
-        orig_idx = int(self._index_map[index]) if self._index_map is not None else index
+        orig_idx = int(self._index_map[idx]) if self._index_map is not None else idx
         return self._backing.chunk_size(orig_idx)
 
     def dim(self, index: int) -> int | None:
-        if self._overrides is not None and index in self._overrides:
-            val = self._overrides[index].get("dim")
+        idx = self._normalize_index(index)
+        if self._overrides is not None and idx in self._overrides:
+            val = self._overrides[idx].get("dim")
             return None if val is None else int(val)
-        orig_idx = int(self._index_map[index]) if self._index_map is not None else index
+        orig_idx = int(self._index_map[idx]) if self._index_map is not None else idx
         return self._backing.dim(orig_idx)
 
     @property
@@ -687,8 +818,10 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
             return self._backing.total_chunk_bytes
         if not self._overrides and self._index_map is not None:
             vals = self._backing._chunk_bytes[self._index_map]
-            return int(vals[vals > 0].sum())
-        return sum(int(self.chunk_bytes(i) or 0) for i in range(len(self)))
+            valid = (self._backing._key_mask[self._index_map] & _NONE_CHUNK_BYTES) == 0
+            pos = vals[valid & (vals > 0)]
+            return int(pos.sum(dtype=np.uint64)) if len(pos) > 0 else 0
+        return sum(max(0, int(self.chunk_bytes(i) or 0)) for i in range(len(self)))
 
     @property
     def total_items(self) -> int:
@@ -696,15 +829,18 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
             return self._backing.total_items
         if not self._overrides and self._index_map is not None:
             vals = self._backing._chunk_size[self._index_map]
-            return int(vals[vals > 0].sum())
-        return sum(int(self.chunk_size(i) or 0) for i in range(len(self)))
+            valid = (self._backing._key_mask[self._index_map] & _NONE_CHUNK_SIZE) == 0
+            pos = vals[valid & (vals > 0)]
+            return int(pos.sum(dtype=np.uint64)) if len(pos) > 0 else 0
+        return sum(max(0, int(self.chunk_size(i) or 0)) for i in range(len(self)))
 
     @property
     def has_any_dim(self) -> bool:
         if self._index_map is None and not self._overrides:
             return self._backing.has_any_dim
         if not self._overrides and self._index_map is not None:
-            return bool(np.any(self._backing._dim[self._index_map] != _NONE_SENTINEL))
+            masks = self._backing._key_mask[self._index_map]
+            return bool(np.any((masks & _NONE_DIM) == 0))
         return any(self.dim(i) is not None for i in range(len(self)))
 
     def find_filename(self, name: str) -> int | None:
@@ -724,23 +860,51 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
             and n_sub == self._backing.n_chunks
             and all(f == self._backing.filename(i) for i, f in enumerate(subsampled_files))
         ):
-            return ShardCatalog(self._backing)
+            return ShardCatalog(self._backing, cache_dir=self._cache_dir)
 
         indices = np.empty(n_sub, dtype=np.int64)
-        allowed: set[int] | None = {int(x) for x in self._index_map} if self._index_map is not None else None
-        for i, fname in enumerate(subsampled_files):
-            found = self._backing.find_filename(fname)
-            if found is None or (allowed is not None and found not in allowed):
-                raise ValueError(
-                    "Mismatch in subsampled files and the chunks loaded",
-                    "Make sure subsampled chunks are actually part of the original chunk",
-                )
-            indices[i] = found
-        return ShardCatalog(self._backing, index_map=indices)
+        new_overrides: dict[int, dict[str, Any]] | None = None
+
+        if self._index_map is not None or self._overrides:
+            # Resolve against the current view's visible filenames (handles duplicate filenames
+            # in chained subsamples and preserves CoW overrides).
+            view_name_to_local: dict[str, int] = {self.filename(i): i for i in range(len(self))}
+            for i, fname in enumerate(subsampled_files):
+                local_idx = view_name_to_local.get(fname)
+                if local_idx is None:
+                    raise ValueError(
+                        "Mismatch in subsampled files and the chunks loaded",
+                        "Make sure subsampled chunks are actually part of the original chunk",
+                    )
+                indices[i] = self.to_original_index(local_idx)
+                if self._overrides is not None and local_idx in self._overrides:
+                    if new_overrides is None:
+                        new_overrides = {}
+                    new_overrides[i] = deepcopy(self._overrides[local_idx])
+        else:
+            for i, fname in enumerate(subsampled_files):
+                found = self._backing.find_filename(fname)
+                if found is None:
+                    raise ValueError(
+                        "Mismatch in subsampled files and the chunks loaded",
+                        "Make sure subsampled chunks are actually part of the original chunk",
+                    )
+                indices[i] = found
+        return ShardCatalog(self._backing, index_map=indices, cache_dir=self._cache_dir, overrides=new_overrides)
 
     def clone_view(self) -> ShardCatalog:
         """Return a fresh isolated view over the same immutable mmap backing."""
-        return ShardCatalog(self._backing, index_map=self._index_map)
+        return ShardCatalog(
+            self._backing,
+            index_map=self._index_map.copy() if self._index_map is not None else None,
+            cache_dir=self._cache_dir,
+            overrides=deepcopy(self._overrides) if self._overrides is not None else None,
+        )
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> ShardCatalog:
+        cloned = self.clone_view()
+        memo[id(self)] = cloned
+        return cloned
 
     def to_list(self) -> list[dict[str, Any]]:
         return [dict(self[i]) for i in range(len(self))]
@@ -773,12 +937,25 @@ class ShardCatalog(Sequence[Mapping[str, Any]]):
     def __getstate__(self) -> dict[str, Any]:
         return {
             "catalog_path": self._backing.catalog_path,
+            "cache_dir": self._cache_dir,
             "index_map": self._index_map,
             "overrides": self._overrides,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        self._backing = _open_backing_by_path(state["catalog_path"])
+        catalog_path = state["catalog_path"]
+        cache_dir = state.get("cache_dir")
+        try:
+            self._backing = _open_backing_by_path(catalog_path)
+        except FileNotFoundError:
+            if not cache_dir:
+                raise
+            # Recover transparently if `/tmp` tmpwatch cleaned `.ldcat` between spawn epochs.
+            rebuilt = open_shard_catalog(cache_dir, min_chunks=0)
+            if rebuilt is None:
+                raise
+            self._backing = rebuilt[0]._backing
+        self._cache_dir = cache_dir
         self._index_map = state["index_map"]
         self._overrides = state["overrides"]
 
@@ -851,7 +1028,7 @@ def open_shard_catalog(
         if cached is not None and not cached[0]._closed:
             _CATALOG_CACHE.move_to_end(stat_key)
             cached_backing, raw_cfg, parsed_spec = cached
-            return ShardCatalog(cached_backing), deepcopy(raw_cfg), parsed_spec
+            return ShardCatalog(cached_backing, cache_dir=cache_dir), deepcopy(raw_cfg), parsed_spec
 
     # Fast O(1) size pre-check: each JSON chunk entry is >= ~60 bytes, so tiny
     # indexes cannot reach ``threshold`` chunks and avoid both compiling and
@@ -870,14 +1047,23 @@ def open_shard_catalog(
     if os.path.exists(catalog_path):
         try:
             backing = _open_backing_by_path(catalog_path)
-        except Exception as exc:
-            logger.debug("Ignoring invalid shard catalog %s (%s); recompiling", catalog_path, exc)
+        except (ValueError, struct.error, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            # Only unlink on confirmed format corruption — never unlink a valid shared
+            # catalog on transient OS errors (EMFILE / ENOMEM / PermissionError).
+            logger.debug("Ignoring corrupt shard catalog %s (%s); recompiling", catalog_path, exc)
             with suppress(OSError):
                 os.remove(catalog_path)
             backing = None
+        except (OSError, MemoryError) as exc:
+            logger.debug("Could not open shard catalog %s (%s); falling back to JSON", catalog_path, exc)
+            return None
 
     if backing is None:
         data = load_index_file(cache_dir)
+        # Re-stat after reading index.json to defend against stat-vs-read TOCTOU.
+        post_stat_key = _index_stat_key(cache_dir)
+        if post_stat_key is None or post_stat_key != stat_key:
+            return None
         chunks = data["chunks"]
         if threshold > 0 and len(chunks) < threshold:
             return None
@@ -886,8 +1072,8 @@ def open_shard_catalog(
             payload = _compile_catalog_bytes(chunks, raw_cfg)
             _write_catalog_atomic(catalog_path, payload)
             backing = _open_backing_by_path(catalog_path)
-        except OSError as exc:
-            logger.debug("Failed to write shard catalog %s (%s); falling back to JSON", catalog_path, exc)
+        except (OSError, ValueError, TypeError, OverflowError, struct.error) as exc:
+            logger.debug("Failed to build shard catalog %s (%s); falling back to JSON", catalog_path, exc)
             return None
 
     raw_cfg = backing.raw_config
@@ -899,7 +1085,7 @@ def open_shard_catalog(
         while len(_CATALOG_CACHE) > _CATALOG_CACHE_MAX_ENTRIES:
             _CATALOG_CACHE.popitem(last=False)
 
-    return ShardCatalog(backing), deepcopy(raw_cfg), parsed_spec
+    return ShardCatalog(backing, cache_dir=cache_dir), deepcopy(raw_cfg), parsed_spec
 
 
 def clear_catalog_caches() -> None:
@@ -910,14 +1096,32 @@ def clear_catalog_caches() -> None:
         _PATH_BACKING_CACHE.clear()
 
 
+def _before_fork() -> None:
+    _CATALOG_CACHE_LOCK.acquire()
+    _PATH_BACKING_LOCK.acquire()
+
+
+def _after_fork_parent() -> None:
+    _PATH_BACKING_LOCK.release()
+    _CATALOG_CACHE_LOCK.release()
+
+
 def _reset_after_fork() -> None:
-    """Reset module-level locks in forked children so no lock is inherited held."""
-    global _CATALOG_CACHE_LOCK, _PATH_BACKING_LOCK
+    """Reset module-level and live-backing locks in forked children so no lock is inherited held."""
+    global _CATALOG_CACHE_LOCK, _PATH_BACKING_LOCK, _CATALOG_CACHE, _PATH_BACKING_CACHE
     _CATALOG_CACHE_LOCK = threading.Lock()
-    _CATALOG_CACHE.clear()
+    _CATALOG_CACHE = OrderedDict()
     _PATH_BACKING_LOCK = threading.Lock()
-    _PATH_BACKING_CACHE.clear()
+    _PATH_BACKING_CACHE = OrderedDict()
+    for backing in list(_LIVE_BACKINGS):
+        backing._filename_index_lock = threading.Lock()
+        backing._extras_cache_lock = threading.Lock()
+        backing._extras_cache = OrderedDict()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_after_fork)
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_fork_parent,
+        after_in_child=_reset_after_fork,
+    )

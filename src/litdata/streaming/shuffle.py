@@ -183,6 +183,9 @@ class FullShuffle(Shuffle):
         chunks = getattr(config, "_chunks", None) if config is not None else None
         if not chunks:
             return [0] * len(self.cache.get_chunk_intervals())
+        arr_fn = getattr(chunks, "chunk_bytes_array", None)
+        if callable(arr_fn):
+            return arr_fn().tolist()
         return [int(chunk["chunk_bytes"]) for chunk in chunks]
 
     def _max_cache_size(self) -> int:

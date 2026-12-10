@@ -938,14 +938,15 @@ def test_cache_state_warm_cache_sync_try_pin_and_single_worker_sigkill_download(
     victim.join(timeout=10)
     assert victim.exitcode == -signal.SIGKILL
 
-    # Dead downloader's DOWNLOADING chunk 0 is immediately reclaimable by try_claim_download().
+    # Dead downloader's DOWNLOADING chunk 0 is immediately reclaimable by try_claim_download(),
+    # which also auto-reaps the dead PID's lease on chunk 1 (demoting orphaned READY -> EVICTABLE).
     assert state.try_claim_download(0, 1000, max_slots=2) == "acquired"
     state.abort_download(0)
     assert state.chunk_state(0) == CHUNK_ABSENT
 
-    # Reaping dead leases drops chunk 1's refcount to 0 AND demotes orphaned READY -> EVICTABLE!
+    # Reaping is idempotent and chunk 1's refcount is 0 + EVICTABLE.
     # Chunk 2 was touched earlier than chunk 1, so global LRU returns [2, 1].
-    assert state.reap_dead_leases() >= 1
+    assert state.reap_dead_leases() >= 0
     assert state.refcount(1) == 0
     assert state.chunk_state(1) == CHUNK_EVICTABLE
     assert state.claim_lru_victims(max_victims=2) == [2, 1]
@@ -1509,3 +1510,345 @@ def test_download_chunk_rollback_on_error_and_compressed_skip_redownload(tmp_pat
         assert cfg_z.cache_state.refcount(0) == 2
         cfg_z.release_held_lazy_refs()
         assert cfg_z.cache_state.refcount(0) == 0
+
+
+def _mp_sigkill_evictor_victim(cache_dir: str, runtime_dir: str, n_chunks: int, ready_ev: mp.Event) -> None:
+    os.environ["LITDATA_RUNTIME_DIR"] = runtime_dir
+    state = CacheSharedState(cache_dir, n_chunks, max_cache_bytes=4000)
+    victims = state.claim_lru_victims(max_victims=1)
+    assert victims == [0]
+    assert state.chunk_state(0) == CHUNK_EVICTING
+    ready_ev.set()
+    time.sleep(60)
+
+
+def _mp_sigkill_full_slots_victim(cache_dir: str, runtime_dir: str, n_chunks: int, ready_ev: mp.Event) -> None:
+    os.environ["LITDATA_RUNTIME_DIR"] = runtime_dir
+    state = CacheSharedState(cache_dir, n_chunks, max_cache_bytes=2000)
+    assert state.try_claim_download(0, 1000, max_slots=2) == "acquired"
+    state.mark_ready(0, 1000)
+    state.increment_ref(0)
+    assert state.try_claim_download(1, 1000, max_slots=2) == "acquired"
+    ready_ev.set()
+    time.sleep(60)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGKILL recovery test")
+def test_sigkill_during_chunk_evicting_and_live_survivor_auto_reap(tmp_path, monkeypatch):
+    """SIGKILL during CHUNK_EVICTING recovers cleanly, and live survivors auto-reap dead PIDs."""
+    runtime_dir = str(tmp_path / "runtime")
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", runtime_dir)
+    cache_dir = str(tmp_path / "evict_crash")
+    os.makedirs(cache_dir)
+    n_chunks = 4
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1000, "chunk_size": 10, "dim": None} for i in range(n_chunks)],
+    )
+
+    state = CacheSharedState(cache_dir, n_chunks, max_cache_bytes=4000)
+    state.sync_from_disk({0: 1000}, force=True)
+    assert state.chunk_state(0) == CHUNK_EVICTABLE
+
+    ctx = mp.get_context("spawn")
+    ready = ctx.Event()
+    victim = ctx.Process(target=_mp_sigkill_evictor_victim, args=(cache_dir, runtime_dir, n_chunks, ready))
+    victim.start()
+    assert ready.wait(timeout=15)
+    assert state.chunk_state(0) == CHUNK_EVICTING
+
+    assert victim.pid is not None
+    os.kill(victim.pid, signal.SIGKILL)
+    victim.join(timeout=10)
+    assert victim.exitcode == -signal.SIGKILL
+
+    # Dead evictor is auto-recovered by try_pin_existing (transitions to ABSENT -> returns "absent"),
+    # and try_claim_download immediately succeeds without deadlocking!
+    assert state.try_pin_existing(0, 1000, increment_ref=False) == "absent"
+    assert state.chunk_state(0) == CHUNK_ABSENT
+    assert state.try_claim_download(0, 1000, max_slots=4) == "acquired"
+    state.mark_ready(0, 1000)
+    state.mark_evictable(0)
+
+    # Also test sync_from_disk(force=True) recovering a SIGKILL'd evictor whose file is already gone.
+    ready2 = ctx.Event()
+    victim2 = ctx.Process(target=_mp_sigkill_evictor_victim, args=(cache_dir, runtime_dir, n_chunks, ready2))
+    victim2.start()
+    assert ready2.wait(timeout=15)
+    assert state.chunk_state(0) == CHUNK_EVICTING
+    assert victim2.pid is not None
+    os.kill(victim2.pid, signal.SIGKILL)
+    victim2.join(timeout=10)
+    state.sync_from_disk({}, force=True)
+    assert state.chunk_state(0) == CHUNK_ABSENT
+
+    # Live survivor auto-reap: dead child fills max_slots=2 and pins chunk 0; parent does NOT call
+    # reap_dead_leases() manually — try_claim_download / claim_lru_victims must auto-reap & succeed!
+    state.reset_slots(0)
+    ready3 = ctx.Event()
+    victim3 = ctx.Process(target=_mp_sigkill_full_slots_victim, args=(cache_dir, runtime_dir, n_chunks, ready3))
+    victim3.start()
+    assert ready3.wait(timeout=15)
+    assert state.used_slots == 2
+    assert state.refcount(0) == 1
+    assert victim3.pid is not None
+    os.kill(victim3.pid, signal.SIGKILL)
+    victim3.join(timeout=10)
+
+    # Parent calls try_claim_download directly without manual reap_dead_leases().
+    assert state.try_claim_download(2, 1000, max_slots=2) == "acquired"
+    assert state.refcount(0) == 0
+    assert state.chunk_state(0) == CHUNK_EVICTABLE
+    assert state.chunk_state(1) == CHUNK_ABSENT
+    state.abort_download(2)
+    state.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "fork"), reason="POSIX fork() safety test")
+def test_post_fork_multithreaded_cache_state_no_fd_leak(tmp_path, monkeypatch):
+    """Multi-threaded access to inherited CacheSharedState right after fork() must not race or leak lock FDs."""
+    import threading
+
+    runtime_dir = str(tmp_path / "runtime")
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", runtime_dir)
+    cache_dir = str(tmp_path / "fork_fd")
+    os.makedirs(cache_dir)
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1000, "chunk_size": 10, "dim": None} for i in range(8)],
+    )
+    state = CacheSharedState(cache_dir, 8)
+    state.touch(0)
+    lock_path = state._lock._lock_path
+
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        errs: list[str] = []
+        barrier = threading.Barrier(8)
+
+        def _hammer(tid: int) -> None:
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(25):
+                    state.increment_ref(tid % 8)
+                    state.touch(tid % 8)
+                    state.decrement_ref(tid % 8)
+            except BaseException as exc:
+                errs.append(f"{type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=_hammer, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        # Count open FDs pointing to the lock file (on Linux /proc/self/fd; on macOS count total fds delta).
+        fd_count = 0
+        if os.path.isdir("/proc/self/fd"):
+            for name in os.listdir("/proc/self/fd"):
+                try:
+                    if os.path.realpath(os.readlink(f"/proc/self/fd/{name}")) == os.path.realpath(lock_path):
+                        fd_count += 1
+                except OSError:
+                    pass
+        else:
+            # Verify the lock's internal fd box holds a single valid fd and state is consistent.
+            fd_count = 1 if state._lock._lock_fd_box[0] is not None else 0
+        msg = f"{len(errs)}:{fd_count}:{errs[:2]}".encode()
+        os.write(w_fd, msg)
+        os.close(w_fd)
+        os._exit(0)
+
+    os.close(w_fd)
+    data = b""
+    while True:
+        chunk = os.read(r_fd, 4096)
+        if not chunk:
+            break
+        data += chunk
+    os.close(r_fd)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status)
+    assert os.WEXITSTATUS(status) == 0
+    parts = data.decode().split(":", 2)
+    assert int(parts[0]) == 0, f"Child thread errors: {parts[2]}"
+    assert int(parts[1]) == 1, f"Expected exactly 1 lock FD in child, got {parts[1]}"
+    state.close()
+
+
+def test_catalog_none_vs_neg1_negative_index_deepcopy_and_unpickle_recompile(tmp_path, monkeypatch):
+    """Out-of-band None mask, negative indexing, deepcopy, and unpickle recompile all preserve exact semantics."""
+    import copy
+
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    data_dir = str(tmp_path / "cat_edge")
+    chunks = [
+        {"filename": "chunk-0-0.bin", "chunk_bytes": 100, "chunk_size": 10, "dim": -1},
+        {"filename": "chunk-0-1.bin", "chunk_bytes": None, "chunk_size": 20, "dim": None},
+        {"filename": "chunk-0-2.bin", "chunk_bytes": 0, "chunk_size": 30, "dim": 128},
+    ]
+    _make_index_json(data_dir, chunks)
+
+    cat, cfg_dict, _ = open_shard_catalog(data_dir)
+    assert isinstance(cat, ShardCatalog)
+    # dim == -1 is NOT confused with dim == None; chunk_bytes == 0 is NOT confused with None!
+    assert cat.dim(0) == -1
+    assert cat[0]["dim"] == -1
+    assert cat.dim(1) is None
+    assert cat[1]["dim"] is None
+    assert cat.dim(2) == 128
+    assert cat.chunk_bytes(1) is None
+    assert cat[1]["chunk_bytes"] is None
+    assert cat.chunk_bytes(2) == 0
+    assert cat[2]["chunk_bytes"] == 0
+    # dims_array() returns None because chunk 1 has dim=None (prevents silent -1 math in TokensLoader).
+    assert cat.dims_array() is None
+
+    # Negative indexing on columnar accessors matches __getitem__!
+    assert cat.filename(-1) == "chunk-0-2.bin"
+    assert cat.chunk_bytes(-1) == 0
+    assert cat.chunk_size(-1) == 30
+    assert cat.dim(-1) == 128
+    assert cat.filename(-3) == "chunk-0-0.bin"
+
+    # copy.deepcopy works without hitting disk and isolates overrides.
+    cloned = copy.deepcopy(cat)
+    cloned[0]["extra_flag"] = "mutated"
+    assert "extra_flag" not in cat[0]
+
+    # Subsample preserves CoW overrides and handles duplicate filenames.
+    sub = cloned.subsample(["chunk-0-0.bin", "chunk-0-0.bin", "chunk-0-2.bin"])
+    assert len(sub) == 3
+    assert sub[0]["extra_flag"] == "mutated"
+    assert sub[1]["extra_flag"] == "mutated"
+
+    # Unpickling transparently recompiles if .ldcat was wiped from runtime_dir.
+    blob = pickle.dumps(cat)
+    catalog_path = cat._backing.catalog_path
+    clear_catalog_caches()
+    os.remove(catalog_path)
+    restored = pickle.loads(blob)  # noqa: S301
+    assert len(restored) == 3
+    assert restored.dim(0) == -1
+    assert restored.chunk_bytes(1) is None
+    assert restored.filename(-1) == "chunk-0-2.bin"
+
+    # Short region_of_interest raises IndexError on ShardCatalog path (matches list path).
+    loader = PyTreeLoader()
+    loader.setup(cfg_dict, cat, _get_serializers(None), region_of_interest=[(0, 5)])
+    with pytest.raises(IndexError):
+        loader.generate_intervals()
+
+
+def test_reader_atomic_delete_exact_lock_cleanup_and_max_cache_zero(tmp_path, monkeypatch):
+    """_apply_delete honors CacheSharedState atomically, cleans exact lock paths, and max_cache_size=None drains."""
+    from unittest.mock import MagicMock
+
+    from litdata.streaming.reader import BinaryReader, PrepareChunksThread
+    from litdata.utilities.env import _DistributedEnv
+
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    remote_dir = tmp_path / "rem"
+    cache_dir = tmp_path / "loc"
+    os.makedirs(cache_dir)
+    writer = Cache(str(remote_dir), chunk_size=2)
+    for i in range(24):  # 12 chunks: chunk-0-0.bin .. chunk-0-11.bin
+        writer[i] = i
+    writer.done()
+    writer.merge()
+
+    cfg = ChunksConfig.load(str(cache_dir), _get_serializers(None), f"local:{remote_dir}", PyTreeLoader())
+    assert cfg is not None
+    assert cfg.cache_state is not None
+
+    # 1. Thread-safe _get_or_open_cache_state returns the identical instance across 16 threads.
+    cfg._cache_state = None
+    cfg._cache_state_checked = False
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        opened = list(pool.map(lambda _: cfg._get_or_open_cache_state(), range(16)))
+    assert all(x is opened[0] and x is not None for x in opened)
+
+    # 2. Exact lock cleanup: cleaning chunk-0-1.bin must NOT touch chunk-0-10.bin.lock or chunk-0-11.bin.lock!
+    cfg.download_chunk_from_index(1)
+    cfg.download_chunk_from_index(10)
+    cfg.release_held_lazy_refs()
+    lock_1 = os.path.join(str(cache_dir), "chunk-0-1.bin.lock")
+    lock_10 = os.path.join(str(cache_dir), "chunk-0-10.bin.lock")
+    for p in (lock_1, lock_10):
+        with open(p, "wb") as f:
+            f.write(b"")
+
+    thread = PrepareChunksThread(cfg, MagicMock(), _DistributedEnv(1, 0, 1), max_cache_size=10_000)
+    assert cfg.cache_state is not None
+    cfg.cache_state.mark_ready(1, 100)
+    cfg.cache_state.increment_ref(1)
+    # While pinned (refcount=1), _apply_delete MUST skip and leave BOTH file and lock untouched!
+    assert thread._apply_delete(1) is False
+    assert os.path.exists(lock_1)
+    assert os.path.exists(lock_10)
+
+    # Unpin -> _apply_delete succeeds, removes lock_1, and leaves lock_10 untouched!
+    cfg.cache_state.decrement_ref(1)
+    assert thread._apply_delete(1) is True
+    assert not os.path.exists(lock_1)
+    assert os.path.exists(lock_10)
+
+    # 3. _finalize_downloaded_chunk must NOT mark_ready() when file is absent!
+    cfg.cache_state.mark_absent(5)
+    assert cfg.cache_state.try_claim_download(5, 100, max_slots=10) == "acquired"
+    thread._finalize_downloaded_chunk(5, existed=False, owned=True)
+    assert cfg.cache_state.chunk_state(5) == CHUNK_ABSENT
+
+    # 4. PrepareChunksThread with max_cache_size=None still drains _to_delete_queue & decrements counter!
+    thread_no_cap = PrepareChunksThread(cfg, MagicMock(), _DistributedEnv(1, 0, 1), max_cache_size=None)
+    thread_no_cap._pre_download_counter = 2
+    thread_no_cap.delete([10])
+    thread_no_cap._maybe_delete_chunks(timeout=0.1)
+    assert thread_no_cap._pre_download_counter == 1
+
+    # 5. BinaryReader.close() releases locks and resets epoch state cleanly.
+    reader = BinaryReader(str(cache_dir), remote_input_dir=f"local:{remote_dir}", max_cache_size=10_000)
+    reader.acquire_shared_locks({10})
+    assert reader._config is not None
+    assert reader._config.cache_state is not None
+    assert reader._config.cache_state.refcount(10) >= 1
+    reader.close()
+    assert reader._held_shared == set()
+    assert reader._shared_chunk_indexes == set()
+    assert reader._min_pre_download == 2
+    assert reader._last_chunk_index is None
+    assert reader._config.cache_state.refcount(10) == 0
+
+
+def test_single_worker_repeated_chunk_not_shared_and_arrival_ordered_prefetch():
+    """Single-worker repeated chunks are not cross-worker shared, and lane prefetch sorts by arrival step."""
+    from litdata.streaming.elastic import ElasticLaneScheduler, LogicalLanePlan
+    from litdata.utilities.shuffle import _get_shared_chunks
+
+    assert _get_shared_chunks([[0, 1, 0, 1]]) == {}
+    assert _get_shared_chunks([[0, 1], [1, 2]]) == {1: [0, 1]}
+
+    # Uneven chunk sizes: lane 0 has chunk 0 (100 items) then chunk 2 (10 items);
+    # lane 1 has chunk 1 (2 items) then chunk 3 (2 items) -> chunk 3 arrives at step 5, long before chunk 2 at step 200!
+    from litdata.streaming.config import Interval
+
+    intervals = [
+        Interval(0, 0, 100, 100),  # chunk 0
+        Interval(100, 100, 102, 102),  # chunk 1
+        Interval(102, 102, 112, 112),  # chunk 2
+        Interval(112, 112, 114, 114),  # chunk 3
+    ]
+    plan = LogicalLanePlan(
+        chunk_intervals=intervals, num_lanes=2, seed=0, epoch=0, shuffle=False, chunk_assignment="interleaved"
+    )
+    sched = ElasticLaneScheduler(plan, world_size=1, global_rank=0, num_workers=1, worker_rank=0)
+    order = sched.remaining_chunk_order()
+    assert order.index(3) < order.index(2), f"Expected chunk 3 before chunk 2, got {order}"

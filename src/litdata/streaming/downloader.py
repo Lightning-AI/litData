@@ -18,6 +18,7 @@ import os
 import shutil
 import tempfile
 import threading
+import uuid
 from abc import ABC
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -54,16 +55,32 @@ _PARALLEL_GET_MIN_BYTES = 16 * 1024 * 1024
 _PARALLEL_GET_MAX_PARTS = 8
 
 
-def _indexed_object_bytes(chunks: Any | None, object_path: str) -> int:
+def _indexed_object_bytes(
+    chunks: Any | None,
+    object_path: str,
+    size_hints: Mapping[str, int] | None = None,
+) -> int:
     """Indexed ``chunk_bytes`` for ``object_path``, or 0 when unknown."""
+    if size_hints is not None:
+        hint = size_hints.get(object_path)
+        if hint is not None:
+            return hint
+        stripped = object_path.lstrip("/")
+        hint = size_hints.get(stripped)
+        if hint is not None:
+            return hint
     if not chunks:
         return 0
     name = os.path.basename(object_path)
+    if name == _INDEX_FILENAME:
+        return 0
     finder = getattr(chunks, "find_filename", None)
     if callable(finder):
         idx = finder(name)
         if idx is not None:
             return int(chunks.chunk_bytes(idx) or 0)
+        # Never fall back to O(N) _ChunkRecord materialization over a ShardCatalog.
+        return 0
     for chunk in chunks:
         filename = os.path.basename(chunk.get("filename") or "")
         if filename == name:
@@ -71,9 +88,13 @@ def _indexed_object_bytes(chunks: Any | None, object_path: str) -> int:
     return 0
 
 
-def _tiny_r2_chunk(chunks: Any | None, object_path: str) -> bool:
+def _tiny_r2_chunk(
+    chunks: Any | None,
+    object_path: str,
+    size_hints: Mapping[str, int] | None = None,
+) -> bool:
     """True when ``object_path`` is an indexed chunk smaller than ``_TINY_R2_GET_BYTES``."""
-    size = _indexed_object_bytes(chunks, object_path)
+    size = _indexed_object_bytes(chunks, object_path, size_hints=size_hints)
     return bool(size) and size < _TINY_R2_GET_BYTES
 
 
@@ -409,12 +430,32 @@ class Downloader(ABC):
         # Set by ChunksConfig: node-wide CacheSharedState provider for lock-free refcounting.
         self._cache_state_provider: Callable[[], Any] | None = None
         self._to_original_chunk_index: Callable[[int], int] | None = None
+        # Bounded O(1) hint cache (remote object path -> chunk_bytes) so large ShardCatalogs
+        # never need to materialize a full filename->index dict just for obstore range-splitting.
+        self._size_hints: dict[str, int] = {}
+
+    def _record_size_hint(self, remote_filepath: str, chunk_bytes: int) -> None:
+        if chunk_bytes <= 0:
+            return
+        hints = getattr(self, "_size_hints", None)
+        if hints is None:
+            hints = {}
+            self._size_hints = hints
+        if len(hints) >= 256:
+            hints.clear()
+        obj_path = parse.urlparse(remote_filepath).path
+        hints[obj_path] = chunk_bytes
+        hints[obj_path.lstrip("/")] = chunk_bytes
+
+    def _lookup_object_bytes(self, object_path: str) -> int:
+        return _indexed_object_bytes(self._chunks, object_path, size_hints=getattr(self, "_size_hints", None))
 
     def __getstate__(self) -> dict[str, Any]:
         # Spawn workers must not inherit a live obstore S3Store / tokio runtime.
         state = self.__dict__.copy()
         state.pop("_store", None)
         state.pop("_store_pid", None)
+        state["_size_hints"] = {}
         # Bound method / lock-holding callbacks are process-local; rebound in ChunksConfig.__setstate__.
         state.pop("_on_file_published", None)
         state.pop("_cache_state_provider", None)
@@ -448,9 +489,17 @@ class Downloader(ABC):
     def download_chunk_from_index(self, chunk_index: int) -> None:
         emit_trace("download", "B", CAT_DOWNLOAD, chunk=chunk_index)
 
-        chunk_filename = self._chunks[chunk_index]["filename"]
+        if hasattr(self._chunks, "filename"):
+            chunk_filename = self._chunks.filename(chunk_index)
+            chunk_bytes = int(self._chunks.chunk_bytes(chunk_index) or 0)
+        else:
+            chunk_meta = self._chunks[chunk_index]
+            chunk_filename = chunk_meta["filename"]
+            chunk_bytes = int(chunk_meta.get("chunk_bytes") or 0)
         local_chunkpath = _join_within_root(self._cache_dir, chunk_filename, "chunk filename")
         remote_chunkpath = os.path.join(self._remote_dir, chunk_filename)
+        if chunk_bytes > 0:
+            self._record_size_hint(remote_chunkpath, chunk_bytes)
 
         self.download_file(remote_chunkpath, local_chunkpath)
         self._notify_published(local_chunkpath)
@@ -458,7 +507,11 @@ class Downloader(ABC):
         emit_trace("download", "E", CAT_DOWNLOAD, chunk=chunk_index)
 
     def download_chunk_bytes_from_index(self, chunk_index: int, offset: int, length: int) -> bytes:
-        chunk_filename = self._chunks[chunk_index]["filename"]
+        chunk_filename = (
+            self._chunks.filename(chunk_index)
+            if hasattr(self._chunks, "filename")
+            else self._chunks[chunk_index]["filename"]
+        )
         local_chunkpath = _join_within_root(self._cache_dir, chunk_filename, "chunk filename")
         remote_chunkpath = os.path.join(self._remote_dir, chunk_filename)
 
@@ -469,8 +522,8 @@ class Downloader(ABC):
 
     @staticmethod
     def _temp_download_path(local_filepath: str) -> str:
-        """Return a process-unique temp path used for atomic downloads."""
-        return f"{local_filepath}.tmp.{os.getpid()}"
+        """Return a process- and thread-unique temp path used for atomic downloads."""
+        return f"{local_filepath}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
 
     @staticmethod
     def _atomic_replace(tmp_path: str, local_filepath: str) -> None:
@@ -610,7 +663,7 @@ class S3Downloader(Downloader):
                         store,
                         obj.path.lstrip("/"),
                         tmp_path,
-                        _indexed_object_bytes(self._chunks, obj.path),
+                        self._lookup_object_bytes(obj.path),
                     )
                 else:
                     from boto3.s3.transfer import TransferConfig
@@ -691,7 +744,7 @@ class S3Downloader(Downloader):
             self._get_store(obj.netloc),
             obj.path.lstrip("/"),
             local_filepath,
-            _indexed_object_bytes(self._chunks, obj.path),
+            self._lookup_object_bytes(obj.path),
         )
 
     async def aupload_file(self, local_filepath: str, remote_filepath: str) -> None:
@@ -738,13 +791,13 @@ class R2Downloader(Downloader):
             try:
                 os.makedirs(os.path.dirname(local_filepath) or ".", exist_ok=True)
                 key = obj.path.lstrip("/")
-                if _tiny_r2_chunk(self._chunks, obj.path):
+                if _tiny_r2_chunk(self._chunks, obj.path, size_hints=getattr(self, "_size_hints", None)):
                     resp = self._client.client.get_object(Bucket=obj.netloc, Key=key)
                     with open(tmp_path, "wb") as handle:
                         shutil.copyfileobj(resp["Body"], handle, length=1024 * 1024)
                 elif _use_obstore_for_s3_key(obj.path):
                     store = self._get_store(obj.netloc)
-                    _obstore_get_to_tmp(store, key, tmp_path, _indexed_object_bytes(self._chunks, obj.path))
+                    _obstore_get_to_tmp(store, key, tmp_path, self._lookup_object_bytes(obj.path))
                 else:
                     from boto3.s3.transfer import TransferConfig
 
@@ -824,7 +877,7 @@ class R2Downloader(Downloader):
         if obj.scheme != "r2":
             raise ValueError(f"Expected obj.scheme to be `r2`, instead, got {obj.scheme} for remote={remote_filepath}")
 
-        if _tiny_r2_chunk(self._chunks, obj.path):
+        if _tiny_r2_chunk(self._chunks, obj.path, size_hints=getattr(self, "_size_hints", None)):
             import asyncio
 
             await asyncio.to_thread(self.download_file, remote_filepath, local_filepath)
@@ -834,7 +887,7 @@ class R2Downloader(Downloader):
             self._get_store(obj.netloc),
             obj.path.lstrip("/"),
             local_filepath,
-            _indexed_object_bytes(self._chunks, obj.path),
+            self._lookup_object_bytes(obj.path),
         )
 
     async def aupload_file(self, local_filepath: str, remote_filepath: str) -> None:
@@ -972,7 +1025,7 @@ class GCPDownloader(Downloader):
             self._get_store(obj.netloc),
             obj.path.lstrip("/"),
             local_filepath,
-            _indexed_object_bytes(self._chunks, obj.path),
+            self._lookup_object_bytes(obj.path),
         )
 
     async def aupload_file(self, local_filepath: str, remote_filepath: str) -> None:
@@ -1083,7 +1136,7 @@ class AzureDownloader(Downloader):
             self._get_store(obj.netloc),
             obj.path.lstrip("/"),
             local_filepath,
-            _indexed_object_bytes(self._chunks, obj.path),
+            self._lookup_object_bytes(obj.path),
         )
 
     async def aupload_file(self, local_filepath: str, remote_filepath: str) -> None:
@@ -1135,9 +1188,14 @@ class LocalDownloader(Downloader):
             lock_acquired = True
             if not (remote_filepath == local_filepath or os.path.exists(local_filepath)):
                 # make an atomic operation to be safe
-                temp_file_path = local_filepath + ".tmp"
-                shutil.copy(remote_filepath, temp_file_path)
-                self._publish_file(temp_file_path, local_filepath)
+                temp_file_path = self._temp_download_path(local_filepath)
+                try:
+                    shutil.copy(remote_filepath, temp_file_path)
+                    self._publish_file(temp_file_path, local_filepath)
+                except BaseException:
+                    with contextlib.suppress(FileNotFoundError, PermissionError):
+                        os.remove(temp_file_path)
+                    raise
         # FileLock leaves the lock path behind; remove it after release when we held it.
         # Delete only after the critical section so other waiters do not race a new inode
         # while we still expected exclusive access.
@@ -1200,9 +1258,14 @@ class HFDownloader(Downloader):
                 **self._storage_options,
             )
             if downloaded_path != local_filepath and os.path.exists(downloaded_path):
-                temp_file_path = local_filepath + ".tmp"
-                shutil.copyfile(downloaded_path, temp_file_path)
-                self._publish_file(temp_file_path, local_filepath)
+                temp_file_path = self._temp_download_path(local_filepath)
+                try:
+                    shutil.copyfile(downloaded_path, temp_file_path)
+                    self._publish_file(temp_file_path, local_filepath)
+                except BaseException:
+                    with contextlib.suppress(FileNotFoundError, PermissionError):
+                        os.remove(temp_file_path)
+                    raise
 
 
 class LocalDownloaderWithCache(LocalDownloader):
