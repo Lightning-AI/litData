@@ -258,6 +258,9 @@ class StreamingDataset(IterableDataset):
         # Upcoming in-chunk sample indexes for this worker. ``deque`` keeps ``popleft`` O(1);
         # a list ``pop(0)`` would be O(n) per sample for large chunks.
         self.upcoming_indexes: deque[int] = deque()
+        # Stashed ``(chunk_index, item_index, decoded_item)`` when ``_next_batch_into`` decodes
+        # a spillover item that does not fit the ring slot, preventing a double decode on fallback.
+        self._stashed_into_item: tuple[int, int, Any] | None = None
         # Lazy parquet key index (``keys/shard-*.parquet``) for ``dataset[key]`` lookups.
         self._key_index: Any | None = None
 
@@ -713,6 +716,7 @@ class StreamingDataset(IterableDataset):
         worker_ds.cache = None
         worker_ds.shuffler = None
         worker_ds.upcoming_indexes = deque()
+        worker_ds._stashed_into_item = None
         worker_ds.worker_chunks = []
         worker_ds.worker_intervals = []
         worker_ds._elastic_item_lists = None
@@ -862,6 +866,7 @@ class StreamingDataset(IterableDataset):
             self.consumed_sample_count_in_curr_chunk = 0
 
         self.has_triggered_download = False
+        self._stashed_into_item = None
         self.last_time = time()
         self._has_transform = hasattr(self, "transform")
         self._fast_local_ready = (
@@ -1306,6 +1311,22 @@ class StreamingDataset(IterableDataset):
             - self.worker_intervals[self.worker_next_chunk_index - 1][1]
         )
 
+        stashed = getattr(self, "_stashed_into_item", None)
+        if stashed is not None:
+            self._stashed_into_item = None
+            if stashed[0] == chunk_index and stashed[1] == index:
+                data = stashed[2]
+                if hasattr(self, "transform"):
+                    if isinstance(self.transform, list):
+                        for t in self.transform:
+                            data = t(data)
+                    else:
+                        data = self.transform(data)
+                self.has_triggered_download = True
+                self.global_index += 1
+                self.consumed_sample_count_in_curr_chunk += 1
+                return data
+
         # Call the `__getitem__` method.
         data = self.__getitem__(
             ChunkedIndex(
@@ -1391,6 +1412,27 @@ class StreamingDataset(IterableDataset):
             take = remaining if len(upcoming) >= remaining else len(upcoming)
             popleft = upcoming.popleft
 
+            stashed = getattr(self, "_stashed_into_item", None)
+            if stashed is not None:
+                self._stashed_into_item = None
+                if stashed[0] == chunk_index and stashed[1] == upcoming[0]:
+                    popleft()
+                    item = stashed[2]
+                    if has_transform:
+                        if is_transform_list:
+                            for fn in transform:  # type: ignore[union-attr]
+                                item = fn(item)
+                        else:
+                            item = transform(item)  # type: ignore[misc,operator]
+                    append(item)
+                    self.has_triggered_download = True
+                    self.global_index += 1
+                    self.consumed_sample_count_in_curr_chunk += 1
+                    remaining -= 1
+                    take -= 1
+                    if take == 0:
+                        continue
+
             if not has_transform:
                 for _ in range(take):
                     append(read_fast(popleft(), chunk_index))
@@ -1445,6 +1487,24 @@ class StreamingDataset(IterableDataset):
             take = min(batch_size - written, len(upcoming))
             popleft = upcoming.popleft
 
+            stashed = getattr(self, "_stashed_into_item", None)
+            if stashed is not None:
+                self._stashed_into_item = None
+                if stashed[0] == chunk_index and stashed[1] == upcoming[0]:
+                    from litdata.streaming.pinned_ring import copy_items_into_slot, slice_slot_range
+
+                    row_slice = slice_slot_range(slot, written, written + 1)
+                    _, ok = copy_items_into_slot(row_slice, [stashed[2]])
+                    if not ok:
+                        self._stashed_into_item = stashed
+                        return -1 if written == 0 else -2 - written
+                    popleft()
+                    written += 1
+                    self.has_triggered_download = True
+                    self.global_index += 1
+                    self.consumed_sample_count_in_curr_chunk += 1
+                    continue
+
             if read_batch_into is not None:
                 batch_indices = [upcoming[i] for i in range(take)]
                 if read_batch_into(slot, written, batch_indices, chunk_index):
@@ -1472,7 +1532,8 @@ class StreamingDataset(IterableDataset):
                     row_slice = slice_slot_range(slot, written, written + 1)
                     _, ok = copy_items_into_slot(row_slice, [item])
                     if not ok:
-                        # Incompatible dynamic shape mid-batch: return the items collected so far + rest.
+                        # Stash the decoded item so the fallback _next_batch/__next__ never double-decodes it.
+                        self._stashed_into_item = (chunk_index, idx, item)
                         if chunk_written > 0:
                             self.has_triggered_download = True
                             self.global_index += chunk_written
@@ -1544,6 +1605,7 @@ class StreamingDataset(IterableDataset):
         self._state_dict = None
         self._elastic_item_lists = None
         self._elastic_drop_first = None
+        self._stashed_into_item = None
 
     def _validate_state_dict(self) -> None:
         if self._force_override_state_dict:

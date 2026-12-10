@@ -18,6 +18,7 @@
 // pillow.libs).
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <csetjmp>
 #include <cstddef>
@@ -26,6 +27,14 @@
 #include <dlfcn.h>
 #include <mutex>
 #include <vector>
+
+extern "C" {
+using lj_error_exit_fn = void (*)(void* cinfo);
+using lj_emit_message_fn = void (*)(void* cinfo, int msg_level);
+using lj_output_message_fn = void (*)(void* cinfo);
+using lj_format_message_fn = void (*)(void* cinfo, char* buffer);
+using lj_reset_error_mgr_fn = void (*)(void* cinfo);
+}
 
 namespace {
 
@@ -53,12 +62,17 @@ constexpr int LJ_CS_EXT_RGBX = 7;
 constexpr int LJ_DCT_ISLOW = 0;
 constexpr int LJ_DCT_IFAST = 1;
 
+constexpr uint64_t kMaxImagePixels = 90000000ULL;
+constexpr size_t kMaxRoiBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr size_t kScratchHighWaterBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr size_t kScratchAuxHighWaterBytes = 4ULL * 1024ULL * 1024ULL;
+
 struct LjErrorMgr {
-    void (*error_exit)(void* cinfo);
-    void (*emit_message)(void* cinfo, int msg_level);
-    void (*output_message)(void* cinfo);
-    void (*format_message)(void* cinfo, char* buffer);
-    void (*reset_error_mgr)(void* cinfo);
+    lj_error_exit_fn error_exit;
+    lj_emit_message_fn emit_message;
+    lj_output_message_fn output_message;
+    lj_format_message_fn format_message;
+    lj_reset_error_mgr_fn reset_error_mgr;
     int msg_code;
     union {
         int i[8];
@@ -290,22 +304,41 @@ struct JpegApi {
 };
 
 std::mutex g_api_mu;
+std::atomic<bool> g_api_ready{false};
 JpegApi g_api;
 
 struct JpegErrorMgr {
     LjErrorMgr pub;
     jmp_buf setjmp_buf;
+    int corrupt_warnings;
 };
 
-void jpeg_error_exit_cb(void* cinfo_ptr) {
+}  // namespace
+
+extern "C" {
+
+static void jpeg_error_exit_cb(void* cinfo_ptr) {
     auto* cinfo = reinterpret_cast<LjDecompressV62*>(cinfo_ptr);
     auto* err = reinterpret_cast<JpegErrorMgr*>(cinfo->err);
     longjmp(err->setjmp_buf, 1);
 }
 
-void jpeg_output_message_cb(void*) {
+static void jpeg_output_message_cb(void*) {
     // Suppress stderr warnings in hot decode path.
 }
+
+static void jpeg_emit_message_cb(void* cinfo_ptr, int msg_level) {
+    if (msg_level < 0) {
+        auto* cinfo = reinterpret_cast<LjDecompressV62*>(cinfo_ptr);
+        auto* err = reinterpret_cast<JpegErrorMgr*>(cinfo->err);
+        err->pub.num_warnings++;
+        err->corrupt_warnings++;
+    }
+}
+
+}  // extern "C"
+
+namespace {
 
 bool probe_abi_version(const JpegApi& api, int version, size_t struct_size) {
     LjDecompressAny any;
@@ -315,12 +348,38 @@ bool probe_abi_version(const JpegApi& api, int version, size_t struct_size) {
     any.v62.err = api.std_error(&jerr.pub);
     jerr.pub.error_exit = jpeg_error_exit_cb;
     jerr.pub.output_message = jpeg_output_message_cb;
+    jerr.pub.emit_message = jpeg_emit_message_cb;
     if (setjmp(jerr.setjmp_buf)) {
         return false;
     }
     api.create_decompress(&any, version, struct_size);
     api.destroy_decompress(&any);
     return true;
+}
+
+// ABI-independent scan of raw JPEG markers before SOS for APP14 "Adobe".
+bool jpeg_has_adobe_app14(const uint8_t* data, size_t len) noexcept {
+    if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    size_t pos = 2;
+    while (pos < len) {
+        if (data[pos] != 0xFF) return false;
+        while (pos < len && data[pos] == 0xFF) ++pos;
+        if (pos >= len) return false;
+        const uint8_t marker = data[pos++];
+        if (marker == 0xDA || marker == 0xD9) return false;  // SOS or EOI
+        if (marker == 0x00 || marker == 0x01 || marker == 0xD8 ||
+            (marker >= 0xD0 && marker <= 0xD7)) {
+            continue;
+        }
+        if (pos + 2 > len) return false;
+        const size_t seg_len = (static_cast<size_t>(data[pos]) << 8) | static_cast<size_t>(data[pos + 1]);
+        if (seg_len < 2 || pos + seg_len > len) return false;
+        if (marker == 0xEE && seg_len >= 14 && std::memcmp(data + pos + 2, "Adobe", 5) == 0) {
+            return true;
+        }
+        pos += seg_len;
+    }
+    return false;
 }
 
 // Fast deterministic splitmix64 -> xoshiro256** PRNG for RandomResizedCrop.
@@ -371,6 +430,29 @@ struct ThreadScratch {
 };
 
 thread_local ThreadScratch g_scratch;
+
+template <typename T>
+bool safe_resize(std::vector<T>& v, size_t n) noexcept {
+    if (v.size() >= n) return true;
+    try {
+        v.resize(n);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+inline void shrink_scratch(ThreadScratch& sc) noexcept {
+    if (sc.roi_buf.capacity() > kScratchHighWaterBytes) {
+        std::vector<uint8_t>().swap(sc.roi_buf);
+    }
+    if (sc.tmp_row.capacity() > kScratchAuxHighWaterBytes) {
+        std::vector<uint8_t>().swap(sc.tmp_row);
+    }
+    if (sc.row_ptrs.capacity() * sizeof(lj_samprow) > kScratchAuxHighWaterBytes) {
+        std::vector<lj_samprow>().swap(sc.row_ptrs);
+    }
+}
 
 // Exact torchvision.transforms.v2.RandomResizedCrop parameter sampling.
 inline void compute_rrc(
@@ -430,9 +512,10 @@ inline void horiz_resample_rgbx(
         const uint8_t* p1 = src_row + static_cast<size_t>(x1[ox]) * 4;
         const uint16_t w0 = wx0[ox];
         const uint16_t w1 = wx1[ox];
-        dst_row[ox * 3 + 0] = static_cast<uint16_t>((p0[0] * w0 + p1[0] * w1 + 128) >> 8);
-        dst_row[ox * 3 + 1] = static_cast<uint16_t>((p0[1] * w0 + p1[1] * w1 + 128) >> 8);
-        dst_row[ox * 3 + 2] = static_cast<uint16_t>((p0[2] * w0 + p1[2] * w1 + 128) >> 8);
+        const size_t dst_off = static_cast<size_t>(ox) * 3;
+        dst_row[dst_off + 0] = static_cast<uint16_t>((p0[0] * w0 + p1[0] * w1 + 128) >> 8);
+        dst_row[dst_off + 1] = static_cast<uint16_t>((p0[1] * w0 + p1[1] * w1 + 128) >> 8);
+        dst_row[dst_off + 2] = static_cast<uint16_t>((p0[2] * w0 + p1[2] * w1 + 128) >> 8);
     }
 }
 
@@ -451,7 +534,12 @@ int decode_jpeg_impl(
     int use_roi_accel,   // 1 = power-of-two IDCT scale + crop_scanline + skip_scanlines, 0 = full decode
     int fast_mode        // 0 = ISLOW + fancy upsample, 1 = IFAST + no fancy upsample
 ) {
-    if (!g_api.handle || !jpeg_data || jpeg_len == 0 || !out_buf || out_h <= 0 || out_w <= 0) {
+    if (!g_api_ready.load(std::memory_order_acquire) || !jpeg_data || jpeg_len == 0 || !out_buf) {
+        return -1;
+    }
+    if (out_w <= 0 || out_h <= 0 || out_w > 65535 || out_h > 65535 ||
+        static_cast<uint64_t>(out_w) * static_cast<uint64_t>(out_h) > kMaxImagePixels ||
+        (layout != 0 && layout != 1)) {
         return -1;
     }
 
@@ -464,9 +552,30 @@ int decode_jpeg_impl(
     cinfo.err = api.std_error(&jerr.pub);
     jerr.pub.error_exit = jpeg_error_exit_cb;
     jerr.pub.output_message = jpeg_output_message_cb;
+    jerr.pub.emit_message = jpeg_emit_message_cb;
+    jerr.corrupt_warnings = 0;
+
+    volatile bool in_error = false;
+    volatile bool header_parsed = false;
+    volatile bool in_roi_phase = false;
 
     if (setjmp(jerr.setjmp_buf)) {
+        if (in_error) {
+            shrink_scratch(g_scratch);
+            return -2;
+        }
+        in_error = true;
         api.destroy_decompress(&any);
+        shrink_scratch(g_scratch);
+        if (use_roi_accel != 0 && header_parsed && in_roi_phase) {
+            // Retry once without ROI accel (e.g. lossless SOF3 where crop/skip is unsupported).
+            return decode_jpeg_impl(
+                jpeg_data, jpeg_len, out_buf, out_h, out_w, layout, crop_mode,
+                exp_x, exp_y, exp_w, exp_h,
+                scale_min, scale_max, ratio_min, ratio_max,
+                seed, /*use_roi_accel=*/0, fast_mode
+            );
+        }
         return -2;
     }
 
@@ -478,12 +587,17 @@ int decode_jpeg_impl(
         return -3;
     }
 
-    const int orig_w = static_cast<int>(cinfo.image_width);
-    const int orig_h = static_cast<int>(cinfo.image_height);
-    if (orig_w <= 0 || orig_h <= 0) {
+    const uint64_t orig_w_u64 = static_cast<uint64_t>(cinfo.image_width);
+    const uint64_t orig_h_u64 = static_cast<uint64_t>(cinfo.image_height);
+    if (orig_w_u64 == 0 || orig_h_u64 == 0 ||
+        orig_w_u64 > 65535ULL || orig_h_u64 > 65535ULL ||
+        orig_w_u64 * orig_h_u64 > kMaxImagePixels) {
         api.destroy_decompress(&any);
         return -4;
     }
+    const int orig_w = static_cast<int>(orig_w_u64);
+    const int orig_h = static_cast<int>(orig_h_u64);
+    header_parsed = true;
 
     int cx = 0, cy = 0, cw = orig_w, ch = orig_h;
     if (crop_mode == 1) {
@@ -508,15 +622,16 @@ int decode_jpeg_impl(
     cinfo.do_fancy_upsampling = fast_mode ? LJ_FALSE : LJ_TRUE;
     cinfo.do_block_smoothing = LJ_FALSE;
 
-    if (use_roi_accel) {
-        int sn_w = (out_w * 8 + cw - 1) / cw;
-        int sn_h = (out_h * 8 + ch - 1) / ch;
-        int req = std::max(sn_w, sn_h);
+    if (use_roi_accel != 0) {
+        const int64_t sn_w = (static_cast<int64_t>(out_w) * 8 + cw - 1) / cw;
+        const int64_t sn_h = (static_cast<int64_t>(out_h) * 8 + ch - 1) / ch;
+        const int64_t req = std::max(sn_w, sn_h);
         // libjpeg-turbo only provides SIMD IDCT for power-of-two {1, 2, 4, 8}/8.
         // Non-power-of-two {3, 5, 6, 7}/8 fall back to scalar C and are up to 66% slower.
-        int sn = (req <= 1) ? 1 : (req <= 2) ? 2 : (req <= 4) ? 4 : 8;
+        const int sn = (req <= 1) ? 1 : (req <= 2) ? 2 : (req <= 4) ? 4 : 8;
         cinfo.scale_num = static_cast<unsigned int>(sn);
         cinfo.scale_denom = 8;
+        in_roi_phase = true;
     } else {
         cinfo.scale_num = 1;
         cinfo.scale_denom = 1;
@@ -524,14 +639,19 @@ int decode_jpeg_impl(
 
     api.start_decompress(&any);
 
-    const int scaled_w = static_cast<int>(cinfo.output_width);
-    const int scaled_h = static_cast<int>(cinfo.output_height);
+    const uint64_t scaled_w_u64 = static_cast<uint64_t>(cinfo.output_width);
+    const uint64_t scaled_h_u64 = static_cast<uint64_t>(cinfo.output_height);
     const int ncomp = cinfo.output_components;  // 4 for RGBX or CMYK
-    if (scaled_w <= 0 || scaled_h <= 0 || ncomp != 4) {
+    if (scaled_w_u64 == 0 || scaled_h_u64 == 0 ||
+        scaled_w_u64 > 65535ULL || scaled_h_u64 > 65535ULL ||
+        scaled_w_u64 * scaled_h_u64 > kMaxImagePixels || ncomp != 4) {
+        in_roi_phase = false;
         api.abort_decompress(&any);
         api.destroy_decompress(&any);
         return -7;
     }
+    const int scaled_w = static_cast<int>(scaled_w_u64);
+    const int scaled_h = static_cast<int>(scaled_h_u64);
 
     const double sx_ratio = static_cast<double>(scaled_w) / static_cast<double>(orig_w);
     const double sy_ratio = static_cast<double>(scaled_h) / static_cast<double>(orig_h);
@@ -558,16 +678,35 @@ int decode_jpeg_impl(
         api.crop_scanline(&any, &xoff, &xw);
         crop_x_aligned = static_cast<int>(xoff);
         decoded_w = static_cast<int>(cinfo.output_width);
+        if (decoded_w <= 0 || static_cast<uint64_t>(decoded_w) > scaled_w_u64) {
+            in_roi_phase = false;
+            api.abort_decompress(&any);
+            api.destroy_decompress(&any);
+            return -7;
+        }
     }
 
     ThreadScratch& sc = g_scratch;
     const size_t row_stride = static_cast<size_t>(decoded_w) * static_cast<size_t>(ncomp);
+    if (row_stride == 0 || row_stride > kMaxRoiBytes) {
+        in_roi_phase = false;
+        api.abort_decompress(&any);
+        api.destroy_decompress(&any);
+        shrink_scratch(sc);
+        return -7;
+    }
 
     int actual_y0 = 0;
     if (roi_enabled && sy0 > 0) {
         api.skip_scanlines(&any, static_cast<lj_dimension>(sy0));
         if (static_cast<int>(cinfo.output_scanline) < sy0) {
-            if (sc.tmp_row.size() < row_stride) sc.tmp_row.resize(row_stride);
+            if (!safe_resize(sc.tmp_row, row_stride)) {
+                in_roi_phase = false;
+                api.abort_decompress(&any);
+                api.destroy_decompress(&any);
+                shrink_scratch(sc);
+                return -7;
+            }
             while (static_cast<int>(cinfo.output_scanline) < sy0) {
                 lj_samprow dummy = sc.tmp_row.data();
                 if (api.read_scanlines(&any, &dummy, 1) == 0) break;
@@ -576,16 +715,38 @@ int decode_jpeg_impl(
         actual_y0 = static_cast<int>(cinfo.output_scanline);
     }
 
-    const int rows_to_read = std::max(1, std::min(sy1, scaled_h) - actual_y0);
+    in_roi_phase = false;
+
+    if (jerr.corrupt_warnings > 0) {
+        api.abort_decompress(&any);
+        api.destroy_decompress(&any);
+        shrink_scratch(sc);
+        return -8;
+    }
+
     if (actual_y0 >= scaled_h) {
         api.abort_decompress(&any);
         api.destroy_decompress(&any);
+        shrink_scratch(sc);
         return -5;
     }
 
-    const size_t need_bytes = static_cast<size_t>(rows_to_read) * row_stride;
-    if (sc.roi_buf.size() < need_bytes) sc.roi_buf.resize(need_bytes);
-    if (sc.row_ptrs.size() < static_cast<size_t>(rows_to_read)) sc.row_ptrs.resize(rows_to_read);
+    const int rows_to_read = std::max(1, std::min(sy1, scaled_h) - actual_y0);
+    const uint64_t need_bytes_u64 = static_cast<uint64_t>(rows_to_read) * static_cast<uint64_t>(row_stride);
+    if (need_bytes_u64 > kMaxRoiBytes) {
+        api.abort_decompress(&any);
+        api.destroy_decompress(&any);
+        shrink_scratch(sc);
+        return -7;
+    }
+    const size_t need_bytes = static_cast<size_t>(need_bytes_u64);
+    if (!safe_resize(sc.roi_buf, need_bytes) ||
+        !safe_resize(sc.row_ptrs, static_cast<size_t>(rows_to_read))) {
+        api.abort_decompress(&any);
+        api.destroy_decompress(&any);
+        shrink_scratch(sc);
+        return -7;
+    }
 
     uint8_t* roi_ptr = sc.roi_buf.data();
     for (int r = 0; r < rows_to_read; ++r) {
@@ -607,27 +768,49 @@ int decode_jpeg_impl(
     }
     api.destroy_decompress(&any);
 
-    if (read_so_far <= 0) return -6;
+    if (jerr.corrupt_warnings > 0) {
+        shrink_scratch(sc);
+        return -8;
+    }
+    if (read_so_far <= 0) {
+        shrink_scratch(sc);
+        return -6;
+    }
 
     if (is_cmyk) {
+        const bool saw_adobe = jpeg_has_adobe_app14(jpeg_data, jpeg_len);
         const size_t npix = static_cast<size_t>(read_so_far) * static_cast<size_t>(decoded_w);
-        for (size_t i = 0; i < npix; ++i) {
-            uint8_t* p = roi_ptr + i * 4;
-            uint32_t c = p[0], m = p[1], y = p[2], k = p[3];
-            p[0] = static_cast<uint8_t>((c * k + 127) / 255);
-            p[1] = static_cast<uint8_t>((m * k + 127) / 255);
-            p[2] = static_cast<uint8_t>((y * k + 127) / 255);
-            p[3] = 255;
+        if (saw_adobe) {
+            for (size_t i = 0; i < npix; ++i) {
+                uint8_t* p = roi_ptr + i * 4;
+                uint32_t c = p[0], m = p[1], y = p[2], k = p[3];
+                p[0] = static_cast<uint8_t>((c * k + 127) / 255);
+                p[1] = static_cast<uint8_t>((m * k + 127) / 255);
+                p[2] = static_cast<uint8_t>((y * k + 127) / 255);
+                p[3] = 255;
+            }
+        } else {
+            for (size_t i = 0; i < npix; ++i) {
+                uint8_t* p = roi_ptr + i * 4;
+                uint32_t c = 255 - p[0], m = 255 - p[1], y = 255 - p[2], k = 255 - p[3];
+                p[0] = static_cast<uint8_t>((c * k + 127) / 255);
+                p[1] = static_cast<uint8_t>((m * k + 127) / 255);
+                p[2] = static_cast<uint8_t>((y * k + 127) / 255);
+                p[3] = 255;
+            }
         }
     }
 
-    if (sc.x0.size() < static_cast<size_t>(out_w)) {
-        sc.x0.resize(out_w);
-        sc.x1.resize(out_w);
-        sc.wx0.resize(out_w);
-        sc.wx1.resize(out_w);
-        sc.hrow0.resize(static_cast<size_t>(out_w) * 3);
-        sc.hrow1.resize(static_cast<size_t>(out_w) * 3);
+    const size_t out_w_sz = static_cast<size_t>(out_w);
+    const size_t out_w3 = out_w_sz * 3;
+    if (!safe_resize(sc.x0, out_w_sz) ||
+        !safe_resize(sc.x1, out_w_sz) ||
+        !safe_resize(sc.wx0, out_w_sz) ||
+        !safe_resize(sc.wx1, out_w_sz) ||
+        !safe_resize(sc.hrow0, out_w3) ||
+        !safe_resize(sc.hrow1, out_w3)) {
+        shrink_scratch(sc);
+        return -7;
     }
 
     const double step_x = fw / static_cast<double>(out_w);
@@ -676,7 +859,7 @@ int decode_jpeg_impl(
         return hbuf[slot_hint];
     };
 
-    const size_t hw_plane = static_cast<size_t>(out_h) * static_cast<size_t>(out_w);
+    const size_t hw_plane = static_cast<size_t>(out_h) * out_w_sz;
     uint8_t* ch0 = out_buf;
     uint8_t* ch1 = out_buf + hw_plane;
     uint8_t* ch2 = out_buf + hw_plane * 2;
@@ -706,24 +889,25 @@ int decode_jpeg_impl(
         uint16_t* r1 = (y1 == y0) ? r0 : get_hrow(y1, slot1);
 
         if (layout == 0) {
-            uint8_t* __restrict dst = out_buf + static_cast<size_t>(oy) * static_cast<size_t>(out_w) * 3;
-            const int n = out_w * 3;
-            for (int k = 0; k < n; ++k) {
+            uint8_t* __restrict dst = out_buf + static_cast<size_t>(oy) * out_w3;
+            for (size_t k = 0; k < out_w3; ++k) {
                 dst[k] = static_cast<uint8_t>((r0[k] * wy0 + r1[k] * wy1 + 128) >> 8);
             }
         } else {
-            const size_t row_off = static_cast<size_t>(oy) * static_cast<size_t>(out_w);
+            const size_t row_off = static_cast<size_t>(oy) * out_w_sz;
             uint8_t* __restrict d0 = ch0 + row_off;
             uint8_t* __restrict d1 = ch1 + row_off;
             uint8_t* __restrict d2 = ch2 + row_off;
             for (int ox = 0; ox < out_w; ++ox) {
-                d0[ox] = static_cast<uint8_t>((r0[ox * 3 + 0] * wy0 + r1[ox * 3 + 0] * wy1 + 128) >> 8);
-                d1[ox] = static_cast<uint8_t>((r0[ox * 3 + 1] * wy0 + r1[ox * 3 + 1] * wy1 + 128) >> 8);
-                d2[ox] = static_cast<uint8_t>((r0[ox * 3 + 2] * wy0 + r1[ox * 3 + 2] * wy1 + 128) >> 8);
+                const size_t ox3 = static_cast<size_t>(ox) * 3;
+                d0[ox] = static_cast<uint8_t>((r0[ox3 + 0] * wy0 + r1[ox3 + 0] * wy1 + 128) >> 8);
+                d1[ox] = static_cast<uint8_t>((r0[ox3 + 1] * wy0 + r1[ox3 + 1] * wy1 + 128) >> 8);
+                d2[ox] = static_cast<uint8_t>((r0[ox3 + 2] * wy0 + r1[ox3 + 2] * wy1 + 128) >> 8);
             }
         }
     }
 
+    shrink_scratch(sc);
     return 0;
 }
 
@@ -735,8 +919,9 @@ extern "C" {
 // Returns 0 on success, negative error code otherwise.
 int fused_jpeg_init(const char* lib_path) {
     if (!lib_path || !*lib_path) return -1;
+    if (g_api_ready.load(std::memory_order_acquire)) return 0;
     std::lock_guard<std::mutex> lk(g_api_mu);
-    if (g_api.handle) return 0;
+    if (g_api_ready.load(std::memory_order_relaxed)) return 0;
 
     void* h = dlopen(lib_path, RTLD_LAZY | RTLD_LOCAL);
     if (!h) return -2;
@@ -783,14 +968,17 @@ int fused_jpeg_init(const char* lib_path) {
     }
 
     g_api = cand;
+    g_api_ready.store(true, std::memory_order_release);
     return 0;
 }
 
 int fused_jpeg_abi_version() {
+    if (!g_api_ready.load(std::memory_order_acquire)) return 0;
     return g_api.lib_version;
 }
 
 int fused_jpeg_has_roi_accel() {
+    if (!g_api_ready.load(std::memory_order_acquire)) return 0;
     return g_api.has_roi_accel ? 1 : 0;
 }
 

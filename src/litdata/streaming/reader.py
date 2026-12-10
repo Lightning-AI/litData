@@ -1255,7 +1255,7 @@ class BinaryReader:
                     slot, row_idx, item_index, chunk_index, chunk_filepath, begin, filesize_bytes, self._encryption
                 )
             )
-        if not isinstance(slot, torch.Tensor):
+        if not isinstance(slot, torch.Tensor) or slot.ndim < 1 or row_idx < 0 or row_idx >= slot.shape[0]:
             return False
         ok = bool(load_into(slot[row_idx], item_index, chunk_index, chunk_filepath, begin, filesize_bytes))
         if ok and chunk_index != self._last_chunk_index:

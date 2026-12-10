@@ -14,15 +14,21 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import ctypes
+import errno
 import glob
 import hashlib
+import importlib.util
 import io
 import math
 import os
 import platform
-import random
+import shlex
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +39,7 @@ from typing import Any, Literal
 
 import numpy as np
 import torch
+from filelock import FileLock
 
 from litdata.streaming.serializers import Serializer
 
@@ -48,33 +55,121 @@ _LAYOUT_MAP: dict[str, int] = {
     "CHW": 1,
 }
 
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+_MAX_DIM = 65535
+_MAX_IMAGE_PIXELS = 90_000_000
+
+_EMPTY_BACKEND_INFO: dict[str, Any] = {
+    "available": False,
+    "libjpeg_path": None,
+    "abi_version": 0,
+    "roi_accel": False,
+}
+
 _NATIVE_LOCK = threading.Lock()
 _NATIVE_INITIALIZED = False
 _NATIVE_LIB: ctypes.CDLL | None = None
-_NATIVE_INFO: dict[str, Any] = {"available": False, "libjpeg_path": None, "abi_version": 0, "roi_accel": False}
+_NATIVE_INFO: dict[str, Any] = dict(_EMPTY_BACKEND_INFO)
 _FALLBACK_WARNED = False
+_FALLBACK_CACHE_DIR: Path | None = None
+
+
+def _splitmix64(z: int) -> int:
+    z = (z + 0x9E3779B97F4A7C15) & _MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return (z ^ (z >> 31)) & _MASK64
+
+
+def _round_half_away(x: float) -> int:
+    return int(math.floor(x + 0.5))
+
+
+def _require_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"`{name}` must be an integer, got {val!r}.")
+    return int(val)
+
+
+def _require_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise ValueError(f"`{name}` must be a finite number, got {val!r}.")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"`{name}` must be finite, got {val!r}.")
+    return f
+
+
+def _is_trusted_dir(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            return False
+        if (st.st_mode & 0o077) != 0:
+            return False
+    return True
+
+
+def _is_trusted_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            return False
+        if (st.st_mode & 0o022) != 0:
+            return False
+    return True
+
+
+def _ensure_trusted_dir(cache_dir: Path) -> bool:
+    try:
+        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(cache_dir)
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                return False
+            if (st.st_mode & 0o077) != 0:
+                os.chmod(cache_dir, 0o700)
+                st = os.lstat(cache_dir)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+                    return False
+        return True
+    except OSError:
+        return False
+
+
+def _get_fallback_cache_dir(uid: int) -> Path:
+    global _FALLBACK_CACHE_DIR
+    if _FALLBACK_CACHE_DIR is not None and _is_trusted_dir(_FALLBACK_CACHE_DIR):
+        return _FALLBACK_CACHE_DIR
+    fallback = Path(tempfile.mkdtemp(prefix=f"litdata-native-{uid}-"))
+    if os.name == "posix":
+        os.chmod(fallback, 0o700)
+    atexit.register(shutil.rmtree, str(fallback), True)
+    _FALLBACK_CACHE_DIR = fallback
+    return fallback
 
 
 def _private_native_cache_dir() -> Path:
-    base = os.environ.get("LITDATA_NATIVE_CACHE_DIR") or os.environ.get("LITDATA_CACHE_DIR")
-    if base:
-        cache_dir = Path(base) / "native"
-    else:
-        uid = getattr(os, "getuid", lambda: 0)()
-        cache_dir = Path(tempfile.gettempdir()) / f"litdata-native-{uid}"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        with _suppress_os_error():
-            os.chmod(cache_dir, 0o700)
-    return cache_dir
-
-
-class _suppress_os_error:
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-        return exc_type is not None and issubclass(exc_type, OSError)
+    uid = getattr(os, "getuid", lambda: 0)()
+    explicit = os.environ.get("LITDATA_NATIVE_CACHE_DIR")
+    cache_dir = Path(explicit) if explicit else Path(tempfile.gettempdir()) / f"litdata-native-{uid}"
+    if _ensure_trusted_dir(cache_dir):
+        return cache_dir
+    return _get_fallback_cache_dir(uid)
 
 
 def _discover_libjpeg_candidates() -> list[str]:
@@ -83,8 +178,11 @@ def _discover_libjpeg_candidates() -> list[str]:
     seen: set[str] = set()
 
     def _add(path: str) -> None:
-        if path and path not in seen:
-            seen.add(path)
+        if not path:
+            return
+        norm = os.path.realpath(path) if (os.path.isabs(path) or os.path.exists(path)) else path
+        if norm not in seen:
+            seen.add(norm)
             candidates.append(path)
 
     explicit = os.environ.get("LITDATA_LIBJPEG_PATH")
@@ -112,38 +210,85 @@ def _discover_libjpeg_candidates() -> list[str]:
                 continue
             _add(p)
 
-    # Probe wheels bundled alongside torchvision and Pillow (no system libjpeg-dev needed).
+    # Probe wheels bundled alongside torchvision and Pillow via find_spec (no import-lock inversion).
     for mod_name, rel_globs in (
         ("torchvision", ("../torchvision.libs/libjpeg*.so*", "../torchvision/.dylibs/libjpeg*.dylib")),
         ("PIL", ("../pillow.libs/libjpeg*.so*", ".dylibs/libjpeg*.dylib", "../PIL/.dylibs/libjpeg*.dylib")),
     ):
         try:
-            mod = __import__(mod_name)
-            mod_file = getattr(mod, "__file__", None)
-            if not isinstance(mod_file, str):
-                continue
-            mod_dir = os.path.dirname(os.path.abspath(mod_file))
+            spec = importlib.util.find_spec(mod_name)
         except Exception:  # noqa: S112
             continue
-        for rel in rel_globs:
-            for match in sorted(glob.glob(os.path.join(mod_dir, rel))):
-                _add(match)
+        if spec is None:
+            continue
+        mod_dirs: list[str] = []
+        if spec.origin and spec.origin != "namespace":
+            mod_dirs.append(os.path.dirname(os.path.abspath(spec.origin)))
+        elif spec.submodule_search_locations:
+            mod_dirs.extend(os.path.abspath(loc) for loc in spec.submodule_search_locations)
+        for mod_dir in mod_dirs:
+            for rel in rel_globs:
+                for match in sorted(glob.glob(os.path.join(mod_dir, rel))):
+                    _add(match)
 
     return candidates
 
 
-def _find_cxx_compiler() -> str | None:
+def _find_cxx_compiler() -> list[str] | None:
     for env_key in ("LITDATA_CXX", "CXX"):
         val = os.environ.get(env_key)
-        if val:
-            found = shutil.which(val)
-            if found:
-                return found
+        if not val:
+            continue
+        try:
+            parts = shlex.split(val)
+        except ValueError:
+            continue
+        if not parts:
+            continue
+        found = shutil.which(parts[0])
+        if found:
+            return [found, *parts[1:]]
     for name in ("g++", "clang++", "c++"):
         found = shutil.which(name)
         if found:
-            return found
+            return [found]
     return None
+
+
+def _compiler_version_sig(cxx_cmd: list[str]) -> str:
+    try:
+        res = subprocess.run([*cxx_cmd, "--version"], check=False, capture_output=True, text=True, timeout=5)  # noqa: S603
+        out = (res.stdout or res.stderr or "").strip()
+        return out.splitlines()[0] if out else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _detect_isa_tag(machine: str) -> tuple[str, list[str]]:
+    if sys.platform == "linux" and machine in ("x86_64", "AMD64"):
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.startswith("flags") and "avx2" in line.split():
+                        return "avx2", ["-mavx2"]
+        except OSError:
+            pass
+        return "sse2", []
+    return machine, []
+
+
+def _publish_compiled_lib(tmp_path: Path, lib_path: Path) -> None:
+    if os.name == "posix":
+        os.chmod(tmp_path, 0o700)
+    try:
+        os.link(tmp_path, lib_path)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        if exc.errno in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+            os.replace(tmp_path, lib_path)
+        else:
+            raise
 
 
 def _compile_native_helper() -> Path | None:
@@ -152,42 +297,79 @@ def _compile_native_helper() -> Path | None:
     source = Path(__file__).with_name("_fused_jpeg.cpp")
     if not source.is_file():
         return None
-    cxx = _find_cxx_compiler()
-    if cxx is None:
+    cxx_cmd = _find_cxx_compiler()
+    if cxx_cmd is None:
         return None
 
-    src_bytes = source.read_bytes()
-    ext = ".dylib" if sys.platform == "darwin" else ".so"
-    machine = platform.machine()
-    key = hashlib.sha256(src_bytes + f"|{sys.platform}|{machine}|{cxx}".encode()).hexdigest()[:16]
-    cache_dir = _private_native_cache_dir()
-    lib_path = cache_dir / f"liblitdata_fused_jpeg_{key}{ext}"
-    if lib_path.is_file():
-        return lib_path
-
-    tmp_path = cache_dir / f".liblitdata_fused_jpeg_{key}.{os.getpid()}.{threading.get_ident()}.tmp{ext}"
-    base_cmd = [cxx, "-O3", "-fPIC", "-shared", "-std=c++17", str(source), "-o", str(tmp_path)]
-    if sys.platform == "linux":
-        base_cmd.append("-ldl")
-
-    # Enable AVX2/AVX-512 auto-vectorization on x86_64 Linux when supported; fall back cleanly otherwise.
-    attempts: list[list[str]] = []
-    if sys.platform == "linux" and machine in ("x86_64", "AMD64"):
-        attempts.append([*base_cmd[:2], "-march=native", *base_cmd[2:]])
-    attempts.append(base_cmd)
-
     try:
-        for cmd in attempts:
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True)  # noqa: S603
-            if res.returncode == 0 and tmp_path.is_file():
-                os.replace(tmp_path, lib_path)
+        src_bytes = source.read_bytes()
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        machine = platform.machine()
+        isa_tag, isa_flags = _detect_isa_tag(machine)
+        cxx_ver = _compiler_version_sig(cxx_cmd)
+        libc_sig = "-".join(platform.libc_ver())
+        key_material = (
+            src_bytes + f"|{sys.platform}|{machine}|{isa_tag}|{libc_sig}|{' '.join(cxx_cmd)}|{cxx_ver}".encode()
+        )
+        key = hashlib.sha256(key_material).hexdigest()[:16]
+
+        cache_dir = _private_native_cache_dir()
+        lib_path = cache_dir / f"liblitdata_fused_jpeg_{key}{ext}"
+        if lib_path.is_file() and _is_trusted_file(lib_path):
+            return lib_path
+
+        lock_path = f"{lib_path}.lock"
+        with FileLock(lock_path):
+            if lib_path.is_file() and _is_trusted_file(lib_path):
                 return lib_path
-            with _suppress_os_error():
-                tmp_path.unlink()
-    finally:
-        with _suppress_os_error():
-            if tmp_path.exists():
-                tmp_path.unlink()
+
+            tmp_path = cache_dir / f".liblitdata_fused_jpeg_{key}.{os.getpid()}.{threading.get_ident()}.tmp{ext}"
+            linux_libs = ["-pthread", "-ldl"] if sys.platform == "linux" else []
+            base_cmd = [
+                *cxx_cmd,
+                "-O3",
+                "-fPIC",
+                "-shared",
+                "-std=c++17",
+                str(source),
+                "-o",
+                str(tmp_path),
+                *linux_libs,
+            ]
+
+            attempts: list[list[str]] = []
+            if isa_flags:
+                attempts.append(
+                    [
+                        *cxx_cmd,
+                        "-O3",
+                        *isa_flags,
+                        "-fPIC",
+                        "-shared",
+                        "-std=c++17",
+                        str(source),
+                        "-o",
+                        str(tmp_path),
+                        *linux_libs,
+                    ]
+                )
+            attempts.append(base_cmd)
+
+            try:
+                for cmd in attempts:
+                    res = subprocess.run(cmd, check=False, capture_output=True, text=True)  # noqa: S603
+                    if res.returncode == 0 and tmp_path.is_file():
+                        _publish_compiled_lib(tmp_path, lib_path)
+                        if lib_path.is_file() and _is_trusted_file(lib_path):
+                            return lib_path
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink()
+            finally:
+                with contextlib.suppress(OSError):
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+    except OSError:
+        return None
     return None
 
 
@@ -206,7 +388,7 @@ def _load_native_lib() -> ctypes.CDLL | None:
             return _NATIVE_LIB
 
         lib_path = _compile_native_helper()
-        if lib_path is None:
+        if lib_path is None or not _is_trusted_file(lib_path):
             _NATIVE_INITIALIZED = True
             return None
 
@@ -265,8 +447,122 @@ def _reset_native_cache_for_testing() -> None:
     with _NATIVE_LOCK:
         _NATIVE_INITIALIZED = False
         _NATIVE_LIB = None
-        _NATIVE_INFO = {"available": False, "libjpeg_path": None, "abi_version": 0, "roi_accel": False}
+        _NATIVE_INFO = dict(_EMPTY_BACKEND_INFO)
         _FALLBACK_WARNED = False
+
+
+class _FastRng:
+    """Exact Python port of the C++ SplitMix64 -> xoshiro256** PRNG."""
+
+    __slots__ = ("_s0", "_s1", "_s2", "_s3")
+
+    def __init__(self, seed: int) -> None:
+        z = (seed + 0x9E3779B97F4A7C15) & _MASK64
+        s = [0, 0, 0, 0]
+        for i in range(4):
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+            s[i] = (z ^ (z >> 31)) & _MASK64
+            z = (z + 0x9E3779B97F4A7C15) & _MASK64
+        self._s0, self._s1, self._s2, self._s3 = s
+
+    @staticmethod
+    def _rotl(x: int, k: int) -> int:
+        return ((x << k) | (x >> (64 - k))) & _MASK64
+
+    def next_u64(self) -> int:
+        s0, s1, s2, s3 = self._s0, self._s1, self._s2, self._s3
+        res = (self._rotl((s1 * 5) & _MASK64, 7) * 9) & _MASK64
+        t = (s1 << 17) & _MASK64
+        s2 ^= s0
+        s3 ^= s1
+        s1 ^= s2
+        s0 ^= s3
+        s2 ^= t
+        s3 = self._rotl(s3, 45)
+        self._s0, self._s1, self._s2, self._s3 = s0, s1, s2, s3
+        return res
+
+    def uniform(self, lo: float, hi: float) -> float:
+        u = (self.next_u64() >> 11) * (1.0 / 9007199254740992.0)
+        return lo + u * (hi - lo)
+
+    def randint(self, lo: int, hi_inclusive: int) -> int:
+        if hi_inclusive <= lo:
+            return lo
+        span = hi_inclusive - lo + 1
+        return lo + (self.next_u64() % span)
+
+
+def _parse_exif_orientation(data: bytes | bytearray | memoryview, seg_start: int, seg_end: int) -> int:
+    if seg_start + 14 > seg_end or data[seg_start : seg_start + 6] != b"Exif\x00\x00":
+        return 1
+    tiff_start = seg_start + 6
+    endian = data[tiff_start : tiff_start + 2]
+    if endian == b"II":
+        prefix = "<"
+    elif endian == b"MM":
+        prefix = ">"
+    else:
+        return 1
+    magic = struct.unpack_from(f"{prefix}H", data, tiff_start + 2)[0]
+    if magic != 42:
+        return 1
+    ifd_off = struct.unpack_from(f"{prefix}I", data, tiff_start + 4)[0]
+    ifd_pos = tiff_start + ifd_off
+    if ifd_off < 8 or ifd_pos + 2 > seg_end:
+        return 1
+    num_entries = struct.unpack_from(f"{prefix}H", data, ifd_pos)[0]
+    entry_pos = ifd_pos + 2
+    max_entries = min(num_entries, (seg_end - entry_pos) // 12)
+    entry_fmt = f"{prefix}HHI"
+    short_fmt = f"{prefix}H"
+    for _ in range(max_entries):
+        tag, typ, count = struct.unpack_from(entry_fmt, data, entry_pos)
+        if tag == 0x0112:
+            if typ == 3 and count == 1:
+                orient = int(struct.unpack_from(short_fmt, data, entry_pos + 8)[0])
+                return orient if 1 <= orient <= 8 else 1
+            return 1
+        entry_pos += 12
+    return 1
+
+
+def _jpeg_exif_orientation(data: bytes | bytearray | memoryview) -> int:
+    """Fast JPEG header scan returning EXIF Orientation (1 if absent/normal, 2..8 if rotated)."""
+    if isinstance(data, memoryview):
+        if not data.c_contiguous:
+            data = data.tobytes()
+        elif data.ndim != 1 or data.format != "B":
+            data = data.cast("B")
+    n = len(data)
+    if n < 4 or data[0] != 0xFF or data[1] != 0xD8:
+        return 1
+    pos = 2
+    while pos < n:
+        if data[pos] != 0xFF:
+            return 1
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            return 1
+        marker = data[pos]
+        pos += 1
+        if marker in (0xDA, 0xD9):  # SOS or EOI
+            return 1
+        if marker in (0x00, 0x01, 0xD8) or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > n:
+            return 1
+        seg_len = (data[pos] << 8) | data[pos + 1]
+        if seg_len < 2 or pos + seg_len > n:
+            return 1
+        if marker == 0xE1 and seg_len >= 16:
+            seg_start = pos + 2
+            if data[seg_start : seg_start + 6] == b"Exif\x00\x00":
+                return _parse_exif_orientation(data, seg_start, pos + seg_len)
+        pos += seg_len
+    return 1
 
 
 def _compute_crop_box_py(
@@ -283,7 +579,7 @@ def _compute_crop_box_py(
         return 0, 0, orig_w, orig_h
     if mode == "center":
         frac = crop_ratio if 0.0 < crop_ratio <= 1.0 else 0.875
-        side = max(1, round(min(orig_w, orig_h) * frac))
+        side = max(1, _round_half_away(min(orig_w, orig_h) * frac))
         cw = min(side, orig_w)
         ch = min(side, orig_h)
         return (orig_w - cw) // 2, (orig_h - ch) // 2, cw, ch
@@ -296,16 +592,16 @@ def _compute_crop_box_py(
         ch = max(1, min(eh, orig_h - cy))
         return cx, cy, cw, ch
 
-    # mode == "rrc" (matches torchvision RandomResizedCrop)
-    rng = random.Random(seed)  # noqa: S311
+    # mode == "rrc" (matches C++ FastRng + torchvision RandomResizedCrop)
+    rng = _FastRng(seed)
     area = float(orig_w * orig_h)
     log_rmin = math.log(ratio[0])
     log_rmax = math.log(ratio[1])
     for _ in range(10):
         target_area = area * rng.uniform(scale[0], scale[1])
         aspect = math.exp(rng.uniform(log_rmin, log_rmax))
-        w = round(math.sqrt(target_area * aspect))
-        h = round(math.sqrt(target_area / aspect))
+        w = _round_half_away(math.sqrt(target_area * aspect))
+        h = _round_half_away(math.sqrt(target_area / aspect))
         if 0 < w <= orig_w and 0 < h <= orig_h:
             cx = rng.randint(0, orig_w - w)
             cy = rng.randint(0, orig_h - h)
@@ -314,10 +610,10 @@ def _compute_crop_box_py(
     in_ratio = orig_w / float(orig_h)
     if in_ratio < ratio[0]:
         cw = orig_w
-        ch = max(1, round(cw / ratio[0]))
+        ch = max(1, _round_half_away(cw / ratio[0]))
     elif in_ratio > ratio[1]:
         ch = orig_h
-        cw = max(1, round(ch * ratio[1]))
+        cw = max(1, _round_half_away(ch * ratio[1]))
     else:
         cw = orig_w
         ch = orig_h
@@ -339,49 +635,21 @@ def _decode_fallback(
     crop_box: tuple[int, int, int, int] | None,
     seed: int,
 ) -> torch.Tensor:
-    """Fallback decoder using torchvision.io.decode_jpeg -> PIL.Image when native turbo helper is unavailable."""
+    """Fallback decoder using PIL.Image (with EXIF orientation handling)."""
     raw = data if isinstance(data, bytes) else bytes(data)
     if not raw:
         raise ValueError("Failed to decode JPEG: empty buffer.")
 
-    # Try torchvision.io.decode_jpeg first (fast C++ decoder), then PIL.
-    try:
-        from torchvision.io import ImageReadMode, decode_jpeg
-
-        buf = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
-        chw = decode_jpeg(buf, mode=ImageReadMode.RGB)  # [3, H, W] uint8
-        _, orig_h, orig_w = chw.shape
-        cx, cy, cw, ch = _compute_crop_box_py(orig_w, orig_h, mode, scale, ratio, crop_ratio, crop_box, seed)
-        cropped = chw[:, cy : cy + ch, cx : cx + cw]
-        if ch != out_h or cw != out_w:
-            resized = (
-                torch.nn.functional.interpolate(
-                    cropped.unsqueeze(0).to(torch.float32),
-                    size=(out_h, out_w),
-                    mode="bilinear",
-                    align_corners=False,
-                    antialias=False,
-                )
-                .squeeze(0)
-                .round()
-                .clamp(0, 255)
-                .to(torch.uint8)
-            )
-        else:
-            resized = cropped.contiguous()
-        if layout == "HWC":
-            return resized.permute(1, 2, 0).contiguous()
-        return resized.contiguous()
-    except ImportError:
-        pass
-    except RuntimeError as exc:
-        raise ValueError(f"Failed to decode JPEG via torchvision: {exc}") from exc
-
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     try:
         with Image.open(io.BytesIO(raw)) as img:
-            rgb = img.convert("RGB")
+            w0, h0 = img.size
+            if w0 <= 0 or h0 <= 0 or w0 > _MAX_DIM or h0 > _MAX_DIM or w0 * h0 > _MAX_IMAGE_PIXELS:
+                raise ValueError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
+            img.load()
+            transposed = ImageOps.exif_transpose(img)
+            rgb = transposed.convert("RGB")
             orig_w, orig_h = rgb.size
             cx, cy, cw, ch = _compute_crop_box_py(orig_w, orig_h, mode, scale, ratio, crop_ratio, crop_box, seed)
             cropped_img = rgb.crop((cx, cy, cx + cw, cy + ch))
@@ -436,6 +704,9 @@ class FusedJPEGDecoder(Serializer):
         crop_box: Explicit ``(x, y, width, height)`` box required when ``mode="explicit"``.
     """
 
+    _CLONE_COUNTER: int = 0
+    _CLONE_LOCK: threading.Lock = threading.Lock()
+
     def __init__(
         self,
         output_size: int | tuple[int, int],
@@ -450,44 +721,78 @@ class FusedJPEGDecoder(Serializer):
         seed: int | None = None,
         crop_box: tuple[int, int, int, int] | None = None,
     ) -> None:
-        if isinstance(output_size, int):
+        if isinstance(output_size, bool):
+            raise ValueError(f"`output_size` must be an int or (height, width) tuple, got {output_size!r}.")
+        if isinstance(output_size, (int, np.integer)):
             out_h = out_w = int(output_size)
         elif isinstance(output_size, (tuple, list)) and len(output_size) == 2:
-            out_h, out_w = int(output_size[0]), int(output_size[1])
+            out_h = _require_int(output_size[0], "output_size[0]")
+            out_w = _require_int(output_size[1], "output_size[1]")
         else:
             raise ValueError(f"`output_size` must be an int or (height, width) tuple, got {output_size!r}.")
-        if out_h <= 0 or out_w <= 0:
-            raise ValueError(f"`output_size` dimensions must be > 0, got {(out_h, out_w)!r}.")
+        if not (0 < out_h <= _MAX_DIM and 0 < out_w <= _MAX_DIM):
+            raise ValueError(f"`output_size` dimensions must be in [1, {_MAX_DIM}], got {(out_h, out_w)!r}.")
+        if out_h * out_w > _MAX_IMAGE_PIXELS:
+            raise ValueError(f"`output_size` exceeds maximum pixel count {_MAX_IMAGE_PIXELS}, got {(out_h, out_w)!r}.")
         if mode not in _CROP_MODE_MAP:
             raise ValueError(f"`mode` must be one of {tuple(_CROP_MODE_MAP)}, got {mode!r}.")
         if layout not in _LAYOUT_MAP:
             raise ValueError(f"`layout` must be 'HWC' or 'CHW', got {layout!r}.")
-        if scale[0] <= 0.0 or scale[0] > scale[1]:
-            raise ValueError(f"`scale` must satisfy 0 < min <= max, got {scale!r}.")
-        if ratio[0] <= 0.0 or ratio[0] > ratio[1]:
+
+        if not isinstance(scale, (tuple, list)) or len(scale) != 2:
+            raise ValueError(f"`scale` must be a (min, max) tuple, got {scale!r}.")
+        s_min = _require_finite_float(scale[0], "scale[0]")
+        s_max = _require_finite_float(scale[1], "scale[1]")
+        if not (0.0 < s_min <= s_max <= 1.0):
+            raise ValueError(f"`scale` must satisfy 0 < min <= max <= 1.0, got {scale!r}.")
+
+        if not isinstance(ratio, (tuple, list)) or len(ratio) != 2:
+            raise ValueError(f"`ratio` must be a (min, max) tuple, got {ratio!r}.")
+        r_min = _require_finite_float(ratio[0], "ratio[0]")
+        r_max = _require_finite_float(ratio[1], "ratio[1]")
+        if not (0.0 < r_min <= r_max):
             raise ValueError(f"`ratio` must satisfy 0 < min <= max, got {ratio!r}.")
-        if not (0.0 < crop_ratio <= 1.0):
+
+        cr = _require_finite_float(crop_ratio, "crop_ratio")
+        if not (0.0 < cr <= 1.0):
             raise ValueError(f"`crop_ratio` must be in (0, 1], got {crop_ratio!r}.")
-        if mode == "explicit":
-            if crop_box is None or len(crop_box) != 4:
+
+        validated_box: tuple[int, int, int, int] | None = None
+        if mode == "explicit" or crop_box is not None:
+            if not isinstance(crop_box, (tuple, list)) or len(crop_box) != 4:
                 raise ValueError("`crop_box=(x, y, w, h)` is required when `mode='explicit'`.")
-            crop_box = (int(crop_box[0]), int(crop_box[1]), int(crop_box[2]), int(crop_box[3]))
+            ex = _require_int(crop_box[0], "crop_box[0]")
+            ey = _require_int(crop_box[1], "crop_box[1]")
+            ew = _require_int(crop_box[2], "crop_box[2]")
+            eh = _require_int(crop_box[3], "crop_box[3]")
+            if ew <= 0 or eh <= 0:
+                raise ValueError(f"`crop_box` width and height must be > 0, got {crop_box!r}.")
+            if not all(_INT32_MIN <= v <= _INT32_MAX for v in (ex, ey, ew, eh)):
+                raise ValueError(f"`crop_box` values must fit in int32, got {crop_box!r}.")
+            validated_box = (ex, ey, ew, eh)
+
+        seed_int: int | None = None
+        if seed is not None:
+            seed_int = _require_int(seed, "seed")
 
         self.out_h = out_h
         self.out_w = out_w
         self.mode = mode
         self._mode_id = _CROP_MODE_MAP[mode]
-        self.scale = (float(scale[0]), float(scale[1]))
-        self.ratio = (float(ratio[0]), float(ratio[1]))
-        self.crop_ratio = float(crop_ratio)
+        self.scale = (s_min, s_max)
+        self.ratio = (r_min, r_max)
+        self.crop_ratio = cr
         self.layout = layout
         self._layout_id = _LAYOUT_MAP[layout]
         self.use_roi_accel = bool(use_roi_accel)
         self.fast_mode = bool(fast_mode)
-        self.crop_box = crop_box
-        self._base_seed = int(seed) if seed is not None else int.from_bytes(os.urandom(8), "little")
+        self.crop_box = validated_box
+        self._seed = seed_int
+        self._base_seed = (seed_int & _MASK64) if seed_int is not None else int.from_bytes(os.urandom(8), "little")
         self._counter = 0
         self._counter_lock = threading.Lock()
+        self._worker_mixed = False
+        self._pid = os.getpid()
 
         self._lib = _load_native_lib()
         if self._lib is None:
@@ -496,14 +801,16 @@ class FusedJPEGDecoder(Serializer):
     @staticmethod
     def _warn_fallback_once() -> None:
         global _FALLBACK_WARNED
-        if not _FALLBACK_WARNED:
+        with _NATIVE_LOCK:
+            if _FALLBACK_WARNED:
+                return
             _FALLBACK_WARNED = True
-            warnings.warn(
-                "FusedJPEGDecoder native libjpeg-turbo helper is unavailable on this machine; "
-                "falling back to torchvision/PIL decoding.",
-                UserWarning,
-                stacklevel=3,
-            )
+        warnings.warn(
+            "FusedJPEGDecoder native libjpeg-turbo helper is unavailable on this machine; "
+            "falling back to PIL decoding.",
+            UserWarning,
+            stacklevel=3,
+        )
 
     @property
     def output_shape(self) -> tuple[int, int, int]:
@@ -520,17 +827,35 @@ class FusedJPEGDecoder(Serializer):
     @property
     def backend_info(self) -> dict[str, Any]:
         """Diagnostic metadata for the loaded native ``libjpeg-turbo`` library."""
+        if self._lib is None:
+            return dict(_EMPTY_BACKEND_INFO)
         return dict(_NATIVE_INFO)
 
     def _next_seed(self, seed: int | None) -> int:
         if seed is not None:
-            return int(seed) & 0xFFFFFFFFFFFFFFFF
+            return _require_int(seed, "seed") & _MASK64
         with self._counter_lock:
+            cur_pid = os.getpid()
+            if not self._worker_mixed or self._pid != cur_pid:
+                pid_changed = self._pid != cur_pid
+                self._pid = cur_pid
+                self._worker_mixed = True
+                worker_info = torch.utils.data.get_worker_info()
+                if worker_info is not None:
+                    worker_id = int(worker_info.id)
+                    worker_seed = int(getattr(worker_info, "seed", 0)) & _MASK64
+                    worker_mix = ((worker_id + 1) * 0x9E3779B97F4A7C15 + worker_seed * 0xBF58476D1CE4E5B9) & _MASK64
+                    self._base_seed = _splitmix64(self._base_seed ^ worker_mix)
+                    self._counter = 0
+                elif pid_changed:
+                    entropy = int.from_bytes(os.urandom(8), "little") if self._seed is None else cur_pid
+                    self._base_seed = _splitmix64(self._base_seed ^ (entropy & _MASK64))
+                    self._counter = 0
             seq = self._counter
             self._counter += 1
         # SplitMix64 mixing so sequential worker calls never collide across threads.
-        z = (self._base_seed + seq * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
-        return ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        z = (self._base_seed + seq * 0x9E3779B97F4A7C15) & _MASK64
+        return ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
 
     def decode_into(
         self,
@@ -546,12 +871,22 @@ class FusedJPEGDecoder(Serializer):
                 f"`dst` must be a CPU uint8 tensor with shape {expected}, "
                 f"got dtype={dst.dtype}, device={dst.device}, shape={tuple(dst.shape)}."
             )
-        if not dst.is_contiguous():
-            raise ValueError("`dst` must be contiguous in memory.")
+        if dst.layout != torch.strided or not dst.is_contiguous():
+            raise ValueError("`dst` must be a contiguous strided tensor in memory.")
+        if dst.is_inference() and not torch.is_inference_mode_enabled():
+            raise ValueError("Cannot write into an inference tensor outside `torch.inference_mode()`.")
+        if not dst.numpy().flags.writeable:
+            raise ValueError("`dst` must be backed by a writable buffer.")
+
+        if isinstance(data, memoryview):
+            if not data.c_contiguous:
+                data = data.tobytes()
+            elif data.ndim != 1 or data.format != "B":
+                data = data.cast("B")
 
         eff_seed = self._next_seed(seed)
         lib = self._lib
-        if lib is not None:
+        if lib is not None and _jpeg_exif_orientation(data) == 1:
             arr = np.frombuffer(data, dtype=np.uint8)
             nbytes = int(arr.size)
             if nbytes == 0:
@@ -616,9 +951,13 @@ class FusedJPEGDecoder(Serializer):
 
     def deserialize_into(self, data: bytes | bytearray | memoryview, dst: torch.Tensor) -> bool:
         """Write decoded JPEG pixels directly into a preallocated slot slice ``dst``."""
-        if dst.dtype != torch.uint8 or dst.device.type != "cpu" or tuple(dst.shape) != self.output_shape:
-            return False
-        if not dst.is_contiguous():
+        if (
+            dst.dtype != torch.uint8
+            or dst.device.type != "cpu"
+            or tuple(dst.shape) != self.output_shape
+            or dst.layout != torch.strided
+            or not dst.is_contiguous()
+        ):
             return False
         self.decode_into(data, dst)
         return True
@@ -627,6 +966,22 @@ class FusedJPEGDecoder(Serializer):
         from litdata.streaming.serializers import JPEGSerializer
 
         return JPEGSerializer().can_serialize(item)
+
+    def __copy__(self) -> FusedJPEGDecoder:
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        clone._counter_lock = threading.Lock()
+        clone._counter = 0
+        clone._worker_mixed = False
+        clone._pid = os.getpid()
+        if self._seed is not None:
+            with FusedJPEGDecoder._CLONE_LOCK:
+                FusedJPEGDecoder._CLONE_COUNTER += 1
+                clone_id = FusedJPEGDecoder._CLONE_COUNTER
+            clone._base_seed = _splitmix64(self._base_seed ^ ((clone_id * 0x9E3779B97F4A7C15) & _MASK64))
+        else:
+            clone._base_seed = _splitmix64(self._base_seed ^ int.from_bytes(os.urandom(8), "little"))
+        return clone
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -637,4 +992,9 @@ class FusedJPEGDecoder(Serializer):
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._counter_lock = threading.Lock()
+        self._worker_mixed = False
+        self._pid = os.getpid()
+        if getattr(self, "_seed", None) is None:
+            self._base_seed = _splitmix64(self._base_seed ^ int.from_bytes(os.urandom(8), "little"))
+            self._counter = 0
         self._lib = _load_native_lib()

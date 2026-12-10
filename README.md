@@ -528,21 +528,22 @@ pipe = (
 
 For GPU-bound LLM, vision, and VLM training loops, `StreamingDataLoader` and `FusedJPEGDecoder` eliminate per-batch allocator churn, overlap CPU→GPU transfers on a dedicated CUDA stream, and fuse JPEG decode + crop + resize in GIL-free C++17:
 
-- **`pinned_ring_size` (`PinnedBatchRing`):** preallocates a fixed ring of page-locked (pinned) host batch buffers once per epoch. Under `backend="thread"`, `TokensLoader` and `PyTreeLoader` decode samples **directly into pinned ring slots** (vectorized `load_batch_into` / `load_item_into`) with zero intermediate `torch.stack` allocation, and recycle slots safely via CUDA events (GPU) or alias checks (CPU, including free-threaded Python 3.14t).
+- **`pinned_ring_size` (`PinnedBatchRing`):** allocates a fixed ring of page-locked (pinned) host batch buffers lazily on the first batch (reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). For local uncompressed `StreamingDataset` chunks under `backend="thread"` (with no custom `collate_fn` / `transform`), `TokensLoader` and `PyTreeLoader` decode samples **directly into pinned ring slots** (batched `load_batch_into` / `load_item_into`) with zero intermediate `torch.stack` allocation; remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` still use the pinned ring via slot copies (`copy_items_into_slot` / `copy_batch_into_slot`). Slots recycle safely via CUDA events (GPU) or alias checks (CPU, swapping in a freshly allocated buffer instead of overwriting retained tensors; Python 3.10–3.14t compatible, failing closed on PyTorch < 2.5 without `_storage_Use_Count`).
 - **`prefetch_device="cuda"` (`AsyncCUDAPrefetcher`):** overlaps non-blocking `H2D` copies (`device_prefetch_depth=2`) onto a dedicated CUDA transfer stream while the GPU runs forward/backward on the current step, calling `record_stream()` on every transferred tensor and preserving sample-exact `state_dict()` checkpoint parity.
-- **`FusedJPEGDecoder`:** drop-in `Serializer` (`serializers={"jpeg": FusedJPEGDecoder(224, mode="rrc")}`) and standalone decoder that fuses JPEG header parse → crop ROI → power-of-two `libjpeg-turbo` SIMD IDCT (`{1,2,4,8}/8`) → 2-row fixed-point Q8 bilinear resize into a preallocated `uint8` buffer with the GIL released. Resolves system/wheel `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (zero `<jpeglib.h>` build dependency) and falls back automatically to Pillow when unavailable.
+- **`FusedJPEGDecoder`:** drop-in `Serializer` and standalone decoder that fuses JPEG header parse → crop ROI (`mode="rrc" | "center" | "full" | "explicit"`) → power-of-two `libjpeg-turbo` SIMD IDCT (`{1,2,4,8}/8`) → 2-row fixed-point Q8 bilinear resize into a preallocated `uint8` buffer with the GIL released. Resolves system/wheel `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (zero `<jpeglib.h>` build dependency) and falls back automatically to Pillow (`ImageOps.exif_transpose` + RGB) when unavailable or on rotated EXIF JPEGs. Match the serializer key to how the dataset was written: `"jpeg"` matches `Jpeg(...)` / `PIL.JpegImageFile`, `"jpg"` (or `"image"`) matches `ld.Image(..., format="jpeg")` / `.jpg` files, and `"bytes"` matches raw JPEG byte leaves (e.g. `serializers={"jpeg": dec, "jpg": dec}`).
 
 ```python
 from litdata import FusedJPEGDecoder, StreamingDataLoader, StreamingDataset, TokensLoader
 
-# 1. Text / token streaming directly into pinned host ring + async CUDA H2D prefetch
-token_ds = StreamingDataset("s3://my-bucket/tokens", item_loader=TokensLoader(block_size=4096), shuffle=True)
+# 1. Local text / token streaming directly into pinned host ring + async CUDA H2D prefetch
+#    (remote datasets, backend="process", and num_workers=0 still use the pinned ring via slot copies)
+token_ds = StreamingDataset("/path/to/tokens", item_loader=TokensLoader(block_size=4096), shuffle=True)
 token_loader = StreamingDataLoader(
     token_ds,
     batch_size=64,
     num_workers=16,
-    backend="auto",            # "thread" on Python 3.13t/3.14t
-    pinned_ring_size=32,       # preallocated pinned host batch slots (>= 2 * num_workers recommended)
+    backend="thread",          # or backend="auto" on Python 3.13t/3.14t
+    pinned_ring_size=32,       # pinned host batch slots, allocated lazily on first batch (>= 2 * num_workers recommended)
     prefetch_device="cuda",    # dedicated CUDA H2D stream overlapped with training
     device_prefetch_depth=2,
 )
@@ -553,13 +554,20 @@ for batch in token_loader:
 # 2. Vision / VLM streaming with GIL-free fused JPEG decode + RRC + resize -> pinned ring -> GPU
 decoder = FusedJPEGDecoder(
     output_size=224,
-    mode="rrc",                # "rrc" (RandomResizedCrop), "center", or "resize"
+    mode="rrc",                # "rrc" (RandomResizedCrop), "center", "full", or "explicit"
     scale=(0.08, 1.0),
     ratio=(3.0 / 4.0, 4.0 / 3.0),
-    flip_prob=0.5,
     layout="HWC",              # "HWC" (default uint8) or "CHW"
+    seed=42,
 )
-vision_ds = StreamingDataset("s3://my-bucket/imagenet", serializers={"jpeg": decoder}, shuffle=True, drop_last=True)
+vision_ds = StreamingDataset(
+    "/path/to/imagenet",       # local uncompressed chunks decode directly into ring slots; remote uses slot copies
+    # "jpeg" matches Jpeg()/PIL.JpegImageFile, "jpg" (or "image") matches ld.Image(..., format="jpeg")/.jpg,
+    # and "bytes" matches raw JPEG byte leaves
+    serializers={"jpeg": decoder, "jpg": decoder},
+    shuffle=True,
+    drop_last=True,
+)
 vision_loader = StreamingDataLoader(
     vision_ds,
     batch_size=256,
@@ -806,6 +814,9 @@ On **Vast / NFS / local disk**, POSIX-fast is on by default (`LITDATA_POSIX_FAST
 | `backend` | `"process"` (default), `"thread"` (shared mmaps, zero pickling, fork-free Parquet), or `"auto"` (`"thread"` on free-threaded Python 3.13t/3.14t) |
 | `shm_coalesce` | `"auto"` (default) packs large multi-leaf process batches into a single `/dev/shm` segment (`shm_coalesce_threshold_bytes=64 KiB`) |
 | `ipc_backend` | `"auto"`, `"shm"`, `"iceoryx2"` (`pip install iceoryx2 msgpack`, optional `iceoryx2_zero_copy=True`), or `"pickle"` |
+| `pinned_ring_size` | `0` (default, off) — pinned host batch ring slots allocated lazily on the first batch (`>= 2 * num_workers` recommended, e.g. `32`; reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). Direct-into-slot decode for local uncompressed `StreamingDataset` chunks under `backend="thread"` (no custom `collate_fn` / `transform`); remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` use slot copies |
+| `prefetch_device` | `None` (default) — target CUDA device (`"cuda"`, `"cuda:0"`, `torch.device("cuda")`) for overlapped non-blocking H2D transfers on a dedicated CUDA stream (`AsyncCUDAPrefetcher`) |
+| `device_prefetch_depth` | `2` (default) — number of batches prefetched ahead onto `prefetch_device` when `prefetch_device` is set |
 | `profile_batches` | `int` / `True` / `False` — viztracer worker trace (see [Profile data loading](#profile-loading)) |
 | `profile_cprofile` | `True` — stdlib cProfile of the main process + worker 0 (see [Profile data loading](#profile-loading)) |
 | `profile_skip_batches` / `profile_dir` | Warm-up skip count; output dir for viztracer / cProfile files |
@@ -2949,9 +2960,9 @@ On Cloudflare R2 across 4 physical nodes (32 ranks, `backend="thread"` on Python
 
 ### Pinned batch ring, async CUDA H2D prefetch, and `FusedJPEGDecoder`
 
-Adding `pinned_ring_size=32`, `prefetch_device="cuda"`, and `FusedJPEGDecoder` (`serializers={"jpeg": ...}`) accelerates GPU-delivered data loading and end-to-end training on NVIDIA H200 (warm cache, DOP=16, isolated subprocesses):
+Adding `pinned_ring_size=32`, `prefetch_device="cuda"`, and `FusedJPEGDecoder` (`serializers={"jpeg": dec, "jpg": dec}`) accelerates GPU-delivered data loading and end-to-end training on NVIDIA H200 (warm cache, DOP=16, isolated subprocesses):
 
-| Workload (delivered to H200 GPU) | Baseline `thread` (PIL / `tv.io`) | Baseline `process` | **`pinned_ring` + `prefetch_device="cuda"` (+ `FusedJPEGDecoder`)** | Speedup |
+| Workload (delivered to H200 GPU) | Baseline `thread` (PIL / `tv.io`) | Baseline `process` | **`pinned_ring_size` + `prefetch_device="cuda"` (+ `FusedJPEGDecoder`)** | Speedup |
 | --- | ---: | ---: | ---: | ---: |
 | **End-to-end `torch.compile` ResNet-50 `bf16` training** (`bs=256`, Py3.13) | 1,157 / 1,190 img/s | 2,406 img/s | **3,215 img/s** | **2.78×** vs thread, **1.34×** vs process |
 | Vision 640×480 → 224×224 (`bs=256`, Py3.13) | 705 / 931 img/s | 1,882 img/s | **4,790 img/s** | **6.80×** vs thread PIL, **2.54×** vs process |

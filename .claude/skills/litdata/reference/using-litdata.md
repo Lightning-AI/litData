@@ -134,27 +134,34 @@ Subclass `Serializer` with `serialize` / `deserialize` / `can_serialize`. Keys y
 
 ### Fused JPEG decode + crop + resize (`FusedJPEGDecoder`)
 
-For JPEG-heavy vision and VLM datasets, pass `FusedJPEGDecoder` as the `"jpeg"` serializer override (it subclasses `Serializer` and works on both classic LitData chunks and Arrow IPC chunks):
+For JPEG-heavy vision and VLM datasets, pass `FusedJPEGDecoder` via `serializers=` (it subclasses `Serializer` and works on both classic LitData chunks and Arrow IPC chunks). Match the serializer key to how the dataset was written: `"jpeg"` matches `Jpeg(...)` / `PIL.JpegImageFile`, `"jpg"` (or `"image"`) matches `ld.Image(..., format="jpeg")` / `.jpg` files, and `"bytes"` matches raw JPEG byte leaves:
 
 ```python
 from litdata import FusedJPEGDecoder, StreamingDataLoader, StreamingDataset
 
 dec = FusedJPEGDecoder(
     output_size=224,             # int or (H, W)
-    mode="rrc",                  # "rrc" (RandomResizedCrop), "center", or "resize"
+    mode="rrc",                  # "rrc" (RandomResizedCrop), "center", "full", or "explicit"
     scale=(0.08, 1.0),
     ratio=(3.0 / 4.0, 4.0 / 3.0),
-    flip_prob=0.5,
     layout="HWC",                # "HWC" (default uint8) or "CHW"
+    seed=42,
 )
-ds = StreamingDataset("s3://bucket/imagenet", serializers={"jpeg": dec}, shuffle=True, drop_last=True)
+# Local uncompressed chunks decode directly into pinned ring slots under backend="thread";
+# remote datasets, backend="process", and num_workers=0 still use the ring via slot copies.
+ds = StreamingDataset(
+    "/path/to/imagenet",
+    serializers={"jpeg": dec, "jpg": dec},  # pass "bytes": dec for raw JPEG byte leaves
+    shuffle=True,
+    drop_last=True,
+)
 loader = StreamingDataLoader(
     ds, batch_size=256, num_workers=16, backend="thread", pinned_ring_size=32, prefetch_device="cuda"
 )
 ```
 
 - Runs GIL-free C++17 `libjpeg-turbo` ROI decode + power-of-two SIMD IDCT (`{1,2,4,8}/8`) + 2-row Q8 bilinear resize into preallocated buffers, scaling cleanly across threads even on standard GIL Python 3.10–3.13.
-- Resolves `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (no `<jpeglib.h>` build dependency) and falls back automatically to Pillow (`FusedJPEGDecoder.is_native_available()`, `FusedJPEGDecoder.backend_info()`).
+- Resolves `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (no `<jpeglib.h>` build dependency) and falls back automatically to Pillow (`ImageOps.exif_transpose` + RGB) when unavailable or on rotated EXIF JPEGs (`dec.is_native_available`, `dec.backend_info`).
 - Also usable standalone (`dec(raw_jpeg_bytes)` or zero-alloc `dec.decode_into(raw_jpeg_bytes, dst_uint8_tensor)`). Env overrides: `LITDATA_FUSED_JPEG_DISABLE`, `LITDATA_LIBJPEG_PATH`, `LITDATA_NATIVE_CACHE_DIR`, `LITDATA_CXX`.
 
 ______________________________________________________________________
@@ -241,16 +248,16 @@ ______________________________________________________________________
 
 Torch `DataLoader` args plus:
 
-| Arg                       | Default     | Notes                                                                                                                                              |
-| ------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `shuffle` / `drop_last`   | `None`      | Forwarded onto the streaming dataset                                                                                                               |
-| `backend`                 | `"process"` | `"process"`, `"thread"` (shared mmaps, zero pickling, fork-free Parquet), or `"auto"` (`"thread"` on Python 3.13t/3.14t)                           |
-| `shm_coalesce`            | `"auto"`    | Process mode: pack large multi-leaf batches into one `/dev/shm` segment (`shm_coalesce_threshold_bytes=64 KiB`)                                    |
-| `ipc_backend`             | `"auto"`    | `"auto"`, `"shm"`, `"iceoryx2"` (`pip install iceoryx2 msgpack`, optional `iceoryx2_zero_copy=True`), or `"pickle"`                                |
-| `pinned_ring_size`        | `0`         | Preallocated pinned host batch ring slots (`0` = off; recommend `>= 2 * num_workers`, e.g. `32`). Direct-into-slot decode under `backend="thread"` |
-| `prefetch_device`         | `None`      | Target CUDA device (`"cuda"`, `"cuda:0"`, `torch.device("cuda")`) for overlapped non-blocking H2D copies on a dedicated CUDA stream                |
-| `device_prefetch_depth`   | `2`         | Number of batches prefetched ahead onto `prefetch_device` (when `prefetch_device` is set)                                                          |
-| `multiprocessing_context` | `None`      | **Required `'spawn'` (or `'forkserver'`)** with `ParquetLoader` + `num_workers>0` under `backend="process"` on Linux                               |
+| Arg                       | Default     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shuffle` / `drop_last`   | `None`      | Forwarded onto the streaming dataset                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `backend`                 | `"process"` | `"process"`, `"thread"` (shared mmaps, zero pickling, fork-free Parquet), or `"auto"` (`"thread"` on Python 3.13t/3.14t)                                                                                                                                                                                                                                                                                                                                          |
+| `shm_coalesce`            | `"auto"`    | Process mode: pack large multi-leaf batches into one `/dev/shm` segment (`shm_coalesce_threshold_bytes=64 KiB`)                                                                                                                                                                                                                                                                                                                                                   |
+| `ipc_backend`             | `"auto"`    | `"auto"`, `"shm"`, `"iceoryx2"` (`pip install iceoryx2 msgpack`, optional `iceoryx2_zero_copy=True`), or `"pickle"`                                                                                                                                                                                                                                                                                                                                               |
+| `pinned_ring_size`        | `0`         | Pinned host batch ring slots (`0` = off; recommend `>= 2 * num_workers`, e.g. `32`), allocated lazily on the first batch (reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). Direct-into-slot decode for local uncompressed `StreamingDataset` chunks under `backend="thread"` (no custom `collate_fn`/`transform`); remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` use slot copies |
+| `prefetch_device`         | `None`      | Target CUDA device (`"cuda"`, `"cuda:0"`, `torch.device("cuda")`) for overlapped non-blocking H2D copies on a dedicated CUDA stream                                                                                                                                                                                                                                                                                                                               |
+| `device_prefetch_depth`   | `2`         | Number of batches prefetched ahead onto `prefetch_device` (when `prefetch_device` is set)                                                                                                                                                                                                                                                                                                                                                                         |
+| `multiprocessing_context` | `None`      | **Required `'spawn'` (or `'forkserver'`)** with `ParquetLoader` + `num_workers>0` under `backend="process"` on Linux                                                                                                                                                                                                                                                                                                                                              |
 
 Use `StreamingDataLoader` (not plain `DataLoader`) for optimized / combined / parallel datasets so batch metadata and `state_dict` work. When `pinned_ring_size > 0` and `prefetch_device="cuda"`, `StreamingDataLoader` automatically synchronizes slot reuse with CUDA events, calls `record_stream()` on transferred tensors, and preserves sample-exact `state_dict()` parity.
 
