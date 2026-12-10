@@ -1176,3 +1176,179 @@ class ElasticLaneScheduler:
                 self._rr_pos = min(active_indices, key=lambda i: (self.cursors[self.owned_lanes[i]].samples_yielded, i))
             else:
                 self._rr_pos = 0
+
+
+# ============================================================================
+# O(1) Cycle-Walking 4-Round Balanced Feistel Permutation (Python + Rust)
+# ============================================================================
+
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+_GOLDEN_GAMMA = 0x9E3779B97F4A7C15
+_MIX_MUL_1 = 0xBF58476D1CE4E5B9
+_MIX_MUL_2 = 0x94D049BB133111EB
+
+
+def _splitmix64_py(z: int) -> int:
+    z = (z + _GOLDEN_GAMMA) & _MASK64
+    z = ((z ^ (z >> 30)) * _MIX_MUL_1) & _MASK64
+    z = ((z ^ (z >> 27)) * _MIX_MUL_2) & _MASK64
+    return (z ^ (z >> 31)) & _MASK64
+
+
+def _feistel_params_py(n: int, seed: int) -> tuple[int, int, tuple[int, int, int, int]]:
+    raw_bits = (n - 1).bit_length()
+    bits = max(2, (raw_bits + 1) & ~1)
+    half = bits // 2
+    mask = (1 << half) - 1
+    seed64 = seed & _MASK64
+    rk = (
+        _splitmix64_py(seed64 ^ ((0 * _GOLDEN_GAMMA) & _MASK64)),
+        _splitmix64_py(seed64 ^ ((1 * _GOLDEN_GAMMA) & _MASK64)),
+        _splitmix64_py(seed64 ^ ((2 * _GOLDEN_GAMMA) & _MASK64)),
+        _splitmix64_py(seed64 ^ ((3 * _GOLDEN_GAMMA) & _MASK64)),
+    )
+    return half, mask, rk
+
+
+def _feistel_permute_py(idx: int, n: int, seed: int) -> int:
+    if n <= 0:
+        raise ValueError("n must be > 0")
+    if idx < 0 or idx >= n:
+        raise ValueError(f"idx {idx} out of bounds for n={n}")
+    if n == 1:
+        return 0
+    half, mask, rk = _feistel_params_py(n, seed)
+    x = idx
+    while True:
+        left = (x >> half) & mask
+        right = x & mask
+        for key in rk:
+            f = _splitmix64_py(right ^ key) & mask
+            left, right = right, left ^ f
+        x = (left << half) | right
+        if x < n:
+            return x
+
+
+def _feistel_permute_inverse_py(val: int, n: int, seed: int) -> int:
+    if n <= 0:
+        raise ValueError("n must be > 0")
+    if val < 0 or val >= n:
+        raise ValueError(f"val {val} out of bounds for n={n}")
+    if n == 1:
+        return 0
+    half, mask, rk = _feistel_params_py(n, seed)
+    x = val
+    while True:
+        left = (x >> half) & mask
+        right = x & mask
+        for key in reversed(rk):
+            old_right = left
+            f = _splitmix64_py(old_right ^ key) & mask
+            left = right ^ f
+            right = old_right
+        x = (left << half) | right
+        if x < n:
+            return x
+
+
+def feistel_permute(idx: int, n: int, seed: int) -> int:
+    """Deterministically permute ``idx`` in ``[0, n)`` using a 4-round cycle-walking Feistel bijection."""
+    from litdata._rust import get_rust_module
+
+    rs = get_rust_module()
+    if rs is not None and 0 <= idx < n and n <= _MASK64:
+        return int(rs.feistel_permute(int(idx), int(n), int(seed) & _MASK64))
+    return _feistel_permute_py(int(idx), int(n), int(seed))
+
+
+def feistel_permute_inverse(val: int, n: int, seed: int) -> int:
+    """Exact inverse of :func:`feistel_permute`."""
+    from litdata._rust import get_rust_module
+
+    rs = get_rust_module()
+    if rs is not None and 0 <= val < n and n <= _MASK64:
+        return int(rs.feistel_permute_inverse(int(val), int(n), int(seed) & _MASK64))
+    return _feistel_permute_inverse_py(int(val), int(n), int(seed))
+
+
+def feistel_permute_batch(
+    indices: np.ndarray | Sequence[int],
+    n: int,
+    seed: int,
+    *,
+    out: np.ndarray | None = None,
+    inverse: bool = False,
+) -> np.ndarray:
+    """Vectorized Feistel permutation over a 1D sequence/array of indices in ``[0, n)``.
+
+    Uses GIL-free Rayon-parallel Rust acceleration when ``_litdata_rs`` is installed and enabled.
+    """
+    from litdata._rust import get_rust_module
+
+    arr = np.ascontiguousarray(indices, dtype=np.int64).reshape(-1)
+    if out is not None and (out.dtype != np.int64 or not out.flags.c_contiguous or out.size != arr.size):
+        raise ValueError(f"out must be a contiguous int64 array of size {arr.size}")
+    rs = get_rust_module()
+    if rs is not None and n > 0:
+        seed64 = int(seed) & _MASK64
+        if out is not None:
+            rs.feistel_permute_batch(arr, int(n), seed64, out=out, inverse=bool(inverse))
+            return out
+        ba = rs.feistel_permute_batch(arr, int(n), seed64, out=None, inverse=bool(inverse))
+        return np.frombuffer(ba, dtype=np.int64).reshape(arr.shape)
+
+    # Pure-Python fallback
+    result = out if out is not None else np.empty(arr.shape, dtype=np.int64)
+    if arr.size == 0:
+        if n <= 0:
+            raise ValueError("n must be > 0")
+        return result
+    fn = _feistel_permute_inverse_py if inverse else _feistel_permute_py
+    n_i = int(n)
+    seed_i = int(seed)
+    flat_out = result.reshape(-1)
+    for i, idx in enumerate(arr.tolist()):
+        flat_out[i] = fn(idx, n_i, seed_i)
+    return result
+
+
+def feistel_permute_range(
+    start: int,
+    count: int,
+    n: int,
+    seed: int,
+    *,
+    out: np.ndarray | None = None,
+    inverse: bool = False,
+) -> np.ndarray:
+    """Permute the contiguous index range ``[start, start + count)`` inside ``[0, n)``."""
+    from litdata._rust import get_rust_module
+
+    if start < 0 or count < 0:
+        raise ValueError(f"start ({start}) and count ({count}) must be non-negative")
+    if out is not None and (out.dtype != np.int64 or not out.flags.c_contiguous or out.size != count):
+        raise ValueError(f"out must be a contiguous int64 array of size {count}")
+    rs = get_rust_module()
+    if rs is not None and n > 0:
+        seed64 = int(seed) & _MASK64
+        if out is not None:
+            rs.feistel_permute_range(int(start), int(count), int(n), seed64, out=out, inverse=bool(inverse))
+            return out
+        ba = rs.feistel_permute_range(int(start), int(count), int(n), seed64, out=None, inverse=bool(inverse))
+        return np.frombuffer(ba, dtype=np.int64)
+
+    result = out if out is not None else np.empty(count, dtype=np.int64)
+    if count == 0:
+        if n <= 0:
+            raise ValueError("n must be > 0")
+        return result
+    if start + count > n:
+        raise ValueError(f"range [{start}, {start + count}) exceeds n={n}")
+    fn = _feistel_permute_inverse_py if inverse else _feistel_permute_py
+    n_i = int(n)
+    seed_i = int(seed)
+    flat_out = result.reshape(-1)
+    for i in range(count):
+        flat_out[i] = fn(start + i, n_i, seed_i)
+    return result

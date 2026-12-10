@@ -1,0 +1,32 @@
+[package]
+name = "litdata-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Optional GIL-free Rust acceleration layer for Lightning-AI/litData"
+license = "Apache-2.0"
+
+[lib]
+name = "_litdata_rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+extension-module = ["python", "pyo3/extension-module"]
+
+[dependencies]
+flate2 = "1.1"
+libc = "0.2"
+memmap2 = "0.9"
+pyo3 = { version = "0.30", optional = true }
+rayon = "1.10"
+tar = "0.4"
+zstd = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -14,6 +14,7 @@ import contextlib
 import copy
 import functools
 import logging
+import math
 import mmap
 import os
 import struct
@@ -33,6 +34,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from litdata._rust import get_rust_module
 from litdata.constants import (
     _DEBUG,
     _FORCE_DOWNLOAD_TIME,
@@ -61,6 +63,7 @@ from litdata.streaming.posix_fast import advise_willneed, madvise_mmap, posix_pa
 from litdata.streaming.serializers import (
     _SERIALIZERS,
     BooleanSerializer,
+    BytesSerializer,
     FloatSerializer,
     IntegerSerializer,
     JsonLeaf,
@@ -68,6 +71,7 @@ from litdata.streaming.serializers import (
     NoHeaderTensorSerializer,
     NumpySerializer,
     Serializer,
+    StringSerializer,
     TensorSerializer,
 )
 from litdata.utilities._pytree import SUPPORTED_NODES, PyTree, TreeSpec, tree_flatten, tree_unflatten
@@ -102,6 +106,45 @@ for _np_name, _torch_name in (
     _tdt = getattr(torch, _torch_name, None)
     if _tdt is not None:
         _NUMPY_TO_TORCH_DTYPE[np.dtype(_np_name)] = _tdt
+
+_TORCH_DTYPE_TO_RUST_ID: dict[torch.dtype, int] = {
+    torch.float32: 0,
+    torch.float64: 2,
+    torch.complex64: 4,
+    torch.complex128: 6,
+    torch.float16: 8,
+    torch.bfloat16: 10,
+    torch.uint8: 11,
+    torch.int8: 12,
+    torch.int16: 13,
+    torch.int32: 15,
+    torch.int64: 17,
+    torch.bool: 19,
+}
+for _rust_tname, _rust_tid in (("uint16", 20), ("uint32", 21), ("uint64", 22)):
+    _rust_td = getattr(torch, _rust_tname, None)
+    if _rust_td is not None:
+        _TORCH_DTYPE_TO_RUST_ID[_rust_td] = _rust_tid
+
+
+def _tensor_to_writable_buf(t: torch.Tensor) -> np.ndarray:
+    """Return a zero-copy writable C-contiguous NumPy view of a CPU tensor (bfloat16 safe)."""
+    if t.dtype == torch.bfloat16:
+        return t.view(torch.uint8).numpy()
+    return t.numpy()
+
+
+_RUST_BUILTIN_DESER: dict[type, Any] = {
+    NoHeaderTensorSerializer: NoHeaderTensorSerializer.deserialize,
+    TensorSerializer: TensorSerializer.deserialize,
+    NoHeaderNumpySerializer: NoHeaderNumpySerializer.deserialize,
+    NumpySerializer: NumpySerializer.deserialize,
+    IntegerSerializer: IntegerSerializer.deserialize,
+    FloatSerializer: FloatSerializer.deserialize,
+    BooleanSerializer: BooleanSerializer.deserialize,
+    BytesSerializer: BytesSerializer.deserialize,
+    StringSerializer: StringSerializer.deserialize,
+}
 
 
 _MEMORYVIEW_SAFE_SERIALIZER_NAMES = frozenset(
@@ -839,6 +882,8 @@ class BaseItemLoader(ABC):
         # Precompute the per-leaf serializer list and the data spec so the per-item `deserialize`
         # hot path avoids a dict lookup per leaf and a config lookup per item.
         self._serializers_list = [self._serializers[data_format] for data_format in self._data_format]
+        self._rust_field_specs = None
+        self._rust_ring_compatible = False
         self._custom_serializer_indices = tuple(custom_indices)
         self._has_custom_serializers = bool(self._custom_serializer_indices)
         self._data_spec = self._config["data_spec"]
@@ -1107,6 +1152,9 @@ class PyTreeLoader(BaseItemLoader):
         self._bytes_leaf_mask: tuple[bool, ...] = ()
         self._any_bytes_leaf: bool = False
         self._needs_owned_slice: bool = False
+        self._rust_field_specs: list[str] | None = None
+        self._rust_ring_compatible: bool = False
+        self._rust_ready_paths: set[str] = set()
 
     def set_batch_decode(self, batch_decode: Any) -> None:
         self._batch_decode = batch_decode
@@ -2426,6 +2474,247 @@ class PyTreeLoader(BaseItemLoader):
 
         return True
 
+    def _get_rust_field_specs(self) -> tuple[list[str], bool]:
+        """Classify each PyTree leaf for Rust batch decoding (respects runtime monkeypatches)."""
+        custom_set = set(getattr(self, "_custom_serializer_indices", ()))
+        slist = self._serializers_list
+        # Re-check builtin `deserialize` identity so monkeypatched spies/hooks are never bypassed.
+        any_patched = any(
+            (type(ser) in _RUST_BUILTIN_DESER and type(ser).deserialize is not _RUST_BUILTIN_DESER[type(ser)])
+            for ser in slist
+        )
+        specs = getattr(self, "_rust_field_specs", None)
+        if specs is not None and not any_patched:
+            return specs, bool(getattr(self, "_rust_ring_compatible", False))
+
+        out: list[str] = []
+        ring_ok = True
+        for i, (fmt, ser) in enumerate(zip(self._data_format, slist)):
+            ser_type = type(ser)
+            if (
+                i in custom_set
+                or callable(getattr(ser, "deserialize_into", None))
+                or (ser_type in _RUST_BUILTIN_DESER and ser_type.deserialize is not _RUST_BUILTIN_DESER[ser_type])
+            ):
+                out.append("raw")
+                ring_ok = False
+                continue
+            if ser_type is NoHeaderTensorSerializer and fmt.startswith("no_header_tensor:"):
+                out.append(fmt)
+            elif ser_type is TensorSerializer:
+                out.append("tensor")
+            elif ser_type is NoHeaderNumpySerializer and fmt.startswith("no_header_numpy:"):
+                try:
+                    dt_idx = int(fmt.split(":", 1)[1])
+                except (ValueError, IndexError):
+                    dt_idx = 999
+                if dt_idx < 14:
+                    out.append(fmt)
+                else:
+                    out.append("raw")
+                    ring_ok = False
+            elif ser_type is NumpySerializer:
+                out.append("numpy")
+            elif ser_type is IntegerSerializer:
+                out.append("int")
+            elif ser_type is FloatSerializer:
+                out.append("float")
+            elif ser_type is BooleanSerializer:
+                out.append("bool")
+            elif ser_type is BytesSerializer:
+                out.append("bytes")
+                ring_ok = False
+            elif ser_type is StringSerializer:
+                out.append("str")
+                ring_ok = False
+            else:
+                out.append("raw")
+                ring_ok = False
+
+        if not any_patched:
+            self._rust_field_specs = out
+            self._rust_ring_compatible = ring_ok and len(out) > 0
+        return out, (ring_ok and len(out) > 0)
+
+    def _ensure_rust_chunk_ready(self, chunk_index: int, chunk_filepath: str, filesize_bytes: int) -> None:
+        ready = getattr(self, "_rust_ready_paths", None)
+        if ready is None:
+            ready = set()
+            self._rust_ready_paths = ready
+        if chunk_filepath not in ready:
+            self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+            ready.add(chunk_filepath)
+
+    def load_batch_into(
+        self,
+        slot: Any,
+        start_row: int,
+        indices: list[int],
+        chunk_index: int,
+        chunk_filepath: str,
+        begin: int,
+        filesize_bytes: int,
+        encryption: Encryption | None = None,
+    ) -> bool:
+        """GIL-free Rust direct-into-slot batch decode (supports classic, LDFZ01 framed zstd, & sample zstd)."""
+        if self._is_encrypted or self._is_mds or encryption is not None or chunk_index not in self._mmap_allowed_chunks:
+            return False
+        if self._sample_compression and not str(self._config.get("compression") or "").lower().startswith("zstd"):
+            return False
+        rs = get_rust_module()
+        if rs is None or not indices:
+            return False
+
+        field_specs, ring_ok = self._get_rust_field_specs()
+        if not ring_ok:
+            return False
+
+        leaves, spec = tree_flatten(slot)
+        if spec != self._data_spec or len(leaves) != len(field_specs):
+            return False
+
+        expected_dtypes: list[int] = []
+        expected_shapes: list[list[int]] = []
+        row_bytes: list[int] = []
+        dst_bufs: list[np.ndarray] = []
+        n_rows = len(indices)
+
+        for f_spec, leaf in zip(field_specs, leaves):
+            if (
+                not isinstance(leaf, torch.Tensor)
+                or leaf.device.type != "cpu"
+                or not leaf.is_contiguous()
+                or leaf.ndim < 1
+                or start_row < 0
+                or start_row + n_rows > leaf.shape[0]
+            ):
+                return False
+            dt_id = _TORCH_DTYPE_TO_RUST_ID.get(leaf.dtype)
+            if dt_id is None:
+                return False
+            if f_spec == "int" and (leaf.ndim != 1 or leaf.dtype != torch.int64):
+                return False
+            if f_spec == "float" and (leaf.ndim != 1 or leaf.dtype != torch.float64):
+                return False
+            if f_spec == "bool" and (leaf.ndim != 1 or leaf.dtype != torch.bool):
+                return False
+            if f_spec.startswith(("no_header_tensor:", "no_header_numpy:")) and leaf.ndim != 2:
+                return False
+
+            shape = list(leaf.shape[1:])
+            rb = (math.prod(shape) if shape else 1) * leaf.element_size()
+            expected_dtypes.append(dt_id)
+            expected_shapes.append(shape)
+            row_bytes.append(rb)
+            dst_bufs.append(_tensor_to_writable_buf(leaf))
+
+        self._ensure_rust_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+        table_indices = [idx - begin if idx >= begin else idx for idx in indices]
+        expected_num_items = int(self._chunks[chunk_index]["chunk_size"])
+        return bool(
+            rs.read_pytree_batch_into(
+                chunk_filepath,
+                table_indices,
+                field_specs,
+                expected_dtypes,
+                expected_shapes,
+                row_bytes,
+                dst_bufs,
+                int(start_row),
+                bool(self._sample_compression),
+                self._compression_level == "batch",
+                expected_num_items,
+            )
+        )
+
+    def load_batch(
+        self,
+        indices: list[int],
+        chunk_index: int,
+        chunk_filepath: str,
+        begin: int,
+        filesize_bytes: int,
+        encryption: Encryption | None = None,
+    ) -> list[Any] | None:
+        """GIL-free Rust parallel batch decode for PyTree chunks (returns ``None`` to fall back to Python)."""
+        if (
+            self._is_encrypted
+            or self._is_mds
+            or encryption is not None
+            or chunk_index not in self._mmap_allowed_chunks
+            or self._unflatten is None
+        ):
+            return None
+        if self._sample_compression and not str(self._config.get("compression") or "").lower().startswith("zstd"):
+            return None
+        rs = get_rust_module()
+        if rs is None or not indices:
+            return None
+
+        field_specs, _ = self._get_rust_field_specs()
+        self._ensure_rust_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+        table_indices = [idx - begin if idx >= begin else idx for idx in indices]
+        expected_num_items = int(self._chunks[chunk_index]["chunk_size"])
+
+        cols = rs.read_pytree_items(
+            chunk_filepath,
+            table_indices,
+            field_specs,
+            sample_zstd=bool(self._sample_compression),
+            expect_framed=(self._compression_level == "batch"),
+            expected_num_items=expected_num_items,
+        )
+        if cols is None:
+            return None
+
+        batch_len = len(indices)
+        slist = self._serializers_list
+        materialized: list[Any] = []
+        for f, col in enumerate(cols):
+            tag = col[0]
+            if tag in ("int", "float", "bool", "bytes", "str"):
+                materialized.append(col[1])
+            elif tag == "raw":
+                ser = slist[f]
+                materialized.append([ser.deserialize(b) for b in col[1]])
+            elif tag == "uniform_tensor":
+                _, dt_idx, shape, ba = col
+                tdt = _TORCH_DTYPES_MAPPING[dt_idx]
+                if len(ba) == 0:
+                    materialized.append(torch.empty((batch_len, *shape), dtype=tdt))
+                else:
+                    materialized.append(torch.frombuffer(ba, dtype=tdt).reshape(batch_len, *shape))
+            elif tag == "ragged_tensor":
+                materialized.append(
+                    [
+                        torch.empty(shape, dtype=_TORCH_DTYPES_MAPPING[dt_idx])
+                        if len(ba) == 0
+                        else torch.frombuffer(ba, dtype=_TORCH_DTYPES_MAPPING[dt_idx]).reshape(shape)
+                        for dt_idx, shape, ba in col[1]
+                    ]
+                )
+            elif tag == "uniform_numpy":
+                _, dt_idx, shape, ba = col
+                ndt = _NUMPY_DTYPES_MAPPING[dt_idx]
+                materialized.append(np.frombuffer(ba, dtype=ndt).reshape(batch_len, *shape))
+            elif tag == "ragged_numpy":
+                materialized.append(
+                    [
+                        np.frombuffer(ba, dtype=_NUMPY_DTYPES_MAPPING[dt_idx]).reshape(shape)
+                        for dt_idx, shape, ba in col[1]
+                    ]
+                )
+            else:
+                return None
+
+        unflatten = self._unflatten
+        if len(materialized) == 1:
+            col0 = materialized[0]
+            if unflatten is _LEAF_UNFLATTEN:
+                return [col0[i] for i in range(batch_len)]
+            return [unflatten([col0[i]]) for i in range(batch_len)]
+        return [unflatten([col[i] for col in materialized]) for i in range(batch_len)]
+
     def _ensure_chunk_mmap(self, chunk_filepath: str, chunk_index: int, *, make_current: bool) -> None:
         """Map ``chunk_filepath`` into the LRU; optionally make it the active item mapping."""
         cached = self._mapped.get(chunk_index)
@@ -2584,6 +2873,12 @@ class PyTreeLoader(BaseItemLoader):
             self._offset_cache.pop((chunk_index, chunk_filepath), None)
         self._framed_meta.pop(chunk_index, None)
         self._no_arrow_chunks.discard(chunk_index)
+        ready = getattr(self, "_rust_ready_paths", None)
+        if ready is not None:
+            ready.discard(chunk_filepath)
+        rs = get_rust_module()
+        if rs is not None:
+            rs.evict_chunk(chunk_filepath)
         with trace_span("delete", CAT_DELETE, chunk=chunk_index):
             if os.path.exists(chunk_filepath):
                 if _DEBUG:
@@ -2779,6 +3074,9 @@ class PyTreeLoader(BaseItemLoader):
         clone._arrow_accessors = None
         clone._arrow_stream_ends = None
         clone._arrow_mm_source = None
+        clone._rust_ready_paths = set()
+        clone._rust_field_specs = None
+        clone._rust_ring_compatible = False
         clone._framed_meta = {}
         clone._framed_decompressor = None
         clone._framed_inflate_buf = None
@@ -3041,6 +3339,18 @@ class TokensLoader(BaseItemLoader):
             return False
 
         chunk_index = _as_chunk_index(chunk_index)
+        rs = get_rust_module()
+        if rs is not None:
+            if chunk_filepath not in self._chunk_filepaths:
+                self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+                self._chunk_filepaths[chunk_filepath] = True
+            header_offset = (1 + self._chunks[chunk_index]["chunk_size"] + 1) * 4
+            block_bytes = self._dtype.itemsize * self._block_size
+            rs.read_tokens_batch_into(
+                chunk_filepath, header_offset, block_bytes, [index - begin], _tensor_to_writable_buf(dst), 0
+            )
+            return True
+
         mm = self._ensure_chunk_memmap(chunk_index, chunk_filepath, filesize_bytes)
         block_bytes = self._dtype.itemsize * self._block_size
         offset = (index - begin) * block_bytes
@@ -3057,7 +3367,7 @@ class TokensLoader(BaseItemLoader):
         begin: int,
         filesize_bytes: int,
     ) -> bool:
-        """Copy multiple token blocks from one chunk directly into ``dst_slot[start_row:]`` in C."""
+        """Copy multiple token blocks from one chunk directly into ``dst_slot[start_row:]`` in C/Rust."""
         assert self._block_size
         assert self._dtype is not None
         if (
@@ -3073,6 +3383,19 @@ class TokensLoader(BaseItemLoader):
             return False
 
         chunk_index = _as_chunk_index(chunk_index)
+        rs = get_rust_module()
+        if rs is not None:
+            if chunk_filepath not in self._chunk_filepaths:
+                self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+                self._chunk_filepaths[chunk_filepath] = True
+            header_offset = (1 + self._chunks[chunk_index]["chunk_size"] + 1) * 4
+            block_bytes = self._dtype.itemsize * self._block_size
+            rel_indices = [idx - begin for idx in indices]
+            rs.read_tokens_batch_into(
+                chunk_filepath, header_offset, block_bytes, rel_indices, _tensor_to_writable_buf(dst_slot), start_row
+            )
+            return True
+
         mm = self._ensure_chunk_memmap(chunk_index, chunk_filepath, filesize_bytes)
         block_bytes = self._dtype.itemsize * self._block_size
         n_blocks = mm.size // block_bytes
@@ -3084,8 +3407,38 @@ class TokensLoader(BaseItemLoader):
             row += 1
         return True
 
+    def load_batch(
+        self,
+        indices: list[int],
+        chunk_index: int,
+        chunk_filepath: str,
+        begin: int,
+        filesize_bytes: int,
+    ) -> list[Any] | None:
+        """GIL-free Rust batch read for TokensLoader (used when ``pinned_ring_size=0``)."""
+        rs = get_rust_module()
+        if rs is None or not indices or self._block_size is None or self._dtype is None:
+            return None
+        chunk_index = _as_chunk_index(chunk_index)
+        if chunk_filepath not in self._chunk_filepaths:
+            self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+            self._chunk_filepaths[chunk_filepath] = True
+        header_offset = (1 + self._chunks[chunk_index]["chunk_size"] + 1) * 4
+        block_bytes = self._dtype.itemsize * self._block_size
+        rel_indices = [idx - begin for idx in indices]
+        ba = rs.read_tokens_batch(chunk_filepath, header_offset, block_bytes, rel_indices)
+        n = len(indices)
+        if self._serializer_name == "no_header_tensor":
+            batch_t = torch.frombuffer(ba, dtype=self._dtype).reshape(n, self._block_size)
+            return [batch_t[i] for i in range(n)]
+        batch_arr = np.frombuffer(ba, dtype=self._dtype).reshape(n, self._block_size)
+        return [batch_arr[i] for i in range(n)]
+
     def delete(self, chunk_index: int, chunk_filepath: str) -> None:
         chunk_index = _as_chunk_index(chunk_index)
+        rs = get_rust_module()
+        if rs is not None:
+            rs.evict_chunk(chunk_filepath)
         with trace_span("delete", CAT_DELETE, chunk=chunk_index):
             if os.path.exists(chunk_filepath):
                 if chunk_index in self._buffers:

@@ -28,6 +28,10 @@ from litdata.streaming.elastic import (
     LaneAssignmentPolicy,
     LaneCursor,
     LogicalLanePlan,
+    feistel_permute,
+    feistel_permute_batch,
+    feistel_permute_inverse,
+    feistel_permute_range,
     recommended_num_lanes,
 )
 from litdata.streaming.sampler import ChunkedIndex
@@ -41,6 +45,10 @@ __all__ = [
     "LaneCursor",
     "LogicalLanePlan",
     "TailLaneMultiplexer",
+    "feistel_permute",
+    "feistel_permute_batch",
+    "feistel_permute_inverse",
+    "feistel_permute_range",
     "recommended_num_lanes",
 ]
 
