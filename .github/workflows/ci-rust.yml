@@ -186,7 +186,10 @@ jobs:
       - name: Run full Rust parity test suite (GIL & Rust=0/1)
         if: matrix.python-version == '3.10' || matrix.python-version == '3.12' || matrix.python-version == '3.13' || matrix.python-version == '3.14'
         run: |
-          uv pip install -e . pytest torch
+          uv pip install -e . pytest torch pillow
+          if python -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
+            uv pip install zstd
+          fi
           LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py
           LITDATA_USE_RUST=0 pytest -q tests/streaming/test_rust_accel.py
 
@@ -230,12 +233,16 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
 
+      - name: Resolve active Python interpreter
+        id: py
+        run: echo "exe=$(python -c 'import sys; print(sys.executable.replace(chr(92), "/"))')" >> "$GITHUB_OUTPUT"
+
       - name: Build litdata-rs wheel
         uses: PyO3/maturin-action@v1
         with:
           working-directory: rust/litdata-rs
           target: ${{ matrix.target }}
-          args: --release --out dist --interpreter python
+          args: --release --out dist --interpreter "${{ steps.py.outputs.exe }}"
 
       - name: Smoke-test built wheel in isolated environment
         env:
@@ -283,7 +290,10 @@ jobs:
       - name: Run full Rust parity test suite
         if: (matrix.os == 'macos-26' && (matrix.python-version == '3.12' || matrix.python-version == '3.13')) || (matrix.os == 'windows-2025' && matrix.python-version == '3.12')
         run: |
-          uv pip install -e . pytest torch
+          uv pip install -e . pytest torch pillow
+          if python -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
+            uv pip install zstd
+          fi
           LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py
           LITDATA_USE_RUST=0 pytest -q tests/streaming/test_rust_accel.py
 

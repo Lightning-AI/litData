@@ -613,7 +613,8 @@ def test_tar_ingest_roundtrip_readable_by_streaming_dataset(
     assert direct_entries == expected
 
     # Rust tar -> .bin chunks + index.json
-    out_dir = tmp_path / f"chunks_{tar_kind}_{compression or 'raw'}"
+    comp_tag = (compression or "raw").replace(":", "_")
+    out_dir = tmp_path / f"chunks_{tar_kind}_{comp_tag}"
     monkeypatch.setenv("LITDATA_USE_RUST", "1")
     res = ingest_tar_to_chunks(
         [src_tar],
