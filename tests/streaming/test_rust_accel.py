@@ -16,11 +16,15 @@
 from __future__ import annotations
 
 import gzip
+import importlib
+import io
 import os
 import struct
+import sys
 import tarfile
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -36,6 +40,7 @@ from litdata.streaming.elastic import (
     feistel_permute_inverse,
     feistel_permute_range,
 )
+from litdata.streaming.item_loader import PyTreeLoader
 from litdata.streaming.rust_ingest import ingest_files_to_chunks, ingest_tar_to_chunks
 from litdata.streaming.writer import BinaryWriter
 
@@ -451,8 +456,8 @@ def test_sequence_packer_rust_vs_python_parity_and_checkpoint_interop(
 @pytest.mark.parametrize("homogeneity", ["none", "full"])
 def test_pack_op_rust_vs_python_and_checkpoint_interop(
     monkeypatch: pytest.MonkeyPatch,
-    strategy: str,
-    homogeneity: str,
+    strategy: Literal["wrap", "first_fit", "best_fit"],
+    homogeneity: Literal["none", "full"],
 ) -> None:
     _require_rust()
     rng = np.random.default_rng(55)
@@ -600,12 +605,7 @@ def test_tar_ingest_roundtrip_readable_by_streaming_dataset(
             gz.write(plain_tar.read_bytes())
     else:
         src_tar = tmp_path / "src.tar.zst"
-        import sys
-
-        if sys.version_info >= (3, 14):
-            from compression import zstd as zstd_mod  # type: ignore[import-not-found]
-        else:
-            import zstd as zstd_mod
+        zstd_mod = importlib.import_module("compression.zstd" if sys.version_info >= (3, 14) else "zstd")
         src_tar.write_bytes(zstd_mod.compress(plain_tar.read_bytes()))
 
     # Direct parallel tar reader parity
@@ -644,7 +644,7 @@ def test_tar_ingest_roundtrip_readable_by_streaming_dataset(
 def test_small_files_ingest_rust_vs_python_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    schema: str,
+    schema: Literal["key_bytes", "bytes"],
     compression: str | None,
 ) -> None:
     _require_rust()
@@ -685,3 +685,537 @@ def test_small_files_ingest_rust_vs_python_parity(
         assert [(it["key"], it["data"]) for it in items_from_rs_chunks] == expected
     else:
         assert items_from_rs_chunks == [ev for _, ev in expected]
+
+
+# ============================================================================
+# 8. Hardening regression tests (soundness, safety, edge cases, integration)
+# ============================================================================
+
+
+def test_missing_rust_extension_import_error_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litdata._rust as rust_mod
+
+    orig_cached = rust_mod._CACHED_MOD
+    orig_err = rust_mod._IMPORT_ERROR
+    orig_import = importlib.import_module
+
+    def _fail_import(name: str, package: str | None = None) -> Any:
+        if name == "_litdata_rs":
+            raise ImportError("simulated missing _litdata_rs")
+        return orig_import(name, package)
+
+    monkeypatch.setattr(rust_mod, "_CACHED_MOD", rust_mod._UNSET)
+    monkeypatch.setattr(rust_mod, "_IMPORT_ERROR", None)
+    monkeypatch.setattr(importlib, "import_module", _fail_import)
+    try:
+        monkeypatch.setenv("LITDATA_USE_RUST", "0")
+        assert get_rust_module() is None
+        assert not rust_available()
+
+        monkeypatch.setenv("LITDATA_USE_RUST", "auto")
+        assert get_rust_module() is None
+        assert not rust_available()
+
+        monkeypatch.setenv("LITDATA_USE_RUST", "1")
+        with pytest.raises(ImportError, match="_litdata_rs"):
+            get_rust_module()
+    finally:
+        rust_mod._CACHED_MOD = orig_cached
+        rust_mod._IMPORT_ERROR = orig_err
+
+
+def test_feistel_hardening_inplace_overlap_dtype_no_partial_mutation_and_large_n(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rs = _require_rust()
+    seed = 987654321
+
+    # In-place out=arr matches out-of-place under both Rust and Python (no aliasing UB!)
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        n = 513
+        src = np.arange(n, dtype=np.int64)
+        expected = feistel_permute_batch(src, n, seed)
+        inplace = src.copy()
+        ret = feistel_permute_batch(inplace, n, seed, out=inplace)
+        assert ret is inplace
+        np.testing.assert_array_equal(inplace, expected)
+        # Inverse in-place restores original order
+        feistel_permute_batch(inplace, n, seed, out=inplace, inverse=True)
+        np.testing.assert_array_equal(inplace, src)
+
+    # Partial overlapping slices (`buf[:-1]` -> `buf[1:]`) safely materialize without aliasing UB
+    buf = np.arange(16, dtype=np.int64)
+    expected_overlap = feistel_permute_batch(buf[:-1].copy(), 100, seed)
+    rs.feistel_permute_batch(buf[:-1], 100, seed, out=buf[1:])
+    np.testing.assert_array_equal(buf[1:], expected_overlap)
+
+    # Non-int64 dtypes rejected directly by Rust buffer validation
+    with pytest.raises(ValueError, match="int64"):
+        rs.feistel_permute_batch(np.array([1.0, 2.0], dtype=np.float64), 10, seed)
+    with pytest.raises(ValueError, match="int64"):
+        rs.feistel_permute_batch(np.array([1, 2], dtype=">i8"), 10, seed)
+
+    # No partial mutation of `out` when a later index is out of bounds (both Rust & Python)
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        out = np.full(4, -777, dtype=np.int64)
+        with pytest.raises(ValueError, match="out of (bounds|range)"):
+            feistel_permute_batch(np.array([0, 1, 2, 10], dtype=np.int64), 10, seed, out=out)
+        np.testing.assert_array_equal(out, np.full(4, -777, dtype=np.int64))
+
+        with pytest.raises(ValueError, match="out of (bounds|range)"):
+            feistel_permute_batch(np.array([0, 1, -1, 2], dtype=np.int64), 10, seed, out=out)
+        np.testing.assert_array_equal(out, np.full(4, -777, dtype=np.int64))
+
+    # Edge cases: n == 0, index < 0, index >= n, huge n > 2**32 and n > 2**62
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        with pytest.raises(ValueError, match="n must be > 0"):
+            feistel_permute(0, 0, seed)
+        with pytest.raises(ValueError, match="out of bounds"):
+            feistel_permute(-1, 10, seed)
+        with pytest.raises(ValueError, match="out of bounds"):
+            feistel_permute(10, 10, seed)
+        with pytest.raises(ValueError, match="n must be > 0"):
+            feistel_permute_batch(np.array([], dtype=np.int64), 0, seed)
+
+        for big_n in ((1 << 35) + 12345, (1 << 62) + 777):
+            for idx in (0, 1, 42, big_n // 2, big_n - 1):
+                y = feistel_permute(idx, big_n, seed)
+                assert 0 <= y < big_n
+                assert feistel_permute_inverse(y, big_n, seed) == idx
+
+
+def test_sequence_packer_hardening_edge_cases_dtypes_and_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rs = _require_rust()
+
+    # Corrupt from_state with bin length >= max_seq_len rejected in BOTH Rust and Python
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        p = SequencePacker(max_seq_len=8, strategy="wrap")
+        bad_eq = {"domains": {"__none__": [{"segments": [{"tokens": list(range(8)), "source_id": 0}], "length": 8}]}}
+        bad_gt = {"domains": {"__none__": [{"segments": [{"tokens": list(range(10)), "source_id": 0}], "length": 10}]}}
+        with pytest.raises(ValueError, match="restored open bin length"):
+            p.from_state(bad_eq)
+        with pytest.raises(ValueError, match="restored open bin length"):
+            p.from_state(bad_gt)
+
+    # Direct Rust binding rejects float / non-native-endian buffers instead of bit-reinterpreting
+    rp = rs.RustSequencePacker(8, strategy="wrap")
+    with pytest.raises(ValueError, match="integer buffer"):
+        rp.push(np.array([1.5, 2.5, 3.5], dtype=np.float64))
+    with pytest.raises(ValueError, match="integer buffer"):
+        rp.push(np.array([1, 2, 3], dtype=">i8"))
+    with pytest.raises(ValueError, match="int64"):
+        rp.push_batch(np.array([1.0, 2.0], dtype=np.float64), np.array([0, 2], dtype=np.int64))
+
+    # Empty docs, truncate_long=False (drops long docs), non-contiguous & torch.Tensor inputs
+    raw_inputs: list[Any] = [
+        np.array([], dtype=np.int64),
+        np.arange(10, dtype=np.int32)[::2],  # non-contiguous int32 slice
+        torch.tensor([100, 101, 102, 103, 104, 105, 106, 107, 108, 109], dtype=torch.int64),  # > seq_len=8
+        torch.tensor([20, 21, 22], dtype=torch.int16),
+        [],
+        [30, 31, 32, 33, 34],
+    ]
+    if torch.cuda.is_available():
+        raw_inputs.append(torch.tensor([40, 41, 42], dtype=torch.int64, device="cuda:0"))
+
+    for strat in ("wrap", "first_fit", "best_fit"):
+        for trunc in (False, True):
+            results = {}
+            for mode in ("0", "1"):
+                monkeypatch.setenv("LITDATA_USE_RUST", mode)
+                packer = SequencePacker(
+                    max_seq_len=8,
+                    strategy=strat,
+                    eos_token_id=None,
+                    pad_token_id=-1,
+                    truncate_long=trunc,
+                )
+                out: list[dict[str, Any]] = []
+                for doc in raw_inputs:
+                    out.extend(packer.push(doc))
+                out.extend(packer.flush(is_lane_end=True))
+                results[mode] = out
+            _assert_nested_equal(results["0"], results["1"])
+
+    # Multi-threaded concurrent access to one shared RustSequencePacker (3.14t safety)
+    monkeypatch.setenv("LITDATA_USE_RUST", "1")
+    shared = rs.RustSequencePacker(16, strategy="wrap")
+    errors: list[BaseException] = []
+    emitted_counts = [0] * 4
+
+    def _worker(tid: int) -> None:
+        try:
+            toks = np.arange(tid * 100, tid * 100 + 64, dtype=np.int64)
+            offs = np.array([0, 10, 25, 44, 64], dtype=np.int64)
+            for _ in range(25):
+                res = shared.push_batch(toks, offs, lane_ids=np.full(4, tid, dtype=np.int64))
+                emitted_counts[tid] += int(res["num_emitted"])
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(t,)) for t in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors
+    assert all(c > 0 for c in emitted_counts)
+
+
+def test_chunk_reader_hardening_no_partial_slot_mutation_rewrite_and_monkeypatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rs = _require_rust()
+
+    # 1. `read_pytree_batch_into` MUST NOT partially mutate destination slot if a later item mismatches!
+    ragged_dir = tmp_path / "ragged"
+    w = BinaryWriter(str(ragged_dir), chunk_size=10)
+    w[0] = {"x": torch.full((2, 3), 11.0, dtype=torch.float32)}
+    w[1] = {"x": torch.full((4, 3), 22.0, dtype=torch.float32)}  # shape mismatch on row 1!
+    w.done()
+    w._merge_no_wait()
+    chunk_p = str(ragged_dir / "chunk-0-0.bin")
+
+    sentinel_slot = torch.full((2, 2, 3), -99.0, dtype=torch.float32)
+    ok = rs.read_pytree_batch_into(
+        chunk_p,
+        [0, 1],
+        ["tensor"],
+        [0],
+        [[2, 3]],
+        [2 * 3 * 4],
+        [sentinel_slot.reshape(-1).view(torch.uint8).numpy()],
+        0,
+        False,
+        False,
+        2,
+    )
+    assert ok is False
+    # Row 0 MUST still hold -99.0 (zero partial mutation!)
+    assert torch.equal(sentinel_slot, torch.full((2, 2, 3), -99.0, dtype=torch.float32))
+
+    # 2. bfloat16 tensor ring slot support via `_tensor_to_writable_buf` + `read_pytree_batch_into`
+    from litdata.streaming.item_loader import _tensor_to_writable_buf
+
+    bf_vals = [torch.full((2, 4), float(i), dtype=torch.bfloat16) for i in range(4)]
+    bf_items = []
+    for t in bf_vals:
+        raw_t = t.reshape(-1).view(torch.uint8).numpy().tobytes()
+        leaf = struct.pack(">IIII", 10, 2, 2, 4) + raw_t  # dtype_idx=10 (bfloat16), rank=2, shape=(2, 4)
+        bf_items.append(struct.pack("<I", len(leaf)) + leaf)
+    header_len = 4 + (len(bf_items) + 1) * 4
+    offs = [header_len]
+    for it in bf_items:
+        offs.append(offs[-1] + len(it))
+    bf_chunk = tmp_path / "bf16_chunk.bin"
+    bf_chunk.write_bytes(struct.pack("<I", len(bf_items)) + struct.pack(f"<{len(offs)}I", *offs) + b"".join(bf_items))
+
+    bf_slot = torch.empty((4, 2, 4), dtype=torch.bfloat16)
+    ok_bf = rs.read_pytree_batch_into(
+        str(bf_chunk),
+        [0, 1, 2, 3],
+        ["tensor"],
+        [10],
+        [[2, 4]],
+        [2 * 4 * 2],
+        [_tensor_to_writable_buf(bf_slot)],
+        0,
+        False,
+        False,
+        4,
+    )
+    assert ok_bf is True
+    for i in range(4):
+        assert torch.equal(bf_slot[i], bf_vals[i])
+
+    # 3. File rewrite invalidates ChunkReader cache automatically & tight frame cap works
+    reader = rs.ChunkReader(max_chunks=4, max_frame_entries=4, max_frame_bytes=128)
+    rw_dir = tmp_path / "rw"
+    rw_dir.mkdir()
+    src_a = tmp_path / "a.bin"
+    src_a.write_bytes(b"payload-alpha-" * 30)
+    rs.write_chunks_from_files([str(src_a)], str(rw_dir), compression="zstd:1", compression_batch_size=2)
+    rw_chunk = rw_dir / "chunk-0-0.bin"
+    cols_a = reader.read_pytree_items(str(rw_chunk), [0], ["bytes", "str"], expect_framed=True)
+    assert cols_a[0][1][0] == b"payload-alpha-" * 30
+
+    src_b = tmp_path / "b.bin"
+    src_b.write_bytes(b"payload-BETA-updated-" * 35)
+    rs.write_chunks_from_files([str(src_b)], str(rw_dir), compression="zstd:1", compression_batch_size=2)
+    cols_b = reader.read_pytree_items(str(rw_chunk), [0], ["bytes", "str"], expect_framed=True)
+    assert cols_b[0][1][0] == b"payload-BETA-updated-" * 35
+
+    # 4. Classic chunk with offsets[0] overlapping header table rejected cleanly
+    bad_first = tmp_path / "bad_first.bin"
+    bad_first.write_bytes(struct.pack("<3I", 1, 4, 16) + b"\x00" * 16)
+    with pytest.raises(RuntimeError, match="overlaps classic header"):
+        rs.read_pytree_items(str(bad_first), [0], ["int"])
+
+    # 5. Instance-level monkeypatch of serializer.deserialize bypasses Rust built-in fast path
+    patch_dir = tmp_path / "inst_patch"
+    wp = BinaryWriter(str(patch_dir), chunk_size=10)
+    for i in range(6):
+        wp[i] = {"n": i, "t": torch.tensor([i], dtype=torch.int64)}
+    wp.done()
+    wp._merge_no_wait()
+    monkeypatch.setenv("LITDATA_USE_RUST", "1")
+    ds_p = StreamingDataset(str(patch_dir), shuffle=False)
+    _ = ds_p[0]
+    assert ds_p.cache is not None
+    assert ds_p.cache._reader._config is not None
+    loader_p = ds_p.cache._reader._item_loader
+    assert isinstance(loader_p, PyTreeLoader)
+    specs_before, _ = loader_p._get_rust_field_specs()
+    assert "int" in specs_before
+    int_ser = loader_p._serializers["int"]
+    orig_deser = int_ser.deserialize
+    setattr(int_ser, "deserialize", lambda b: orig_deser(b) + 1000)
+    specs_after, ring_ok_after = loader_p._get_rust_field_specs()
+    assert specs_after[0] == "raw"
+    assert ring_ok_after is False
+    # Verify direct load_batch invokes the instance-patched deserialize
+    ch_path, ch_begin, ch_size = ds_p.cache._reader._config.get_chunk_meta(0)
+    loader_p.set_mmap_allowed_chunks({0})
+    loaded_batch = loader_p.load_batch(list(range(6)), 0, ch_path, ch_begin, ch_size)
+    assert loaded_batch is not None
+    assert [it["n"] for it in loaded_batch] == [1000, 1001, 1002, 1003, 1004, 1005]
+
+
+def test_ingest_hardening_weird_tar_traversal_and_python_fallback_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _require_rust()
+
+    # Build a tar with dir, symlink, hardlink, zero-byte file, and PAX long filename
+    weird_tar = tmp_path / "weird.tar"
+    with tarfile.open(weird_tar, "w", format=tarfile.PAX_FORMAT) as tf:
+        d_info = tarfile.TarInfo(name="subdir/")
+        d_info.type = tarfile.DIRTYPE
+        tf.addfile(d_info)
+
+        s_info = tarfile.TarInfo(name="subdir/link")
+        s_info.type = tarfile.SYMTYPE
+        s_info.linkname = "empty.bin"
+        tf.addfile(s_info)
+
+        z_info = tarfile.TarInfo(name="subdir/empty.bin")
+        z_info.size = 0
+        tf.addfile(z_info, io.BytesIO(b""))
+
+        h_info = tarfile.TarInfo(name="subdir/hardlink")
+        h_info.type = tarfile.LNKTYPE
+        h_info.linkname = "subdir/empty.bin"
+        tf.addfile(h_info)
+
+        long_name = f"deep/{'a' * 120}/leaf.bin"
+        p_info = tarfile.TarInfo(name=long_name)
+        p_info.size = 5
+        tf.addfile(p_info, io.BytesIO(b"hello"))
+
+    for mode, expected_backend in (("0", "python"), ("1", "rust")):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        out_dir = tmp_path / f"weird_out_{mode}"
+        res = ingest_tar_to_chunks(weird_tar, out_dir, chunk_size=10)
+        assert res["backend"] == expected_backend
+        assert Path(res["index_path"]).is_file()
+        assert isinstance(res["chunks"], list)
+        assert len(res["chunks"]) == 1
+        assert isinstance(res["chunks"][0], dict)
+        assert res["chunks"][0]["chunk_size"] == 2
+        ds = StreamingDataset(str(out_dir), shuffle=False)
+        items = list(ds)
+        assert [(it["key"], it["data"]) for it in items] == [
+            ("subdir/empty.bin", b""),
+            (long_name, b"hello"),
+        ]
+
+    # Path traversal tar rejected cleanly by BOTH Rust and Python fallback
+    evil_tar = tmp_path / "evil.tar"
+    with tarfile.open(evil_tar, "w") as tf:
+        ti = tarfile.TarInfo(name="../escape.bin")
+        ti.size = 3
+        tf.addfile(ti, io.BytesIO(b"bad"))
+
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        with pytest.raises((RuntimeError, ValueError), match="traversal|disallowed"):
+            ingest_tar_to_chunks(evil_tar, tmp_path / f"evil_out_{mode}")
+
+    # Empty file list & invalid argument validation
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        empty_out = tmp_path / f"empty_{mode}"
+        res_empty = ingest_files_to_chunks([], empty_out)
+        assert res_empty["chunks"] == []
+        assert Path(res_empty["index_path"]).is_file()
+
+        with pytest.raises(ValueError, match="chunk_size"):
+            ingest_files_to_chunks([], tmp_path / "bad1", chunk_size=0)
+        with pytest.raises(ValueError, match="chunk_bytes"):
+            ingest_files_to_chunks([], tmp_path / "bad2", chunk_bytes=0)
+        with pytest.raises(ValueError, match="out of supported range"):
+            ingest_files_to_chunks([], tmp_path / "bad3", compression="zstd:99")
+        with pytest.raises(ValueError, match="compression_batch_size"):
+            ingest_files_to_chunks([], tmp_path / "bad4", compression="zstd", compression_batch_size=0)
+
+
+def test_dataloader_checkpoint_transforms_combined_and_custom_deserialize_into(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litdata.streaming import CombinedStreamingDataset
+    from litdata.streaming.serializers import Serializer
+
+    _require_rust()
+
+    # Build two datasets for checkpointing, transforms, and CombinedStreamingDataset
+    ds_a_dir = tmp_path / "ds_a"
+    ds_b_dir = tmp_path / "ds_b"
+    for d, offset in ((ds_a_dir, 0), (ds_b_dir, 1000)):
+        w = BinaryWriter(
+            str(d), chunk_size=12, compression="zstd:1", compression_level="batch", compression_batch_size=4
+        )
+        for i in range(30):
+            w[i] = {"x": torch.tensor([offset + i, offset + i + 1], dtype=torch.int64), "y": offset + i}
+        w.done()
+        w._merge_no_wait()
+
+    # 1. Mid-epoch checkpointing (state_dict / load_state_dict) with drop_last=False
+    def _run_with_resume(mode: str) -> list[Any]:
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        ds1 = StreamingDataset(str(ds_a_dir), shuffle=True, seed=77, drop_last=False)
+        dl1 = StreamingDataLoader(ds1, batch_size=4, num_workers=0, drop_last=False)
+        seen: list[Any] = []
+        state: dict[str, Any] | None = None
+        for step, batch in enumerate(dl1):
+            seen.append({k: v.cpu().clone() for k, v in batch.items()})
+            if step == 2:
+                state = dl1.state_dict()
+                break
+        assert state is not None
+
+        ds2 = StreamingDataset(str(ds_a_dir), shuffle=True, seed=77, drop_last=False)
+        dl2 = StreamingDataLoader(ds2, batch_size=4, num_workers=0, drop_last=False)
+        dl2.load_state_dict(state)
+        for batch in dl2:
+            seen.append({k: v.cpu().clone() for k, v in batch.items()})
+        return seen
+
+    _assert_nested_equal(_run_with_resume("0"), _run_with_resume("1"))
+
+    # 2. Transforms (single callable + list of callables) parity
+    def _t1(sample: dict[str, Any]) -> dict[str, Any]:
+        return {"x": sample["x"] * 2, "y": sample["y"] + 1}
+
+    def _t2(sample: dict[str, Any]) -> dict[str, Any]:
+        return {"x": sample["x"] + 3, "y": sample["y"]}
+
+    for tfm in (_t1, [_t1, _t2]):
+        out_by_mode = {}
+        for mode in ("0", "1"):
+            monkeypatch.setenv("LITDATA_USE_RUST", mode)
+            ds = StreamingDataset(str(ds_a_dir), shuffle=False, transform=tfm)
+            dl = StreamingDataLoader(ds, batch_size=5, num_workers=0)
+            out_by_mode[mode] = _collect_loader(dl)
+        _assert_nested_equal(out_by_mode["0"], out_by_mode["1"])
+
+    # 3. CombinedStreamingDataset parity
+    comb_by_mode = {}
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        comb = CombinedStreamingDataset(
+            [
+                StreamingDataset(str(ds_a_dir), shuffle=False),
+                StreamingDataset(str(ds_b_dir), shuffle=False),
+            ],
+            seed=42,
+            weights=[0.5, 0.5],
+        )
+        dl = StreamingDataLoader(comb, batch_size=4, num_workers=0)
+        comb_by_mode[mode] = _collect_loader(dl)
+    _assert_nested_equal(comb_by_mode["0"], comb_by_mode["1"])
+
+    # 4. Custom deserialize_into serializer (same protocol as FusedJPEGDecoder) + PinnedBatchRing + CUDA
+    class _FixedVecIntoSerializer(Serializer):
+        def serialize(self, item: Any) -> tuple[bytes, str | None]:
+            return item, "fixed_vec"
+
+        def deserialize(self, data: bytes) -> torch.Tensor:
+            return torch.frombuffer(bytearray(data), dtype=torch.uint8).clone()
+
+        def deserialize_into(self, data: bytes, dst: torch.Tensor) -> bool:
+            if dst.dtype != torch.uint8 or dst.numel() != len(data):
+                return False
+            dst.copy_(torch.frombuffer(bytearray(data), dtype=torch.uint8))
+            return True
+
+        def can_serialize(self, data: Any) -> bool:
+            return isinstance(data, bytes)
+
+    custom_dir = tmp_path / "custom_into"
+    wc = BinaryWriter(str(custom_dir), chunk_size=10, serializers={"fixed_vec": _FixedVecIntoSerializer()})
+    for i in range(16):
+        wc[i] = {"img": bytes([(i + j) % 256 for j in range(12)]), "label": i}
+    wc.done()
+    wc._merge_no_wait()
+
+    into_by_mode = {}
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        ds_c = StreamingDataset(str(custom_dir), shuffle=False, serializers={"fixed_vec": _FixedVecIntoSerializer()})
+        dl_c = StreamingDataLoader(
+            ds_c,
+            batch_size=4,
+            num_workers=1,
+            backend="thread",
+            pinned_ring_size=2,
+            prefetch_device="cuda:0" if torch.cuda.is_available() else None,
+        )
+        into_by_mode[mode] = _collect_loader(dl_c)
+    _assert_nested_equal(into_by_mode["0"], into_by_mode["1"])
+
+
+def test_fused_jpeg_pinned_ring_and_cuda_prefetch_rust_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pil_image = pytest.importorskip("PIL.Image")
+    from litdata.streaming import FusedJPEGDecoder
+
+    _require_rust()
+    jpeg_dir = tmp_path / "jpegs"
+    w = BinaryWriter(str(jpeg_dir), chunk_size=10)
+    rng = np.random.default_rng(11)
+    for i in range(16):
+        arr = rng.integers(0, 255, size=(96, 96, 3), dtype=np.uint8)
+        buf = io.BytesIO()
+        pil_image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=90)
+        w[i] = {"image": buf.getvalue(), "label": i}
+    w.done()
+    w._merge_no_wait()
+
+    out_by_mode = {}
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LITDATA_USE_RUST", mode)
+        dec = FusedJPEGDecoder(output_size=(48, 48), mode="center", layout="CHW")
+        ds = StreamingDataset(str(jpeg_dir), shuffle=False, serializers={"bytes": dec, "jpeg": dec})
+        dl = StreamingDataLoader(
+            ds,
+            batch_size=4,
+            num_workers=2,
+            backend="thread",
+            pinned_ring_size=2,
+            prefetch_device="cuda:0" if torch.cuda.is_available() else None,
+        )
+        out_by_mode[mode] = _collect_loader(dl)
+    _assert_nested_equal(out_by_mode["0"], out_by_mode["1"])
+    assert out_by_mode["1"][0]["image"].shape == (4, 3, 48, 48)
+    assert out_by_mode["1"][0]["image"].dtype == torch.uint8

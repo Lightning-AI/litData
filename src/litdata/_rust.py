@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import importlib
 import os
+import threading
 from types import ModuleType
 from typing import Any
 
 _UNSET = object()
 _CACHED_MOD: Any = _UNSET
 _IMPORT_ERROR: ImportError | None = None
+_LOAD_LOCK = threading.Lock()
 
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -49,14 +51,18 @@ def _get_mode() -> str:
 
 def _load_extension() -> ModuleType | None:
     global _CACHED_MOD, _IMPORT_ERROR
-    if _CACHED_MOD is _UNSET:
-        try:
-            _CACHED_MOD = importlib.import_module("_litdata_rs")
-            _IMPORT_ERROR = None
-        except ImportError as exc:
-            _CACHED_MOD = None
-            _IMPORT_ERROR = exc
-    return _CACHED_MOD
+    cached = _CACHED_MOD
+    if cached is not _UNSET:
+        return cached
+    with _LOAD_LOCK:
+        if _CACHED_MOD is _UNSET:
+            try:
+                _CACHED_MOD = importlib.import_module("_litdata_rs")
+                _IMPORT_ERROR = None
+            except ImportError as exc:
+                _CACHED_MOD = None
+                _IMPORT_ERROR = exc
+        return _CACHED_MOD
 
 
 def get_rust_module() -> ModuleType | None:

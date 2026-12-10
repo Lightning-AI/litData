@@ -1289,8 +1289,10 @@ def feistel_permute_batch(
     arr = np.ascontiguousarray(indices, dtype=np.int64).reshape(-1)
     if out is not None and (out.dtype != np.int64 or not out.flags.c_contiguous or out.size != arr.size):
         raise ValueError(f"out must be a contiguous int64 array of size {arr.size}")
+    if n <= 0:
+        raise ValueError("n must be > 0")
     rs = get_rust_module()
-    if rs is not None and n > 0:
+    if rs is not None and n <= _MASK64:
         seed64 = int(seed) & _MASK64
         if out is not None:
             rs.feistel_permute_batch(arr, int(n), seed64, out=out, inverse=bool(inverse))
@@ -1301,14 +1303,16 @@ def feistel_permute_batch(
     # Pure-Python fallback
     result = out if out is not None else np.empty(arr.shape, dtype=np.int64)
     if arr.size == 0:
-        if n <= 0:
-            raise ValueError("n must be > 0")
         return result
     fn = _feistel_permute_inverse_py if inverse else _feistel_permute_py
     n_i = int(n)
     seed_i = int(seed)
+    vals = arr.tolist()
+    for idx in vals:
+        if idx < 0 or idx >= n_i:
+            raise ValueError(f"idx {idx} out of bounds for n={n_i}")
     flat_out = result.reshape(-1)
-    for i, idx in enumerate(arr.tolist()):
+    for i, idx in enumerate(vals):
         flat_out[i] = fn(idx, n_i, seed_i)
     return result
 
@@ -1325,12 +1329,14 @@ def feistel_permute_range(
     """Permute the contiguous index range ``[start, start + count)`` inside ``[0, n)``."""
     from litdata._rust import get_rust_module
 
+    if n <= 0:
+        raise ValueError("n must be > 0")
     if start < 0 or count < 0:
         raise ValueError(f"start ({start}) and count ({count}) must be non-negative")
     if out is not None and (out.dtype != np.int64 or not out.flags.c_contiguous or out.size != count):
         raise ValueError(f"out must be a contiguous int64 array of size {count}")
     rs = get_rust_module()
-    if rs is not None and n > 0:
+    if rs is not None and n <= _MASK64:
         seed64 = int(seed) & _MASK64
         if out is not None:
             rs.feistel_permute_range(int(start), int(count), int(n), seed64, out=out, inverse=bool(inverse))

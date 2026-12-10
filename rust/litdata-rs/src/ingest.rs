@@ -2,17 +2,30 @@
 //!
 //! Streams `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst` archives or lists of small files
 //! in parallel via Rayon and writes exact LitData `.bin` chunks (both classic uncompressed
-//! and `LDFZ01\0\0` batch-framed zstd with parallel Rayon frame compression!) plus chunk
-//! metadata compatible with `StreamingDataset` + `index.json`.
+//! and `LDFZ01\0\0` batch-framed zstd with parallel Rayon frame compression!) atomically
+//! via temp-file + rename, plus chunk metadata compatible with `StreamingDataset` + `index.json`.
 
 use crate::chunk_reader::{FRAMED_MAGIC, FRAMED_PREFIX_LEN, FRAMED_VERSION, FRAME_DESC_LEN};
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const DEFAULT_ZSTD_LEVEL: i32 = 4;
+const MIN_ZSTD_LEVEL: i32 = 1;
+const MAX_ZSTD_LEVEL: i32 = 22;
+const MAX_TAR_PREALLOC_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on a single tar entry payload (must fit within LitData's u32 chunk offset table).
+const MAX_TAR_ENTRY_BYTES: usize = (u32::MAX as usize) - 64;
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+type CompressedFrame = (u32, u32, u32, Vec<u8>);
+type TarEntryList = Vec<(String, Vec<u8>)>;
+type StagedChunk = (PathBuf, PathBuf, ChunkMeta);
+type StagedResult = Result<StagedChunk, (Option<PathBuf>, String)>;
 
 #[derive(Clone, Debug)]
 pub struct ChunkMeta {
@@ -57,9 +70,13 @@ pub fn encode_item(schema: IngestSchema, key: &str, payload: &[u8]) -> Result<Ve
             let data_len = u32::try_from(payload.len())
                 .map_err(|_| "item payload exceeds 4 GiB".to_string())?;
             let key_bytes = key.as_bytes();
-            let key_len = u32::try_from(key_bytes.len())
-                .map_err(|_| "item key exceeds 4 GiB".to_string())?;
-            let mut out = Vec::with_capacity(8 + payload.len() + key_bytes.len());
+            let key_len =
+                u32::try_from(key_bytes.len()).map_err(|_| "item key exceeds 4 GiB".to_string())?;
+            let total = 8usize
+                .checked_add(payload.len())
+                .and_then(|v| v.checked_add(key_bytes.len()))
+                .ok_or_else(|| "encoded item size overflow".to_string())?;
+            let mut out = Vec::with_capacity(total);
             out.extend_from_slice(&data_len.to_le_bytes());
             out.extend_from_slice(&key_len.to_le_bytes());
             out.extend_from_slice(payload);
@@ -69,7 +86,10 @@ pub fn encode_item(schema: IngestSchema, key: &str, payload: &[u8]) -> Result<Ve
         IngestSchema::BytesOnly => {
             let data_len = u32::try_from(payload.len())
                 .map_err(|_| "item payload exceeds 4 GiB".to_string())?;
-            let mut out = Vec::with_capacity(4 + payload.len());
+            let total = 4usize
+                .checked_add(payload.len())
+                .ok_or_else(|| "encoded item size overflow".to_string())?;
+            let mut out = Vec::with_capacity(total);
             out.extend_from_slice(&data_len.to_le_bytes());
             out.extend_from_slice(payload);
             Ok(out)
@@ -80,6 +100,7 @@ pub fn encode_item(schema: IngestSchema, key: &str, payload: &[u8]) -> Result<Ve
 /// Build an exact LitData classic uncompressed `.bin` chunk (`u32 num_items` + `u32 offsets[N+1]` + payloads).
 pub fn build_classic_chunk_bytes(items: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     let n = items.len();
+    let n_u32 = u32::try_from(n).map_err(|_| "chunk item count exceeds u32::MAX".to_string())?;
     let header_bytes = 4usize
         .checked_add(
             n.checked_add(1)
@@ -87,7 +108,10 @@ pub fn build_classic_chunk_bytes(items: &[Vec<u8>]) -> Result<Vec<u8>, String> {
                 .ok_or_else(|| "chunk header size overflow".to_string())?,
         )
         .ok_or_else(|| "chunk header size overflow".to_string())?;
-    let payload_bytes: usize = items.iter().map(|it| it.len()).sum();
+    let payload_bytes = items
+        .iter()
+        .try_fold(0usize, |acc, it| acc.checked_add(it.len()))
+        .ok_or_else(|| "chunk payload size overflow".to_string())?;
     let total_bytes = header_bytes
         .checked_add(payload_bytes)
         .ok_or_else(|| "chunk byte size overflow".to_string())?;
@@ -98,11 +122,13 @@ pub fn build_classic_chunk_bytes(items: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     }
 
     let mut out = Vec::with_capacity(total_bytes);
-    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.extend_from_slice(&n_u32.to_le_bytes());
     let mut cur = header_bytes as u32;
     out.extend_from_slice(&cur.to_le_bytes());
     for it in items {
-        cur += it.len() as u32;
+        cur = cur
+            .checked_add(it.len() as u32)
+            .ok_or_else(|| "classic chunk offset overflow".to_string())?;
         out.extend_from_slice(&cur.to_le_bytes());
     }
     for it in items {
@@ -122,15 +148,24 @@ pub fn build_framed_zstd_chunk_bytes(
     if n == 0 {
         return Err("cannot build LDFZ01 framed chunk with 0 items".to_string());
     }
-    let k = frame_rows.max(1);
+    if frame_rows == 0 {
+        return Err("frame_rows (compression_batch_size) must be >= 1".to_string());
+    }
+    let n_u32 = u32::try_from(n).map_err(|_| "LDFZ01 item count exceeds u32::MAX".to_string())?;
+    let k = frame_rows;
+    let k_u32 = u32::try_from(k).map_err(|_| "LDFZ01 frame_rows exceeds u32::MAX".to_string())?;
     let n_frames = n.div_ceil(k);
+    let n_frames_u32 =
+        u32::try_from(n_frames).map_err(|_| "LDFZ01 frame count exceeds u32::MAX".to_string())?;
 
     // Logical offsets relative to concatenated uncompressed item payloads.
     let mut logical = Vec::with_capacity(n + 1);
     let mut cur: u64 = 0;
     logical.push(0u32);
     for it in items {
-        cur += it.len() as u64;
+        cur = cur
+            .checked_add(it.len() as u64)
+            .ok_or_else(|| "LDFZ01 logical offset overflow".to_string())?;
         if cur > u32::MAX as u64 {
             return Err("LDFZ01 uncompressed chunk exceeds 4 GiB uint32 offset limit".to_string());
         }
@@ -138,13 +173,16 @@ pub fn build_framed_zstd_chunk_bytes(
     }
 
     // Compress all frames in parallel via Rayon!
-    let compressed_frames: Result<Vec<(u32, u32, u32, Vec<u8>)>, String> = (0..n_frames)
+    let compressed_frames: Result<Vec<CompressedFrame>, String> = (0..n_frames)
         .into_par_iter()
         .map(|fi| {
             let first = fi * k;
             let end = (first + k).min(n);
             let n_items = end - first;
             let uncomp_len = (logical[end] - logical[first]) as usize;
+            if uncomp_len == 0 {
+                return Err(format!("LDFZ01 frame {fi} has 0 uncompressed bytes"));
+            }
             let mut raw = Vec::with_capacity(uncomp_len);
             for it in &items[first..end] {
                 raw.extend_from_slice(it);
@@ -156,20 +194,33 @@ pub fn build_framed_zstd_chunk_bytes(
         .collect();
     let compressed_frames = compressed_frames?;
 
-    let offsets_bytes = (n + 1) * 4;
-    let table_bytes = n_frames * FRAME_DESC_LEN;
-    let payload_off = FRAMED_PREFIX_LEN + offsets_bytes + table_bytes;
-    let total_comp: usize = compressed_frames.iter().map(|(_, _, _, c)| c.len()).sum();
-    let total_bytes = payload_off + total_comp;
+    let offsets_bytes = n
+        .checked_add(1)
+        .and_then(|c| c.checked_mul(4))
+        .ok_or_else(|| "LDFZ01 offsets size overflow".to_string())?;
+    let table_bytes = n_frames
+        .checked_mul(FRAME_DESC_LEN)
+        .ok_or_else(|| "LDFZ01 frame table size overflow".to_string())?;
+    let payload_off = FRAMED_PREFIX_LEN
+        .checked_add(offsets_bytes)
+        .and_then(|v| v.checked_add(table_bytes))
+        .ok_or_else(|| "LDFZ01 header size overflow".to_string())?;
+    let total_comp = compressed_frames
+        .iter()
+        .try_fold(0usize, |acc, (_, _, _, c)| acc.checked_add(c.len()))
+        .ok_or_else(|| "LDFZ01 compressed payload size overflow".to_string())?;
+    let total_bytes = payload_off
+        .checked_add(total_comp)
+        .ok_or_else(|| "LDFZ01 total byte size overflow".to_string())?;
 
     let mut out = Vec::with_capacity(total_bytes);
     // 24-byte prefix: <8sHHIII
     out.extend_from_slice(FRAMED_MAGIC);
     out.extend_from_slice(&FRAMED_VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(n as u32).to_le_bytes());
-    out.extend_from_slice(&(k as u32).to_le_bytes());
-    out.extend_from_slice(&(n_frames as u32).to_le_bytes());
+    out.extend_from_slice(&n_u32.to_le_bytes());
+    out.extend_from_slice(&k_u32.to_le_bytes());
+    out.extend_from_slice(&n_frames_u32.to_le_bytes());
 
     // Offsets table: u32[n + 1]
     for off in &logical {
@@ -179,14 +230,16 @@ pub fn build_framed_zstd_chunk_bytes(
     // Frame descriptors: <IIQII
     let mut coff = payload_off as u64;
     for &(first, n_items, uncomp_len, ref comp) in &compressed_frames {
-        let comp_len = u32::try_from(comp.len())
-            .map_err(|_| "compressed frame exceeds 4 GiB".to_string())?;
+        let comp_len =
+            u32::try_from(comp.len()).map_err(|_| "compressed frame exceeds 4 GiB".to_string())?;
         out.extend_from_slice(&first.to_le_bytes());
         out.extend_from_slice(&n_items.to_le_bytes());
         out.extend_from_slice(&coff.to_le_bytes());
         out.extend_from_slice(&comp_len.to_le_bytes());
         out.extend_from_slice(&uncomp_len.to_le_bytes());
-        coff += comp.len() as u64;
+        coff = coff
+            .checked_add(comp.len() as u64)
+            .ok_or_else(|| "LDFZ01 compressed offset overflow".to_string())?;
     }
 
     // Compressed frame payloads
@@ -209,34 +262,80 @@ pub fn parse_zstd_level(compression: Option<&str>) -> Result<Option<i32>, String
         let lvl = rest
             .parse::<i32>()
             .map_err(|e| format!("invalid zstd compression level in {spec:?}: {e}"))?;
+        if !(MIN_ZSTD_LEVEL..=MAX_ZSTD_LEVEL).contains(&lvl) {
+            return Err(format!(
+                "zstd compression level {lvl} out of supported range [{MIN_ZSTD_LEVEL}, {MAX_ZSTD_LEVEL}]"
+            ));
+        }
         return Ok(Some(lvl));
     }
     Err(format!(
-        "unsupported compression {spec:?}; expected None, 'zstd', or 'zstd:<level>'"
+        "unsupported compression {spec:?}; expected None, 'zstd', or 'zstd:<1..=22>'"
     ))
 }
 
+/// Validate a tar member path against path traversal (`..`), absolute paths, and NUL bytes.
+pub fn validate_tar_member_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("tar entry has empty member name".to_string());
+    }
+    if name.as_bytes().contains(&0) {
+        return Err(format!("tar entry contains NUL byte: {name:?}"));
+    }
+    if name.starts_with('/') || name.starts_with('\\') {
+        return Err(format!(
+            "tar entry has absolute path (disallowed): {name:?}"
+        ));
+    }
+    let b = name.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Err(format!(
+            "tar entry has Windows drive prefix (disallowed): {name:?}"
+        ));
+    }
+    for seg in name.split(['/', '\\']) {
+        if seg == ".." {
+            return Err(format!(
+                "tar entry contains path traversal '..' (disallowed): {name:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read up to `buf.len()` bytes (looping past short reads until full or EOF).
+fn read_magic_bytes<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, String> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(k) => filled += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read magic failed: {e}")),
+        }
+    }
+    Ok(filled)
+}
+
 /// Read all regular-file entries from a `.tar`, `.tar.gz`/`.tgz`, or `.tar.zst`/`.tzst` archive.
-pub fn read_tar_entries(tar_path: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let file = File::open(tar_path).map_err(|e| format!("open {tar_path}: {e}"))?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
+pub fn read_tar_entries(tar_path: &str) -> Result<TarEntryList, String> {
+    let mut file = File::open(tar_path).map_err(|e| format!("open {tar_path}: {e}"))?;
 
     // Sniff magic bytes to handle plain tar, gzip, and zstd regardless of filename extension.
     let mut magic = [0u8; 4];
-    let n = reader
-        .read(&mut magic)
-        .map_err(|e| format!("read magic {tar_path}: {e}"))?;
+    let n = read_magic_bytes(&mut file, &mut magic)?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek {tar_path}: {e}"))?;
+
     let lower = tar_path.to_ascii_lowercase();
     let is_zstd = (n >= 4 && magic == [0x28, 0xB5, 0x2F, 0xFD])
         || lower.ends_with(".zst")
         || lower.ends_with(".tzst");
-    let is_gzip =
-        (n >= 2 && magic[0] == 0x1F && magic[1] == 0x8B) || lower.ends_with(".gz") || lower.ends_with(".tgz");
+    let is_gzip = (n >= 2 && magic[0] == 0x1F && magic[1] == 0x8B)
+        || lower.ends_with(".gz")
+        || lower.ends_with(".tgz");
 
-    // Reopen cleanly from offset 0 so decoders read the full stream.
-    let file = File::open(tar_path).map_err(|e| format!("reopen {tar_path}: {e}"))?;
     let buf = BufReader::with_capacity(256 * 1024, file);
-
     let mut out = Vec::new();
     if is_zstd {
         let dec = zstd::stream::read::Decoder::new(buf)
@@ -251,33 +350,45 @@ pub fn read_tar_entries(tar_path: &str) -> Result<Vec<(String, Vec<u8>)>, String
     Ok(out)
 }
 
-fn extract_tar_stream<R: Read>(reader: R, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+fn extract_tar_stream<R: Read>(reader: R, out: &mut TarEntryList) -> Result<(), String> {
     let mut archive = tar::Archive::new(reader);
     let entries = archive
         .entries()
         .map_err(|e| format!("tar entries error: {e}"))?;
     for entry_res in entries {
-        let mut entry = entry_res.map_err(|e| format!("tar entry error: {e}"))?;
+        let entry = entry_res.map_err(|e| format!("tar entry error: {e}"))?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let path_str = entry
-            .path()
-            .map_err(|e| format!("tar entry path error: {e}"))?
-            .to_string_lossy()
-            .into_owned();
-        let size_hint = entry.size() as usize;
-        let mut data = Vec::with_capacity(size_hint);
-        entry
+        // Use raw `path_bytes()` + `from_utf8_lossy` so non-UTF8 member names work identically
+        // across Linux, macOS, and Windows without erroring on OS path decoding.
+        let path_str = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        validate_tar_member_name(&path_str)?;
+
+        let declared_size = entry.size();
+        if declared_size > MAX_TAR_ENTRY_BYTES as u64 {
+            return Err(format!(
+                "tar entry {path_str:?} size ({declared_size} bytes) exceeds limit ({MAX_TAR_ENTRY_BYTES})"
+            ));
+        }
+        let prealloc = (declared_size as usize).min(MAX_TAR_PREALLOC_BYTES);
+        let mut data = Vec::with_capacity(prealloc);
+        let mut limited = entry.take((MAX_TAR_ENTRY_BYTES as u64) + 1);
+        limited
             .read_to_end(&mut data)
             .map_err(|e| format!("read tar entry {path_str}: {e}"))?;
+        if data.len() > MAX_TAR_ENTRY_BYTES {
+            return Err(format!(
+                "tar entry {path_str:?} exceeded max payload size ({MAX_TAR_ENTRY_BYTES} bytes)"
+            ));
+        }
         out.push((path_str, data));
     }
     Ok(())
 }
 
 /// Partition encoded items into chunk groups respecting `max_chunk_bytes` and optional `max_chunk_size`,
-/// then build + write all chunks in parallel across Rayon threads!
+/// then build + write all chunks atomically in parallel across Rayon threads!
 pub fn write_encoded_items_to_chunks(
     encoded_items: Vec<Vec<u8>>,
     output_dir: &str,
@@ -287,60 +398,137 @@ pub fn write_encoded_items_to_chunks(
     compression_batch_size: usize,
     rank: usize,
 ) -> Result<Vec<ChunkMeta>, String> {
+    if let Some(lim) = max_chunk_size {
+        if lim == 0 {
+            return Err("chunk_size must be >= 1".to_string());
+        }
+    }
+    if zstd_level.is_some() && compression_batch_size == 0 {
+        return Err("compression_batch_size must be >= 1".to_string());
+    }
     fs::create_dir_all(output_dir).map_err(|e| format!("create_dir_all {output_dir}: {e}"))?;
     if encoded_items.is_empty() {
         return Ok(Vec::new());
     }
 
     // Partition items deterministically into chunk groups (exact ordering preserved!).
+    // Also enforce the classic/framed 4 GiB u32 offset table ceiling.
+    let hard_max_bytes: usize = if max_chunk_bytes > 0 {
+        max_chunk_bytes.min(u32::MAX as usize)
+    } else {
+        u32::MAX as usize
+    };
     let mut groups: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut cur_group: Vec<Vec<u8>> = Vec::new();
     let mut cur_bytes: usize = 8; // header base (4 + 4)
 
     for item in encoded_items {
-        let item_cost = item.len() + 4; // payload + 4-byte offset entry
-        let hit_bytes = !cur_group.is_empty() && max_chunk_bytes > 0 && cur_bytes + item_cost > max_chunk_bytes;
-        let hit_size = !cur_group.is_empty() && max_chunk_size.is_some_and(|lim| cur_group.len() >= lim);
+        let item_cost = item
+            .len()
+            .checked_add(4)
+            .ok_or_else(|| "item cost size overflow".to_string())?;
+        let next_bytes = cur_bytes.checked_add(item_cost);
+        let hit_bytes = !cur_group.is_empty() && next_bytes.is_none_or(|b| b > hard_max_bytes);
+        let hit_size =
+            !cur_group.is_empty() && max_chunk_size.is_some_and(|lim| cur_group.len() >= lim);
         if hit_bytes || hit_size {
             groups.push(std::mem::take(&mut cur_group));
             cur_bytes = 8;
         }
-        cur_bytes += item_cost;
+        cur_bytes = cur_bytes
+            .checked_add(item_cost)
+            .ok_or_else(|| "chunk byte size overflow".to_string())?;
         cur_group.push(item);
     }
     if !cur_group.is_empty() {
         groups.push(cur_group);
     }
 
-    // Build and write chunks in parallel via Rayon!
+    // Stage 1: Build and write each chunk to an isolated temp file in `output_dir` in parallel.
     let out_dir = Path::new(output_dir);
-    let metas: Result<Vec<ChunkMeta>, String> = groups
+    let pid = std::process::id();
+    let staged: Vec<StagedResult> = groups
         .into_par_iter()
         .enumerate()
         .map(|(chunk_idx, items)| {
             let num_items = items.len();
             let raw_chunk = match zstd_level {
-                Some(level) => build_framed_zstd_chunk_bytes(&items, compression_batch_size, level)?,
-                None => build_classic_chunk_bytes(&items)?,
+                Some(level) => build_framed_zstd_chunk_bytes(&items, compression_batch_size, level)
+                    .map_err(|e| (None, e))?,
+                None => build_classic_chunk_bytes(&items).map_err(|e| (None, e))?,
             };
             let filename = format!("chunk-{rank}-{chunk_idx}.bin");
-            let full_path = out_dir.join(&filename);
-            let mut file =
-                File::create(&full_path).map_err(|e| format!("create {full_path:?}: {e}"))?;
-            file.write_all(&raw_chunk)
-                .map_err(|e| format!("write {full_path:?}: {e}"))?;
-            Ok(ChunkMeta {
-                filename,
-                chunk_size: num_items,
-                chunk_bytes: raw_chunk.len(),
-                dim: None,
-            })
+            let final_path = out_dir.join(&filename);
+            let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = out_dir.join(format!(".{filename}.{pid}.{nonce}.tmp"));
+
+            let write_res = (|| -> Result<(), String> {
+                let mut file =
+                    File::create(&tmp_path).map_err(|e| format!("create {tmp_path:?}: {e}"))?;
+                file.write_all(&raw_chunk)
+                    .map_err(|e| format!("write {tmp_path:?}: {e}"))?;
+                file.flush()
+                    .map_err(|e| format!("flush {tmp_path:?}: {e}"))?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err((None, err));
+            }
+            Ok((
+                tmp_path,
+                final_path,
+                ChunkMeta {
+                    filename,
+                    chunk_size: num_items,
+                    chunk_bytes: raw_chunk.len(),
+                    dim: None,
+                },
+            ))
         })
         .collect();
 
-    metas
+    // Check if any chunk failed; if so, remove ALL staged temp files so zero partial chunks leak.
+    let mut first_err: Option<String> = None;
+    let mut ready: Vec<(PathBuf, PathBuf, ChunkMeta)> = Vec::with_capacity(staged.len());
+    for res in staged {
+        match res {
+            Ok(tuple) => ready.push(tuple),
+            Err((maybe_tmp, msg)) => {
+                if let Some(tp) = maybe_tmp {
+                    let _ = fs::remove_file(tp);
+                }
+                if first_err.is_none() {
+                    first_err = Some(msg);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        for (tmp_path, _, _) in ready {
+            let _ = fs::remove_file(tmp_path);
+        }
+        return Err(err);
+    }
+
+    // Stage 2: Atomically rename all completed temp files to final chunk filenames.
+    let mut metas = Vec::with_capacity(ready.len());
+    let mut iter = ready.into_iter();
+    while let Some((tmp_path, final_path, meta)) = iter.next() {
+        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            for (rem_tmp, _, _) in iter {
+                let _ = fs::remove_file(rem_tmp);
+            }
+            return Err(format!("rename {tmp_path:?} -> {final_path:?}: {e}"));
+        }
+        metas.push(meta);
+    }
+
+    Ok(metas)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write_chunks_from_tar_impl(
     tar_paths: &[String],
     output_dir: &str,
@@ -375,6 +563,7 @@ pub fn write_chunks_from_tar_impl(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write_chunks_from_files_impl(
     file_paths: &[String],
     keys: Option<&[String]>,
@@ -489,6 +678,13 @@ pub mod py_bindings {
         rank: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let parsed_schema = IngestSchema::parse(schema).map_err(PyValueError::new_err)?;
+        let _ = parse_zstd_level(compression.as_deref()).map_err(PyValueError::new_err)?;
+        if chunk_size == Some(0) {
+            return Err(PyValueError::new_err("chunk_size must be >= 1"));
+        }
+        if compression.is_some() && compression_batch_size == 0 {
+            return Err(PyValueError::new_err("compression_batch_size must be >= 1"));
+        }
         let comp_clone = compression.clone();
         let metas = py
             .detach(move || {
@@ -504,7 +700,13 @@ pub mod py_bindings {
                 )
             })
             .map_err(PyRuntimeError::new_err)?;
-        metas_to_pydict(py, metas, parsed_schema, compression, compression_batch_size)
+        metas_to_pydict(
+            py,
+            metas,
+            parsed_schema,
+            compression,
+            compression_batch_size,
+        )
     }
 
     #[pyfunction]
@@ -534,6 +736,13 @@ pub mod py_bindings {
         rank: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let parsed_schema = IngestSchema::parse(schema).map_err(PyValueError::new_err)?;
+        let _ = parse_zstd_level(compression.as_deref()).map_err(PyValueError::new_err)?;
+        if chunk_size == Some(0) {
+            return Err(PyValueError::new_err("chunk_size must be >= 1"));
+        }
+        if compression.is_some() && compression_batch_size == 0 {
+            return Err(PyValueError::new_err("compression_batch_size must be >= 1"));
+        }
         let comp_clone = compression.clone();
         let metas = py
             .detach(move || {
@@ -550,7 +759,13 @@ pub mod py_bindings {
                 )
             })
             .map_err(PyRuntimeError::new_err)?;
-        metas_to_pydict(py, metas, parsed_schema, compression, compression_batch_size)
+        metas_to_pydict(
+            py,
+            metas,
+            parsed_schema,
+            compression,
+            compression_batch_size,
+        )
     }
 
     #[pyfunction]
@@ -559,9 +774,11 @@ pub mod py_bindings {
         tar_paths: Vec<String>,
     ) -> PyResult<Bound<'py, PyList>> {
         let entries = py
-            .detach(move || -> Result<Vec<(String, Vec<u8>)>, String> {
-                let per_tar: Result<Vec<Vec<(String, Vec<u8>)>>, String> =
-                    tar_paths.par_iter().map(|tp| read_tar_entries(tp)).collect();
+            .detach(move || -> Result<TarEntryList, String> {
+                let per_tar: Result<Vec<TarEntryList>, String> = tar_paths
+                    .par_iter()
+                    .map(|tp| read_tar_entries(tp))
+                    .collect();
                 Ok(per_tar?.into_iter().flatten().collect())
             })
             .map_err(PyRuntimeError::new_err)?;
@@ -704,5 +921,121 @@ mod tests {
         let f3 = split_pytree_item(batch.get(1), 2).unwrap();
         assert_eq!(f3[0], b"content-19");
         assert_eq!(f3[1], b"k/019");
+    }
+
+    #[test]
+    fn test_tar_weird_entries_and_path_traversal_rejection() {
+        // Test directories, symlinks, hardlinks, PAX long names, and zero-byte files.
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("weird.tar");
+        {
+            let f = File::create(&tar_path).unwrap();
+            let mut builder = tar::Builder::new(f);
+
+            // Directory
+            let mut dh = tar::Header::new_gnu();
+            dh.set_entry_type(tar::EntryType::Directory);
+            dh.set_size(0);
+            dh.set_mode(0o755);
+            dh.set_cksum();
+            builder.append_data(&mut dh, "sub/", &[][..]).unwrap();
+
+            // Symlink
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(tar::EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            builder.append_link(&mut sh, "sub/sym", "target").unwrap();
+
+            // Hardlink
+            let mut lh = tar::Header::new_gnu();
+            lh.set_entry_type(tar::EntryType::Link);
+            lh.set_size(0);
+            lh.set_mode(0o644);
+            lh.set_cksum();
+            builder
+                .append_link(&mut lh, "sub/hard", "sub/empty.bin")
+                .unwrap();
+
+            // Zero-byte regular file
+            let mut zh = tar::Header::new_gnu();
+            zh.set_size(0);
+            zh.set_mode(0o644);
+            zh.set_cksum();
+            builder
+                .append_data(&mut zh, "sub/empty.bin", &[][..])
+                .unwrap();
+
+            // PAX long filename (> 100 chars)
+            let long_name = format!("deep/{}/leaf.bin", "a".repeat(120));
+            let mut ph = tar::Header::new_ustar();
+            ph.set_size(5);
+            ph.set_mode(0o644);
+            ph.set_cksum();
+            builder
+                .append_data(&mut ph, &long_name, b"hello".as_slice())
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+
+        let entries = read_tar_entries(tar_path.to_str().unwrap()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "sub/empty.bin");
+        assert!(entries[0].1.is_empty());
+        assert!(entries[1].0.ends_with("/leaf.bin"));
+        assert_eq!(entries[1].1, b"hello");
+
+        // Verify path traversal validation rules
+        assert!(validate_tar_member_name("./ok/file.bin").is_ok());
+        assert!(validate_tar_member_name("a/b/c.jpg").is_ok());
+        assert!(validate_tar_member_name("../escape.bin").is_err());
+        assert!(validate_tar_member_name("a/../../escape.bin").is_err());
+        assert!(validate_tar_member_name("/etc/passwd").is_err());
+        assert!(validate_tar_member_name("\\windows\\system32").is_err());
+        assert!(validate_tar_member_name("C:\\evil.bin").is_err());
+        assert!(validate_tar_member_name("bad\0name").is_err());
+        assert!(validate_tar_member_name("").is_err());
+
+        // Verify zstd level validation
+        assert!(parse_zstd_level(Some("zstd")).unwrap() == Some(4));
+        assert!(parse_zstd_level(Some("zstd:1")).unwrap() == Some(1));
+        assert!(parse_zstd_level(Some("zstd:22")).unwrap() == Some(22));
+        assert!(parse_zstd_level(Some("zstd:0")).is_err());
+        assert!(parse_zstd_level(Some("zstd:23")).is_err());
+        assert!(parse_zstd_level(Some("zstd:-1")).is_err());
+    }
+
+    #[test]
+    fn test_chunk_byte_budget_boundaries_and_atomic_write_no_tmp_left() {
+        let out_dir = tempfile::tempdir().unwrap();
+        let items: Vec<Vec<u8>> = (0..5)
+            .map(|i| encode_item(IngestSchema::BytesOnly, "", &[i as u8; 100]).unwrap())
+            .collect();
+        // Each item is 104 bytes (+4 offset = 108 bytes). Base header is 8 bytes.
+        // Budget 224 bytes fits exactly 2 items (8 + 2*108 = 224), 3rd forces a new chunk.
+        let metas = write_encoded_items_to_chunks(
+            items,
+            out_dir.path().to_str().unwrap(),
+            224,
+            None,
+            None,
+            4,
+            0,
+        )
+        .unwrap();
+        assert_eq!(metas.len(), 3);
+        assert_eq!(metas[0].chunk_size, 2);
+        assert_eq!(metas[1].chunk_size, 2);
+        assert_eq!(metas[2].chunk_size, 1);
+
+        // No stray `.tmp` files remain in output_dir
+        let remaining: Vec<String> = fs::read_dir(out_dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!remaining.iter().any(|n| n.ends_with(".tmp")));
+        assert_eq!(remaining.len(), 3);
     }
 }

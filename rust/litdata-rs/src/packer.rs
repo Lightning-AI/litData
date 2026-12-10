@@ -97,11 +97,11 @@ pub struct PackedSequence {
 pub struct PackedBatch {
     pub num_emitted: usize,
     pub seq_len: usize,
-    pub input_ids: Vec<i64>,      // len = num_emitted * seq_len
-    pub position_ids: Vec<i64>,   // len = num_emitted * seq_len
-    pub attention_mask: Vec<u8>,  // len = num_emitted * seq_len
-    pub source_ids: Vec<i64>,     // len = num_emitted * seq_len
-    pub cu_seqlens: Vec<i32>,     // concatenated cu_seqlens across emitted seqs
+    pub input_ids: Vec<i64>,       // len = num_emitted * seq_len
+    pub position_ids: Vec<i64>,    // len = num_emitted * seq_len
+    pub attention_mask: Vec<u8>,   // len = num_emitted * seq_len
+    pub source_ids: Vec<i64>,      // len = num_emitted * seq_len
+    pub cu_seqlens: Vec<i32>,      // concatenated cu_seqlens across emitted seqs
     pub cu_seqlens_lens: Vec<u32>, // length of each sequence's cu_seqlens (= num_docs + 1)
     pub num_docs: Vec<usize>,
     pub component_weights: Vec<Vec<(i64, f64)>>,
@@ -192,7 +192,7 @@ fn fill_i64_raw(dst: *mut u8, offset_elems: usize, count: usize, val: i64) {
     let bytes = val.to_ne_bytes();
     unsafe {
         let mut p = dst.add(offset_elems * 8);
-        if (p as usize) % std::mem::align_of::<i64>() == 0 {
+        if (p as usize).is_multiple_of(std::mem::align_of::<i64>()) {
             std::slice::from_raw_parts_mut(p as *mut i64, count).fill(val);
         } else {
             for _ in 0..count {
@@ -214,11 +214,13 @@ fn write_i32_raw(dst: *mut u8, offset_elems: usize, val: i32) {
 impl BatchPlan {
     /// Materialize all planned bins directly into caller-owned contiguous output byte buffers.
     ///
-    /// Safety: caller must ensure each pointer is valid and writable for:
+    /// # Safety
+    /// Caller must ensure each pointer is valid and writable for:
     /// - `in_ptr`, `pos_ptr`, `sid_ptr`: `num_emitted * seq_len * 8` bytes
     /// - `mask_ptr`: `num_emitted * seq_len` bytes
     /// - `cu_ptr`: `total_cu_elems * 4` bytes
-    /// and that none of the 5 output regions overlap with each other or `tokens_concat`.
+    ///
+    /// None of the 5 output regions may overlap with each other or with `tokens_concat`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn materialize_into_raw(
         &self,
@@ -247,6 +249,12 @@ impl BatchPlan {
 
         let write_bin = |idx: usize| {
             let bin = &self.emitted[idx];
+            assert!(
+                bin.length <= seq_len,
+                "planned bin length {} exceeds seq_len {}",
+                bin.length,
+                seq_len
+            );
             let base = idx * seq_len;
             let cu_base = self.cu_offsets[idx];
             let in_p = in_addr as *mut u8;
@@ -259,6 +267,10 @@ impl BatchPlan {
             let mut offset = 0usize;
             for (s_idx, seg) in bin.segments.iter().enumerate() {
                 let seg_len = seg.total_len();
+                assert!(
+                    offset + seg_len <= seq_len,
+                    "segment write exceeds seq_len {seq_len}"
+                );
                 let dst_start = base + offset;
                 if seg.tok_len > 0 {
                     let src_slice = if seg.buf_kind == 0 {
@@ -314,9 +326,6 @@ pub struct SequencePackerCore {
     pub truncate_long: bool,
     pub homogeneity: Homogeneity,
     // lane_id -> (domain: Option<i64> -> Vec<OpenBin>)
-    // BTreeMap on Option<i64> orders None < Some(x) with ascending x, matching PackOp's
-    // `sorted(..., key=lambda x: -1 if x is None else int(x))` for all non-negative source_ids!
-    // (And we still explicitly sort keys with the exact key rule in flush_lane.)
     bins: HashMap<i64, BTreeMap<Option<i64>, Vec<OpenBin>>>,
 }
 
@@ -334,6 +343,9 @@ impl SequencePackerCore {
     ) -> Result<Self, String> {
         if seq_len < 1 {
             return Err(format!("seq_len must be >= 1, got {seq_len}"));
+        }
+        if seq_len > i32::MAX as usize {
+            return Err(format!("seq_len must be <= i32::MAX, got {seq_len}"));
         }
         if num_bins < 1 {
             return Err(format!("num_bins must be >= 1, got {num_bins}"));
@@ -522,6 +534,32 @@ impl SequencePackerCore {
         let has_eos = eos_token_id.is_some();
 
         if doc_offsets.len() <= 1 {
+            if let Some(&o0) = doc_offsets.first() {
+                if o0 > tokens_concat.len() {
+                    return Err(format!(
+                        "doc_offsets[0] ({o0}) exceeds tokens_concat len {}",
+                        tokens_concat.len()
+                    ));
+                }
+            }
+            if let Some(sids) = source_ids {
+                if !sids.is_empty() {
+                    return Err(format!(
+                        "source_ids length ({}) != num_docs (0)",
+                        sids.len()
+                    ));
+                }
+            }
+            if let Some(lids) = lane_ids {
+                if !lids.is_empty() {
+                    return Err(format!("lane_ids length ({}) != num_docs (0)", lids.len()));
+                }
+            }
+            if let Some(t) = tags {
+                if !t.is_empty() {
+                    return Err(format!("tags length ({}) != num_docs (0)", t.len()));
+                }
+            }
             return Ok(BatchPlan {
                 num_emitted: 0,
                 seq_len,
@@ -558,7 +596,10 @@ impl SequencePackerCore {
         }
         if let Some(t) = tags {
             if t.len() != num_docs {
-                return Err(format!("tags length ({}) != num_docs ({num_docs})", t.len()));
+                return Err(format!(
+                    "tags length ({}) != num_docs ({num_docs})",
+                    t.len()
+                ));
             }
         }
         for w in doc_offsets.windows(2) {
@@ -754,9 +795,13 @@ impl SequencePackerCore {
                         let mut v = Vec::with_capacity(seg.total_len());
                         if seg.tok_len > 0 {
                             if seg.buf_kind == 0 {
-                                v.extend_from_slice(&tokens_concat[seg.start..seg.start + seg.tok_len]);
+                                v.extend_from_slice(
+                                    &tokens_concat[seg.start..seg.start + seg.tok_len],
+                                );
                             } else {
-                                v.extend_from_slice(&carry_tokens[seg.start..seg.start + seg.tok_len]);
+                                v.extend_from_slice(
+                                    &carry_tokens[seg.start..seg.start + seg.tok_len],
+                                );
                             }
                         }
                         if seg.append_eos {
@@ -787,7 +832,9 @@ impl SequencePackerCore {
             let nseg = bin.segments.len();
             let clen = nseg + 1;
             cu_offsets.push(total_cu_elems);
-            total_cu_elems += clen;
+            total_cu_elems = total_cu_elems
+                .checked_add(clen)
+                .ok_or_else(|| "cu_seqlens element count overflow".to_string())?;
             cu_seqlens_lens.push(clen as u32);
             num_docs_out.push(nseg);
             last_tags.push(bin.last_tag);
@@ -835,7 +882,10 @@ impl SequencePackerCore {
         tags: Option<&[u64]>,
     ) -> Result<PackedBatch, String> {
         let plan = self.plan_batch(tokens_concat, doc_offsets, source_ids, lane_ids, tags)?;
-        let total_tok = plan.num_emitted * plan.seq_len;
+        let total_tok = plan
+            .num_emitted
+            .checked_mul(plan.seq_len)
+            .ok_or_else(|| "packed batch token count overflow".to_string())?;
         let mut input_ids = vec![0i64; total_tok];
         let mut position_ids = vec![0i64; total_tok];
         let mut attention_mask = vec![0u8; total_tok];
@@ -911,8 +961,44 @@ impl SequencePackerCore {
         self.bins.get(&lane_id)
     }
 
-    pub fn restore_lane_bins(&mut self, lane_id: i64, map: BTreeMap<Option<i64>, Vec<OpenBin>>) {
-        self.bins.insert(lane_id, map);
+    /// Validate and restore lane open bins. Rejects any bin whose total token length is `>= seq_len`
+    /// so corrupt or mismatched checkpoints can never trigger underflow or OOB output writes.
+    pub fn restore_lane_bins(
+        &mut self,
+        lane_id: i64,
+        map: BTreeMap<Option<i64>, Vec<OpenBin>>,
+    ) -> Result<(), String> {
+        let mut validated: BTreeMap<Option<i64>, Vec<OpenBin>> = BTreeMap::new();
+        for (domain, bins) in map {
+            let mut clean_bins = Vec::with_capacity(bins.len());
+            for bin in bins {
+                let mut computed_len = 0usize;
+                for seg in &bin.segments {
+                    computed_len = computed_len
+                        .checked_add(seg.tokens.len())
+                        .ok_or_else(|| "restored bin token length overflow".to_string())?;
+                }
+                if computed_len == 0 {
+                    continue;
+                }
+                if computed_len >= self.seq_len {
+                    return Err(format!(
+                        "restored open bin length ({computed_len}) must be < seq_len ({})",
+                        self.seq_len
+                    ));
+                }
+                clean_bins.push(OpenBin {
+                    segments: bin.segments,
+                    length: computed_len,
+                    last_tag: bin.last_tag,
+                });
+            }
+            if !clean_bins.is_empty() {
+                validated.insert(domain, clean_bins);
+            }
+        }
+        self.bins.insert(lane_id, validated);
+        Ok(())
     }
 
     pub fn clear(&mut self) {
@@ -926,6 +1012,12 @@ fn finalize_bin_standalone(
     seq_len: usize,
     pad_token_id: i64,
 ) -> PackedSequence {
+    assert!(
+        b.length <= seq_len,
+        "bin length {} exceeds seq_len {}",
+        b.length,
+        seq_len
+    );
     let mut input_ids = vec![pad_token_id; seq_len];
     let mut position_ids = vec![0i64; seq_len];
     let mut attention_mask = vec![0u8; seq_len];
@@ -967,7 +1059,7 @@ fn finalize_bin_standalone(
 #[cfg(feature = "python")]
 pub mod py_bindings {
     use super::*;
-    use crate::pybuf::{ReadOnlyPyBuf, WritablePyBuf};
+    use crate::pybuf::{BufferIntKind, ReadOnlyPyBuf, WritablePyBuf};
     use pyo3::exceptions::{PyRuntimeError, PyValueError};
     use pyo3::prelude::*;
     use pyo3::types::{PyByteArray, PyDict, PyList};
@@ -981,11 +1073,17 @@ pub mod py_bindings {
     }
 
     fn i64_slice_to_bytearray<'py>(py: Python<'py>, data: &[i64]) -> Bound<'py, PyByteArray> {
+        if data.is_empty() {
+            return PyByteArray::new(py, &[]);
+        }
         let raw = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 8) };
         PyByteArray::new(py, raw)
     }
 
     fn i32_slice_to_bytearray<'py>(py: Python<'py>, data: &[i32]) -> Bound<'py, PyByteArray> {
+        if data.is_empty() {
+            return PyByteArray::new(py, &[]);
+        }
         let raw = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
         PyByteArray::new(py, raw)
     }
@@ -1000,12 +1098,18 @@ pub mod py_bindings {
             "position_ids_buf",
             i64_slice_to_bytearray(py, &seq.position_ids),
         )?;
-        d.set_item("cu_seqlens_buf", i32_slice_to_bytearray(py, &seq.cu_seqlens))?;
+        d.set_item(
+            "cu_seqlens_buf",
+            i32_slice_to_bytearray(py, &seq.cu_seqlens),
+        )?;
         d.set_item(
             "attention_mask_buf",
             PyByteArray::new(py, &seq.attention_mask),
         )?;
-        d.set_item("source_ids_buf", i64_slice_to_bytearray(py, &seq.source_ids))?;
+        d.set_item(
+            "source_ids_buf",
+            i64_slice_to_bytearray(py, &seq.source_ids),
+        )?;
         d.set_item("num_docs", seq.num_docs)?;
         let weights = PyDict::new(py);
         for &(sid, w) in &seq.component_weights {
@@ -1019,25 +1123,114 @@ pub mod py_bindings {
 
     fn read_i64_vec_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
         if let Ok(buf) = ReadOnlyPyBuf::acquire(obj) {
-            let len = buf.len_bytes();
-            let itemsize = buf.itemsize();
+            let kind = buf.int_kind().ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "expected native-endian integer buffer, got format={:?} itemsize={}",
+                    buf.format_str(),
+                    buf.itemsize()
+                ))
+            })?;
             let slice = buf.as_send_slice();
             let raw = unsafe { slice.as_bytes() };
-            if itemsize == 8 && len % 8 == 0 {
-                let mut out = vec![0i64; len / 8];
-                for (i, ch) in raw.chunks_exact(8).enumerate() {
-                    out[i] = i64::from_ne_bytes(ch.try_into().unwrap());
-                }
-                return Ok(out);
-            } else if itemsize == 4 && len % 4 == 0 {
-                let mut out = vec![0i64; len / 4];
-                for (i, ch) in raw.chunks_exact(4).enumerate() {
-                    out[i] = i32::from_ne_bytes(ch.try_into().unwrap()) as i64;
-                }
-                return Ok(out);
-            }
+            return match kind {
+                BufferIntKind::I64 => Ok(raw
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| i64::from_ne_bytes(c))
+                    .collect()),
+                BufferIntKind::U64 => raw
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| {
+                        let v = u64::from_ne_bytes(c);
+                        i64::try_from(v).map_err(|_| {
+                            PyValueError::new_err(format!("uint64 value {v} exceeds i64::MAX"))
+                        })
+                    })
+                    .collect(),
+                BufferIntKind::I32 => Ok(raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| i32::from_ne_bytes(c) as i64)
+                    .collect()),
+                BufferIntKind::U32 => Ok(raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_ne_bytes(c) as i64)
+                    .collect()),
+                BufferIntKind::I16 => Ok(raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| i16::from_ne_bytes(c) as i64)
+                    .collect()),
+                BufferIntKind::U16 => Ok(raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_ne_bytes(c) as i64)
+                    .collect()),
+                BufferIntKind::I8 => Ok(raw.iter().map(|&b| (b as i8) as i64).collect()),
+                BufferIntKind::U8 => Ok(raw.iter().map(|&b| b as i64).collect()),
+            };
         }
         obj.extract::<Vec<i64>>()
+    }
+
+    fn read_u64_vec_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+        if let Ok(buf) = ReadOnlyPyBuf::acquire(obj) {
+            let kind = buf.int_kind().ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "expected native-endian integer buffer for tags, got format={:?} itemsize={}",
+                    buf.format_str(),
+                    buf.itemsize()
+                ))
+            })?;
+            let slice = buf.as_send_slice();
+            let raw = unsafe { slice.as_bytes() };
+            return match kind {
+                BufferIntKind::U64 => Ok(raw
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| u64::from_ne_bytes(c))
+                    .collect()),
+                BufferIntKind::I64 => raw
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| {
+                        let v = i64::from_ne_bytes(c);
+                        u64::try_from(v)
+                            .map_err(|_| PyValueError::new_err(format!("negative tag value {v}")))
+                    })
+                    .collect(),
+                BufferIntKind::U32 => Ok(raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_ne_bytes(c) as u64)
+                    .collect()),
+                BufferIntKind::I32 => raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| {
+                        let v = i32::from_ne_bytes(c);
+                        u64::try_from(v)
+                            .map_err(|_| PyValueError::new_err(format!("negative tag value {v}")))
+                    })
+                    .collect(),
+                _ => Err(PyValueError::new_err(
+                    "tags buffer must have 32-bit or 64-bit native integer dtype",
+                )),
+            };
+        }
+        obj.extract::<Vec<u64>>()
     }
 
     #[pyclass(name = "RustSequencePacker", module = "_litdata_rs")]
@@ -1097,7 +1290,7 @@ pub mod py_bindings {
                 .seq_len)
         }
 
-        /// Push a single document (1D int64 buffer or list of ints) and return emitted packed dicts.
+        /// Push a single document (1D integer buffer or list of ints) and return emitted packed dicts.
         #[pyo3(signature = (tokens, *, lane_id=0, source_id=0, tag=0))]
         pub fn push<'py>(
             &self,
@@ -1139,17 +1332,18 @@ pub mod py_bindings {
             tags: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<Bound<'py, PyDict>> {
             let tok_buf = ReadOnlyPyBuf::acquire(tokens_concat)?;
-            if tok_buf.len_bytes() % 8 != 0 {
+            if !tok_buf.is_native_i64() || !tok_buf.len_bytes().is_multiple_of(8) {
                 return Err(PyValueError::new_err(
-                    "tokens_concat must be a contiguous int64 buffer",
+                    "tokens_concat must be a contiguous native int64 buffer",
                 ));
             }
             let off_buf = ReadOnlyPyBuf::acquire(doc_offsets)?;
-            if off_buf.len_bytes() % 8 != 0 {
+            if !off_buf.is_native_i64_or_u64() || !off_buf.len_bytes().is_multiple_of(8) {
                 return Err(PyValueError::new_err(
-                    "doc_offsets must be a contiguous int64/uint64 buffer",
+                    "doc_offsets must be a contiguous native int64/uint64 buffer",
                 ));
             }
+            let off_is_unsigned = off_buf.int_kind() == Some(BufferIntKind::U64);
             let sid_vec = match source_ids {
                 Some(obj) => Some(read_i64_vec_from_py(obj)?),
                 None => None,
@@ -1158,8 +1352,8 @@ pub mod py_bindings {
                 Some(obj) => Some(read_i64_vec_from_py(obj)?),
                 None => None,
             };
-            let tag_vec: Option<Vec<u64>> = match tags {
-                Some(obj) => Some(obj.extract::<Vec<u64>>()?),
+            let tag_vec = match tags {
+                Some(obj) => Some(read_u64_vec_from_py(obj)?),
                 None => None,
             };
 
@@ -1173,12 +1367,21 @@ pub mod py_bindings {
                 let raw_tok = unsafe { tok_slice.as_bytes() };
                 let raw_off = unsafe { off_slice.as_bytes() };
                 let mut offsets = Vec::with_capacity(off_count);
-                for ch in raw_off.chunks_exact(8) {
-                    let v = i64::from_ne_bytes(ch.try_into().unwrap());
-                    if v < 0 {
-                        return Err(format!("negative doc_offset: {v}"));
+                if off_is_unsigned {
+                    for &ch in raw_off.as_chunks::<8>().0 {
+                        let v = u64::from_ne_bytes(ch);
+                        let u = usize::try_from(v)
+                            .map_err(|_| format!("doc_offset {v} exceeds usize::MAX"))?;
+                        offsets.push(u);
                     }
-                    offsets.push(v as usize);
+                } else {
+                    for &ch in raw_off.as_chunks::<8>().0 {
+                        let v = i64::from_ne_bytes(ch);
+                        if v < 0 {
+                            return Err(format!("negative doc_offset: {v}"));
+                        }
+                        offsets.push(v as usize);
+                    }
                 }
 
                 let mut guard = self
@@ -1186,7 +1389,16 @@ pub mod py_bindings {
                     .lock()
                     .map_err(|_| "packer lock poisoned".to_string())?;
 
-                if (raw_tok.as_ptr() as usize) % std::mem::align_of::<i64>() == 0 {
+                if tok_count == 0 {
+                    let plan = guard.plan_batch(
+                        &[],
+                        &offsets,
+                        sid_vec.as_deref(),
+                        lid_vec.as_deref(),
+                        tag_vec.as_deref(),
+                    )?;
+                    Ok((plan, None))
+                } else if (raw_tok.as_ptr() as usize).is_multiple_of(std::mem::align_of::<i64>()) {
                     let typed_tok = unsafe {
                         std::slice::from_raw_parts(raw_tok.as_ptr() as *const i64, tok_count)
                     };
@@ -1200,8 +1412,8 @@ pub mod py_bindings {
                     Ok((plan, None))
                 } else {
                     let mut tmp = Vec::with_capacity(tok_count);
-                    for ch in raw_tok.chunks_exact(8) {
-                        tmp.push(i64::from_ne_bytes(ch.try_into().unwrap()));
+                    for &ch in raw_tok.as_chunks::<8>().0 {
+                        tmp.push(i64::from_ne_bytes(ch));
                     }
                     let plan = guard.plan_batch(
                         &tmp,
@@ -1225,12 +1437,23 @@ pub mod py_bindings {
 
             // Phase 2: allocate exact-sized PyByteArrays ONCE and materialize in parallel
             // directly into their memory with zero intermediate Rust output Vecs!
-            let total_tok = plan.num_emitted * plan.seq_len;
-            let in_ba = alloc_bytearray(py, total_tok * 8)?;
-            let pos_ba = alloc_bytearray(py, total_tok * 8)?;
+            let total_tok = plan
+                .num_emitted
+                .checked_mul(plan.seq_len)
+                .ok_or_else(|| PyValueError::new_err("packed batch token count overflow"))?;
+            let total_i64_bytes = total_tok
+                .checked_mul(8)
+                .ok_or_else(|| PyValueError::new_err("packed batch byte size overflow"))?;
+            let total_cu_bytes = plan
+                .total_cu_elems
+                .checked_mul(4)
+                .ok_or_else(|| PyValueError::new_err("cu_seqlens byte size overflow"))?;
+
+            let in_ba = alloc_bytearray(py, total_i64_bytes)?;
+            let pos_ba = alloc_bytearray(py, total_i64_bytes)?;
             let mask_ba = alloc_bytearray(py, total_tok)?;
-            let sid_ba = alloc_bytearray(py, total_tok * 8)?;
-            let cu_ba = alloc_bytearray(py, plan.total_cu_elems * 4)?;
+            let sid_ba = alloc_bytearray(py, total_i64_bytes)?;
+            let cu_ba = alloc_bytearray(py, total_cu_bytes)?;
 
             if plan.num_emitted > 0 {
                 let in_wbuf = WritablePyBuf::acquire(in_ba.as_any())?;
@@ -1249,6 +1472,7 @@ pub mod py_bindings {
                 py.detach(|| {
                     let typed_tok: &[i64] = match aligned_tmp.as_deref() {
                         Some(v) => v,
+                        None if tok_count == 0 => &[],
                         None => unsafe {
                             let raw = tok_slice2.as_bytes();
                             std::slice::from_raw_parts(raw.as_ptr() as *const i64, tok_count)
@@ -1363,11 +1587,7 @@ pub mod py_bindings {
 
         /// Restore lane state from `PackOp.lane_state` or `SequencePacker.to_state` dict.
         #[pyo3(signature = (state, *, lane_id=0))]
-        pub fn from_state(
-            &self,
-            state: &Bound<'_, PyAny>,
-            lane_id: i64,
-        ) -> PyResult<()> {
+        pub fn from_state(&self, state: &Bound<'_, PyAny>, lane_id: i64) -> PyResult<()> {
             let domains_any = state.get_item("domains")?;
             let domains_dict = domains_any.cast::<PyDict>()?;
             let mut restored: BTreeMap<Option<i64>, Vec<OpenBin>> = BTreeMap::new();
@@ -1376,11 +1596,9 @@ pub mod py_bindings {
                 let domain = if k_str == "__none__" {
                     None
                 } else {
-                    Some(
-                        k_str
-                            .parse::<i64>()
-                            .map_err(|e| PyValueError::new_err(format!("invalid domain key {k_str:?}: {e}")))?,
-                    )
+                    Some(k_str.parse::<i64>().map_err(|e| {
+                        PyValueError::new_err(format!("invalid domain key {k_str:?}: {e}"))
+                    })?)
                 };
                 let mut bins = Vec::new();
                 for bin_any in v_any.try_iter()? {
@@ -1392,7 +1610,9 @@ pub mod py_bindings {
                         let seg_obj = seg_any?;
                         let tokens: Vec<i64> = seg_obj.get_item("tokens")?.extract()?;
                         let source_id: i64 = seg_obj.get_item("source_id")?.extract()?;
-                        length += tokens.len();
+                        length = length
+                            .checked_add(tokens.len())
+                            .ok_or_else(|| PyValueError::new_err("restored bin length overflow"))?;
                         segments.push(PackSegment { tokens, source_id });
                     }
                     let last_tag: u64 = match bin_obj.get_item("last_tag") {
@@ -1411,7 +1631,9 @@ pub mod py_bindings {
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("packer lock poisoned"))?;
-            guard.restore_lane_bins(lane_id, restored);
+            guard
+                .restore_lane_bins(lane_id, restored)
+                .map_err(PyValueError::new_err)?;
             Ok(())
         }
 
@@ -1480,10 +1702,6 @@ mod tests {
 
     #[test]
     fn test_first_fit_vs_best_fit() {
-        // Bins of capacity 10:
-        // Doc 0: len 4 -> bin 0 (len 4, rem 6)
-        // Doc 1: len 7 -> bin 1 (len 7, rem 3)
-        // Doc 2: len 3 -> first_fit picks bin 0 (len 7), best_fit picks bin 1 (len 10 -> emits!)
         let mut ff = SequencePackerCore::new(
             10,
             Strategy::FirstFit,
@@ -1548,46 +1766,148 @@ mod tests {
     }
 
     #[test]
-    fn test_push_batch_matches_single_push() {
+    fn test_push_batch_matches_single_push_edge_cases() {
+        // Includes empty docs, exact seq_len docs, seq_len-1 docs, and oversized docs with EOS!
         let docs: Vec<Vec<i64>> = vec![
+            vec![],
             vec![1, 2, 3],
             vec![4, 5, 6, 7, 8],
-            vec![9, 10],
-            vec![11, 12, 13, 14, 15, 16, 17],
-            vec![18],
+            vec![9, 10, 11, 12, 13, 14], // exact seq_len=6 -> 7 with EOS!
+            vec![],
+            vec![15, 16, 17, 18, 19, 20, 21, 22],
+            vec![23],
         ];
-        let sids = vec![0i64, 1, 0, 2, 1];
+        let sids = vec![0i64, 0, 1, 0, 2, 2, 1];
         for strat in [Strategy::Wrap, Strategy::FirstFit, Strategy::BestFit] {
-            let mut single =
-                SequencePackerCore::new(6, strat, -1, Some(999), 3, false, true, Homogeneity::None)
+            for trunc in [false, true] {
+                for eos in [None, Some(999)] {
+                    let mut single = SequencePackerCore::new(
+                        6,
+                        strat,
+                        -1,
+                        eos,
+                        3,
+                        false,
+                        trunc,
+                        Homogeneity::None,
+                    )
                     .unwrap();
-            let mut batch_p =
-                SequencePackerCore::new(6, strat, -1, Some(999), 3, false, true, Homogeneity::None)
+                    let mut batch_p = SequencePackerCore::new(
+                        6,
+                        strat,
+                        -1,
+                        eos,
+                        3,
+                        false,
+                        trunc,
+                        Homogeneity::None,
+                    )
                     .unwrap();
 
-            let mut single_out = Vec::new();
-            for (i, d) in docs.iter().enumerate() {
-                single_out.extend(single.push(0, d, sids[i], i as u64));
-            }
+                    let mut single_out = Vec::new();
+                    for (i, d) in docs.iter().enumerate() {
+                        single_out.extend(single.push(0, d, sids[i], i as u64));
+                    }
 
-            let mut concat = Vec::new();
-            let mut offsets = vec![0usize];
-            for d in &docs {
-                concat.extend_from_slice(d);
-                offsets.push(concat.len());
-            }
-            let batch_out = batch_p
-                .push_batch(&concat, &offsets, Some(&sids), None, None)
-                .unwrap();
+                    let mut concat = Vec::new();
+                    let mut offsets = vec![0usize];
+                    for d in &docs {
+                        concat.extend_from_slice(d);
+                        offsets.push(concat.len());
+                    }
+                    let batch_out = batch_p
+                        .push_batch(&concat, &offsets, Some(&sids), None, None)
+                        .unwrap();
 
-            assert_eq!(batch_out.num_emitted, single_out.len());
-            for (i, s) in single_out.iter().enumerate() {
-                let lo = i * 6;
-                assert_eq!(&batch_out.input_ids[lo..lo + 6], &s.input_ids[..]);
-                assert_eq!(&batch_out.position_ids[lo..lo + 6], &s.position_ids[..]);
-                assert_eq!(&batch_out.attention_mask[lo..lo + 6], &s.attention_mask[..]);
-                assert_eq!(&batch_out.source_ids[lo..lo + 6], &s.source_ids[..]);
+                    assert_eq!(batch_out.num_emitted, single_out.len());
+                    for (i, s) in single_out.iter().enumerate() {
+                        let lo = i * 6;
+                        assert_eq!(&batch_out.input_ids[lo..lo + 6], &s.input_ids[..]);
+                        assert_eq!(&batch_out.position_ids[lo..lo + 6], &s.position_ids[..]);
+                        assert_eq!(&batch_out.attention_mask[lo..lo + 6], &s.attention_mask[..]);
+                        assert_eq!(&batch_out.source_ids[lo..lo + 6], &s.source_ids[..]);
+                    }
+                    // Flushed remainders must also match!
+                    let f1 = single.flush_lane(0, true);
+                    let f2 = batch_p.flush_lane(0, true);
+                    assert_eq!(f1.len(), f2.len());
+                    for (a, b) in f1.iter().zip(f2.iter()) {
+                        assert_eq!(a.input_ids, b.input_ids);
+                        assert_eq!(a.position_ids, b.position_ids);
+                        assert_eq!(a.cu_seqlens, b.cu_seqlens);
+                        assert_eq!(a.attention_mask, b.attention_mask);
+                        assert_eq!(a.source_ids, b.source_ids);
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn test_restore_lane_bins_rejects_oversized_and_bounds_seq_len() {
+        assert!(SequencePackerCore::new(
+            0,
+            Strategy::Wrap,
+            0,
+            None,
+            4,
+            false,
+            false,
+            Homogeneity::None
+        )
+        .is_err());
+        assert!(SequencePackerCore::new(
+            (i32::MAX as usize) + 1,
+            Strategy::Wrap,
+            0,
+            None,
+            4,
+            false,
+            false,
+            Homogeneity::None
+        )
+        .is_err());
+
+        let mut p = SequencePackerCore::new(
+            4,
+            Strategy::Wrap,
+            0,
+            None,
+            4,
+            false,
+            false,
+            Homogeneity::None,
+        )
+        .unwrap();
+
+        // Reject bin with length == seq_len (would infinite-loop in Wrap)
+        let mut bad_eq = BTreeMap::new();
+        bad_eq.insert(
+            None,
+            vec![OpenBin {
+                segments: vec![PackSegment {
+                    tokens: vec![1, 2, 3, 4],
+                    source_id: 0,
+                }],
+                length: 4,
+                last_tag: 1,
+            }],
+        );
+        assert!(p.restore_lane_bins(0, bad_eq).is_err());
+
+        // Reject bin with length > seq_len (would overflow output buffer!)
+        let mut bad_gt = BTreeMap::new();
+        bad_gt.insert(
+            None,
+            vec![OpenBin {
+                segments: vec![PackSegment {
+                    tokens: vec![1, 2, 3, 4, 5],
+                    source_id: 0,
+                }],
+                length: 5,
+                last_tag: 1,
+            }],
+        );
+        assert!(p.restore_lane_bins(0, bad_gt).is_err());
     }
 }

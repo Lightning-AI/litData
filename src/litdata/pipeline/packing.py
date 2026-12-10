@@ -137,6 +137,15 @@ class _OpenBin:
         )
 
 
+def _to_int64_1d(raw: Any) -> np.ndarray:
+    """Convert a 1D numpy array, torch.Tensor (CPU/CUDA), or integer sequence to contiguous int64."""
+    if isinstance(raw, np.ndarray):
+        return np.ascontiguousarray(raw, dtype=np.int64).reshape(-1)
+    if hasattr(raw, "detach") and hasattr(raw, "cpu"):  # torch.Tensor
+        return np.ascontiguousarray(raw.detach().cpu().numpy(), dtype=np.int64).reshape(-1)
+    return np.ascontiguousarray(raw, dtype=np.int64).reshape(-1)
+
+
 def _decode_rust_packed_entry(entry: Mapping[str, Any], *, include_source_ids: bool) -> dict[str, Any]:
     out: dict[str, Any] = {
         "input_ids": np.frombuffer(entry["input_ids_buf"], dtype=np.int64),
@@ -240,13 +249,13 @@ class SequencePacker:
 
     def push(
         self,
-        tokens: np.ndarray | Sequence[int],
+        tokens: Any,
         *,
         source_id: int = 0,
         lane_id: int = 0,
     ) -> list[dict[str, Any]]:
         """Push one document's token sequence and return any completed packed blocks."""
-        arr = np.ascontiguousarray(tokens, dtype=np.int64).reshape(-1)
+        arr = _to_int64_1d(tokens)
         if arr.size == 0:
             return []
 
@@ -339,13 +348,13 @@ class SequencePacker:
             if (
                 isinstance(docs, tuple)
                 and len(docs) == 2
-                and isinstance(docs[0], np.ndarray)
-                and isinstance(docs[1], np.ndarray)
+                and (isinstance(docs[0], np.ndarray) or hasattr(docs[0], "detach"))
+                and (isinstance(docs[1], np.ndarray) or hasattr(docs[1], "detach"))
             ):
-                tokens_concat = np.ascontiguousarray(docs[0], dtype=np.int64).reshape(-1)
-                doc_offsets = np.ascontiguousarray(docs[1], dtype=np.int64).reshape(-1)
+                tokens_concat = _to_int64_1d(docs[0])
+                doc_offsets = _to_int64_1d(docs[1])
             else:
-                seq_docs = [np.ascontiguousarray(d, dtype=np.int64).reshape(-1) for d in docs]
+                seq_docs = [_to_int64_1d(d) for d in docs]
                 offsets = np.empty(len(seq_docs) + 1, dtype=np.int64)
                 offsets[0] = 0
                 for i, d in enumerate(seq_docs):
@@ -353,8 +362,8 @@ class SequencePacker:
                 tokens_concat = np.concatenate(seq_docs) if seq_docs else np.empty(0, dtype=np.int64)
                 doc_offsets = offsets
 
-            sids = np.ascontiguousarray(source_ids, dtype=np.int64).reshape(-1) if source_ids is not None else None
-            lids = np.ascontiguousarray(lane_ids, dtype=np.int64).reshape(-1) if lane_ids is not None else None
+            sids = _to_int64_1d(source_ids) if source_ids is not None else None
+            lids = _to_int64_1d(lane_ids) if lane_ids is not None else None
 
             raw = self._rust.push_batch(tokens_concat, doc_offsets, source_ids=sids, lane_ids=lids)
             n_out = int(raw["num_emitted"])
@@ -406,16 +415,32 @@ class SequencePacker:
         if (
             isinstance(docs, tuple)
             and len(docs) == 2
-            and isinstance(docs[0], np.ndarray)
-            and isinstance(docs[1], np.ndarray)
+            and (isinstance(docs[0], np.ndarray) or hasattr(docs[0], "detach"))
+            and (isinstance(docs[1], np.ndarray) or hasattr(docs[1], "detach"))
         ):
-            tokens_concat, doc_offsets = docs
-            n_docs = max(0, len(doc_offsets) - 1)
+            tokens_concat = _to_int64_1d(docs[0])
+            doc_offsets = _to_int64_1d(docs[1])
+            if doc_offsets.size > 0:
+                if int(doc_offsets[0]) < 0 or int(doc_offsets[0]) > tokens_concat.size:
+                    raise ValueError(f"invalid doc_offsets[0]={int(doc_offsets[0])}")
+                for i in range(doc_offsets.size - 1):
+                    lo, hi = int(doc_offsets[i]), int(doc_offsets[i + 1])
+                    if lo < 0 or lo > hi or hi > tokens_concat.size:
+                        raise ValueError(
+                            f"invalid doc_offsets slice [{lo}..{hi}] for tokens_concat len {tokens_concat.size}"
+                        )
+            n_docs = max(0, doc_offsets.size - 1)
             doc_iter: Sequence[Any] = [
                 tokens_concat[int(doc_offsets[i]) : int(doc_offsets[i + 1])] for i in range(n_docs)
             ]
         else:
             doc_iter = docs
+            n_docs = len(doc_iter)
+
+        if source_ids is not None and len(source_ids) != n_docs:
+            raise ValueError(f"source_ids length ({len(source_ids)}) != num_docs ({n_docs})")
+        if lane_ids is not None and len(lane_ids) != n_docs:
+            raise ValueError(f"lane_ids length ({len(lane_ids)}) != num_docs ({n_docs})")
 
         emitted: list[dict[str, Any]] = []
         for i, d in enumerate(doc_iter):
@@ -506,7 +531,20 @@ class SequencePacker:
         domain_map: dict[Any, list[_OpenBin]] = defaultdict(list)
         for key, raw_bins in state.get("domains", {}).items():
             domain: Any = None if key == "__none__" else int(key)
-            domain_map[domain] = [_OpenBin.from_state(b) for b in raw_bins]
+            restored_bins: list[_OpenBin] = []
+            for raw_b in raw_bins:
+                b = _OpenBin.from_state(raw_b)
+                computed_len = sum(len(s.tokens) for s in b.segments)
+                if computed_len == 0:
+                    continue
+                if computed_len >= self.max_seq_len:
+                    raise ValueError(
+                        f"restored open bin length ({computed_len}) must be < max_seq_len ({self.max_seq_len})"
+                    )
+                b.length = computed_len
+                restored_bins.append(b)
+            if restored_bins:
+                domain_map[domain] = restored_bins
         self._bins[lane_id] = domain_map
 
 

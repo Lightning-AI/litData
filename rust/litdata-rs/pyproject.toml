@@ -6,6 +6,7 @@ build-backend = "maturin"
 name = "litdata-rs"
 version = "0.1.0"
 description = "Optional GIL-free Rust acceleration layer for Lightning-AI/litData"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 classifiers = [

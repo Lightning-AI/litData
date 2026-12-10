@@ -121,17 +121,14 @@ _TORCH_DTYPE_TO_RUST_ID: dict[torch.dtype, int] = {
     torch.int64: 17,
     torch.bool: 19,
 }
-for _rust_tname, _rust_tid in (("uint16", 20), ("uint32", 21), ("uint64", 22)):
-    _rust_td = getattr(torch, _rust_tname, None)
-    if _rust_td is not None:
-        _TORCH_DTYPE_TO_RUST_ID[_rust_td] = _rust_tid
+_rust_u16 = getattr(torch, "uint16", None)
+if _rust_u16 is not None:
+    _TORCH_DTYPE_TO_RUST_ID[_rust_u16] = 20
 
 
 def _tensor_to_writable_buf(t: torch.Tensor) -> np.ndarray:
-    """Return a zero-copy writable C-contiguous NumPy view of a CPU tensor (bfloat16 safe)."""
-    if t.dtype == torch.bfloat16:
-        return t.view(torch.uint8).numpy()
-    return t.numpy()
+    """Return a zero-copy writable C-contiguous uint8 NumPy view of a CPU tensor (bfloat16 & 0-elem safe)."""
+    return t.reshape(-1).view(torch.uint8).numpy()
 
 
 _RUST_BUILTIN_DESER: dict[type, Any] = {
@@ -882,8 +879,10 @@ class BaseItemLoader(ABC):
         # Precompute the per-leaf serializer list and the data spec so the per-item `deserialize`
         # hot path avoids a dict lookup per leaf and a config lookup per item.
         self._serializers_list = [self._serializers[data_format] for data_format in self._data_format]
-        self._rust_field_specs = None
-        self._rust_ring_compatible = False
+        self._rust_field_specs: list[str] | None = None
+        self._rust_ring_compatible: bool = False
+        if hasattr(self, "_rust_ready_paths"):
+            self._rust_ready_paths.clear()
         self._custom_serializer_indices = tuple(custom_indices)
         self._has_custom_serializers = bool(self._custom_serializer_indices)
         self._data_spec = self._config["data_spec"]
@@ -2481,6 +2480,7 @@ class PyTreeLoader(BaseItemLoader):
         # Re-check builtin `deserialize` identity so monkeypatched spies/hooks are never bypassed.
         any_patched = any(
             (type(ser) in _RUST_BUILTIN_DESER and type(ser).deserialize is not _RUST_BUILTIN_DESER[type(ser)])
+            or "deserialize" in ser.__dict__
             for ser in slist
         )
         specs = getattr(self, "_rust_field_specs", None)
@@ -2495,6 +2495,7 @@ class PyTreeLoader(BaseItemLoader):
                 i in custom_set
                 or callable(getattr(ser, "deserialize_into", None))
                 or (ser_type in _RUST_BUILTIN_DESER and ser_type.deserialize is not _RUST_BUILTIN_DESER[ser_type])
+                or "deserialize" in ser.__dict__
             ):
                 out.append("raw")
                 ring_ok = False
@@ -2610,6 +2611,8 @@ class PyTreeLoader(BaseItemLoader):
 
         self._ensure_rust_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
         table_indices = [idx - begin if idx >= begin else idx for idx in indices]
+        if any(t < 0 for t in table_indices):
+            return False
         expected_num_items = int(self._chunks[chunk_index]["chunk_size"])
         return bool(
             rs.read_pytree_batch_into(
@@ -2654,6 +2657,8 @@ class PyTreeLoader(BaseItemLoader):
         field_specs, _ = self._get_rust_field_specs()
         self._ensure_rust_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
         table_indices = [idx - begin if idx >= begin else idx for idx in indices]
+        if any(t < 0 for t in table_indices):
+            return None
         expected_num_items = int(self._chunks[chunk_index]["chunk_size"])
 
         cols = rs.read_pytree_items(
@@ -3341,6 +3346,8 @@ class TokensLoader(BaseItemLoader):
         chunk_index = _as_chunk_index(chunk_index)
         rs = get_rust_module()
         if rs is not None:
+            if index < begin:
+                return False
             if chunk_filepath not in self._chunk_filepaths:
                 self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
                 self._chunk_filepaths[chunk_filepath] = True
@@ -3385,6 +3392,8 @@ class TokensLoader(BaseItemLoader):
         chunk_index = _as_chunk_index(chunk_index)
         rs = get_rust_module()
         if rs is not None:
+            if any(idx < begin for idx in indices):
+                return False
             if chunk_filepath not in self._chunk_filepaths:
                 self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
                 self._chunk_filepaths[chunk_filepath] = True
@@ -3419,6 +3428,8 @@ class TokensLoader(BaseItemLoader):
         rs = get_rust_module()
         if rs is None or not indices or self._block_size is None or self._dtype is None:
             return None
+        if any(idx < begin for idx in indices):
+            return None
         chunk_index = _as_chunk_index(chunk_index)
         if chunk_filepath not in self._chunk_filepaths:
             self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
@@ -3436,6 +3447,7 @@ class TokensLoader(BaseItemLoader):
 
     def delete(self, chunk_index: int, chunk_filepath: str) -> None:
         chunk_index = _as_chunk_index(chunk_index)
+        self._chunk_filepaths.pop(chunk_filepath, None)
         rs = get_rust_module()
         if rs is not None:
             rs.evict_chunk(chunk_filepath)
