@@ -824,14 +824,14 @@ def test_sequence_packer_hardening_edge_cases_dtypes_and_concurrency(
     if torch.cuda.is_available():
         raw_inputs.append(torch.tensor([40, 41, 42], dtype=torch.int64, device="cuda:0"))
 
-    for strat in ("wrap", "first_fit", "best_fit"):
+    for packing_strategy in ("wrap", "first_fit", "best_fit"):
         for trunc in (False, True):
             results = {}
             for mode in ("0", "1"):
                 monkeypatch.setenv("LITDATA_USE_RUST", mode)
                 packer = SequencePacker(
                     max_seq_len=8,
-                    strategy=strat,
+                    strategy=packing_strategy,
                     eos_token_id=None,
                     pad_token_id=-1,
                     truncate_long=trunc,
@@ -1219,3 +1219,44 @@ def test_fused_jpeg_pinned_ring_and_cuda_prefetch_rust_parity(
     _assert_nested_equal(out_by_mode["0"], out_by_mode["1"])
     assert out_by_mode["1"][0]["image"].shape == (4, 3, 48, 48)
     assert out_by_mode["1"][0]["image"].dtype == torch.uint8
+
+
+def test_streaming_ingest_multi_wave_parity_and_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-wave bounded-memory streaming ingest matches Python and cleans up all staged files on error."""
+    _require_rust()
+    src = tmp_path / "src"
+    src.mkdir()
+    paths = []
+    keys = []
+    for i in range(60):
+        p = src / f"f_{i:03d}.bin"
+        p.write_bytes(f"wave-payload-{i:03d}".encode())
+        paths.append(p)
+        keys.append(f"cls/{i:03d}")
+
+    out_rs = tmp_path / "out_rs"
+    out_py = tmp_path / "out_py"
+    monkeypatch.setenv("LITDATA_USE_RUST", "1")
+    r_rs = ingest_files_to_chunks(paths, out_rs, keys=keys, chunk_size=2, schema="key_bytes")
+    assert r_rs["backend"] == "rust"
+    assert len(r_rs["chunks"]) == 30
+
+    monkeypatch.setenv("LITDATA_USE_RUST", "0")
+    r_py = ingest_files_to_chunks(paths, out_py, keys=keys, chunk_size=2, schema="key_bytes")
+    assert r_py["backend"] == "python"
+    assert len(r_py["chunks"]) == 30
+
+    _assert_nested_equal(
+        list(StreamingDataset(str(out_rs), shuffle=False)),
+        list(StreamingDataset(str(out_py), shuffle=False)),
+    )
+
+    # Error in a later wave after earlier waves already staged `.tmp` chunks leaves zero leftovers.
+    out_err = tmp_path / "out_err"
+    monkeypatch.setenv("LITDATA_USE_RUST", "1")
+    with pytest.raises(RuntimeError):
+        ingest_files_to_chunks([*paths, src / "missing.bin"], out_err, chunk_size=2, schema="key_bytes")
+    assert list(out_err.iterdir()) == []

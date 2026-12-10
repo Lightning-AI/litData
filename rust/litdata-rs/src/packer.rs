@@ -830,12 +830,12 @@ impl SequencePackerCore {
 
         for bin in &emitted {
             let nseg = bin.segments.len();
-            let clen = nseg + 1;
+            let cu_len = nseg + 1;
             cu_offsets.push(total_cu_elems);
             total_cu_elems = total_cu_elems
-                .checked_add(clen)
+                .checked_add(cu_len)
                 .ok_or_else(|| "cu_seqlens element count overflow".to_string())?;
-            cu_seqlens_lens.push(clen as u32);
+            cu_seqlens_lens.push(cu_len as u32);
             num_docs_out.push(nseg);
             last_tags.push(bin.last_tag);
             lane_ids_out.push(bin.lane_id);
@@ -1263,11 +1263,11 @@ pub mod py_bindings {
             truncate_long: bool,
             homogeneity: &str,
         ) -> PyResult<Self> {
-            let strat = Strategy::parse(strategy).map_err(PyValueError::new_err)?;
+            let parsed_strategy = Strategy::parse(strategy).map_err(PyValueError::new_err)?;
             let homog = Homogeneity::parse(homogeneity).map_err(PyValueError::new_err)?;
             let core = SequencePackerCore::new(
                 seq_len,
-                strat,
+                parsed_strategy,
                 pad_token_id,
                 eos_token_id,
                 num_bins,
@@ -1778,12 +1778,12 @@ mod tests {
             vec![23],
         ];
         let sids = vec![0i64, 0, 1, 0, 2, 2, 1];
-        for strat in [Strategy::Wrap, Strategy::FirstFit, Strategy::BestFit] {
+        for strategy_mode in [Strategy::Wrap, Strategy::FirstFit, Strategy::BestFit] {
             for trunc in [false, true] {
                 for eos in [None, Some(999)] {
                     let mut single = SequencePackerCore::new(
                         6,
-                        strat,
+                        strategy_mode,
                         -1,
                         eos,
                         3,
@@ -1794,7 +1794,7 @@ mod tests {
                     .unwrap();
                     let mut batch_p = SequencePackerCore::new(
                         6,
-                        strat,
+                        strategy_mode,
                         -1,
                         eos,
                         3,

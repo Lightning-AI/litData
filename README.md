@@ -2972,11 +2972,26 @@ Adding `pinned_ring_size=32`, `prefetch_device="cuda"`, and `FusedJPEGDecoder` (
 | Text 4096-token blocks (`bs=64`, Py3.14t `GIL=0`) | 1,591 MTok/s | 439 MTok/s | **2,157 MTok/s** (`8.04 GiB/s`) | **+35.6%** vs thread, **4.92×** vs process |
 | Text 4096-token blocks (`bs=256`, Py3.14t `GIL=0`) | 2,581 MTok/s | — | **2,947 MTok/s** (`10.98 GiB/s`) | **+14.2%** vs thread |
 
+### Optional Rust acceleration (`litdata-rs`)
+
+Installing the optional [`litdata-rs`](rust/litdata-rs/README.md) extension (`_litdata_rs`, PyO3 `gil_used = false`) accelerates hot chunk-reading, zstd decompression, sequence packing, deterministic Feistel lane permutation, and parallel tar/file chunk ingestion while keeping core `litdata` a pure-Python `py3-none-any` wheel (control via `LITDATA_USE_RUST=auto|1|0`):
+
+| Workload (NVIDIA H200, `LITDATA_USE_RUST=0` → `1`) | Py3.13 (GIL) | Py3.14t (`PYTHON_GIL=0`) |
+| --- | ---: | ---: |
+| `TokensLoader` (`text_4096`, shuffled → H200) | 363 → **2,536 MTok/s** (**7.0×**) | 2,612 → **6,791 MTok/s** (**2.6×**) |
+| `TokensLoader` (`text_4096`, sequential → H200) | 332 → **2,544 MTok/s** (**7.7×**) | 2,848 → **7,355 MTok/s** (**2.6×**, `27.4 GiB/s`) |
+| `PyTreeLoader` (`LDFZ01` framed-zstd → H200) | 344 → **119.7k samples/s** (**348×**) | 2,046 → **171.4k samples/s** (**83.8×**) |
+| `SequencePacker` (`wrap` / `best_fit`, 25M tokens) | 28.1 / 32.8 → **66.4 / 65.4 MTok/s** (**2.4× / 2.0×**) | 29.6 / 34.7 → **70.3 / 69.8 MTok/s** (**2.4× / 2.0×**) |
+| `feistel_permute` (`batch` / `range`, 500k indices) | 0.15 / 0.14 → **30.9 / 30.2M idx/s** (**~210×**) | 0.13 / 0.13 → **34.6 / 39.5M idx/s** (**266×–304×**) |
+| Tar ingest → `LDFZ01` zstd `.bin` (8,000 files) | 19.5k → **547.8k files/s** (**28.1×**) | 24.0k → **676.0k files/s** (**28.1×**, `1.98 GB/s`) |
+
 ## Cloud &amp; NFS streaming
 
 ### Optimized chunks (ImageNet-1.2M)
 
-Streaming ImageNet-1.2M (1,281,167 images) from AWS S3:
+Streaming ImageNet-1.2M (1,281,167 full-resolution JPEGs, `batch_size=256`, `RandomResizedCrop(224)` + `RandomHorizontalFlip()`).
+
+From **AWS S3** (legacy baseline, `backend="process"` / `torchvision.transforms.v2`):
 
 | Framework | 1st epoch (`float32`) | 2nd epoch (`float32`) | 1st epoch (`float16`) | 2nd epoch (`float16`) |
 | --- | ---: | ---: | ---: | ---: |
@@ -2984,32 +2999,51 @@ Streaming ImageNet-1.2M (1,281,167 images) from AWS S3:
 | WebDataset | 3,134 img/s | 3,924 img/s | 3,343 img/s | 4,424 img/s |
 | MosaicML | 2,898 img/s | 5,099 img/s | 2,809 img/s | 5,158 img/s |
 
-Other storage backends:
+With the **modern LitData stack** (`backend="thread"` + `FusedJPEGDecoder` native libjpeg-turbo ROI + `PinnedBatchRing` + `AsyncCUDAPrefetcher` + `litdata-rs`) on an 8× NVIDIA H200 host (192 vCPUs, single H200 target, full 1,281,024-image epochs):
+
+| Storage &amp; Pipeline | Python | Workers (`ring`) | 1st epoch (cold) | 2nd epoch (warm cache) | Output |
+| --- | --- | --- | ---: | ---: | --- |
+| **Cloudflare R2** — Baseline (`process` + `torchvision.v2`, `float32` / `float16`) | Py3.13 | 32 | 2,883 / 3,312 img/s | 5,258 / 6,894 img/s | `fp32` / `fp16` (CPU) |
+| **Cloudflare R2** — Fast Stack Pure-CPU (`FusedJPEGDecoder`, `float32`) | Py3.14t `GIL=0` | 32 | 3,464 img/s | **7,218** img/s | `fp32` (CPU) |
+| **Cloudflare R2** — Fast Stack GPU (`float32` / `float16` / `uint8`) | Py3.13 | 32 (`r=32`) | 4,368 / 4,602 / 4,225 img/s | 6,518 / 6,439 / 6,798 img/s | `fp32` / `fp16` / `uint8` (H200) |
+| **Cloudflare R2** — Fast Stack GPU (`float32` / `float16` / `uint8`) | Py3.14t `GIL=0` | 32 (`r=64`) | 3,937 / 4,562 / 4,227 img/s | **11,982** / **12,670** / **12,754** img/s | `fp32` / `fp16` / `uint8` (H200) |
+| **Cloudflare R2** — Fast Stack GPU (cold R2 sweet spot / warm peak) | Py3.14t `GIL=0` | 16 (`r=32`) / 64 (`r=128`) | **4,609** img/s (16w) | **21,602** img/s (64w, `59.3s`/epoch) | `fp32` (H200) |
+| **Local NVMe** (`posix_fast`) — Fast Stack GPU (`float32` / `float16` / `uint8`) | Py3.14t `GIL=0` | 64 (`r=128`) | — | **21,199** / **20,539** / **20,848** img/s | `fp32` / `fp16` / `uint8` (H200) |
+| **Local NVMe** (`posix_fast`) — Fast Stack Pure-CPU (`float32`, no GPU) | Py3.14t `GIL=0` | 64 | — | **9,495** img/s | `fp32` (CPU) |
+
+> **Notes:** Cloudflare R2 cold 1st-epoch throughput was measured over `fuse.litfs` via `local:` (`LocalDownloaderWithCache` into local NVMe `cache_dir`), where host FUSE read bandwidth peaks at ~774 MB/s (~6.7k img/s wire ceiling) at 16 concurrent readers. On free-threaded Python 3.14t (`PYTHON_GIL=0`), size `pinned_ring_size >= 2 * num_workers` (e.g., `128` for 64 workers) to avoid ring-slot starvation (+67% over `ring=32`). GPU arms transfer decoded `uint8` batches via `PinnedBatchRing` + `AsyncCUDAPrefetcher` and perform `RandomHorizontalFlip`, permute, and `float32`/`float16` scaling on H200; pure-CPU rows are included for direct CPU-tensor comparison.
+
+Other storage backends (legacy reference):
 
 | Storage backend | Setup | Throughput |
 | --- | --- | ---: |
-| **Cloudflare R2** | ImageNet-1.2M (`float32`, 1st / 2nd epoch) | **5,335** / **5,630** img/s |
+| **Cloudflare R2** (legacy README) | ImageNet-1.2M (`float32`, 1st / 2nd epoch) | 5,335 / 5,630 img/s |
 | **Vast NFS** (POSIX-fast mmap, decode only) | Synthetic ImageNet-scale, 48 workers | **18.2k** img/s |
 | **Vast NFS** (POSIX-fast mmap, decode only) | Synthetic ImageNet-scale, 208 workers | **35.8k** img/s |
 
 ### Raw files (`StreamingRawDataset`)
 
-Streaming raw ImageNet-1.2M files directly without an `optimize()` step:
+Streaming raw ImageNet files directly without an `optimize()` step:
 
-| Storage | Without transform | With transform |
-| --- | ---: | ---: |
-| AWS S3 | ~6,400 ± 100 img/s | ~3,200 ± 100 img/s |
-| Google Cloud Storage | ~5,650 ± 100 img/s | ~3,100 ± 100 img/s |
+| Storage | Without transform | With `torchvision` transform | With `FusedJPEGDecoder` |
+| --- | ---: | ---: | ---: |
+| AWS S3 (same-region legacy) | ~6,400 ± 100 img/s | ~3,200 ± 100 img/s | — |
+| AWS S3 `raw/val` (50K imgs, cross-region `dfw1`→`us-east-1`, 64w) | 2,901 img/s | 3,215 img/s | **4,210 img/s** (+31%) |
+| Google Cloud Storage (legacy) | ~5,650 ± 100 img/s | ~3,100 ± 100 img/s | — |
 
 ## Time to optimize
 
-Converting 1.2 million ImageNet images into streaming shards (lower is better):
+Converting 1.28 million full-resolution ImageNet images into 64 MiB streaming shards (lower is better):
 
-| Framework | Train conversion | Val conversion | Dataset size | Files |
+| Framework / Mode | Train conversion (1.28M) | Val conversion (50K) | Dataset size | Files |
 | --- | ---: | ---: | ---: | ---: |
-| **LitData** | **10:05 min** | **00:30 min** | **143.1 GB** | 2,339 |
-| WebDataset | 32:36 min | 01:22 min | 147.8 GB | 1,144 |
-| MosaicML | 49:49 min | 01:04 min | 143.1 GB | 2,298 |
+| **LitData (`litdata-rs` `ingest_files_to_chunks`, streaming, 192 threads)**\* | **02:05 min** (`10,237 img/s`, 4.1 GB RSS) | **00:04 min** (`12,725 img/s`, 2.2 GB RSS) | **146.9 GB** (`136.8 GiB`) | 2,194 |
+| **LitData (`litdata.optimize()`, 128 workers, `max_quality=None`)** | **07:03 min** (`3,030 img/s`, 3.8 GB RSS) | **00:14 min** (`3,675 img/s`) | **146.9 GB** (`136.8 GiB`) | 2,320 |
+| LitData (legacy README) | 10:05 min | 00:30 min | 143.1 GB | 2,339 |
+| WebDataset (legacy README) | 32:36 min | 01:22 min | 147.8 GB | 1,144 |
+| MosaicML (legacy README) | 49:49 min | 01:04 min | 143.1 GB | 2,298 |
+
+\*`litdata-rs` `ingest_files_to_chunks()` streams bounded-memory waves directly from raw files into `schema="key_bytes"` (`["bytes", "str"]`) chunks without Python decoding/re-encoding (`02:05 min` ingest / `02:09 min` including `os.sync()` on warm NVMe page cache, `06:08 min` cold NVMe at `6.2 GB` peak RSS on 192 vCPUs); `litdata.optimize()` writes `["jpeg", "int"]` chunks at `3.83 GB` peak RSS.
 
 ---
 

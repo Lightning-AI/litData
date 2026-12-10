@@ -9,7 +9,7 @@ use crate::chunk_reader::{FRAMED_MAGIC, FRAMED_PREFIX_LEN, FRAMED_VERSION, FRAME
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +19,11 @@ const MAX_ZSTD_LEVEL: i32 = 22;
 const MAX_TAR_PREALLOC_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound on a single tar entry payload (must fit within LitData's u32 chunk offset table).
 const MAX_TAR_ENTRY_BYTES: usize = (u32::MAX as usize) - 64;
+/// Bounded-memory wave limits for streaming ingestion (~512 MiB payload wave, <= 32 chunks/flush).
+const MIN_WAVE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WAVE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_WAVE_CHUNKS: usize = 32;
+const MAX_FILES_PER_WAVE: usize = 16_384;
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -135,6 +140,53 @@ pub fn build_classic_chunk_bytes(items: &[Vec<u8>]) -> Result<Vec<u8>, String> {
         out.extend_from_slice(it);
     }
     Ok(out)
+}
+
+/// Write an exact LitData classic uncompressed `.bin` chunk directly to `file` via `BufWriter`,
+/// avoiding an intermediate 64 MiB chunk allocation and second full-dataset `memcpy`.
+fn write_classic_chunk_to_file(items: &[Vec<u8>], file: File) -> Result<usize, String> {
+    let n = items.len();
+    let n_u32 = u32::try_from(n).map_err(|_| "chunk item count exceeds u32::MAX".to_string())?;
+    let header_bytes = 4usize
+        .checked_add(
+            n.checked_add(1)
+                .and_then(|c| c.checked_mul(4))
+                .ok_or_else(|| "chunk header size overflow".to_string())?,
+        )
+        .ok_or_else(|| "chunk header size overflow".to_string())?;
+    let payload_bytes = items
+        .iter()
+        .try_fold(0usize, |acc, it| acc.checked_add(it.len()))
+        .ok_or_else(|| "chunk payload size overflow".to_string())?;
+    let total_bytes = header_bytes
+        .checked_add(payload_bytes)
+        .ok_or_else(|| "chunk byte size overflow".to_string())?;
+    if total_bytes > u32::MAX as usize {
+        return Err(format!(
+            "classic chunk size ({total_bytes} bytes) exceeds 4 GiB uint32 offset limit"
+        ));
+    }
+
+    let mut header = Vec::with_capacity(header_bytes);
+    header.extend_from_slice(&n_u32.to_le_bytes());
+    let mut cur = header_bytes as u32;
+    header.extend_from_slice(&cur.to_le_bytes());
+    for it in items {
+        cur = cur
+            .checked_add(it.len() as u32)
+            .ok_or_else(|| "classic chunk offset overflow".to_string())?;
+        header.extend_from_slice(&cur.to_le_bytes());
+    }
+
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
+    w.write_all(&header)
+        .map_err(|e| format!("write classic header: {e}"))?;
+    for it in items {
+        w.write_all(it)
+            .map_err(|e| format!("write classic item: {e}"))?;
+    }
+    w.flush().map_err(|e| format!("flush classic chunk: {e}"))?;
+    Ok(total_bytes)
 }
 
 /// Build an exact `LDFZ01\0\0` batch-framed zstd chunk (matching `framed_zstd.py` byte-for-byte),
@@ -317,8 +369,11 @@ fn read_magic_bytes<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, St
     Ok(filled)
 }
 
-/// Read all regular-file entries from a `.tar`, `.tar.gz`/`.tgz`, or `.tar.zst`/`.tzst` archive.
-pub fn read_tar_entries(tar_path: &str) -> Result<TarEntryList, String> {
+/// Stream all regular-file entries from a `.tar`, `.tar.gz`/`.tgz`, or `.tar.zst`/`.tzst` archive.
+fn stream_tar_entries<F>(tar_path: &str, mut on_entry: F) -> Result<(), String>
+where
+    F: FnMut(String, Vec<u8>) -> Result<(), String>,
+{
     let mut file = File::open(tar_path).map_err(|e| format!("open {tar_path}: {e}"))?;
 
     // Sniff magic bytes to handle plain tar, gzip, and zstd regardless of filename extension.
@@ -336,21 +391,32 @@ pub fn read_tar_entries(tar_path: &str) -> Result<TarEntryList, String> {
         || lower.ends_with(".tgz");
 
     let buf = BufReader::with_capacity(256 * 1024, file);
-    let mut out = Vec::new();
     if is_zstd {
         let dec = zstd::stream::read::Decoder::new(buf)
             .map_err(|e| format!("zstd decoder for {tar_path}: {e}"))?;
-        extract_tar_stream(dec, &mut out)?;
+        for_each_tar_entry(dec, &mut on_entry)
     } else if is_gzip {
         let dec = MultiGzDecoder::new(buf);
-        extract_tar_stream(dec, &mut out)?;
+        for_each_tar_entry(dec, &mut on_entry)
     } else {
-        extract_tar_stream(buf, &mut out)?;
+        for_each_tar_entry(buf, &mut on_entry)
     }
+}
+
+/// Read all regular-file entries from a `.tar`, `.tar.gz`/`.tgz`, or `.tar.zst`/`.tzst` archive.
+pub fn read_tar_entries(tar_path: &str) -> Result<TarEntryList, String> {
+    let mut out = Vec::new();
+    stream_tar_entries(tar_path, |path_str, data| {
+        out.push((path_str, data));
+        Ok(())
+    })?;
     Ok(out)
 }
 
-fn extract_tar_stream<R: Read>(reader: R, out: &mut TarEntryList) -> Result<(), String> {
+fn for_each_tar_entry<R: Read, F>(reader: R, on_entry: &mut F) -> Result<(), String>
+where
+    F: FnMut(String, Vec<u8>) -> Result<(), String>,
+{
     let mut archive = tar::Archive::new(reader);
     let entries = archive
         .entries()
@@ -382,9 +448,243 @@ fn extract_tar_stream<R: Read>(reader: R, out: &mut TarEntryList) -> Result<(), 
                 "tar entry {path_str:?} exceeded max payload size ({MAX_TAR_ENTRY_BYTES} bytes)"
             ));
         }
-        out.push((path_str, data));
+        on_entry(path_str, data)?;
     }
     Ok(())
+}
+
+/// Bounded-memory streaming chunk writer that partitions items identically to batch mode,
+/// stages completed chunks in parallel Rayon waves, immediately frees chunk payloads after
+/// writing each `.tmp` file, and atomically commits all chunks on `finish()` (cleaning up
+/// every staged `.tmp` file on any error or drop).
+struct StreamingChunkWriter {
+    output_dir: PathBuf,
+    hard_max_bytes: usize,
+    max_chunk_size: Option<usize>,
+    zstd_level: Option<i32>,
+    compression_batch_size: usize,
+    rank: usize,
+    wave_chunks: usize,
+    pid: u32,
+    cur_group: Vec<Vec<u8>>,
+    cur_bytes: usize,
+    ready_groups: Vec<Vec<Vec<u8>>>,
+    ready_bytes: usize,
+    next_chunk_idx: usize,
+    staged: Vec<StagedChunk>,
+    committed: bool,
+}
+
+impl StreamingChunkWriter {
+    fn new(
+        output_dir: &str,
+        max_chunk_bytes: usize,
+        max_chunk_size: Option<usize>,
+        zstd_level: Option<i32>,
+        compression_batch_size: usize,
+        rank: usize,
+    ) -> Result<Self, String> {
+        if let Some(lim) = max_chunk_size {
+            if lim == 0 {
+                return Err("chunk_size must be >= 1".to_string());
+            }
+        }
+        if zstd_level.is_some() && compression_batch_size == 0 {
+            return Err("compression_batch_size must be >= 1".to_string());
+        }
+        fs::create_dir_all(output_dir).map_err(|e| format!("create_dir_all {output_dir}: {e}"))?;
+        // Enforce the classic/framed 4 GiB u32 offset table ceiling.
+        let hard_max_bytes: usize = if max_chunk_bytes > 0 {
+            max_chunk_bytes.min(u32::MAX as usize)
+        } else {
+            u32::MAX as usize
+        };
+        let wave_chunks = rayon::current_num_threads().clamp(4, MAX_WAVE_CHUNKS);
+        Ok(Self {
+            output_dir: PathBuf::from(output_dir),
+            hard_max_bytes,
+            max_chunk_size,
+            zstd_level,
+            compression_batch_size,
+            rank,
+            wave_chunks,
+            pid: std::process::id(),
+            cur_group: Vec::new(),
+            cur_bytes: 8, // header base (4 + 4)
+            ready_groups: Vec::new(),
+            ready_bytes: 0,
+            next_chunk_idx: 0,
+            staged: Vec::new(),
+            committed: false,
+        })
+    }
+
+    fn read_wave_budget(&self) -> usize {
+        self.hard_max_bytes
+            .saturating_mul((self.wave_chunks / 2).max(1))
+            .clamp(MIN_WAVE_BYTES, MAX_WAVE_BYTES)
+    }
+
+    fn push_item(&mut self, item: Vec<u8>) -> Result<(), String> {
+        let item_cost = item
+            .len()
+            .checked_add(4)
+            .ok_or_else(|| "item cost size overflow".to_string())?;
+        let next_bytes = self.cur_bytes.checked_add(item_cost);
+        let hit_bytes =
+            !self.cur_group.is_empty() && next_bytes.is_none_or(|b| b > self.hard_max_bytes);
+        let hit_size = !self.cur_group.is_empty()
+            && self
+                .max_chunk_size
+                .is_some_and(|lim| self.cur_group.len() >= lim);
+        if hit_bytes || hit_size {
+            self.ready_bytes = self.ready_bytes.saturating_add(self.cur_bytes);
+            self.ready_groups.push(std::mem::take(&mut self.cur_group));
+            self.cur_bytes = 8;
+        }
+        self.cur_bytes = self
+            .cur_bytes
+            .checked_add(item_cost)
+            .ok_or_else(|| "chunk byte size overflow".to_string())?;
+        self.cur_group.push(item);
+
+        if self.ready_groups.len() >= self.wave_chunks || self.ready_bytes >= MAX_WAVE_BYTES {
+            self.flush_ready()?;
+        }
+        Ok(())
+    }
+
+    fn flush_ready(&mut self) -> Result<(), String> {
+        if self.ready_groups.is_empty() {
+            return Ok(());
+        }
+        let groups = std::mem::take(&mut self.ready_groups);
+        self.ready_bytes = 0;
+        let base_idx = self.next_chunk_idx;
+        let n_groups = groups.len();
+        let out_dir = &self.output_dir;
+        let rank = self.rank;
+        let pid = self.pid;
+        let zstd_level = self.zstd_level;
+        let compression_batch_size = self.compression_batch_size;
+
+        let wave_staged: Vec<StagedResult> = groups
+            .into_par_iter()
+            .enumerate()
+            .map(|(offset, items)| {
+                let chunk_idx = base_idx + offset;
+                let num_items = items.len();
+                let filename = format!("chunk-{rank}-{chunk_idx}.bin");
+                let final_path = out_dir.join(&filename);
+                let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = out_dir.join(format!(".{filename}.{pid}.{nonce}.tmp"));
+
+                let write_res = (|| -> Result<usize, String> {
+                    match zstd_level {
+                        Some(level) => {
+                            let raw_chunk = build_framed_zstd_chunk_bytes(
+                                &items,
+                                compression_batch_size,
+                                level,
+                            )?;
+                            drop(items);
+                            let mut file = File::create(&tmp_path)
+                                .map_err(|e| format!("create {tmp_path:?}: {e}"))?;
+                            file.write_all(&raw_chunk)
+                                .map_err(|e| format!("write {tmp_path:?}: {e}"))?;
+                            file.flush()
+                                .map_err(|e| format!("flush {tmp_path:?}: {e}"))?;
+                            Ok(raw_chunk.len())
+                        }
+                        None => {
+                            let file = File::create(&tmp_path)
+                                .map_err(|e| format!("create {tmp_path:?}: {e}"))?;
+                            let total_bytes = write_classic_chunk_to_file(&items, file)?;
+                            drop(items);
+                            Ok(total_bytes)
+                        }
+                    }
+                })();
+                match write_res {
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        Err((None, err))
+                    }
+                    Ok(chunk_bytes) => Ok((
+                        tmp_path,
+                        final_path,
+                        ChunkMeta {
+                            filename,
+                            chunk_size: num_items,
+                            chunk_bytes,
+                            dim: None,
+                        },
+                    )),
+                }
+            })
+            .collect();
+
+        let mut first_err: Option<String> = None;
+        for res in wave_staged {
+            match res {
+                Ok(tuple) => self.staged.push(tuple),
+                Err((maybe_tmp, msg)) => {
+                    if let Some(tp) = maybe_tmp {
+                        let _ = fs::remove_file(tp);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(msg);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            self.cleanup_staged();
+            return Err(err);
+        }
+        self.next_chunk_idx += n_groups;
+        Ok(())
+    }
+
+    fn cleanup_staged(&mut self) {
+        for (tmp_path, _, _) in self.staged.drain(..) {
+            let _ = fs::remove_file(tmp_path);
+        }
+    }
+
+    fn finish(mut self) -> Result<Vec<ChunkMeta>, String> {
+        if !self.cur_group.is_empty() {
+            self.ready_bytes = self.ready_bytes.saturating_add(self.cur_bytes);
+            self.ready_groups.push(std::mem::take(&mut self.cur_group));
+            self.cur_bytes = 8;
+        }
+        self.flush_ready()?;
+
+        // Atomically rename all completed temp files to final chunk filenames.
+        let staged = std::mem::take(&mut self.staged);
+        let mut metas = Vec::with_capacity(staged.len());
+        let mut iter = staged.into_iter();
+        while let Some((tmp_path, final_path, meta)) = iter.next() {
+            if let Err(e) = fs::rename(&tmp_path, &final_path) {
+                let _ = fs::remove_file(&tmp_path);
+                for (rem_tmp, _, _) in iter {
+                    let _ = fs::remove_file(rem_tmp);
+                }
+                return Err(format!("rename {tmp_path:?} -> {final_path:?}: {e}"));
+            }
+            metas.push(meta);
+        }
+        self.committed = true;
+        Ok(metas)
+    }
+}
+
+impl Drop for StreamingChunkWriter {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.cleanup_staged();
+        }
+    }
 }
 
 /// Partition encoded items into chunk groups respecting `max_chunk_bytes` and optional `max_chunk_size`,
@@ -398,134 +698,34 @@ pub fn write_encoded_items_to_chunks(
     compression_batch_size: usize,
     rank: usize,
 ) -> Result<Vec<ChunkMeta>, String> {
-    if let Some(lim) = max_chunk_size {
-        if lim == 0 {
-            return Err("chunk_size must be >= 1".to_string());
-        }
-    }
-    if zstd_level.is_some() && compression_batch_size == 0 {
-        return Err("compression_batch_size must be >= 1".to_string());
-    }
-    fs::create_dir_all(output_dir).map_err(|e| format!("create_dir_all {output_dir}: {e}"))?;
-    if encoded_items.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Partition items deterministically into chunk groups (exact ordering preserved!).
-    // Also enforce the classic/framed 4 GiB u32 offset table ceiling.
-    let hard_max_bytes: usize = if max_chunk_bytes > 0 {
-        max_chunk_bytes.min(u32::MAX as usize)
-    } else {
-        u32::MAX as usize
-    };
-    let mut groups: Vec<Vec<Vec<u8>>> = Vec::new();
-    let mut cur_group: Vec<Vec<u8>> = Vec::new();
-    let mut cur_bytes: usize = 8; // header base (4 + 4)
-
+    let mut writer = StreamingChunkWriter::new(
+        output_dir,
+        max_chunk_bytes,
+        max_chunk_size,
+        zstd_level,
+        compression_batch_size,
+        rank,
+    )?;
     for item in encoded_items {
-        let item_cost = item
-            .len()
-            .checked_add(4)
-            .ok_or_else(|| "item cost size overflow".to_string())?;
-        let next_bytes = cur_bytes.checked_add(item_cost);
-        let hit_bytes = !cur_group.is_empty() && next_bytes.is_none_or(|b| b > hard_max_bytes);
-        let hit_size =
-            !cur_group.is_empty() && max_chunk_size.is_some_and(|lim| cur_group.len() >= lim);
-        if hit_bytes || hit_size {
-            groups.push(std::mem::take(&mut cur_group));
-            cur_bytes = 8;
-        }
-        cur_bytes = cur_bytes
-            .checked_add(item_cost)
-            .ok_or_else(|| "chunk byte size overflow".to_string())?;
-        cur_group.push(item);
+        writer.push_item(item)?;
     }
-    if !cur_group.is_empty() {
-        groups.push(cur_group);
+    writer.finish()
+}
+
+/// Estimate decoded payload size of a tar file for bounded-memory wave planning.
+/// Compressed archives (`.gz`/`.zst`) are multiplied conservatively by 2x.
+fn estimated_tar_expanded_bytes(tar_path: &str) -> u64 {
+    let on_disk = fs::metadata(tar_path).map(|m| m.len()).unwrap_or(0);
+    let lower = tar_path.to_ascii_lowercase();
+    if lower.ends_with(".gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".zst")
+        || lower.ends_with(".tzst")
+    {
+        on_disk.saturating_mul(2)
+    } else {
+        on_disk
     }
-
-    // Stage 1: Build and write each chunk to an isolated temp file in `output_dir` in parallel.
-    let out_dir = Path::new(output_dir);
-    let pid = std::process::id();
-    let staged: Vec<StagedResult> = groups
-        .into_par_iter()
-        .enumerate()
-        .map(|(chunk_idx, items)| {
-            let num_items = items.len();
-            let raw_chunk = match zstd_level {
-                Some(level) => build_framed_zstd_chunk_bytes(&items, compression_batch_size, level)
-                    .map_err(|e| (None, e))?,
-                None => build_classic_chunk_bytes(&items).map_err(|e| (None, e))?,
-            };
-            let filename = format!("chunk-{rank}-{chunk_idx}.bin");
-            let final_path = out_dir.join(&filename);
-            let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = out_dir.join(format!(".{filename}.{pid}.{nonce}.tmp"));
-
-            let write_res = (|| -> Result<(), String> {
-                let mut file =
-                    File::create(&tmp_path).map_err(|e| format!("create {tmp_path:?}: {e}"))?;
-                file.write_all(&raw_chunk)
-                    .map_err(|e| format!("write {tmp_path:?}: {e}"))?;
-                file.flush()
-                    .map_err(|e| format!("flush {tmp_path:?}: {e}"))?;
-                Ok(())
-            })();
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(&tmp_path);
-                return Err((None, err));
-            }
-            Ok((
-                tmp_path,
-                final_path,
-                ChunkMeta {
-                    filename,
-                    chunk_size: num_items,
-                    chunk_bytes: raw_chunk.len(),
-                    dim: None,
-                },
-            ))
-        })
-        .collect();
-
-    // Check if any chunk failed; if so, remove ALL staged temp files so zero partial chunks leak.
-    let mut first_err: Option<String> = None;
-    let mut ready: Vec<(PathBuf, PathBuf, ChunkMeta)> = Vec::with_capacity(staged.len());
-    for res in staged {
-        match res {
-            Ok(tuple) => ready.push(tuple),
-            Err((maybe_tmp, msg)) => {
-                if let Some(tp) = maybe_tmp {
-                    let _ = fs::remove_file(tp);
-                }
-                if first_err.is_none() {
-                    first_err = Some(msg);
-                }
-            }
-        }
-    }
-    if let Some(err) = first_err {
-        for (tmp_path, _, _) in ready {
-            let _ = fs::remove_file(tmp_path);
-        }
-        return Err(err);
-    }
-
-    // Stage 2: Atomically rename all completed temp files to final chunk filenames.
-    let mut metas = Vec::with_capacity(ready.len());
-    let mut iter = ready.into_iter();
-    while let Some((tmp_path, final_path, meta)) = iter.next() {
-        if let Err(e) = fs::rename(&tmp_path, &final_path) {
-            let _ = fs::remove_file(&tmp_path);
-            for (rem_tmp, _, _) in iter {
-                let _ = fs::remove_file(rem_tmp);
-            }
-            return Err(format!("rename {tmp_path:?} -> {final_path:?}: {e}"));
-        }
-        metas.push(meta);
-    }
-
-    Ok(metas)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -540,27 +740,65 @@ pub fn write_chunks_from_tar_impl(
     rank: usize,
 ) -> Result<Vec<ChunkMeta>, String> {
     let zstd_level = parse_zstd_level(compression)?;
-    // Read all tar archives in parallel via Rayon while preserving deterministic archive order!
-    let per_tar: Result<Vec<Vec<Vec<u8>>>, String> = tar_paths
-        .par_iter()
-        .map(|tp| {
-            let entries = read_tar_entries(tp)?;
-            entries
-                .into_iter()
-                .map(|(k, v)| encode_item(schema, &k, &v))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .collect();
-    let encoded: Vec<Vec<u8>> = per_tar?.into_iter().flatten().collect();
-    write_encoded_items_to_chunks(
-        encoded,
+    let mut writer = StreamingChunkWriter::new(
         output_dir,
         max_chunk_bytes,
         max_chunk_size,
         zstd_level,
         compression_batch_size,
         rank,
-    )
+    )?;
+    if tar_paths.is_empty() {
+        return writer.finish();
+    }
+
+    // Group tar archives into bounded-memory waves:
+    // - Single/large archives stream entry-by-entry directly into `writer` (never buffering the archive).
+    // - Multiple small/medium shards read in parallel via Rayon per wave, then flush & drop buffers.
+    let wave_budget = (writer.read_wave_budget() / 2).max(MIN_WAVE_BYTES) as u64;
+    let mut pos = 0usize;
+    while pos < tar_paths.len() {
+        let mut wave_end = pos;
+        let mut wave_est: u64 = 0;
+        while wave_end < tar_paths.len() {
+            let est = estimated_tar_expanded_bytes(&tar_paths[wave_end]);
+            if wave_end > pos && wave_est.saturating_add(est) > wave_budget {
+                break;
+            }
+            wave_est = wave_est.saturating_add(est);
+            wave_end += 1;
+            if wave_est >= wave_budget || (wave_end - pos) >= MAX_FILES_PER_WAVE {
+                break;
+            }
+        }
+        let wave_slice = &tar_paths[pos..wave_end];
+        if wave_slice.len() == 1 {
+            // Stream directly entry-by-entry so even a 100 GiB tar archive uses bounded O(wave) RAM.
+            stream_tar_entries(&wave_slice[0], |k, v| {
+                let encoded = encode_item(schema, &k, &v)?;
+                writer.push_item(encoded)
+            })?;
+        } else {
+            // Read small/medium tar shards in parallel across Rayon threads (deterministic order preserved).
+            let per_tar: Result<Vec<Vec<Vec<u8>>>, String> = wave_slice
+                .par_iter()
+                .map(|tp| {
+                    let entries = read_tar_entries(tp)?;
+                    entries
+                        .into_iter()
+                        .map(|(k, v)| encode_item(schema, &k, &v))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect();
+            for tar_items in per_tar? {
+                for item in tar_items {
+                    writer.push_item(item)?;
+                }
+            }
+        }
+        pos = wave_end;
+    }
+    writer.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -585,31 +823,72 @@ pub fn write_chunks_from_files_impl(
         }
     }
     let zstd_level = parse_zstd_level(compression)?;
-    // Read and encode all small files in parallel via Rayon (deterministic order preserved!).
-    let encoded: Result<Vec<Vec<u8>>, String> = file_paths
-        .par_iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let payload = fs::read(p).map_err(|e| format!("read {p}: {e}"))?;
-            let key = match keys {
-                Some(ks) => ks[i].as_str(),
-                None => Path::new(p)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(p.as_str()),
-            };
-            encode_item(schema, key, &payload)
-        })
-        .collect();
-    write_encoded_items_to_chunks(
-        encoded?,
+    let mut writer = StreamingChunkWriter::new(
         output_dir,
         max_chunk_bytes,
         max_chunk_size,
         zstd_level,
         compression_batch_size,
         rank,
-    )
+    )?;
+    if file_paths.is_empty() {
+        return writer.finish();
+    }
+
+    // Stream file reads in bounded-memory waves (~512 MiB payload per wave) so 150 GB+ datasets
+    // stay at low bounded RSS while keeping full Rayon parallelism and zero extra stat() passes.
+    let read_budget = writer.read_wave_budget() as u64;
+    let max_files_in_wave = match max_chunk_size {
+        Some(lim) => lim
+            .saturating_mul(writer.wave_chunks)
+            .clamp(1, MAX_FILES_PER_WAVE),
+        None => MAX_FILES_PER_WAVE,
+    };
+
+    // Seed adaptive item-size estimate from a single metadata probe (avoids 1.28M extra stat()s).
+    let mut est_item_bytes: u64 = fs::metadata(&file_paths[0])
+        .map(|m| m.len().saturating_add(64))
+        .unwrap_or(128 * 1024)
+        .max(64);
+    let mut pos = 0usize;
+
+    while pos < file_paths.len() {
+        let target_files = ((read_budget / est_item_bytes) as usize).clamp(1, max_files_in_wave);
+        let wave_end = (pos + target_files).min(file_paths.len());
+
+        // Read and encode this bounded wave of files in parallel via Rayon (deterministic order preserved!).
+        let wave_paths = &file_paths[pos..wave_end];
+        let wave_keys = keys.map(|ks| &ks[pos..wave_end]);
+        let encoded: Result<Vec<Vec<u8>>, String> = wave_paths
+            .par_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let payload = fs::read(p).map_err(|e| format!("read {p}: {e}"))?;
+                let key = match wave_keys {
+                    Some(ks) => ks[i].as_str(),
+                    None => Path::new(p)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(p.as_str()),
+                };
+                encode_item(schema, key, &payload)
+            })
+            .collect();
+
+        let items = encoded?;
+        let wave_count = items.len().max(1) as u64;
+        let wave_actual_bytes: u64 = items.iter().map(|it| it.len() as u64 + 64).sum();
+        let wave_avg = (wave_actual_bytes / wave_count).max(64);
+        // Smooth exponential moving average so wave sizes adapt cleanly without thrashing.
+        est_item_bytes = (est_item_bytes / 2 + wave_avg / 2).max(64);
+
+        for item in items {
+            writer.push_item(item)?;
+        }
+        pos = wave_end;
+    }
+
+    writer.finish()
 }
 
 // ============================================================================
@@ -1037,5 +1316,149 @@ mod tests {
             .collect();
         assert!(!remaining.iter().any(|n| n.ends_with(".tmp")));
         assert_eq!(remaining.len(), 3);
+    }
+
+    #[test]
+    fn test_streaming_multi_wave_files_and_tar_parity_and_error_rollback() {
+        // Create 60 files across many chunks (chunk_size=2 -> 30 chunks, forcing multiple flush waves!).
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..60 {
+            let p = src_dir.path().join(format!("f_{i:03}.bin"));
+            fs::write(&p, format!("payload-item-{i:03}-data").as_bytes()).unwrap();
+            paths.push(p.to_string_lossy().into_owned());
+            keys.push(format!("cls/{i:03}"));
+        }
+
+        // Classic multi-wave files ingestion
+        let out_files = tempfile::tempdir().unwrap();
+        let metas_files = write_chunks_from_files_impl(
+            &paths,
+            Some(&keys),
+            out_files.path().to_str().unwrap(),
+            64 * 1024 * 1024,
+            Some(2),
+            None,
+            4,
+            IngestSchema::KeyBytes,
+            0,
+        )
+        .unwrap();
+        assert_eq!(metas_files.len(), 30);
+        let cache = ChunkCache::default_cache();
+        for (ci, meta) in metas_files.iter().enumerate() {
+            assert_eq!(meta.filename, format!("chunk-0-{ci}.bin"));
+            assert_eq!(meta.chunk_size, 2);
+            let cp = out_files.path().join(&meta.filename);
+            let batch = cache
+                .fetch_raw_items(cp.to_str().unwrap(), &[0, 1], false, false, Some(2))
+                .unwrap()
+                .unwrap();
+            for j in 0..2 {
+                let idx = ci * 2 + j;
+                let fields = split_pytree_item(batch.get(j), 2).unwrap();
+                assert_eq!(fields[0], format!("payload-item-{idx:03}-data").as_bytes());
+                assert_eq!(fields[1], format!("cls/{idx:03}").as_bytes());
+            }
+        }
+
+        // Single tar + multi-tar streaming must produce identical chunk sequence
+        let single_tar = src_dir.path().join("all.tar");
+        let tar_samples: Vec<(String, Vec<u8>)> = (0..60)
+            .map(|i| {
+                (
+                    format!("cls/{i:03}"),
+                    format!("payload-item-{i:03}-data").into_bytes(),
+                )
+            })
+            .collect();
+        let tar_refs: Vec<(&str, &[u8])> = tar_samples
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        make_test_tar(&single_tar, &tar_refs);
+
+        let out_single_tar = tempfile::tempdir().unwrap();
+        let metas_single = write_chunks_from_tar_impl(
+            &[single_tar.to_string_lossy().into_owned()],
+            out_single_tar.path().to_str().unwrap(),
+            64 * 1024 * 1024,
+            Some(2),
+            None,
+            4,
+            IngestSchema::KeyBytes,
+            0,
+        )
+        .unwrap();
+        assert_eq!(metas_single.len(), 30);
+        for ci in 0..30 {
+            let a = fs::read(out_files.path().join(format!("chunk-0-{ci}.bin"))).unwrap();
+            let b = fs::read(out_single_tar.path().join(format!("chunk-0-{ci}.bin"))).unwrap();
+            assert_eq!(
+                a, b,
+                "chunk {ci} bytes differed between files and single tar"
+            );
+        }
+
+        // Multi-tar streaming (3 tar shards of 20 items each)
+        let mut shard_paths = Vec::new();
+        for s in 0..3 {
+            let tp = src_dir.path().join(format!("shard_{s}.tar"));
+            make_test_tar(&tp, &tar_refs[s * 20..(s + 1) * 20]);
+            shard_paths.push(tp.to_string_lossy().into_owned());
+        }
+        let out_multi_tar = tempfile::tempdir().unwrap();
+        let metas_multi = write_chunks_from_tar_impl(
+            &shard_paths,
+            out_multi_tar.path().to_str().unwrap(),
+            64 * 1024 * 1024,
+            Some(2),
+            None,
+            4,
+            IngestSchema::KeyBytes,
+            0,
+        )
+        .unwrap();
+        assert_eq!(metas_multi.len(), 30);
+        for ci in 0..30 {
+            let a = fs::read(out_files.path().join(format!("chunk-0-{ci}.bin"))).unwrap();
+            let b = fs::read(out_multi_tar.path().join(format!("chunk-0-{ci}.bin"))).unwrap();
+            assert_eq!(
+                a, b,
+                "chunk {ci} bytes differed between files and multi tar"
+            );
+        }
+
+        // Mid-stream read error after earlier waves already flushed `.tmp` chunks must roll back EVERYTHING!
+        let mut bad_paths = paths.clone();
+        bad_paths.push(
+            src_dir
+                .path()
+                .join("does_not_exist.bin")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let out_err = tempfile::tempdir().unwrap();
+        let err = write_chunks_from_files_impl(
+            &bad_paths,
+            None,
+            out_err.path().to_str().unwrap(),
+            64 * 1024 * 1024,
+            Some(2),
+            None,
+            4,
+            IngestSchema::KeyBytes,
+            0,
+        );
+        assert!(err.is_err());
+        let leftovers: Vec<String> = fs::read_dir(out_err.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed streaming ingest leaked files: {leftovers:?}"
+        );
     }
 }

@@ -13,7 +13,7 @@ Core `litdata` remains a pure-Python `py3-none-any` package with zero Rust build
   - `read_pytree_items` / `read_pytree_batch_into` for `PyTreeLoader` (transactional slot fills with rollback-free pre-validation and wire-format parity with `litdata.streaming.serializers`).
 - **`packer.rs`** — `RustSequencePacker` backing `SequencePacker` / `PackOp` (`wrap`, `first_fit`, `best_fit`; `homogeneity="none"|"full"`; `truncate_long`, `eos_token_id`, `pad_token_id`) with exact `to_state()` / `from_state()` checkpoint interoperability with pure Python.
 - **`lanes.rs`** — 4-round SplitMix64 cycle-walking Feistel permutation (`feistel_permute`, `feistel_permute_batch`, `feistel_permute_range`, forward & inverse) supporting zero-copy in-place output and 64-bit domains.
-- **`ingest.rs`** — Rayon-parallel tar (`.tar`, `.tar.gz`, `.tar.zst`) and small-file ingestion into classic or `LDFZ01` zstd `.bin` chunks with atomic two-stage temp-file + rename commits and path-traversal guards.
+- **`ingest.rs`** — Bounded-memory streaming, Rayon-parallel tar (`.tar`, `.tar.gz`, `.tar.zst`) and small-file ingestion into classic (zero-copy `BufWriter`) or `LDFZ01` zstd `.bin` chunks with atomic two-stage temp-file + rename commits, automatic rollback on error, and path-traversal guards.
 - **`pybuf.rs`** — Safe RAII wrappers around CPython's buffer protocol (`ReadOnlyPyBuf`, `WritablePyBuf`) with dtype/format validation, overlap detection, and `Send` views for GIL-free execution.
 
 ## Building & Installing
@@ -74,3 +74,5 @@ Measured via `benchmarks/bench_rust_accel.py` comparing `LITDATA_USE_RUST=0` (pu
 | Tar ingest -> `LDFZ01` zstd `.bin` (8,000 files) | files/s (MB/s) | 19.5k (57.1) -> **547.8k (1,605.0)** (**28.1x**) | 24.0k (70.4) -> **676.0k (1,980.5)** (**28.1x**) |
 | Small-file ingest -> classic `.bin` (8,000 files) | files/s (MB/s) | 28.0k (82.0) -> **133.5k (391.1)** (**4.8x**) | 33.7k (98.6) -> **154.3k (452.0)** (**4.6x**) |
 | Small-file ingest -> `LDFZ01` zstd `.bin` (8,000 files) | files/s (MB/s) | 19.9k (58.4) -> **314.1k (920.1)** (**15.8x**) | 35.0k (102.4) -> **316.9k (928.4)** (**9.1x**) |
+| Real ImageNet-1.2M train (`1,281,167` files, `146.9 GB` -> 64 MiB chunks) | wall time (peak RSS) | **02:05 min** (`10,237 img/s`, `1,174 MB/s`, **4.14 GB RSS** warm / `06:08 min` cold) | — |
+| Real ImageNet-1.2M val (`50,000` files, `6.7 GB` -> 64 MiB chunks) | wall time (peak RSS) | **00:04 min** (`12,725 img/s`, `1,707 MB/s`, **2.21 GB RSS** warm / `14.6s` cold) | — |
