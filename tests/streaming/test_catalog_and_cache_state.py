@@ -1731,6 +1731,9 @@ def test_catalog_none_vs_neg1_negative_index_deepcopy_and_unpickle_recompile(tmp
     blob = pickle.dumps(cat)
     catalog_path = cat._backing.catalog_path
     clear_catalog_caches()
+    # Close the open mmap backing before unlinking so Windows does not raise WinError 32.
+    cat._backing.close()
+    del cat, cloned, sub
     os.remove(catalog_path)
     restored = pickle.loads(blob)  # noqa: S301
     assert len(restored) == 3
@@ -1740,7 +1743,7 @@ def test_catalog_none_vs_neg1_negative_index_deepcopy_and_unpickle_recompile(tmp
 
     # Short region_of_interest raises IndexError on ShardCatalog path (matches list path).
     loader = PyTreeLoader()
-    loader.setup(cfg_dict, cat, _get_serializers(None), region_of_interest=[(0, 5)])
+    loader.setup(cfg_dict, restored, _get_serializers(None), region_of_interest=[(0, 5)])
     with pytest.raises(IndexError):
         loader.generate_intervals()
 
@@ -1852,3 +1855,51 @@ def test_single_worker_repeated_chunk_not_shared_and_arrival_ordered_prefetch():
     sched = ElasticLaneScheduler(plan, world_size=1, global_rank=0, num_workers=1, worker_rank=0)
     order = sched.remaining_chunk_order()
     assert order.index(3) < order.index(2), f"Expected chunk 3 before chunk 2, got {order}"
+
+
+@pytest.fixture(autouse=True)
+def _clear_catalog_caches_after_test():
+    yield
+    clear_catalog_caches()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="FD counting uses /dev/fd or /proc/self/fd on POSIX")
+def test_chunks_config_cache_state_zero_fd_leak_without_gc(tmp_path, monkeypatch):
+    """Remote ChunksConfig + CacheSharedState must not leak FDs via reference cycles."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+    data_dir = str(tmp_path / "fd_leak_check")
+    _make_index_json(
+        data_dir,
+        [{"filename": "chunk-0-0.bin", "chunk_bytes": 100, "chunk_size": 10, "dim": None}],
+        config={
+            "chunk_bytes": 100,
+            "chunk_size": 10,
+            "compression": None,
+            "data_format": ["int"],
+            "data_spec": None,
+        },
+    )
+
+    # Warm up once before measuring baseline.
+    warm = ChunksConfig(
+        data_dir, remote_dir="s3://fake-bucket/fake", item_loader=PyTreeLoader(), serializers=_get_serializers(None)
+    )
+    _ = warm.cache_state
+    del warm
+
+    before = len(os.listdir(fd_dir))
+    for _ in range(50):
+        cfg = ChunksConfig(
+            data_dir,
+            remote_dir="s3://fake-bucket/fake",
+            item_loader=PyTreeLoader(),
+            serializers=_get_serializers(None),
+        )
+        cs = cfg.cache_state
+        assert cs is not None
+        assert cs._fd is None
+        del cs, cfg
+
+    after = len(os.listdir(fd_dir))
+    assert after - before <= 2, f"Leaked {after - before} FDs across 50 remote ChunksConfig instances"

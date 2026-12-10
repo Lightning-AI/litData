@@ -16,6 +16,7 @@ import contextlib
 import logging
 import os
 import threading
+import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Sequence
 from contextlib import suppress
@@ -172,9 +173,7 @@ class ChunksConfig:
             self._downloader = get_downloader(
                 remote_dir, cache_dir, self._chunks, self._storage_options, self._session_options
             )
-            self._downloader._on_file_published = self.notify_file_published
-            self._downloader._cache_state_provider = self._get_or_open_cache_state
-            self._downloader._to_original_chunk_index = self._to_original_chunk_index
+            self._bind_downloader_callbacks(self._downloader)
 
         self._compressor_name = self._config["compression"]
         self._compressor: Compressor | None = None
@@ -242,6 +241,27 @@ class ChunksConfig:
     @filename_to_size_map.setter
     def filename_to_size_map(self, value: dict[str, int]) -> None:
         self._filename_to_size_map = value
+
+    def _bind_downloader_callbacks(self, downloader: Any) -> None:
+        """Bind weakref-backed callbacks on ``downloader`` to avoid a ChunksConfig <-> Downloader cycle."""
+        cfg_ref = weakref.ref(self)
+
+        def _on_file_published(path: str) -> None:
+            cfg = cfg_ref()
+            if cfg is not None:
+                cfg.notify_file_published(path)
+
+        def _cache_state_provider(max_cache_bytes: int = 0) -> CacheSharedState | None:
+            cfg = cfg_ref()
+            return cfg._get_or_open_cache_state(max_cache_bytes) if cfg is not None else None
+
+        def _to_original_chunk_index(chunk_index: int) -> int:
+            cfg = cfg_ref()
+            return cfg._to_original_chunk_index(chunk_index) if cfg is not None else int(chunk_index)
+
+        downloader._on_file_published = _on_file_published
+        downloader._cache_state_provider = _cache_state_provider
+        downloader._to_original_chunk_index = _to_original_chunk_index
 
     def _to_original_chunk_index(self, chunk_index: int) -> int:
         chunks = self._chunks
@@ -360,9 +380,7 @@ class ChunksConfig:
             clone._downloader = get_downloader(
                 self._remote_dir, self._cache_dir, clone._chunks, self._storage_options, self._session_options
             )
-            clone._downloader._on_file_published = clone.notify_file_published
-            clone._downloader._cache_state_provider = clone._get_or_open_cache_state
-            clone._downloader._to_original_chunk_index = clone._to_original_chunk_index
+            clone._bind_downloader_callbacks(clone._downloader)
         return clone
 
     def can_delete(self, chunk_index: int) -> bool:
@@ -895,9 +913,7 @@ class ChunksConfig:
         if not hasattr(self, "_local_path_to_chunk_indexes"):
             self._local_path_to_chunk_indexes = None
         if self._downloader is not None:
-            self._downloader._on_file_published = self.notify_file_published
-            self._downloader._cache_state_provider = self._get_or_open_cache_state
-            self._downloader._to_original_chunk_index = self._to_original_chunk_index
+            self._bind_downloader_callbacks(self._downloader)
 
     def __len__(self) -> int:
         return self._length

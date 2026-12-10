@@ -478,9 +478,15 @@ class CacheSharedState:
                             if exc.errno == errno.ENOSPC:
                                 raise
                 mm = mmap.mmap(fd, self._total_size, access=mmap.ACCESS_WRITE)
-            except Exception:
-                with suppress(OSError):
+                if os.name != "nt":
+                    # On POSIX, closing the file descriptor after mmap() keeps the mapping
+                    # alive without holding an idle FD (avoids EMFILE under low RLIMIT_NOFILE).
                     os.close(fd)
+                    fd = None
+            except Exception:
+                if fd is not None:
+                    with suppress(OSError):
+                        os.close(fd)
                 raise
 
             self._fd = fd

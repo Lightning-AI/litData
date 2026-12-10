@@ -74,7 +74,7 @@ _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
 _U64_MAX = (1 << 64) - 1
 
-_CATALOG_CACHE_MAX_ENTRIES = 64
+_CATALOG_CACHE_MAX_ENTRIES = 16
 _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: OrderedDict[
     tuple[str, int, int, int, int, int],
