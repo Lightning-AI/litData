@@ -1098,6 +1098,17 @@ class Pipeline:
         else:
             yield from self._iter_inline_or_stage_pool(owned, ckpt)
 
+    def _node_lanes_for_shared_locks(self) -> list[int]:
+        """Return all lanes active on this physical node for shared-chunk lock coordination."""
+        dist = _DistributedEnv.detect()
+        num_nodes = max(1, dist.num_nodes)
+        node_size = max(1, self._world_size // num_nodes)
+        first_rank = (self._rank // node_size) * node_size
+        lanes: list[int] = []
+        for r in range(first_rank, min(self._world_size, first_rank + node_size)):
+            lanes.extend(_assign_rank_lanes(self.num_lanes, self._world_size, r, self._lane_policy))
+        return lanes or list(self.owned_lanes)
+
     def _iter_inline_or_stage_pool(
         self,
         owned: Sequence[int],
@@ -1110,9 +1121,10 @@ class Pipeline:
             # Build independent per-lane executors (each owns fresh cloned source & op instances)
             saved_lanes = ckpt.get("lanes", {}) if ckpt else {}
             init_states: dict[int, dict[str, Any]] = {}
+            node_lanes = self._node_lanes_for_shared_locks()
 
-            for lid in owned:
-                lane_src = self._source.clone_fresh()
+            for idx, lid in enumerate(owned):
+                lane_src = self._source.clone_fresh(worker_id=idx, num_workers=len(owned))
                 lane_ops = [op.clone_fresh() for op in self._ops]
                 for op in lane_ops:
                     op.bind_source_names(lane_src.source_names)
@@ -1124,6 +1136,8 @@ class Pipeline:
                     stage_executor=stage_executor,
                     saved_state=saved,
                 )
+                if not ex.exhausted:
+                    lane_src.acquire_lane_shared_locks(lid, node_lanes)
                 executors[lid] = ex
                 init_states[lid] = ex.snapshot_state()
 
@@ -1183,8 +1197,9 @@ class Pipeline:
         # avoid concurrent clone_fresh() races and prevent mutating template self._source.
         prebuilt_executors: dict[int, _LaneExecutor] = {}
         init_states: dict[int, dict[str, Any]] = {}
-        for lid in owned:
-            lane_src = self._source.clone_fresh()
+        node_lanes = self._node_lanes_for_shared_locks()
+        for idx, lid in enumerate(owned):
+            lane_src = self._source.clone_fresh(worker_id=idx, num_workers=len(owned))
             lane_ops = [op.clone_fresh() for op in self._ops]
             for op in lane_ops:
                 op.bind_source_names(lane_src.source_names)
@@ -1196,6 +1211,8 @@ class Pipeline:
                 stage_executor=stage_executor,
                 saved_state=saved,
             )
+            if not ex.exhausted:
+                lane_src.acquire_lane_shared_locks(lid, node_lanes)
             prebuilt_executors[lid] = ex
             init_states[lid] = ex.snapshot_state()
         self._active_lane_states = init_states

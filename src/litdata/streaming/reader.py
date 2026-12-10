@@ -86,14 +86,17 @@ class PrepareChunksThread(Thread):
         max_pre_download: int = 2,
         rank: int | None = None,
         worker_env: _WorkerEnv | None = None,
+        min_pre_download: int = 2,
     ) -> None:
         super().__init__(daemon=True)
         self._config = config
         self._item_loader = item_loader
+        self._min_pre_download = max(2, int(min_pre_download))
         # Async gather needs enough in-flight slots to overlap RTT; raise the
         # floor when async prefetch is active (real-S3 benches: 2→4).
-        self._max_pre_download = adaptive_pre_download(
-            max_pre_download, remote_dir=config._remote_dir, chunks=config._chunks
+        self._max_pre_download = max(
+            self._min_pre_download,
+            adaptive_pre_download(max_pre_download, remote_dir=config._remote_dir, chunks=config._chunks),
         )
         self._pre_download_counter = 0
         self._distributed_env = distributed_env
@@ -446,8 +449,10 @@ class PrepareChunksThread(Thread):
         n_workers = max(1, local_ranks * max(1, self._worker_env.world_size))
         budget_chunks = max(1, int(max_cache_size // mean_chunk))
         per_worker = max(1, budget_chunks // n_workers)
-        # Floor at 2 so tiny budgets still allow one in-flight + one retained chunk.
-        capped = max(2, per_worker)
+        # Floor at max(2, _min_pre_download) so multi-lane / repeated-visit working sets
+        # can hold all concurrently active chunks without deadlocking prefetch.
+        floor = max(2, self._min_pre_download)
+        capped = max(floor, per_worker)
         if capped < self._max_pre_download:
             logger.info(
                 "max_cache_size=%s (~%d chunks) with %d workers: capping max_pre_download %d → %d to limit peak disk",
@@ -458,6 +463,8 @@ class PrepareChunksThread(Thread):
                 capped,
             )
             self._max_pre_download = capped
+        elif self._max_pre_download < floor:
+            self._max_pre_download = floor
 
     def _cache_over_budget(self, *, reconcile: bool = False, extra_bytes: int = 0) -> bool:
         """True when on-disk cache is at/over ``max_cache_size`` (node-wide folder)."""
@@ -743,6 +750,13 @@ class PrepareChunksThread(Thread):
                 # request was processed, so double check that it still needs
                 # downloading before we delete it.
                 if os.path.exists(chunk_filepath) and os.stat(chunk_filepath).st_size >= filesize_bytes:
+                    if self._cache_state is not None:
+                        self._cache_state.try_pin_existing(
+                            self._config._to_original_chunk_index(chunk_index),
+                            filesize_bytes,
+                            claim_slot_if_absent=self._slot_budget_enabled(),
+                            increment_ref=False,
+                        )
                     self.mark_chunk_ready(chunk_index)
                     return
 
@@ -815,20 +829,50 @@ class PrepareChunksThread(Thread):
         for pos, idx in enumerate(chunk_indexes):
             path = self._config[ChunkedIndex(index=-1, chunk_index=idx)][0]
             already = os.path.exists(path)
-            existed[idx] = already
+            lazily_ref = (self._config._downloader is not None) and (idx not in self._config._shared_chunk_indexes)
             if already:
-                continue
+                if self._cache_state is not None:
+                    orig_idx = self._config._to_original_chunk_index(idx)
+                    pin_status = self._cache_state.try_pin_existing(
+                        orig_idx,
+                        self._chunk_byte_size(idx),
+                        claim_slot_if_absent=use_slot_budget,
+                        increment_ref=lazily_ref,
+                    )
+                    if pin_status == "pinned":
+                        if os.path.exists(path):
+                            if lazily_ref:
+                                self._config.record_lazy_ref(idx)
+                            existed[idx] = True
+                            continue
+                        # File disappeared right before we pinned; undo and fall through to download.
+                        if lazily_ref:
+                            self._cache_state.decrement_ref(orig_idx)
+                        self._cache_state.mark_absent(orig_idx, release_slot=use_slot_budget)
+                        already = False
+                    else:
+                        # Another worker is mid-eviction or mid-download; coordinate below.
+                        already = False
+                else:
+                    existed[idx] = True
+                    continue
+            existed[idx] = False
 
             if not use_slot_budget:
                 pending.append(idx)
                 continue
 
             # Only the very first chunk when this worker has ZERO ready chunks in a
-            # multi-worker / multi-rank node is progress-critical (prevents DataLoader
-            # round-robin deadlock when sibling workers hold all disk slots).
+            # multi-worker / multi-rank node (or a multi-lane worker still filling its
+            # minimum active lane working set) is progress-critical.
             local_ranks = max(1, self._distributed_env.world_size // max(1, self._distributed_env.num_nodes))
             node_workers = local_ranks * max(1, self._worker_env.world_size)
-            is_critical = node_workers > 1 and self._pre_download_counter == 0 and pos == 0 and not pending
+            needs_min_working_set = self._min_pre_download > 2 and self._pre_download_counter < self._min_pre_download
+            is_critical = (
+                ((node_workers > 1 and self._pre_download_counter == 0) or needs_min_working_set)
+                and pos == 0
+                and not pending
+            )
 
             if self._cache_state is not None:
                 status = self._claim_cache_slot_for_chunk(
@@ -837,11 +881,21 @@ class PrepareChunksThread(Thread):
                     allow_overcommit=is_critical,
                 )
                 if status == "present":
-                    if os.path.exists(path):
+                    orig_idx = self._config._to_original_chunk_index(idx)
+                    pin_status = self._cache_state.try_pin_existing(
+                        orig_idx,
+                        self._chunk_byte_size(idx),
+                        claim_slot_if_absent=False,
+                        increment_ref=lazily_ref,
+                    )
+                    if pin_status == "pinned" and os.path.exists(path):
+                        if lazily_ref:
+                            self._config.record_lazy_ref(idx)
                         existed[idx] = True
                         continue
+                    if pin_status == "pinned" and lazily_ref:
+                        self._cache_state.decrement_ref(orig_idx)
                     # Stale state (file deleted externally): reset and re-claim once.
-                    orig_idx = self._config._to_original_chunk_index(idx)
                     self._cache_state.mark_absent(orig_idx, release_slot=True)
                     status = self._claim_cache_slot_for_chunk(
                         idx,
@@ -850,6 +904,8 @@ class PrepareChunksThread(Thread):
                     )
                 if status == "acquired":
                     if os.path.exists(path):
+                        if lazily_ref:
+                            self._config.download_chunk_from_index(idx)
                         self._note_chunk_added(idx)
                         existed[idx] = True
                         continue
@@ -988,12 +1044,13 @@ class PrepareChunksThread(Thread):
 
             had_deferred = False
             if can_download_more:
-                if self._end_requested:
-                    self._deferred_chunks.clear()
-                    chunk_index = _END_TOKEN
-                elif self._deferred_chunks:
-                    had_deferred = True
-                    chunk_index = self._deferred_chunks.popleft()
+                if self._deferred_chunks:
+                    if self._end_requested:
+                        self._deferred_chunks.clear()
+                        chunk_index = _END_TOKEN
+                    else:
+                        had_deferred = True
+                        chunk_index = self._deferred_chunks.popleft()
                 else:
                     chunk_index = _get_from_queue(self._to_download_queue)
             elif self._end_requested:
@@ -1104,6 +1161,9 @@ class BinaryReader:
         # still holds. See `acquire_shared_locks` / `_release_shared_locks`.
         self._shared_chunk_indexes: set[int] = set()
         self._held_shared: set[int] = set()
+        self._remaining_chunk_visits: dict[int, int] | None = None
+        self._remaining_chunk_items: dict[int, int] | None = None
+        self._min_pre_download: int = 2
         self._max_cache_size = _resolve_max_cache_size(max_cache_size, cache_dir)
         self._keep_node_shard: bool | None = None
         self._storage_options = storage_options
@@ -1179,6 +1239,9 @@ class BinaryReader:
         clone._chunks_queued_for_download = False
         clone._shared_chunk_indexes = set()
         clone._held_shared = set()
+        clone._remaining_chunk_visits = None
+        clone._remaining_chunk_items = None
+        clone._min_pre_download = 2
         clone._window_reader = None
         clone._posix_advised_chunks = set()
         clone._refresh_config_flags()
@@ -1276,6 +1339,16 @@ class BinaryReader:
             else:
                 self._item_loader.pre_load_chunk(chunk_index, chunk_filepath)
 
+    def set_chunk_visit_counts(self, visit_counts: dict[int, int] | None, *, min_active_chunks: int = 2) -> None:
+        """Track remaining chunk visits when elastic restripe revisits chunks non-consecutively."""
+        self._remaining_chunk_visits = dict(visit_counts) if visit_counts else None
+        self._min_pre_download = max(2, int(min_active_chunks)) if visit_counts else 2
+
+    def set_chunk_item_counts(self, item_counts: dict[int, int] | None, *, min_active_chunks: int = 2) -> None:
+        """Track remaining item reads per chunk when multiple lanes interleave on one reader."""
+        self._remaining_chunk_items = dict(item_counts) if item_counts else None
+        self._min_pre_download = max(2, int(min_active_chunks)) if item_counts else 2
+
     def _release_shared_locks(self) -> None:
         """Release any eagerly-acquired shared-chunk locks this worker still holds."""
         if not self._held_shared:
@@ -1283,9 +1356,18 @@ class BinaryReader:
         if self._config is None:
             self._held_shared.clear()
             return
+        cs = self._config._cache_state
         for chunk_index in list(self._held_shared):
-            self._config.decrement_local_lock(chunk_index)
+            remaining = self._config.decrement_local_lock(chunk_index)
+            if cs is not None and remaining == 0:
+                cs.mark_evictable(self._config._to_original_chunk_index(chunk_index))
             self._held_shared.discard(chunk_index)
+
+    def _release_all_locks(self) -> None:
+        """Release both shared and lazy non-shared chunk refcounts held by this reader."""
+        self._release_shared_locks()
+        if self._config is not None:
+            self._config.release_held_lazy_refs()
 
     def setup_thread_and_download_chunk(self, index: ChunkedIndex) -> None:
         if self._config and (self._config._remote_dir or self._config._compressor):
@@ -1299,6 +1381,7 @@ class BinaryReader:
                     self._max_pre_download,
                     self._rank,
                     worker_env=getattr(self, "_worker_env", None),
+                    min_pre_download=self._min_pre_download,
                 )
                 # Attach the force download queue and readiness signals used by the item loader wait loop.
                 self._item_loader._force_download_queue = self._prepare_thread._force_download_queue  # type: ignore
@@ -1357,18 +1440,30 @@ class BinaryReader:
         # Release the previous finished chunk BEFORE waiting on the next chunk so a worker
         # blocked downloading `index.chunk_index` never holds its finished `_last_chunk_index`
         # disk slot hostage under tight multi-rank / multi-worker cache budgets.
+        # In item-interleaved lane mode (`_remaining_chunk_items`), chunks stay pinned until
+        # their remaining item count reaches zero after the item read below.
         if (
             self._needs_download_thread
             and self._prepare_thread is not None
             and self._last_chunk_index is not None
             and index.chunk_index != self._last_chunk_index
+            and self._remaining_chunk_items is None
         ):
             prev_chunk = self._last_chunk_index
             emit_trace("read", "E", CAT_READ, chunk=prev_chunk, size=self._last_chunk_size)
             self._item_loader.close(prev_chunk)
-            self._prepare_thread._decrement_local_lock(prev_chunk)
-            self._held_shared.discard(prev_chunk)
-            self._prepare_thread.delete([prev_chunk])
+            should_release = True
+            if self._remaining_chunk_visits is not None:
+                rem_visits = self._remaining_chunk_visits.get(prev_chunk, 1) - 1
+                if rem_visits > 0:
+                    self._remaining_chunk_visits[prev_chunk] = rem_visits
+                    should_release = False
+                else:
+                    self._remaining_chunk_visits.pop(prev_chunk, None)
+            if should_release:
+                self._prepare_thread._decrement_local_lock(prev_chunk)
+                self._held_shared.discard(prev_chunk)
+                self._prepare_thread.delete([prev_chunk])
             self._last_chunk_index = None
 
         # Fetch the element
@@ -1401,6 +1496,8 @@ class BinaryReader:
             and index.chunk_index != self._last_chunk_index
             and self._prepare_thread is not None
             and self._last_chunk_index is not None
+            and self._remaining_chunk_items is None
+            and self._remaining_chunk_visits is None
         ):
             # inform the chunk has been completely consumed
             self._prepare_thread._decrement_local_lock(self._last_chunk_index)
@@ -1426,20 +1523,35 @@ class BinaryReader:
             self._last_chunk_index = index.chunk_index
             self._last_chunk_size = index.chunk_size
 
+        released_current = False
+        if self._remaining_chunk_items is not None:
+            rem_items = self._remaining_chunk_items.get(index.chunk_index, 1) - 1
+            if rem_items <= 0:
+                self._remaining_chunk_items.pop(index.chunk_index, None)
+                if self._needs_download_thread and self._prepare_thread is not None:
+                    self._item_loader.close(index.chunk_index)
+                    self._prepare_thread._decrement_local_lock(index.chunk_index)
+                    self._held_shared.discard(index.chunk_index)
+                    self._prepare_thread.delete([index.chunk_index])
+                    released_current = True
+            else:
+                self._remaining_chunk_items[index.chunk_index] = rem_items
+
         if index.is_last_index and self._prepare_thread:
             if self._last_chunk_index is not None:
                 emit_trace("read", "E", CAT_READ, chunk=self._last_chunk_index, size=self._last_chunk_size)
 
-            # Close the item loader's handle on the last chunk before requesting
-            # deletion.  On Windows, os.remove fails if the file is still open.
-            self._item_loader.close(self._last_chunk_index)
+            if not released_current:
+                # Close the item loader's handle on the last chunk before requesting
+                # deletion.  On Windows, os.remove fails if the file is still open.
+                self._item_loader.close(self._last_chunk_index)
 
-            # inform the thread it is time to stop
-            self._prepare_thread._decrement_local_lock(index.chunk_index)
-            self._held_shared.discard(index.chunk_index)
-            self._prepare_thread.delete([index.chunk_index])
-            # Release any shared-chunk locks still held (e.g. chunks assigned but never reached).
-            self._release_shared_locks()
+                # inform the thread it is time to stop
+                self._prepare_thread._decrement_local_lock(index.chunk_index)
+                self._held_shared.discard(index.chunk_index)
+                self._prepare_thread.delete([index.chunk_index])
+            # Release any shared or unread prefetched lazy locks still held.
+            self._release_all_locks()
             self._prepare_thread.stop()
             if self._max_cache_size and self._prepare_thread.is_alive():
                 try:
@@ -1453,6 +1565,8 @@ class BinaryReader:
             self._last_chunk_index = None
             self._last_chunk_size = None
             self._chunks_queued_for_download = False
+            self._remaining_chunk_visits = None
+            self._remaining_chunk_items = None
 
         return item
 
@@ -1548,17 +1662,23 @@ class BinaryReader:
             self._can_on_demand_bytes = None
         if not hasattr(self, "_pytree_loader"):
             self._pytree_loader = isinstance(self._item_loader, PyTreeLoader)
+        if not hasattr(self, "_remaining_chunk_visits"):
+            self._remaining_chunk_visits = None
+        if not hasattr(self, "_remaining_chunk_items"):
+            self._remaining_chunk_items = None
+        if not hasattr(self, "_min_pre_download"):
+            self._min_pre_download = 2
 
     def __del__(self) -> None:
         window_reader = getattr(self, "_window_reader", None)
         if window_reader is not None:
             with suppress(Exception):
                 window_reader.close()
-        # Release eagerly-acquired shared-chunk locks that were never released (e.g. the loop was
-        # broken out of before the last item). Without this, an aborted epoch would leak reference
-        # counts and prevent those chunks from ever being deleted.
+        # Release eagerly-acquired shared and lazy prefetched chunk locks that were never
+        # released (e.g. early break before the last item). Without this, an aborted epoch
+        # in a persistent process would leak refcounts and pin chunks permanently.
         with suppress(Exception):
-            self._release_shared_locks()
+            self._release_all_locks()
         closer = getattr(self._item_loader, "_close_open_chunk", None)
         if closer is not None:
             with suppress(Exception):

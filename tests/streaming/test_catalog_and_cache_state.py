@@ -85,6 +85,17 @@ def _mp_unpickle_catalog_worker(payload: bytes, out_queue: mp.Queue) -> None:
     out_queue.put((len(cat), cat.total_bytes, cat.total_items, cat[0]["filename"], cat[-1]["filename"]))
 
 
+def _mp_sigkill_downloader_victim(cache_dir: str, runtime_dir: str, n_chunks: int, ready_event: mp.Event) -> None:
+    os.environ["LITDATA_RUNTIME_DIR"] = runtime_dir
+    state = CacheSharedState(cache_dir, n_chunks, max_cache_bytes=4000)
+    assert state.try_claim_download(0, 1000, max_slots=2) == "acquired"
+    state.mark_ready(1, 1000, claim_slot_if_absent=True)
+    state.increment_ref(1)
+    ready_event.set()
+    while True:
+        time.sleep(0.5)
+
+
 def _mp_refcount_hammer_worker(
     cache_dir: str,
     runtime_dir: str,
@@ -878,3 +889,379 @@ def test_cache_state_try_claim_download_slot_invariant(tmp_path, monkeypatch):
     assert state.mark_absent(1, release_slot=True) == 1000
     assert state.used_slots == 0
     state.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL test requires POSIX")
+def test_cache_state_warm_cache_sync_try_pin_and_single_worker_sigkill_download(tmp_path, monkeypatch):
+    """Warm-cache resume chunks start EVICTABLE, try_pin_existing pins safely, and single-worker SIGKILL recovers."""
+    runtime_dir = str(tmp_path / "runtime")
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", runtime_dir)
+    cache_dir = str(tmp_path / "warm_cache")
+    os.makedirs(cache_dir)
+    n_chunks = 6
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 1000, "chunk_size": 10, "dim": None} for i in range(n_chunks)],
+    )
+
+    state = CacheSharedState(cache_dir, n_chunks, max_cache_bytes=4000)
+    # Pre-existing chunks on a warm cache dir start EVICTABLE (so skipped pre-checkpoint chunks can be evicted).
+    state.sync_from_disk({2: 1000, 3: 1000}, force=False)
+    assert state.chunk_state(2) == CHUNK_EVICTABLE
+    assert state.chunk_state(3) == CHUNK_EVICTABLE
+
+    # Atomically pin chunk 2 -> promotes EVICTABLE -> READY with refcount +1; chunk 3 remains evictable!
+    assert state.try_pin_existing(2, 1000, increment_ref=True) == "pinned"
+    assert state.chunk_state(2) == CHUNK_READY
+    assert state.refcount(2) == 1
+    assert state.claim_lru_victims(max_victims=2) == [3]
+    # While chunk 3 is EVICTING, try_pin_existing refuses to reuse it.
+    assert state.try_pin_existing(3, 1000, increment_ref=True) == "evicting"
+    state.finish_evict(3, release_slot=True)
+    state.decrement_ref(2)
+    state.mark_evictable(2)
+
+    # Single-worker SIGKILL while holding a DOWNLOADING slot AND a READY refcount (parent stays alive!).
+    state.reset_slots(0)
+    ctx = mp.get_context("spawn")
+    ready = ctx.Event()
+    victim = ctx.Process(target=_mp_sigkill_downloader_victim, args=(cache_dir, runtime_dir, n_chunks, ready))
+    victim.start()
+    assert ready.wait(timeout=15)
+    assert state.chunk_state(0) == CHUNK_DOWNLOADING
+    assert state.chunk_state(1) == CHUNK_READY
+    assert state.refcount(1) == 1
+    assert state.used_slots == 2
+
+    assert victim.pid is not None
+    os.kill(victim.pid, signal.SIGKILL)
+    victim.join(timeout=10)
+    assert victim.exitcode == -signal.SIGKILL
+
+    # Dead downloader's DOWNLOADING chunk 0 is immediately reclaimable by try_claim_download().
+    assert state.try_claim_download(0, 1000, max_slots=2) == "acquired"
+    state.abort_download(0)
+    assert state.chunk_state(0) == CHUNK_ABSENT
+
+    # Reaping dead leases drops chunk 1's refcount to 0 AND demotes orphaned READY -> EVICTABLE!
+    # Chunk 2 was touched earlier than chunk 1, so global LRU returns [2, 1].
+    assert state.reap_dead_leases() >= 1
+    assert state.refcount(1) == 0
+    assert state.chunk_state(1) == CHUNK_EVICTABLE
+    assert state.claim_lru_victims(max_victims=2) == [2, 1]
+    state.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Multi-worker POSIX E2E test")
+@pytest.mark.parametrize(("num_workers", "backend"), [(0, "process"), (2, "thread")])
+def test_e2e_early_break_and_same_process_resume_zero_refcount_leak(tmp_path, monkeypatch, num_workers, backend):
+    """Breaking out mid-epoch in the same process leaks zero refcounts and resumes cleanly on a warm cache."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "remote_resume"
+    cache_dir = tmp_path / "warm_cache"
+    os.makedirs(cache_dir)
+
+    num_items = 160
+    cache = Cache(str(data_dir), chunk_size=8)  # 20 chunks
+    for i in range(num_items):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    ds1 = StreamingDataset(
+        f"local:{data_dir}",
+        cache_dir=str(cache_dir),
+        shuffle=True,
+        seed=42,
+        drop_last=False,
+        max_cache_size=512,
+    )
+    loader1 = StreamingDataLoader(ds1, batch_size=4, num_workers=num_workers, backend=backend)
+
+    seen_before: list[int] = []
+    saved_state: dict | None = None
+    for step, batch in enumerate(loader1):
+        seen_before.extend(int(x) for x in batch)
+        if step == 14:
+            saved_state = loader1.state_dict()
+            break
+    assert saved_state is not None
+    # Explicit reader cleanup / GC in same process must release all lazy + shared refs!
+    ds1._close_reader()
+
+    cfg = ChunksConfig.load(ds1.input_dir.path, _get_serializers(None), str(data_dir), PyTreeLoader())
+    assert cfg is not None
+    assert isinstance(cfg._chunks, ShardCatalog)
+    state = cfg.cache_state
+    assert state is not None
+    assert all(state.refcount(i) == 0 for i in range(state.n_chunks))
+
+    # Resume in the SAME process against the SAME warm cache_dir.
+    ds2 = StreamingDataset(
+        f"local:{data_dir}",
+        cache_dir=str(cache_dir),
+        shuffle=True,
+        seed=42,
+        drop_last=False,
+        max_cache_size=512,
+    )
+    loader2 = StreamingDataLoader(ds2, batch_size=4, num_workers=num_workers, backend=backend)
+    loader2.load_state_dict(saved_state)
+    seen_after: list[int] = []
+    for batch in loader2:
+        seen_after.extend(int(x) for x in batch)
+
+    combined = seen_before + seen_after
+    assert len(combined) == num_items
+    assert sorted(combined) == list(range(num_items))
+    assert all(state.refcount(i) == 0 for i in range(state.n_chunks))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Multi-worker POSIX E2E test")
+def test_e2e_streaming_dataset_elastic_resize_remote_tight_cache(tmp_path, monkeypatch):
+    """Elastic topology resize (num_workers 2 -> 3, batch_size 4 -> 5) over remote dataset + tight cache."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    data_dir = tmp_path / "remote_elastic"
+    cache_dir = tmp_path / "elastic_cache"
+    os.makedirs(cache_dir)
+
+    num_items = 180
+    cache = Cache(str(data_dir), chunk_size=10)  # 18 chunks
+    for i in range(num_items):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    # Phase 1: 2 workers, batch_size=4, stop mid-epoch.
+    ds1 = StreamingDataset(
+        f"local:{data_dir}",
+        cache_dir=str(cache_dir),
+        shuffle=True,
+        seed=123,
+        drop_last=False,
+        max_cache_size=512,
+    )
+    loader1 = StreamingDataLoader(ds1, batch_size=4, num_workers=2, backend="thread")
+    seen_part1: list[int] = []
+    ckpt: dict | None = None
+    for step, batch in enumerate(loader1):
+        seen_part1.extend(int(x) for x in batch)
+        if step == 19:
+            ckpt = loader1.state_dict()
+            break
+    assert ckpt is not None
+
+    # Phase 2: resize to 3 workers, batch_size=5 (triggers restripe_items repeated chunk visits!).
+    ds2 = StreamingDataset(
+        f"local:{data_dir}",
+        cache_dir=str(cache_dir),
+        shuffle=True,
+        seed=123,
+        drop_last=False,
+        max_cache_size=512,
+    )
+    loader2 = StreamingDataLoader(ds2, batch_size=5, num_workers=3, backend="thread")
+    loader2.load_state_dict(ckpt)
+    seen_part2: list[int] = []
+    for batch in loader2:
+        seen_part2.extend(int(x) for x in batch)
+
+    all_seen = seen_part1 + seen_part2
+    assert len(all_seen) == num_items
+    assert sorted(all_seen) == list(range(num_items))
+
+    cfg = ChunksConfig.load(ds2.input_dir.path, _get_serializers(None), str(data_dir), PyTreeLoader())
+    assert cfg is not None
+    assert cfg.cache_state is not None
+    assert all(cfg.cache_state.refcount(i) == 0 for i in range(cfg.cache_state.n_chunks))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Multi-worker POSIX E2E test")
+def test_e2e_combined_streaming_dataset_elastic_lanes_remote_tight_cache(tmp_path, monkeypatch):
+    """CombinedStreamingDataset(num_lanes=...) with remote datasets, tight cache, subchunk sharing, and resize."""
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    d_a = tmp_path / "comb_remote_a"
+    d_b = tmp_path / "comb_remote_b"
+    cache_a = tmp_path / "comb_cache_a"
+    cache_b = tmp_path / "comb_cache_b"
+    os.makedirs(cache_a)
+    os.makedirs(cache_b)
+
+    # Dataset A: 12 chunks (normal disjoint chunk->lane assignment with 8 lanes)
+    c_a = Cache(str(d_a), chunk_size=8)
+    for i in range(96):
+        c_a[i] = i
+    c_a.done()
+    c_a.merge()
+
+    # Dataset B: 3 chunks (< 8 lanes -> exercises subchunk partitioning + shared-chunk locks!)
+    c_b = Cache(str(d_b), chunk_size=16)
+    for i in range(48):
+        c_b[i] = 10_000 + i
+    c_b.done()
+    c_b.merge()
+
+    def _make_combined():
+        ds_a = StreamingDataset(f"local:{d_a}", cache_dir=str(cache_a), shuffle=True, seed=7, max_cache_size=512)
+        ds_b = StreamingDataset(f"local:{d_b}", cache_dir=str(cache_b), shuffle=True, seed=11, max_cache_size=512)
+        return CombinedStreamingDataset(
+            [ds_a, ds_b],
+            weights=[0.5, 0.5],
+            seed=42,
+            num_lanes=8,
+            exhaustion_policy="repeat",
+            max_repeats=1,
+        )
+
+    # Run half with 2 workers, checkpoint, then resize to 3 workers on the same warm cache dirs.
+    comb1 = _make_combined()
+    loader1 = StreamingDataLoader(comb1, batch_size=4, num_workers=2, backend="thread")
+    part1: list[int] = []
+    ckpt: dict | None = None
+    for step, batch in enumerate(loader1):
+        part1.extend(int(x) for x in batch)
+        if step == 15:
+            ckpt = loader1.state_dict()
+            break
+    assert ckpt is not None
+
+    comb2 = _make_combined()
+    loader2 = StreamingDataLoader(comb2, batch_size=4, num_workers=3, backend="thread")
+    loader2.load_state_dict(ckpt)
+    part2: list[int] = []
+    for batch in loader2:
+        part2.extend(int(x) for x in batch)
+
+    total = part1 + part2
+    a_items = [x for x in total if x < 10_000]
+    b_items = [x - 10_000 for x in total if x >= 10_000]
+    # Both datasets with max_repeats=1 yield 2 full epochs (192 items from A, 96 items from B) or stop at end.
+    assert len(a_items) > 0
+    assert len(b_items) > 0
+    assert set(a_items).issubset(set(range(96)))
+    assert set(b_items).issubset(set(range(48)))
+
+    for ds, rdir in zip(comb2._datasets, (d_a, d_b)):
+        cfg = ChunksConfig.load(ds.input_dir.path, _get_serializers(None), str(rdir), PyTreeLoader())
+        assert cfg is not None
+        assert isinstance(cfg._chunks, ShardCatalog)
+        assert cfg.cache_state is not None
+        assert all(cfg.cache_state.refcount(i) == 0 for i in range(cfg.cache_state.n_chunks))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Multi-worker POSIX E2E test")
+@pytest.mark.parametrize("runner", ["inline", "thread"])
+def test_e2e_pipeline_elastic_resize_and_mixture_remote_tight_cache(tmp_path, monkeypatch, runner):
+    """litdata.pipeline.Pipeline over remote datasets with tight max_cache_size, multi-epoch, elastic resize & mix."""
+    from litdata.pipeline import Pipeline
+
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LITDATA_MMAP_CATALOG_MIN_CHUNKS", "0")
+    clear_catalog_caches()
+
+    # 1. Single-source Pipeline: 12 remote chunks across 8 lanes with tiny max_cache_size (must NOT deadlock!),
+    #    multi-epoch (epoch 0 + epoch 1), AND mid-epoch elastic resize (world_size 1 -> 2).
+    d1 = tmp_path / "pipe_remote_1"
+    c1 = tmp_path / "pipe_cache_1"
+    os.makedirs(c1)
+    w1 = Cache(str(d1), chunk_size=8)
+    for i in range(96):
+        w1[i] = {"id": i}
+    w1.done()
+    w1.merge()
+
+    ds1 = StreamingDataset(f"local:{d1}", cache_dir=str(c1), shuffle=True, seed=19, max_cache_size=256)
+    pipe = Pipeline.from_dataset(
+        ds1,
+        num_lanes=8,
+        shuffle=True,
+        seed=19,
+        runner=runner,
+        num_workers=2 if runner == "thread" else 1,
+    )
+
+    # Full Epoch 0 and Epoch 1 on the same warm cache directory.
+    for ep in range(2):
+        pipe.set_epoch(ep)
+        seen = [int(rec["id"]) for rec in pipe]
+        assert sorted(seen) == list(range(96))
+
+    # Elastic checkpoint mid-epoch on world_size=1 -> resume split across world_size=2!
+    pipe_w1 = Pipeline.from_dataset(
+        StreamingDataset(f"local:{d1}", cache_dir=str(c1), shuffle=True, seed=19, max_cache_size=256),
+        num_lanes=8,
+        shuffle=True,
+        seed=19,
+        world_size=1,
+        rank=0,
+        runner=runner,
+        num_workers=2 if runner == "thread" else 1,
+    )
+    first_half: list[int] = []
+    ckpt: dict | None = None
+    for idx, rec in enumerate(pipe_w1):
+        first_half.append(int(rec["id"]))
+        if idx == 39:
+            ckpt = pipe_w1.state_dict()
+            break
+    assert ckpt is not None
+
+    second_half: list[int] = []
+    for r in range(2):
+        pipe_r = Pipeline.from_dataset(
+            StreamingDataset(f"local:{d1}", cache_dir=str(c1), shuffle=True, seed=19, max_cache_size=256),
+            num_lanes=8,
+            shuffle=True,
+            seed=19,
+            world_size=2,
+            rank=r,
+            runner=runner,
+            num_workers=2 if runner == "thread" else 1,
+        )
+        pipe_r.load_state_dict(ckpt)
+        second_half.extend(int(rec["id"]) for rec in pipe_r)
+
+    assert sorted(first_half + second_half) == list(range(96))
+
+    # 2. Mixture Pipeline with sub-chunk partitioning (3 chunks across 8 lanes!) + repeat policy + tight cache.
+    d2 = tmp_path / "pipe_remote_2"
+    c2 = tmp_path / "pipe_cache_2"
+    os.makedirs(c2)
+    w2 = Cache(str(d2), chunk_size=12)  # 3 chunks (< 8 lanes!)
+    for i in range(36):
+        w2[i] = {"id": 1000 + i}
+    w2.done()
+    w2.merge()
+
+    mix_ds1 = StreamingDataset(f"local:{d1}", cache_dir=str(c1), shuffle=True, seed=1, max_cache_size=256)
+    mix_ds2 = StreamingDataset(f"local:{d2}", cache_dir=str(c2), shuffle=True, seed=2, max_cache_size=256)
+    mix_pipe = Pipeline.from_mixture(
+        [mix_ds1, mix_ds2],
+        weights=[0.5, 0.5],
+        num_lanes=8,
+        shuffle=True,
+        seed=5,
+        exhaustion_policy=["stop", "repeat"],
+        max_repeats=[0, 1],
+        runner=runner,
+        num_workers=2 if runner == "thread" else 1,
+    )
+    mix_seen = [int(rec["id"]) for rec in mix_pipe]
+    assert any(x < 1000 for x in mix_seen)
+    assert any(x >= 1000 for x in mix_seen)
+
+    for ds_check, rdir in ((mix_ds1, d1), (mix_ds2, d2)):
+        cfg = ChunksConfig.load(ds_check.input_dir.path, _get_serializers(None), str(rdir), PyTreeLoader())
+        assert cfg is not None
+        assert isinstance(cfg._chunks, ShardCatalog)
+        assert cfg.cache_state is not None
+        assert all(cfg.cache_state.refcount(i) == 0 for i in range(cfg.cache_state.n_chunks))

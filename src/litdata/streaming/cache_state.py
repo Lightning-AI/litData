@@ -68,7 +68,7 @@ CHUNK_READY = 2
 CHUNK_EVICTABLE = 3
 CHUNK_EVICTING = 4
 
-_MAX_LEASES = 128
+_MAX_LEASES = 256
 _MAX_TRACKED_PER_LEASE = 64
 
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -240,6 +240,9 @@ def _layout_offsets(n_chunks: int, max_leases: int = _MAX_LEASES) -> dict[str, i
     access_off = off
     off = _align8(access_off + n_chunks * 8)
 
+    dl_owner_off = off
+    off = _align8(dl_owner_off + n_chunks * 8)
+
     lease_pids_off = off
     off = _align8(lease_pids_off + max_leases * 8)
 
@@ -257,6 +260,7 @@ def _layout_offsets(n_chunks: int, max_leases: int = _MAX_LEASES) -> dict[str, i
         "refcount": refcount_off,
         "size_bytes": size_off,
         "last_access": access_off,
+        "download_owner_pid": dl_owner_off,
         "lease_pids": lease_pids_off,
         "lease_overflow": lease_overflow_off,
         "lease_chunks": lease_chunks_off,
@@ -360,6 +364,7 @@ class CacheSharedState:
         self._refcount = np.frombuffer(self._mm, dtype="<i4", count=n, offset=offs["refcount"])
         self._size_bytes = np.frombuffer(self._mm, dtype="<u8", count=n, offset=offs["size_bytes"])
         self._last_access = np.frombuffer(self._mm, dtype="<u8", count=n, offset=offs["last_access"])
+        self._download_owner_pid = np.frombuffer(self._mm, dtype="<i8", count=n, offset=offs["download_owner_pid"])
         self._lease_pids = np.frombuffer(self._mm, dtype="<i8", count=_MAX_LEASES, offset=offs["lease_pids"])
         self._lease_overflow = np.frombuffer(self._mm, dtype=np.uint8, count=_MAX_LEASES, offset=offs["lease_overflow"])
         self._lease_chunks = np.frombuffer(
@@ -405,6 +410,7 @@ class CacheSharedState:
         self._refcount.fill(0)
         self._size_bytes.fill(0)
         self._last_access.fill(0)
+        self._download_owner_pid.fill(0)
         self._lease_pids.fill(0)
         self._lease_overflow.fill(0)
         self._lease_chunks.fill(-1)
@@ -521,17 +527,26 @@ class CacheSharedState:
                 self._lease_overflow[slot] = 1
 
     def _reap_dead_leases_locked(self) -> int:
-        """Reclaim refcounts held by dead OS processes (e.g. SIGKILL / OOM)."""
+        """Reclaim refcounts, orphaned READY chunks, and stale DOWNLOADING slots from dead PIDs."""
         my_pid = os.getpid()
         reaped = 0
         any_overflow_dead = False
         other_alive = 0
+        alive_cache: dict[int, bool] = {}
+
+        def _is_alive(pid: int) -> bool:
+            cached = alive_cache.get(pid)
+            if cached is not None:
+                return cached
+            res = _pid_is_alive(pid)
+            alive_cache[pid] = res
+            return res
 
         for slot in range(_MAX_LEASES):
             pid = int(self._lease_pids[slot])
             if pid <= 0 or pid == my_pid:
                 continue
-            if _pid_is_alive(pid):
+            if _is_alive(pid):
                 other_alive += 1
                 continue
 
@@ -545,25 +560,59 @@ class CacheSharedState:
                     cid = int(chunks_row[k])
                     cnt = int(counts_row[k])
                     if 0 <= cid < self._n_chunks and cnt > 0:
-                        self._refcount[cid] = max(0, int(self._refcount[cid]) - cnt)
+                        new_rc = max(0, int(self._refcount[cid]) - cnt)
+                        self._refcount[cid] = new_rc
+                        if new_rc == 0 and int(self._state[cid]) == CHUNK_READY:
+                            self._state[cid] = CHUNK_EVICTABLE
             self._lease_pids[slot] = 0
             self._lease_overflow[slot] = 0
             self._lease_chunks[slot, :] = -1
             self._lease_counts[slot, :] = 0
 
-        # If every previous process died (full job crash) and any overflowed its
-        # inline table, clear leftover refs and stale DOWNLOADING states safely.
+        # Reclaim any CHUNK_DOWNLOADING slots owned by a dead process (including single-worker
+        # SIGKILL while sibling workers are still alive).
+        reclaimed_dl_count = 0
+        reclaimed_dl_bytes = 0
+        dl_indices = np.nonzero(self._state == CHUNK_DOWNLOADING)[0]
+        for raw_cid in dl_indices:
+            cid = int(raw_cid)
+            owner = int(self._download_owner_pid[cid])
+            if owner > 0 and owner != my_pid and not _is_alive(owner):
+                reclaimed_dl_bytes += int(self._size_bytes[cid])
+                reclaimed_dl_count += 1
+                self._state[cid] = CHUNK_ABSENT
+                self._size_bytes[cid] = 0
+                self._download_owner_pid[cid] = 0
+
+        if reclaimed_dl_count > 0:
+            _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
+            self._write_header_locked(
+                reserved_slots=max(0, rslots - reclaimed_dl_count),
+                used_bytes=max(0, ubytes - reclaimed_dl_bytes),
+                max_cache_bytes=max_b,
+                access_clock=clock,
+                initialized=init_flag,
+                generation=gen + 1,
+            )
+
+        # If every previous process died (full job crash / restart on warm cache), clear
+        # overflow refs, demote unreferenced READY chunks to EVICTABLE, and reset any
+        # ownerless stale DOWNLOADING entries safely.
         if reaped > 0 and other_alive == 0:
             my_slot = self._find_lease_slot_locked(my_pid)
             my_has_refs = my_slot != -1 and bool(np.any(self._lease_counts[my_slot] > 0))
             if not my_has_refs:
                 if any_overflow_dead:
                     self._refcount.fill(0)
+                orphaned_ready = (self._state == CHUNK_READY) & (self._refcount == 0)
+                if np.any(orphaned_ready):
+                    self._state[orphaned_ready] = CHUNK_EVICTABLE
                 stale_dl = self._state == CHUNK_DOWNLOADING
                 if np.any(stale_dl):
                     stale_bytes = int(self._size_bytes[stale_dl].sum())
                     self._state[stale_dl] = CHUNK_ABSENT
                     self._size_bytes[stale_dl] = 0
+                    self._download_owner_pid[stale_dl] = 0
                     _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
                     self._write_header_locked(
                         reserved_slots=max(0, rslots - int(stale_dl.sum())),
@@ -642,7 +691,14 @@ class CacheSharedState:
             return int(self._state[chunk_index])
 
     def sync_from_disk(self, present_chunks: Mapping[int, int], *, force: bool = False) -> int:
-        """Initialize or reconcile ``READY`` states and ``used_bytes`` from disk once."""
+        """Initialize or reconcile on-disk chunk states and ``used_bytes`` from disk.
+
+        Pre-existing on-disk chunks discovered with ``refcount == 0`` (e.g. left over from a
+        previous epoch or pre-checkpoint run on a warm cache directory) are marked
+        ``CHUNK_EVICTABLE`` so skipped chunks can be evicted immediately under tight cache
+        budgets; any worker that actually needs a pre-existing chunk promotes it atomically
+        to ``CHUNK_READY`` via :meth:`try_pin_existing`.
+        """
         self._ensure_fork_safe()
         with self._lock.acquire():
             _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
@@ -654,8 +710,9 @@ class CacheSharedState:
                 sz = present_chunks.get(i)
                 if sz is not None:
                     prev_state = int(self._state[i])
-                    if force or prev_state not in (CHUNK_READY, CHUNK_EVICTABLE):
-                        self._state[i] = CHUNK_READY
+                    if prev_state not in (CHUNK_READY, CHUNK_EVICTABLE):
+                        self._state[i] = CHUNK_READY if int(self._refcount[i]) > 0 else CHUNK_EVICTABLE
+                        self._download_owner_pid[i] = 0
                     self._size_bytes[i] = max(0, int(sz))
                     if int(self._last_access[i]) == 0:
                         clock += 1
@@ -665,6 +722,7 @@ class CacheSharedState:
                 elif int(self._state[i]) != CHUNK_DOWNLOADING:
                     self._state[i] = CHUNK_ABSENT
                     self._size_bytes[i] = 0
+                    self._download_owner_pid[i] = 0
                 else:
                     total += int(self._size_bytes[i])
             new_slots = max(rslots, ready_count) if not force else ready_count
@@ -692,6 +750,7 @@ class CacheSharedState:
             delta = expected - (prev_bytes if prev_state == CHUNK_DOWNLOADING else 0)
             self._state[chunk_index] = CHUNK_DOWNLOADING
             self._size_bytes[chunk_index] = expected
+            self._download_owner_pid[chunk_index] = os.getpid()
             clock += 1
             self._last_access[chunk_index] = clock
             self._write_header_locked(
@@ -725,6 +784,7 @@ class CacheSharedState:
             new_slots = rslots + 1 if (claim_slot_if_absent and prev_state == CHUNK_ABSENT) else rslots
             self._state[chunk_index] = CHUNK_READY
             self._size_bytes[chunk_index] = actual
+            self._download_owner_pid[chunk_index] = 0
             clock += 1
             self._last_access[chunk_index] = clock
             self._write_header_locked(
@@ -735,6 +795,69 @@ class CacheSharedState:
                 initialized=1,
                 generation=gen,
             )
+
+    def try_pin_existing(
+        self,
+        chunk_index: int,
+        actual_bytes: int,
+        *,
+        claim_slot_if_absent: bool = False,
+        increment_ref: bool = False,
+    ) -> str:
+        """Atomically pin an already-on-disk chunk before reading/reusing it.
+
+        Prevents multi-epoch / warm-cache resume races where a sibling worker is concurrently
+        evicting (``CHUNK_EVICTING``) or downloading (``CHUNK_DOWNLOADING``) the file, or
+        could pick it as an LRU victim while it is in ``CHUNK_EVICTABLE``.
+
+        Returns ``"pinned"``, ``"evicting"``, ``"in_flight"``, or ``"absent"``.
+        """
+        self._ensure_fork_safe()
+        if not (0 <= chunk_index < self._n_chunks):
+            return "absent"
+        actual = max(0, int(actual_bytes))
+        my_pid = os.getpid()
+        with self._lock.acquire():
+            _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
+            prev_state = int(self._state[chunk_index])
+            if prev_state == CHUNK_EVICTING:
+                return "evicting"
+            if prev_state == CHUNK_DOWNLOADING:
+                owner = int(self._download_owner_pid[chunk_index])
+                if owner > 0 and owner != my_pid and not _pid_is_alive(owner):
+                    prev_bytes = int(self._size_bytes[chunk_index])
+                    self._state[chunk_index] = CHUNK_ABSENT
+                    self._size_bytes[chunk_index] = 0
+                    self._download_owner_pid[chunk_index] = 0
+                    self._write_header_locked(
+                        reserved_slots=max(0, rslots - 1),
+                        used_bytes=max(0, ubytes - prev_bytes),
+                        max_cache_bytes=max_b,
+                        access_clock=clock,
+                        initialized=init_flag,
+                        generation=gen + 1,
+                    )
+                    return "absent"
+                return "in_flight"
+            prev_bytes = int(self._size_bytes[chunk_index]) if prev_state in (CHUNK_READY, CHUNK_EVICTABLE) else 0
+            new_slots = rslots + 1 if (claim_slot_if_absent and prev_state == CHUNK_ABSENT) else rslots
+            self._state[chunk_index] = CHUNK_READY
+            self._size_bytes[chunk_index] = actual
+            self._download_owner_pid[chunk_index] = 0
+            clock += 1
+            self._last_access[chunk_index] = clock
+            if increment_ref:
+                self._refcount[chunk_index] = int(self._refcount[chunk_index]) + 1
+                self._record_lease_delta_locked(chunk_index, +1)
+            self._write_header_locked(
+                reserved_slots=new_slots,
+                used_bytes=max(0, ubytes - prev_bytes + actual),
+                max_cache_bytes=max_b,
+                access_clock=clock,
+                initialized=1,
+                generation=gen,
+            )
+            return "pinned"
 
     def mark_evictable(self, chunk_index: int, actual_bytes: int | None = None) -> None:
         """Mark an on-disk chunk as consumed and eligible for global LRU eviction."""
@@ -794,6 +917,7 @@ class CacheSharedState:
             )
             self._state[chunk_index] = CHUNK_ABSENT
             self._size_bytes[chunk_index] = 0
+            self._download_owner_pid[chunk_index] = 0
             new_slots = max(0, rslots - 1) if (release_slot and prev_state != CHUNK_ABSENT) else rslots
             self._write_header_locked(
                 reserved_slots=new_slots,
@@ -831,19 +955,30 @@ class CacheSharedState:
             return "full"
         limit = max(1, int(max_slots))
         expected = max(0, int(expected_bytes))
+        my_pid = os.getpid()
         with self._lock.acquire():
             _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
             prev_state = int(self._state[chunk_index])
             if prev_state in (CHUNK_READY, CHUNK_EVICTABLE):
                 return "present"
             if prev_state == CHUNK_DOWNLOADING:
-                return "in_flight"
-            if prev_state == CHUNK_EVICTING:
+                owner = int(self._download_owner_pid[chunk_index])
+                if owner > 0 and owner != my_pid and not _pid_is_alive(owner):
+                    # Reclaim slot from a SIGKILL'd downloader immediately.
+                    ubytes = max(0, ubytes - int(self._size_bytes[chunk_index]))
+                    rslots = max(0, rslots - 1)
+                    self._state[chunk_index] = CHUNK_ABSENT
+                    self._size_bytes[chunk_index] = 0
+                    self._download_owner_pid[chunk_index] = 0
+                else:
+                    return "in_flight"
+            elif prev_state == CHUNK_EVICTING:
                 return "busy"
             if not force and rslots >= limit:
                 return "full"
             self._state[chunk_index] = CHUNK_DOWNLOADING
             self._size_bytes[chunk_index] = expected
+            self._download_owner_pid[chunk_index] = my_pid
             clock += 1
             self._last_access[chunk_index] = clock
             self._write_header_locked(
@@ -868,6 +1003,7 @@ class CacheSharedState:
             prev_bytes = int(self._size_bytes[chunk_index])
             self._state[chunk_index] = CHUNK_ABSENT
             self._size_bytes[chunk_index] = 0
+            self._download_owner_pid[chunk_index] = 0
             self._write_header_locked(
                 reserved_slots=max(0, rslots - 1),
                 used_bytes=max(0, ubytes - prev_bytes),
@@ -984,6 +1120,7 @@ class CacheSharedState:
             prev_bytes = int(self._size_bytes[chunk_index]) if prev_state != CHUNK_ABSENT else 0
             self._state[chunk_index] = CHUNK_ABSENT
             self._size_bytes[chunk_index] = 0
+            self._download_owner_pid[chunk_index] = 0
             new_slots = max(0, rslots - 1) if (release_slot and prev_state != CHUNK_ABSENT) else rslots
             self._write_header_locked(
                 reserved_slots=new_slots,
@@ -1017,6 +1154,7 @@ class CacheSharedState:
         self._refcount = np.empty(0, dtype="<i4")
         self._size_bytes = np.empty(0, dtype="<u8")
         self._last_access = np.empty(0, dtype="<u8")
+        self._download_owner_pid = np.empty(0, dtype="<i8")
         self._lease_pids = np.empty(0, dtype="<i8")
         self._lease_overflow = np.empty(0, dtype=np.uint8)
         self._lease_chunks = np.empty((0, 0), dtype="<i4")

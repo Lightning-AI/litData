@@ -197,6 +197,11 @@ class ChunksConfig:
         # reference-counted *eagerly* (incremented at iteration start by the reader), so their
         # lazy download-time increment is skipped to keep the count balanced. See reader.py.
         self._shared_chunk_indexes: set[int] = set()
+        # Non-shared chunks incremented lazily at prefetch/download time by this worker.
+        # Tracked so early-break / aborted-epoch / same-process resume can release every
+        # unread prefetched refcount instead of leaving chunks permanently pinned.
+        self._held_lazy_refs: dict[int, int] = {}
+        self._held_lazy_refs_lock = threading.Lock()
         self.zero_based_roi: list[tuple[int, int]] | None = None
         self._zero_based_roi_ends: list[int] | None = None
         # Memoizes ``__getitem__`` results per chunk_index (invariant once the config is loaded);
@@ -308,6 +313,8 @@ class ChunksConfig:
         clone._item_loader = item_loader
         clone._skip_chunk_indexes_deletion = None
         clone._shared_chunk_indexes = set()
+        clone._held_lazy_refs = {}
+        clone._held_lazy_refs_lock = threading.Lock()
         clone._chunk_meta_cache = {}
         clone._file_published = {}
         clone._file_published_lock = threading.Lock()
@@ -352,6 +359,38 @@ class ChunksConfig:
                 return 1
         return 0
 
+    def record_lazy_ref(self, chunk_index: int) -> None:
+        """Record a non-shared lazy refcount acquired by this worker."""
+        with self._held_lazy_refs_lock:
+            self._held_lazy_refs[chunk_index] = self._held_lazy_refs.get(chunk_index, 0) + 1
+
+    def consume_lazy_ref(self, chunk_index: int) -> bool:
+        """Consume one recorded non-shared lazy refcount for ``chunk_index``."""
+        with self._held_lazy_refs_lock:
+            cur = self._held_lazy_refs.get(chunk_index, 0)
+            if cur <= 0:
+                return False
+            if cur == 1:
+                del self._held_lazy_refs[chunk_index]
+            else:
+                self._held_lazy_refs[chunk_index] = cur - 1
+            return True
+
+    def release_held_lazy_refs(self) -> None:
+        """Release all remaining non-shared lazy refcounts held by this worker (e.g. on early break)."""
+        with self._held_lazy_refs_lock:
+            if not self._held_lazy_refs:
+                return
+            remaining = dict(self._held_lazy_refs)
+            self._held_lazy_refs.clear()
+        cs = self._cache_state
+        for chunk_index, count in remaining.items():
+            last_rc = 0
+            for _ in range(count):
+                last_rc = self._decrement_local_lock_raw(chunk_index)
+            if cs is not None and last_rc == 0:
+                cs.mark_evictable(self._to_original_chunk_index(chunk_index))
+
     def increment_local_lock(self, chunk_index: int) -> None:
         """Add one reference to a chunk's local lock (a co-reader intends to use it)."""
         if self._downloader is None:
@@ -364,6 +403,11 @@ class ChunksConfig:
         Moved here (from ``PrepareChunksThread``) so the reader can release eagerly-acquired locks
         during teardown without depending on the prefetch thread still being alive.
         """
+        if chunk_index not in self._shared_chunk_indexes:
+            self.consume_lazy_ref(chunk_index)
+        return self._decrement_local_lock_raw(chunk_index)
+
+    def _decrement_local_lock_raw(self, chunk_index: int) -> int:
         cs = self._get_or_open_cache_state()
         if cs is not None:
             emit_trace("lock", "B", CAT_LOCK, op="decrement", chunk=chunk_index)
@@ -430,6 +474,7 @@ class ChunksConfig:
                 # We don't want to redownload the base, but we should mark
                 # it as having been requested by something
                 self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
+                self.record_lazy_ref(chunk_index)
             return
 
         if self._downloader is None:
@@ -437,6 +482,7 @@ class ChunksConfig:
 
         if not skip_lock and lazily_ref_counted:
             self._downloader._increment_local_lock(self._chunk_lock_filepath(chunk_index), chunk_index)
+            self.record_lazy_ref(chunk_index)
 
         self._downloader.download_chunk_from_index(chunk_index)
 
@@ -727,6 +773,8 @@ class ChunksConfig:
         # threading.Lock / Event are not picklable (DataLoader spawn / deepcopy).
         state["_file_published"] = {}
         state["_file_published_lock"] = None
+        state["_held_lazy_refs"] = {}
+        state["_held_lazy_refs_lock"] = None
         # Re-open CacheSharedState lazily in the spawned worker (zero FD transfer).
         state["_cache_state"] = None
         state["_cache_state_checked"] = False
@@ -737,6 +785,8 @@ class ChunksConfig:
         self.__dict__.update(state)
         self._file_published = {}
         self._file_published_lock = threading.Lock()
+        self._held_lazy_refs = {}
+        self._held_lazy_refs_lock = threading.Lock()
         if not hasattr(self, "_cache_state"):
             self._cache_state = None
         if not hasattr(self, "_cache_state_checked"):

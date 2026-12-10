@@ -16,7 +16,7 @@ import copy
 import logging
 import os
 import threading
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from time import time
 from typing import Any
@@ -743,11 +743,17 @@ class StreamingDataset(IterableDataset):
             with contextlib.suppress(Exception):
                 closer()
         with contextlib.suppress(Exception):
-            reader._release_shared_locks()
+            reader._release_all_locks()
+        reader._remaining_chunk_visits = None
+        reader._remaining_chunk_items = None
 
     def __iter__(self) -> "StreamingDataset":
         if self.window_direct_io:
             raise RuntimeError("Use read_window/aread_window when window_direct_io=True.")
+        # Release any locks/threads left over from an earlier aborted epoch on this dataset
+        # instance (e.g. early break with num_workers=0 or persistent workers).
+        if self.cache is not None:
+            self._close_reader()
         # When the StreamingDataset is used within map or optimize, let's refetch the distributed env.
         if os.getenv("DATA_OPTIMIZER_GLOBAL_RANK"):
             self.distributed_env = _DistributedEnv.detect()
@@ -860,6 +866,27 @@ class StreamingDataset(IterableDataset):
             self.worker_next_chunk_index = 0
             self.global_index = 0
             self.consumed_sample_count_in_curr_chunk = 0
+
+        # When elastic restripe visits the same chunk non-consecutively within one worker
+        # (e.g. [A, C, A, C]), track remaining visits so BinaryReader keeps the chunk pinned
+        # until its final visit instead of deleting or over-decrementing locks on visit 1.
+        if not posix and self.cache is not None:
+            start_pos = max(0, self.worker_next_chunk_index - (1 if self.upcoming_indexes else 0))
+            rem_chunks = [int(c) for c in self.worker_chunks[start_pos:]]
+            if len(rem_chunks) > len(set(rem_chunks)):
+                # Peak simultaneously-live chunks across repeated visits sets the min prefetch floor.
+                last_pos = {cid: i for i, cid in enumerate(rem_chunks)}
+                live: set[int] = set()
+                peak_live = 2
+                for i, cid in enumerate(rem_chunks):
+                    live.add(cid)
+                    if len(live) > peak_live:
+                        peak_live = len(live)
+                    if i == last_pos[cid]:
+                        live.discard(cid)
+                self.cache._reader.set_chunk_visit_counts(dict(Counter(rem_chunks)), min_active_chunks=peak_live)
+            else:
+                self.cache._reader.set_chunk_visit_counts(None)
 
         self.has_triggered_download = False
         self.last_time = time()
@@ -1298,7 +1325,11 @@ class StreamingDataset(IterableDataset):
         # Get the first index (O(1) with deque)
         index = self.upcoming_indexes.popleft()
 
-        chunk_indexes = None if self.has_triggered_download else self.worker_chunks[self.worker_next_chunk_index - 1 :]
+        chunk_indexes = (
+            None
+            if self.has_triggered_download
+            else list(dict.fromkeys(self.worker_chunks[self.worker_next_chunk_index - 1 :]))
+        )
         is_last_index = (self.worker_next_chunk_index) == self.num_chunks and len(self.upcoming_indexes) == 0
         chunk_index = self.worker_chunks[self.worker_next_chunk_index - 1]
         chunk_size = (

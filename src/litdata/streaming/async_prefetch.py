@@ -217,10 +217,16 @@ async def _adownload_chunk_index(config: ChunksConfig, chunk_index: int) -> None
         await asyncio.to_thread(config.try_decompress, local_chunkpath)
         if lazily_ref_counted:
             downloader._increment_local_lock(lock_path, chunk_index)
+            record_lazy = getattr(config, "record_lazy_ref", None)
+            if callable(record_lazy):
+                record_lazy(chunk_index)
         return
 
     if lazily_ref_counted:
         downloader._increment_local_lock(lock_path, chunk_index)
+        record_lazy = getattr(config, "record_lazy_ref", None)
+        if callable(record_lazy):
+            record_lazy(chunk_index)
 
     if downloader_supports_adownload(downloader):
         await _adownload_file_to_path(downloader, remote_chunkpath, local_chunkpath)

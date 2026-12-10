@@ -34,6 +34,7 @@ import os
 import struct
 import tempfile
 import threading
+import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
@@ -261,17 +262,25 @@ def _write_catalog_atomic(catalog_path: str, payload: bytes) -> None:
     """Write ``payload`` to ``catalog_path`` via temp file + atomic replace."""
     directory = os.path.dirname(catalog_path)
     os.makedirs(directory, exist_ok=True)
+    # On Windows, replacing an already-mapped target published by a racing process
+    # raises PermissionError and can briefly block concurrent os.open() readers.
+    # Because catalog_path is content-addressed by the full index.json stat key,
+    # an existing file of valid length already holds identical immutable bytes.
+    if os.name == "nt":
+        with suppress(OSError):
+            if os.path.getsize(catalog_path) >= _HEADER_SIZE:
+                return
     tmp_path = f"{catalog_path}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         with open(tmp_path, "wb") as f:
             f.write(payload)
             f.flush()
         try:
-            os.replace(tmp_path, catalog_path)
+            if os.name == "nt":
+                os.rename(tmp_path, catalog_path)
+            else:
+                os.replace(tmp_path, catalog_path)
         except OSError:
-            # On Windows, replacing an already-mapped target published by a racing
-            # rank raises PermissionError. If a valid catalog is already there,
-            # reuse it cleanly.
             if os.path.exists(catalog_path) and os.path.getsize(catalog_path) >= _HEADER_SIZE:
                 return
             raise
@@ -286,7 +295,20 @@ class _MmapShardCatalogBacking:
 
     def __init__(self, catalog_path: str) -> None:
         self.catalog_path = catalog_path
-        fd = os.open(catalog_path, os.O_RDONLY)
+        fd: int | None = None
+        last_err: OSError | None = None
+        attempts = 6 if os.name == "nt" else 1
+        for attempt in range(attempts):
+            try:
+                fd = os.open(catalog_path, os.O_RDONLY)
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.02 * (attempt + 1))
+        if fd is None:
+            assert last_err is not None
+            raise last_err
         mm: mmap.mmap | None = None
         try:
             file_size = os.fstat(fd).st_size
