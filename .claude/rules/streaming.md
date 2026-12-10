@@ -25,6 +25,10 @@ paths:
 - **ParquetLoader + fork:** Polars deadlocks under `fork` with `num_workers > 0`. Enforce `spawn`/`forkserver` under `backend="process"`, or use `backend="thread"`.
 - **Threaded backend (`backend="thread"` / `"auto"`):** `backend="auto"` selects threads only when `sys._is_gil_enabled() is False` (free-threaded Python 3.13t/3.14t). Thread workers share chunk mmaps and use thread-local `_WorkerEnv` (`set_thread_worker_env`), never process-global worker state.
 - **Process IPC (`shm_coalesce="auto"`, `ipc_backend`):** SHM coalescing packs multi-leaf batches into one `/dev/shm` segment; `iceoryx2` is an optional dependency gated by `is_iceoryx2_available()`. Never require `iceoryx2` or `msgpack` at import time.
+- **Pinned batch ring, async H2D & `FusedJPEGDecoder` (`pinned_ring.py`, `prefetch.py`, `decoders.py`, `_fused_jpeg.cpp`):**
+  - `PinnedBatchRing` must conserve O(1) round-robin semaphore permits on every exit path (normal, error, cancel) so `pinned_ring_size < num_workers` never deadlocks. CPU alias detection must use calibrated `sys.getrefcount` + `_storage_Use_Count()` (Python 3.14t PEP 703 compatible). Early iterator teardown must call `_signal_cancel()` before joining/closing the prefetcher.
+  - `AsyncCUDAPrefetcher` must call `tensor.record_stream(cur_stream)` on every transferred tensor and pop `meta_q` 1:1 with yielded batches so `state_dict()` never over-counts prefetched-but-unconsumed batches.
+  - `FusedJPEGDecoder` must stay header-free at build time (runtime `dlopen`/`dlsym` across `libjpeg` ABI v62/v70/v80), restrict IDCT scaling to power-of-two `{1,2,4,8}/8` factors, fall back cleanly to Pillow when unavailable, and be honored on Arrow IPC chunks in `PyTreeLoader` when passed via `serializers=`.
 - **Raw streaming (`src/litdata/raw/`):** Preserve PID-guarded `LoopRunner` / downloader caches, allowlisted `__getstate__`, atomic `tmp + os.replace` cache and `index.json.zstd` publishes, and batch-level `download_timeout` cancellation of poisoned `_inflight` futures.
 
 ## Elastic determinism & live weights
