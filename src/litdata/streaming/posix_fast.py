@@ -314,18 +314,25 @@ def raise_nofile_limit(target: int = 1_048_576) -> int | None:
 
 
 def mean_chunk_bytes(config: Any) -> int:
-    chunks = getattr(config, "_chunks", None) or []
+    chunks = getattr(config, "_chunks", None)
     if not chunks:
         return 64 * 1024 * 1024
-    total = 0
-    n = 0
-    for chunk in chunks:
-        size = chunk.get("chunk_bytes")
-        if size:
-            total += int(size)
-            n += 1
-    if n:
-        return max(1, total // n)
+    arr_fn = getattr(chunks, "chunk_bytes_array", None)
+    if callable(arr_fn):
+        arr = arr_fn()
+        nonzero = arr[arr > 0]
+        if len(nonzero) > 0:
+            return max(1, int(nonzero.sum(dtype="uint64") // len(nonzero)))
+    else:
+        total = 0
+        n = 0
+        for chunk in chunks:
+            size = chunk.get("chunk_bytes")
+            if size:
+                total += int(size)
+                n += 1
+        if n:
+            return max(1, total // n)
     try:
         num_bytes = int(config.num_bytes)
     except (AttributeError, TypeError, ValueError):

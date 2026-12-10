@@ -632,14 +632,30 @@ def _reconstruct_graph(values: dict[str, Any]) -> Any:
         return Graph(**known, data=leftover)
 
 
-class GraphSerializer(Serializer):
-    """Store a PyG ``Data.to_dict()`` as packed tensors (not ``torch.save``).
+class _PickleBackedSerializer(Serializer):
+    _allow_pickle = False
+
+    def __init__(self, *, allow_pickle: bool = False) -> None:
+        self._allow_pickle = allow_pickle
+
+    def _load_pickle(self, data: bytes | memoryview) -> Any:
+        if self._allow_pickle is not True:
+            raise ValueError(
+                "Pickle deserialization is disabled by default because it can execute arbitrary code. "
+                "Only pass allow_pickle=True when you trust the dataset."
+            )
+        return pickle.loads(data)  # noqa: S301
+
+
+class GraphSerializer(_PickleBackedSerializer):
+    """Store a PyG ``Data.to_dict()`` as packed tensors with pickled metadata.
 
     Reconstructs with ``Data.from_dict`` / ``HeteroData.from_dict`` when
-    torch-geometric is installed. ``graph:pickle`` is only for NetworkX / opaque ``data=``.
+    torch-geometric is installed. Graphs that cannot be packed use ``graph:pickle``.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_pickle: bool = False) -> None:
+        super().__init__(allow_pickle=allow_pickle)
         self._tensor = TensorSerializer()
         self._pickle_fallback = False
 
@@ -688,7 +704,7 @@ class GraphSerializer(Serializer):
     def deserialize(self, data: bytes) -> Any:
         view = data if isinstance(data, memoryview) else memoryview(data)
         if self._pickle_fallback or bytes(view[: len(_GRAPH_MAGIC)]) != _GRAPH_MAGIC:
-            loaded = pickle.loads(bytes(view))  # noqa: S301
+            loaded = self._load_pickle(view)
             return loaded if isinstance(loaded, Graph) else Graph(data=loaded)
         offset = len(_GRAPH_MAGIC)
         version = view[offset]
@@ -721,7 +737,7 @@ class GraphSerializer(Serializer):
             payload = bytes(view[offset : offset + payload_len])
             offset += payload_len
             if kind == _GRAPH_KIND_PICKLE or name == _GRAPH_META_KEY:
-                values.update(pickle.loads(payload))  # noqa: S301
+                values.update(self._load_pickle(payload))
             else:
                 values[name] = self._tensor.deserialize(payload)
         return _reconstruct_graph(values)
@@ -730,14 +746,14 @@ class GraphSerializer(Serializer):
         return isinstance(item, Graph) or is_pyg_data(item)
 
 
-class PickleSerializer(Serializer):
+class PickleSerializer(_PickleBackedSerializer):
     """The PickleSerializer serialize and deserialize python objects to and from bytes."""
 
     def serialize(self, item: Any) -> tuple[bytes, str | None]:
         return pickle.dumps(item), None
 
     def deserialize(self, data: bytes) -> Any:
-        return pickle.loads(data)  # noqa: S301
+        return self._load_pickle(data)
 
     def can_serialize(self, _: Any) -> bool:
         return True
@@ -2214,7 +2230,7 @@ _SERIALIZERS = OrderedDict(
 )
 
 
-def _get_serializers(serializers: dict[str, Serializer] | None) -> dict[str, Serializer]:
+def _get_serializers(serializers: dict[str, Serializer] | None, *, allow_pickle: bool = False) -> dict[str, Serializer]:
     if serializers is None:
         serializers = {}
     serializers = OrderedDict(serializers)
@@ -2224,5 +2240,11 @@ def _get_serializers(serializers: dict[str, Serializer] | None) -> dict[str, Ser
             # Shallow copy is enough: serializers are flat objects. deepcopy was
             # paid on every BinaryWriter / BinaryReader construct.
             serializers[key] = copy(value)
+
+    for key, serializer in serializers.items():
+        if isinstance(serializer, _PickleBackedSerializer):
+            serializer = copy(serializer)
+            serializer._allow_pickle = allow_pickle
+            serializers[key] = serializer
 
     return serializers

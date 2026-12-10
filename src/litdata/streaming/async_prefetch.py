@@ -38,7 +38,7 @@ import contextlib
 import logging
 import os
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from litdata.streaming.downloader import Downloader, obstore_usable
 
@@ -118,7 +118,7 @@ def adaptive_pre_download(
     max_pre_download: int,
     *,
     remote_dir: str | None = None,
-    chunks: list | None = None,
+    chunks: Any | None = None,
 ) -> int:
     """Floor for async gather, then raise toward unique remote objects within a RAM budget.
 
@@ -131,7 +131,11 @@ def adaptive_pre_download(
     n = len(chunks)
     if n <= 1:
         return base
-    total = sum(int(chunk.get("chunk_bytes") or 0) for chunk in chunks)
+    catalog_total = getattr(chunks, "total_bytes", None)
+    if isinstance(catalog_total, int):
+        total = catalog_total
+    else:
+        total = sum(int(chunk.get("chunk_bytes") or 0) for chunk in chunks)
     mean_b = total / n if n else 0
     if mean_b <= 0:
         return min(n, max(base, 8))
@@ -205,30 +209,71 @@ async def _adownload_chunk_index(config: ChunksConfig, chunk_index: int) -> None
     if downloader is None:
         return
 
-    chunk_filename = config._chunks[chunk_index]["filename"]
-    local_chunkpath = os.path.join(config._cache_dir, chunk_filename)
-    remote_chunkpath = _remote_join(downloader._remote_dir, chunk_filename)
-    lazily_ref_counted = chunk_index not in config._shared_chunk_indexes
-    lock_path = (
-        local_chunkpath.replace(f".{config._compressor_name}", "") if config._compressor_name else local_chunkpath
+    if hasattr(config._chunks, "filename"):
+        chunk_filename = config._chunks.filename(chunk_index)
+        chunk_bytes = int(config._chunks.chunk_bytes(chunk_index) or 0)
+    else:
+        chunk_meta = config._chunks[chunk_index]
+        chunk_filename = chunk_meta["filename"]
+        chunk_bytes = int(chunk_meta.get("chunk_bytes") or 0)
+    download_fp_fn = getattr(config, "download_filepath", None)
+    local_chunkpath = (
+        download_fp_fn(chunk_index) if callable(download_fp_fn) else os.path.join(config._cache_dir, chunk_filename)
     )
+    lock_fp_fn = getattr(config, "_chunk_lock_filepath", None)
+    if callable(lock_fp_fn):
+        lock_path = lock_fp_fn(chunk_index)
+    else:
+        lock_path = (
+            local_chunkpath.replace(f".{config._compressor_name}", "") if config._compressor_name else local_chunkpath
+        )
+    remote_chunkpath = _remote_join(downloader._remote_dir, chunk_filename)
+    if chunk_bytes > 0 and hasattr(downloader, "_record_size_hint"):
+        downloader._record_size_hint(remote_chunkpath, chunk_bytes)
+    lazily_ref_counted = chunk_index not in config._shared_chunk_indexes
+
+    def _inc_lazy() -> None:
+        inc_fn = getattr(config, "increment_local_lock", None)
+        if callable(inc_fn):
+            inc_fn(chunk_index)
+        else:
+            downloader._increment_local_lock(lock_path, chunk_index)
+        record_lazy = getattr(config, "record_lazy_ref", None)
+        if callable(record_lazy):
+            record_lazy(chunk_index)
+
+    # Compressed chunks remove their archive once inflated; if the decompressed chunk is
+    # already on disk, avoid re-downloading from remote storage.
+    if lock_path != local_chunkpath and os.path.exists(lock_path):
+        if lazily_ref_counted:
+            _inc_lazy()
+        return
 
     if os.path.exists(local_chunkpath):
         await asyncio.to_thread(config.try_decompress, local_chunkpath)
         if lazily_ref_counted:
-            downloader._increment_local_lock(lock_path, chunk_index)
+            _inc_lazy()
         return
 
+    did_lazy_inc = False
     if lazily_ref_counted:
-        downloader._increment_local_lock(lock_path, chunk_index)
+        _inc_lazy()
+        did_lazy_inc = True
 
-    if downloader_supports_adownload(downloader):
-        await _adownload_file_to_path(downloader, remote_chunkpath, local_chunkpath)
-    else:
-        # Overlap blocking SDK calls across threads when native async is unavailable.
-        await asyncio.to_thread(downloader.download_chunk_from_index, chunk_index)
+    try:
+        if downloader_supports_adownload(downloader):
+            await _adownload_file_to_path(downloader, remote_chunkpath, local_chunkpath)
+        else:
+            # Overlap blocking SDK calls across threads when native async is unavailable.
+            await asyncio.to_thread(downloader.download_chunk_from_index, chunk_index)
 
-    await asyncio.to_thread(config.try_decompress, local_chunkpath)
+        await asyncio.to_thread(config.try_decompress, local_chunkpath)
+    except BaseException:
+        if did_lazy_inc:
+            dec_fn = getattr(config, "decrement_local_lock", None)
+            if callable(dec_fn):
+                dec_fn(chunk_index)
+        raise
 
 
 async def adownload_chunk_indexes(config: ChunksConfig, chunk_indexes: list[int]) -> None:
@@ -240,15 +285,24 @@ async def adownload_chunk_indexes(config: ChunksConfig, chunk_indexes: list[int]
         return
     limit = async_download_concurrency(len(chunk_indexes))
     if limit >= len(chunk_indexes):
-        await asyncio.gather(*[_adownload_chunk_index(config, idx) for idx in chunk_indexes])
-        return
-    sem = asyncio.Semaphore(limit)
+        results = await asyncio.gather(
+            *[_adownload_chunk_index(config, idx) for idx in chunk_indexes],
+            return_exceptions=True,
+        )
+    else:
+        sem = asyncio.Semaphore(limit)
 
-    async def _one(idx: int) -> None:
-        async with sem:
-            await _adownload_chunk_index(config, idx)
+        async def _one(idx: int) -> None:
+            async with sem:
+                await _adownload_chunk_index(config, idx)
 
-    await asyncio.gather(*[_one(idx) for idx in chunk_indexes])
+        results = await asyncio.gather(
+            *[_one(idx) for idx in chunk_indexes],
+            return_exceptions=True,
+        )
+    for res in results:
+        if isinstance(res, BaseException):
+            raise res
 
 
 def _thread_event_loop() -> asyncio.AbstractEventLoop:

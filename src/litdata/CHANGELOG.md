@@ -10,8 +10,37 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- Fix `len(StreamingDataLoader)` undercounting per-worker partial batches with whole-chunk window shuffling. ([#939](https://github.com/Lightning-AI/litData/pull/939))
 - Honor `StreamingDataLoader(drop_last=True)` when a weighted combined stream ends partway through a batch. ([#199](https://github.com/Lightning-AI/litData/issues/199))
+
+## [0.2.78] - 2026-12-09
+
+### Added
+
+- Native threaded `StreamingDataLoader` backend (`backend="thread"` / `"auto"`, auto-enabled on free-threaded Python 3.13t/3.14t) with shared chunk plans, fast numeric collation, deterministic round-robin draining, `persistent_workers=True`, and mid-epoch checkpoint resume. ([#988](https://github.com/Lightning-AI/litData/pull/988))
+- Size-gated `/dev/shm` batch coalescing (`shm_coalesce="auto"`, default on Linux process workers) plus optional lock-free zero-copy `iceoryx2` shared-memory IPC (`ipc_backend="iceoryx2"`, `iceoryx2_zero_copy=True`, and `Iceoryx2RolloutChannel`). ([#988](https://github.com/Lightning-AI/litData/pull/988))
+- Fixed logical-lane elastic determinism (`LogicalLanePlan`, `ElasticLaneScheduler`, `LaneCursor`) with lazy O(N_chunks) indexing, O(L) checkpoint state, and bit-for-bit duplicate/skip-free resume across arbitrary `world_size` / `num_workers` resizes. ([#988](https://github.com/Lightning-AI/litData/pull/988))
+- Composable stateful `Pipeline` (`litdata.Pipeline` / `litdata.pipeline`) for Pretraining and RL with parallel `map` + deterministic `ReorderBuffer`, `filter`, `tokenize`, `pack` (`wrap` / `first_fit` / `best_fit`, FlashAttention `cu_seqlens` / `position_ids`), `shuffle`, `ensure_mixture`, `group_repeat`, `dynamic_mixture` / `DynamicMixtureController`, and `mix_replay` / `ReplayBuffer`. ([#988](https://github.com/Lightning-AI/litData/pull/988))
+- PyTorch-style `WeightScheduler` family (`MultiStepWeightScheduler`, `LinearWeightScheduler`, `CosineAnnealingWeightScheduler`, `CooldownWeightScheduler`, `LambdaWeightScheduler`, `SequentialWeightScheduler`, `LossAdaptiveWeightScheduler`) and `WeightSchedule` with token-aware weighting (`weight_mode="tokens"`), O(1) `CounterPRNG` resume, named dict datasets/weights, cross-process live weight updates, and per-dataset exhaustion policies (`stop` / `repeat` / `reshuffle_on_repeat` / `redistribute`). ([#988](https://github.com/Lightning-AI/litData/pull/988))
+
+### Changed
+
+- Re-export `Pipeline` from top-level `litdata` alongside `StreamingDataset`, `CombinedStreamingDataset`, `StreamingDataLoader`, and `WeightScheduler`.
+
+### Fixed
+
+- Avoid full-chunk reads in non-mmap `PyTreeLoader` via lock-free `os.pread` probing, cached framed headers, bounded LRU offset tables, and direct Arrow buffer access; hoist worker chunk assignment from O(C×W²) to O(C+W) with stat-validated index caching and `gc.freeze()` around fork. ([#988](https://github.com/Lightning-AI/litData/pull/988))
+
+## [0.2.77] - 2026-12-01
+
+### Security
+
+- Disable pickle deserialization by default, including for pickle-backed graphs. Pass `allow_pickle=True` only for trusted datasets. ([#979](https://github.com/Lightning-AI/litData/pull/979))
+- Keep index and raw-file paths within their local dataset or cache directory. ([#980](https://github.com/Lightning-AI/litData/pull/980))
+
+### Fixed
+
+- Fix `len(StreamingDataLoader)` undercounting per-worker partial batches with whole-chunk window shuffling. ([#939](https://github.com/Lightning-AI/litData/pull/939))
+- Include requirement files in source distributions so wheels built from them provide `litdata[extras]`. ([#951](https://github.com/Lightning-AI/litData/pull/951))
 
 ## [0.2.76] - 2026-09-30
 

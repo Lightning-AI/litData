@@ -267,20 +267,23 @@ def test_posix_fast_tokens_do_not_exhaust_fds(tmpdir):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     cap = min(256, hard)
     resource.setrlimit(resource.RLIMIT_NOFILE, (cap, hard))
-    block_size = 64
-    cache = Cache(str(tmpdir), chunk_bytes="2KB", item_loader=TokensLoader(block_size))
-    for i in range(400):
-        cache._add_item(i, torch.randint(0, 100, (80,)).numpy())
-    cache.done()
-    cache.merge()
-    dataset = StreamingDataset(str(tmpdir), item_loader=TokensLoader(block_size), shuffle=True)
-    n = 0
-    for _ in dataset:
-        n += 1
-    assert n > 0
-    loader = dataset.cache._reader._item_loader
-    assert isinstance(loader, TokensLoader)
-    assert len(loader._mmaps) <= loader._mmap_keep + 1
+    try:
+        block_size = 64
+        cache = Cache(str(tmpdir), chunk_bytes="2KB", item_loader=TokensLoader(block_size))
+        for i in range(400):
+            cache._add_item(i, torch.randint(0, 100, (80,)).numpy())
+        cache.done()
+        cache.merge()
+        dataset = StreamingDataset(str(tmpdir), item_loader=TokensLoader(block_size), shuffle=True)
+        n = 0
+        for _ in dataset:
+            n += 1
+        assert n > 0
+        loader = dataset.cache._reader._item_loader
+        assert isinstance(loader, TokensLoader)
+        assert len(loader._mmaps) <= loader._mmap_keep + 1
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 @pytest.mark.skipif(not _ZSTD_AVAILABLE, reason="zstd required")
