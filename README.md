@@ -3111,9 +3111,9 @@ LitData is open source under the [Apache 2.0 License](LICENSE). Contributions ar
 
 ## Emeritus maintainers
 
-- Luca Antiga ([lantiga](https://github.com/lantiga))
-- Justus Schock
-- Jirka Borda ([Borda](https://github.com/Borda))
+* Luca Antiga ([lantiga](https://github.com/lantiga))
+* Justus Perillieux ([justusperillieux](https://github.com/justusperillieux))
+* Jirka Borda ([Borda](https://github.com/Borda))
 
 <details>
   <summary>Alumni</summary>
