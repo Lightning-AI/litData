@@ -12,8 +12,22 @@ from typing import Any
 
 import numpy as np
 
+from litdata._rust import require_ldv2_rs
 from litdata.ldv2.exceptions import SchemaEvolutionError, VerificationError
 from litdata.ldv2.types import TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR
+
+
+class _LazyLdv2Rs:
+    """Defer ``require_ldv2_rs()`` until first attribute access.
+
+    Keeps ``import litdata.ldv2`` working under ``LITDATA_USE_RUST=0`` and in pure-Python installs.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(require_ldv2_rs(), name)
+
+
+rs: Any = _LazyLdv2Rs()
 
 _SNAPSHOT_ID_RE = re.compile(r"^v\d{8}-[0-9a-f]{32}$")
 _ZERO_HASH = [0] * 16

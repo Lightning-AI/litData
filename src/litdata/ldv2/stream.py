@@ -18,8 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from litdata._rust import require_ldv2_rs
-from litdata.ldv2._helpers import _ZERO_HASH_HEX, _uuid_list_to_hex
+from litdata.ldv2._helpers import _ZERO_HASH_HEX, _uuid_list_to_hex, rs
 from litdata.ldv2.leases import ReaderLease
 from litdata.ldv2.pytree_codec import PyTreeRowDecoder, parse_pytree_spec
 from litdata.ldv2.types import (
@@ -46,7 +45,6 @@ from litdata.ldv2.types import (
 if TYPE_CHECKING:
     from litdata.ldv2.repo import DatasetRepo
 
-rs = require_ldv2_rs()
 _BUILD_DATASET_CLS_LOCK = threading.Lock()
 
 

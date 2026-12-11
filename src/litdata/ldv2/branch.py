@@ -15,13 +15,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from litdata._rust import require_ldv2_rs
 from litdata.ldv2._helpers import (
     _ZERO_HASH,
     _ZERO_HASH_HEX,
     _hex_to_uuid_list,
     _merge_schema_descs,
     _uuid_list_to_hex,
+    rs,
 )
 from litdata.ldv2.exceptions import (
     ConcurrentCommitConflictError,
@@ -46,8 +46,6 @@ from litdata.ldv2.types import (
 if TYPE_CHECKING:
     from litdata.ldv2.repo import DatasetRepo
     from litdata.ldv2.stream import Ldv2StreamingDataset
-
-rs = require_ldv2_rs()
 
 
 class Transaction:

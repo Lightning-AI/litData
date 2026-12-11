@@ -11,16 +11,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from litdata._rust import require_ldv2_rs
-from litdata.ldv2._helpers import _ZERO_HASH_HEX, _uuid_list_to_hex
+from litdata.ldv2._helpers import _ZERO_HASH_HEX, _uuid_list_to_hex, rs
 from litdata.ldv2.exceptions import VerificationError
 from litdata.ldv2.types import COL_SCHEMA_FLAG_TOMBSTONED, TYPE_FIXED_TENSOR, decode_rust_column
 
 if TYPE_CHECKING:
     from litdata.ldv2.repo import DatasetRepo
     from litdata.ldv2.stream import Ldv2StreamingDataset
-
-rs = require_ldv2_rs()
 
 
 class Snapshot:

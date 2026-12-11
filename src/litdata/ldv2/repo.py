@@ -16,7 +16,6 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from litdata._rust import require_ldv2_rs
 from litdata.ldv2._helpers import (
     _SNAPSHOT_ID_RE,
     _ZERO_HASH_HEX,
@@ -30,6 +29,7 @@ from litdata.ldv2._helpers import (
     _now_unix_ms,
     _uuid_list_to_hex,
     _validate_ref_doc,
+    rs,
 )
 from litdata.ldv2.branch import Branch, Transaction
 from litdata.ldv2.exceptions import (
@@ -73,7 +73,6 @@ from litdata.utilities.uri import CLOUD_SCHEMES as _CLOUD_SCHEMES
 from litdata.utilities.uri import normalize_local_uri as _normalize_local_uri
 from litdata.utilities.uri import resolve_teamspace_uri
 
-rs = require_ldv2_rs()
 _LOGGER = logging.getLogger(__name__)
 
 
