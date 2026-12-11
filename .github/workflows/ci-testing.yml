@@ -85,6 +85,14 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/litdata-rs -> target"
+
       - name: Install package & dependencies
         env:
           # the supported PyTorch this job tests, from .github/torch-support.json
@@ -92,9 +100,12 @@ jobs:
         run: |
           test -n "${TORCH_SPEC}" || { echo "::error::TORCH_SPEC is empty, the torch-support job exported no spec"; exit 1; }
           uv pip install -U lightning-sdk
-          uv pip install -e ".[extras]" -r requirements/test.txt "torch==${TORCH_SPEC}" -U -q
+          uv pip install -e ".[extras]" -r requirements/test.txt "torch==${TORCH_SPEC}" maturin -U -q
+          PY_EXE="$(python -c 'import sys; print(sys.executable)')"
+          maturin build --release -m rust/litdata-rs/Cargo.toml --interpreter "${PY_EXE}" -o dist-rs
+          uv pip install --no-deps --force-reinstall dist-rs/litdata_rs-*.whl
           uv pip list
-          python -c "import torch; print('torch', torch.__version__)"
+          python -c "import torch, _litdata_rs; print('torch', torch.__version__, 'litdata-rs', _litdata_rs.__name__)"
 
       # torchcodec has no build for the oldest supported torch (it starts at 2.5), and uv installs a
       # newer one that only fails on import; dropping it lets the video tests skip themselves instead

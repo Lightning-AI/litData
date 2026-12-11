@@ -44,5 +44,6 @@ prune temp*
 prune test*
 prune benchmark*
 
+include src/litdata/_litdata_rs.pyi
 include src/litdata/utilities/_nfs_direct_io.c
 include src/litdata/streaming/_fused_jpeg.cpp

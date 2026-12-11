@@ -73,6 +73,7 @@ setup(
     long_description_content_type="text/markdown",
     include_package_data=True,
     package_data={
+        "litdata": ["_litdata_rs.pyi"],
         "litdata.utilities": ["_nfs_direct_io.c"],
         "litdata.streaming": ["_fused_jpeg.cpp"],
     },

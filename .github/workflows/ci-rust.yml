@@ -6,9 +6,22 @@ on:
     paths:
       - "rust/litdata-rs/**"
       - "src/litdata/_rust.py"
+      - "src/litdata/_litdata_rs.pyi"
       - "src/litdata/ldv2/**"
+      - "src/litdata/streaming/backend.py"
+      - "src/litdata/streaming/v1_backend.py"
+      - "src/litdata/streaming/v2_backend.py"
+      - "src/litdata/streaming/dataset.py"
+      - "src/litdata/streaming/dataset_update.py"
       - "src/litdata/streaming/rust_ingest.py"
       - "src/litdata/streaming/serializers.py"
+      - "src/litdata/processing/writer_backend.py"
+      - "src/litdata/processing/data_processor.py"
+      - "src/litdata/processing/functions.py"
+      - "src/litdata/processing/complete.py"
+      - "src/litdata/utilities/uri.py"
+      - "src/litdata/utilities/keys_index.py"
+      - "src/litdata/utilities/hf_dataset.py"
       - "tests/streaming/test_rust_accel.py"
       - "tests/streaming/test_rust_serializers.py"
       - "tests/ldv2/**"
@@ -19,9 +32,22 @@ on:
     paths:
       - "rust/litdata-rs/**"
       - "src/litdata/_rust.py"
+      - "src/litdata/_litdata_rs.pyi"
       - "src/litdata/ldv2/**"
+      - "src/litdata/streaming/backend.py"
+      - "src/litdata/streaming/v1_backend.py"
+      - "src/litdata/streaming/v2_backend.py"
+      - "src/litdata/streaming/dataset.py"
+      - "src/litdata/streaming/dataset_update.py"
       - "src/litdata/streaming/rust_ingest.py"
       - "src/litdata/streaming/serializers.py"
+      - "src/litdata/processing/writer_backend.py"
+      - "src/litdata/processing/data_processor.py"
+      - "src/litdata/processing/functions.py"
+      - "src/litdata/processing/complete.py"
+      - "src/litdata/utilities/uri.py"
+      - "src/litdata/utilities/keys_index.py"
+      - "src/litdata/utilities/hf_dataset.py"
       - "tests/streaming/test_rust_accel.py"
       - "tests/streaming/test_rust_serializers.py"
       - "tests/ldv2/**"
@@ -93,12 +119,14 @@ jobs:
 
   build-linux-wheels:
     name: Build Linux manylinux wheels (${{ matrix.target }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        target: [x86_64]
+        include:
+          - { os: "ubuntu-24.04", target: "x86_64" }
+          - { os: "ubuntu-24.04-arm", target: "aarch64" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -157,7 +185,7 @@ jobs:
           EXPECT_FREE_THREADED: ${{ endsWith(matrix.python-version, 't') && '1' || '0' }}
           PYTHON_GIL: ${{ endsWith(matrix.python-version, 't') && '0' || '1' }}
         run: |
-          uv pip install --no-cache --force-reinstall --no-deps dist-wheels/litdata_rs-*.whl
+          uv pip install --no-index --no-cache --force-reinstall --no-deps --find-links dist-wheels litdata-rs
           uv pip install numpy
           python - <<'PY'
           import os, sys, tempfile
@@ -203,6 +231,14 @@ jobs:
           fi
           LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py tests/streaming/test_rust_serializers.py tests/conformance/ldv2/ tests/ldv2/
           LITDATA_USE_RUST=0 pytest -q tests/streaming/test_rust_accel.py tests/streaming/test_rust_serializers.py
+
+      - name: Run free-threaded LDV2 & conformance suite (Python 3.14t, GIL=0)
+        if: matrix.python-version == '3.14t'
+        env:
+          PYTHON_GIL: "0"
+        run: |
+          uv pip install -e . pytest torch pillow cryptography
+          LITDATA_USE_RUST=1 pytest -q tests/conformance/ldv2/ tests/ldv2/
 
   build-and-test-native:
     name: Build & test ${{ matrix.label }} wheel (Python ${{ matrix.python-version }})
@@ -305,6 +341,10 @@ jobs:
               assert out == [("bytes", [b"hello"])]
           print("litdata-rs wheel smoke test PASSED on", sys.version)
           PY
+
+      - name: Run cargo test on native OS
+        if: matrix.python-version == '3.12'
+        run: cargo test --manifest-path rust/litdata-rs/Cargo.toml --all-targets
 
       - name: Run full Rust parity & LDV2 test suite
         if: (matrix.os == 'macos-26' && (matrix.python-version == '3.12' || matrix.python-version == '3.13')) || (matrix.os == 'windows-2025' && matrix.python-version == '3.12')
