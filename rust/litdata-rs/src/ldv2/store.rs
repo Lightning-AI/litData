@@ -130,6 +130,7 @@ pub(crate) fn check_not_fuse(dir: &Path) -> Ldv2Result<()> {
         const FUSE_SUPER_MAGIC: i64 = 0x65735546;
         const FUSE_CTL_SUPER_MAGIC: i64 = 0x65735543;
         const AUTOFS_SUPER_MAGIC: i64 = 0x0187;
+        #[allow(clippy::unnecessary_cast)]
         let ftype = st.f_type as i64;
         if matches!(
             ftype,
@@ -184,6 +185,7 @@ pub(crate) fn check_local_fs_safety(dir: &Path, allow_unsafe_local_fs: bool) -> 
         const SMB_SUPER_MAGIC: i64 = 0x517B;
         const CIFS_SUPER_MAGIC: i64 = 0xFF534D42;
         const SMB2_SUPER_MAGIC: i64 = 0xFE534D42;
+        #[allow(clippy::unnecessary_cast)]
         let ftype = st.f_type as i64;
         if matches!(
             ftype,
