@@ -348,6 +348,7 @@ ______________________________________________________________________
 | `input_dir`                         | `None`          | Background download of remote inputs                                                                        |
 | `weights`                           | `None`          | Balance workers by input weight/size                                                                        |
 | `chunk_bytes` / `chunk_size`        | one required    | Bytes (e.g. `"64MB"`) **or** item/token count; see chunk-size guidance above                                |
+| `format`                            | `"v2"`          | `"v2"` (default **LDV2** columnar `.ld2` — see [ldv2.md](ldv2.md)) or `"v1"` (legacy `.bin` + `index.json`) |
 | `align_chunking`                    | `False`         | Single-worker chunk boundaries (needs `chunk_size`; uneven load)                                            |
 | `compression`                       | `None`          | `"zstd"`                                                                                                    |
 | `encryption`                        | `None`          | Fernet / RSA / custom; `level="sample"` or `"chunk"`                                                        |

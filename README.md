@@ -35,7 +35,8 @@ LitData is a pure-PyTorch data library built to solve that without adding a fram
 | Primitive | Use when |
 | --- | --- |
 | [`StreamingRawDataset`](#option-1-stream-existing-files-as-is) | You already have raw files on disk or object storage and want async batched loading with zero preprocessing |
-| [`optimize()` + `StreamingDataset`](#option-2-optimize-for-maximum-performance) | You want peak sustained throughput via 64 MB chunks, POSIX-fast mmap, compression, encryption, or keyed updates |
+| [`optimize()` + `StreamingDataset`](#option-2-optimize-for-maximum-performance) | You want peak sustained throughput via **LDV2** columnar `.ld2` chunks (now default, `format="v2"`), zero-copy mmap, column projection, zero-rewrite `.col.ld2` sidecars, encryption, or keyed updates |
+| [`litdata.ldv2.DatasetRepo`](#ldv2-storage-engine-default-format) | You want Git-like dataset versioning (snapshots, branches, tags, 3-way DAG merge, rollback), Roaring selection views with ZoneMap pruning, and Contract 3 HTTP Range remote column projection |
 | [`Pipeline` &amp; `WeightScheduler`](#option-3-elastic-mixtures-and-pipelines) | You are mixing datasets, scheduling curricula, packing tokens (`cu_seqlens`), running RL rollouts, or resizing clusters mid-run |
 | [`map()`](#transform-datasets) | You need to transform, embed, tokenize, or resize large datasets across cores and machines |
 
@@ -47,7 +48,7 @@ LitData and [torchdata](https://github.com/meta-pytorch/data) operate at differe
 
 | | LitData | torchdata |
 | --- | --- | --- |
-| Storage format | Chunked binary format via [`optimize()`](#option-2-optimize-for-maximum-performance); also reads Parquet, MDS, HF Hub, and [raw files](#stream-raw) | None (bring your own) |
+| Storage format | **LDV2** columnar `.ld2` format by default via [`optimize()`](#option-2-optimize-for-maximum-performance) (with zero-rewrite `.col.ld2` sidecars, Git-like snapshots/branches, and legacy `format="v1"` `.bin` support); also reads Parquet, MDS, HF Hub, and [raw files](#stream-raw) | None (bring your own) |
 | Remote storage | Chunk-level streaming from S3, GCS, Azure, R2, HF Hub; async prefetch, cache eviction, POSIX-fast mmap, retries | Per-file reads (`FileLister` / `FileReader`, fsspec + smart_open); no chunk cache |
 | Execution &amp; IPC | `StreamingDataLoader` with `backend="process" \| "thread" \| "auto"` (Python 3.14t), SHM coalescing, optional `iceoryx2`, preallocated pinned host ring (`pinned_ring_size`), async CUDA H2D prefetch (`prefetch_device="cuda"`), and `FusedJPEGDecoder` | Standard PyTorch process workers / `torchdata.nodes` |
 | Mixtures &amp; curricula | `CombinedStreamingDataset`, `WeightScheduler`, live `set_weights()`, `Pipeline` (`.tokenize`, `.pack`, `.group_repeat`, `.mix_replay`) | Compose manually with `torchdata.nodes` |
@@ -124,7 +125,7 @@ for batch in loader:
 
 ## Option 2: Optimize for maximum performance <a id="option-2-optimize-for-maximum-performance"></a><a id="option-2-optimize-for-maximum-performance-"></a>
 
-When I/O becomes the bottleneck, run a one-time `optimize()` pass to pack samples into chunked binary files (default 64 MB) and stream them with `StreamingDataset` and `StreamingDataLoader`.
+When I/O becomes the bottleneck, run a one-time `optimize()` pass to pack samples into chunked **LDV2** columnar `.ld2` files (`format="v2"`, default 64 MB; pass `format="v1"` for legacy `.bin` chunks) and stream them with `StreamingDataset` (which auto-detects v1 and v2 transparently) and `StreamingDataLoader`.
 
 **1. Optimize once**
 
@@ -2942,7 +2943,62 @@ Env overrides: `LITDATA_LOG_FILE`, `LITDATA_TRACE_LEVEL`, `LITDATA_TRACE_CATEGOR
 
 # Benchmarks
 
-Sustained throughput across local/free-threaded execution, multi-node cloud streaming, raw files, and dataset optimization ([reproduce the S3 benchmark](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries)).
+Sustained throughput across the **LDV2** columnar storage engine (default format), local/free-threaded execution, multi-node cloud streaming, raw files, and dataset optimization ([reproduce the S3 benchmark](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries)).
+
+## LDV2 storage engine (default format) <a id="ldv2-storage-engine-default-format"></a>
+
+`optimize()` writes **LDV2** (`.ld2` columnar chunks + `LDSM` versioned manifests + `.col.ld2` zero-rewrite sidecars + Contract 3 HTTP Range remote column projection) by default, backed by the GIL-free Rust engine [`litdata-rs`](rust/litdata-rs/README.md). `StreamingDataset` detects both v1 and v2 automatically.
+
+All Local NVMe, Storage Format, Cold OS I/O, and Rust Serializer benchmarks below were run cleanly and sequentially on an idle 8× NVIDIA H200 host (`PyTorch 2.15.0+cu132`, Python 3.13 & free-threaded 3.14t `PYTHON_GIL=0`, pure NVMe, zero FUSE).
+
+### Pretrain streaming: LDV2 vs LitData v1 (4.0 GiB NVMe)
+
+![LDV2 vs LitData v1 Local NVMe Pretrain Streaming on H200](docs/source/_static/images/benchmarks/ldv2_pretrain_throughput.png)
+
+| Workload | Runtime / Backend / DOP | LDV2 Throughput | v1 Throughput | Speedup | TTFB / Peak RSS (LDV2 vs v1) |
+| --- | --- | ---: | ---: | ---: | --- |
+| `text_4096` (4 GiB, `TokensLoader(4096)`) | Py3.14t `GIL=0`, `thread`, DOP=1 | **466,688** samp/s (`7,292 MiB/s`, `1.91 BTok/s`) | 147,512 samp/s (`2,305 MiB/s`) | **3.16×** | **8.4 ms / 749 MB** vs 19.1 ms / 4,801 MB (**6.4× less RAM**) |
+| `text_4096` (4 GiB, `TokensLoader(4096)`) | Py3.14t `GIL=0`, `thread`, DOP=4 | **1,256,447** samp/s (`19,632 MiB/s`, `5.15 BTok/s`) | 461,883 samp/s (`7,217 MiB/s`) | **2.72×** | **8.5 ms / 992 MB** vs 18.2 ms / 4,951 MB (**5.0× less RAM**) |
+| `vlm_mammoth` (4 GiB, `216 KiB/samp`) | Py3.14t `GIL=0`, `thread`, DOP=1 | **1,170,204** samp/s (`246.9 GiB/s` zero-copy) | 30,996 samp/s (`6.54 GiB/s`) | **37.8×** | **6.4 ms / 672 MB** vs 39.9 ms / 1,043 MB |
+| `vlm_mammoth` (4 GiB, `216 KiB/samp`) | Py3.14t `GIL=0`, `thread`, DOP=4 | **1,838,009** samp/s (`387.9 GiB/s` zero-copy) | 85,976 samp/s (`18.14 GiB/s`) | **21.4×** | **7.6 ms / 671 MB** vs 41.6 ms / 1,926 MB (**2.9× less RAM**) |
+| `text_4096` (4 GiB) | Py3.13 `GIL=True`, `process`, DOP=1 / 4 / 16 | **135.8k / 149.5k / 199.7k** samp/s | 100.6k / 130.1k / 196.1k samp/s | **1.35× / 1.15× / 1.02×** | 688–1,111 MB (IPC-pipe bound at DOP=16) |
+| `vlm_mammoth` (4 GiB) | Py3.13 `GIL=True`, `process`, DOP=1 / 4 | **938.3k** (zero-copy) / **11.9k** (IPC) samp/s | 14.3k / 12.6k samp/s | **65.8×** (DOP=1) | **5.9 ms / 606 MB** at DOP=1 |
+
+### Storage format comparison: LDV2 vs Parquet vs LitData v1
+
+![Storage Format Benchmarks: LDV2 vs Parquet vs LitData v1](docs/source/_static/images/benchmarks/ldv2_format_comparison.png)
+
+Measured via `scripts/bench/bench_ldv2_e2e.py` (100k rows × 17 heterogeneous columns, 30.9 MiB logical, 5k rows/chunk, Py3.14t `GIL=0`):
+
+- **Sequential Write:** LDV2 (`BP+LZ4`) **`172.4 MiB/s`** (`29.8 MiB` on disk — **2.50× vs Parquet** `68.9 MiB/s`, **32.5× vs v1** `5.3 MiB/s`); LDV2 (`NONE`) `157.9 MiB/s`; LDV2 (`AES-256-GCM`) `126.4 MiB/s`.
+- **Full Scan Read:** LDV2 (`NONE`) **`1,599.3 MiB/s`** (`5.18M rows/s` — **3.63× vs Parquet** `440.0 MiB/s`, **98.0× vs v1** `16.3 MiB/s`); LDV2 (`BP+LZ4`) `1,424.5 MiB/s`; **AES-256-GCM + HKDF-SHA256** **`1,189.4 MiB/s`** (**2.70× faster than unencrypted Parquet**).
+- **1/17 Column Projection:** LDV2 mmap **`29.10M rows/s` (`3.4 ms`, 552.5× vs v1)** vs Parquet `30.97M rows/s` (`3.2 ms`) and v1 `52.7k rows/s`.
+- **Zero-Rewrite `.col.ld2` Sidecar:** `add_columns` at **`2.30M rows/s` (`43.5 ms`)** writing `0.39 MiB` delta (**80.2× less write I/O**); joined base+sidecar read at **`22.06M rows/s` (`4.5 ms`)**.
+- **Roaring `LDSV` Views + ZoneMaps:** 5% monotonic slice skips `19/20` chunks (`1.72M rows/s`, `2.9 ms`); 25% random view scans at `3.74M rows/s` (`6.7 ms`).
+
+### Remote S3 Range projection, cold OS I/O & ImageNet-1.2M
+
+![LDV2 Remote S3 Egress, Cold NVMe OS I/O & ImageNet-1.2M Efficiency](docs/source/_static/images/benchmarks/ldv2_cloud_io_reduction.png)
+
+- **Direct Remote S3 `DatasetRepo`** (16,384 rows, 64 chunks, `278.2 MB` + `.col.ld2` sidecars, real SigV4 CAS + Contract 3 HTTP/2 Range GETs + NVMe `NodeCache`):
+  - Full-row cold stream: `0.918 s` (`278.43 MB` fetched) → warm `NodeCache`: **`0.258 s`** (**3.55×**, `0 B` remote).
+  - **Projected `["id", "score", "quality_f32"]` cold stream:** `0.795 s` fetching **`0.993 MB` — 280.4× less S3 egress** → warm `NodeCache`: **`0.049 s` (`335.6k rows/s`, 16.3× faster, `0 B` remote)**.
+  - Dual S3 CAS probe (`If-None-Match` + `If-Match`): `27.95 ms` · Remote `optimize()`: `1.706 s` (`163.1 MB/s`) · Remote Git (`branch` → `rename_columns` → `merge` → `tag`): `120.3 ms`.
+- **Linux `MADV_RANDOM` Cold OS I/O** (`/proc/self/io` `read_bytes` after `os.sync()` + `POSIX_FADV_DONTNEED`, 64 chunks = `265.17 MiB`, projecting `["id", "score"]`): **`0.75 MiB` read (`353.6×` OS disk I/O reduction)** in **`12.25 ms` (`1.34M rows/s`)**.
+- **ImageNet-1.2M (1,281,167 JPEGs, 146.9 GB, H200 `cuda:0`, Py3.14t `GIL=0`):** **`17,088.4 img/s`** (+35.1% over v1's `12,646 img/s`); `columns=["label"]` scan in **`0.873 s`** (`1.47M rows/s`); ingest peak RSS **`7.85 GB`** (**19.2× lower** than v1's `150.99 GB`).
+
+### High-ROI Rust serializers (`LITDATA_USE_RUST=1` vs `0`)
+
+![High-ROI Rust Serializers Speedup on NVIDIA H200](docs/source/_static/images/benchmarks/rust_serializers_speedup.png)
+
+| Serializer Benchmark (Idle H200) | Py3.13 (`rust` vs `py`, Speedup) | Py3.14t `GIL=0` (`rust` vs `py`, Speedup) |
+| --- | --- | --- |
+| `JsonSerializer` nested dumps / loads | `1.85` vs `14.15 µs` (**7.63×**) / `2.33` vs `8.71 µs` (**3.74×**) | `2.43` vs `15.97 µs` (**6.57×**) / `2.46` vs `9.37 µs` (**3.80×**) |
+| `JsonSerializer` convo dumps / loads | `2.10` vs `11.12 µs` (**5.29×**) / `2.40` vs `7.08 µs` (**2.96×**) | `2.17` vs `12.61 µs` (**5.82×**) / `2.64` vs `7.55 µs` (**2.86×**) |
+| `JPEGArraySerializer` 8×384×384 (Rayon) | `2,354` vs `12,888 µs` (**5.48×**, `3,399 img/s`) | `2,391` vs `13,227 µs` (**5.53×**, `3,345 img/s`) |
+| `NumpySerializer` header roundtrip | `5.78` vs `9.59 µs` (**1.66×**) | `5.85` vs `9.36 µs` (**1.60×**) |
+| `JPEGSerializer` 512×384 EXIF rot=6 | `2,593` vs `3,050 µs` (**1.18×**) | `2,635` vs `3,341 µs` (**1.27×**, zero PIL warning) |
+| `GraphSerializer` 16-tensor unpack | `137.1` vs `151.5 µs` (**1.10×**) | `136.2` vs `148.5 µs` (**1.09×**) |
 
 ## Threaded backend, free-threaded Python 3.14t, SHM coalescing, and `iceoryx2`
 
@@ -3159,12 +3215,13 @@ npx skills add Lightning-AI/litData
 In this repository, the skill lives at [`.claude/skills/litdata/`](.claude/skills/litdata/), alongside contributor instructions ([`CLAUDE.md`](CLAUDE.md)), path-scoped rules ([`.claude/rules/`](.claude/rules/)), the manual `/release` skill ([`.claude/skills/release/SKILL.md`](.claude/skills/release/SKILL.md)), and the read-only reviewer subagent ([`.claude/agents/reviewer.md`](.claude/agents/reviewer.md)).
 
 <details>
-  <summary>Skill reference map (17 files)</summary>
+  <summary>Skill reference map (18 files)</summary>
 
 | File | Scope |
 | --- | --- |
 | [SKILL.md](.claude/skills/litdata/SKILL.md) | Public API overview and common traps |
 | [using-litdata.md](.claude/skills/litdata/reference/using-litdata.md) | Optimize, stream, raw, and modality cookbook |
+| [ldv2.md](.claude/skills/litdata/reference/ldv2.md) | LDV2 default format, `DatasetRepo`, sidecars, Range projection, encryption, FUSE guard |
 | [pipeline.md](.claude/skills/litdata/reference/pipeline.md) | `Pipeline`, `WeightScheduler`, O(L) elastic lanes, RL |
 | [streaming.md](.claude/skills/litdata/reference/streaming.md) | Read path, shuffle, resume, threaded / SHM / `iceoryx2` / pinned ring / H2D / `FusedJPEGDecoder` |
 | [processing.md](.claude/skills/litdata/reference/processing.md) | `optimize` and `map` orchestration |
