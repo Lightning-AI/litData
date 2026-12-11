@@ -1134,6 +1134,121 @@ impl ChunkReaderV2 {
         Ok(out)
     }
 
+    /// Returns the total element count across all rows of a non-nullable column without
+    /// touching or decompressing the column's payload (reads only footer/offsets).
+    /// Returns `Ok(None)` when a fast metadata/offsets count is not applicable (e.g. framed
+    /// variable-length or nullable columns), signaling callers to use the standard read path.
+    pub fn column_total_elements(&self, name: &str) -> Ldv2Result<Option<u64>> {
+        let &idx = self
+            .name_to_index
+            .get(name)
+            .ok_or_else(|| Ldv2Error::InvalidArgument(format!("column '{name}' not found")))?;
+        let desc = &self.columns[idx];
+        let num_rows = self.header.num_rows as usize;
+        if num_rows == 0 {
+            return Ok(Some(0));
+        }
+        if desc.is_nullable() {
+            return Ok(None);
+        }
+        if matches!(desc.encoding_id, ENC_FIXED_WIDTH | ENC_PACKED_GROUP_MEMBER) {
+            let elems_per_row: u64 = if desc.logical_type_id == TYPE_FIXED_TENSOR {
+                self.column_shape(desc).iter().map(|&d| d as u64).product()
+            } else {
+                1
+            };
+            return Ok(Some((num_rows as u64).saturating_mul(elems_per_row)));
+        }
+        if !desc.is_framed()
+            && (desc.encoding_id == ENC_VAR_TENSOR
+                || (desc.encoding_id == ENC_LIST_VARLEN
+                    && desc.list_depth == 1
+                    && !matches!(desc.elem_dtype_id, TYPE_UTF8 | TYPE_BINARY)))
+        {
+            let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
+            self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "ELEM_COUNT")?;
+            let off_bytes = (num_rows + 1) * 8;
+            if offs_raw.len() < off_bytes {
+                return Err(Ldv2Error::InvalidFormat(
+                    "column offsets table truncated".into(),
+                ));
+            }
+            let total = u64::from_le_bytes(
+                offs_raw[num_rows * 8..(num_rows + 1) * 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            return Ok(Some(total));
+        }
+        Ok(None)
+    }
+
+    /// Returns the total element count across `row_indices` of a non-nullable column without
+    /// touching or decompressing the column's payload (reads only footer/offsets).
+    pub fn column_rows_elements(
+        &self,
+        name: &str,
+        row_indices: &[usize],
+    ) -> Ldv2Result<Option<u64>> {
+        let &idx = self
+            .name_to_index
+            .get(name)
+            .ok_or_else(|| Ldv2Error::InvalidArgument(format!("column '{name}' not found")))?;
+        let desc = &self.columns[idx];
+        let num_rows = self.header.num_rows as usize;
+        for &r in row_indices {
+            if r >= num_rows {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "row index {r} >= num_rows {num_rows}"
+                )));
+            }
+        }
+        if row_indices.is_empty() {
+            return Ok(Some(0));
+        }
+        if desc.is_nullable() {
+            return Ok(None);
+        }
+        if matches!(desc.encoding_id, ENC_FIXED_WIDTH | ENC_PACKED_GROUP_MEMBER) {
+            let elems_per_row: u64 = if desc.logical_type_id == TYPE_FIXED_TENSOR {
+                self.column_shape(desc).iter().map(|&d| d as u64).product()
+            } else {
+                1
+            };
+            return Ok(Some(
+                (row_indices.len() as u64).saturating_mul(elems_per_row),
+            ));
+        }
+        if !desc.is_framed()
+            && (desc.encoding_id == ENC_VAR_TENSOR
+                || (desc.encoding_id == ENC_LIST_VARLEN
+                    && desc.list_depth == 1
+                    && !matches!(desc.elem_dtype_id, TYPE_UTF8 | TYPE_BINARY)))
+        {
+            let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
+            self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "ELEM_COUNT")?;
+            let off_bytes = (num_rows + 1) * 8;
+            if offs_raw.len() < off_bytes {
+                return Err(Ldv2Error::InvalidFormat(
+                    "column offsets table truncated".into(),
+                ));
+            }
+            let mut total = 0u64;
+            for &r in row_indices {
+                let s = u64::from_le_bytes(offs_raw[r * 8..(r + 1) * 8].try_into().unwrap());
+                let e = u64::from_le_bytes(offs_raw[(r + 1) * 8..(r + 2) * 8].try_into().unwrap());
+                if e < s {
+                    return Err(Ldv2Error::InvalidFormat(
+                        "non-monotonic column offsets".into(),
+                    ));
+                }
+                total = total.saturating_add(e - s);
+            }
+            return Ok(Some(total));
+        }
+        Ok(None)
+    }
+
     fn extract_packed_member_full(
         &self,
         idx: usize,

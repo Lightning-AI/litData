@@ -114,6 +114,16 @@ class ChunkReaderV2:
         dst_row_offset: int = 0,
         expected_row_bytes: int | None = None,
     ) -> bool: ...
+    def take_fixed_columns_into(
+        self,
+        col_names: Sequence[str],
+        row_indices: Sequence[int],
+        dst_bufs: Sequence[Any],
+        dst_row_offset: int = 0,
+        expected_row_bytes: Sequence[int] | None = None,
+    ) -> bool: ...
+    def column_total_elements(self, name: str) -> int | None: ...
+    def column_rows_elements(self, name: str, row_indices: Sequence[int]) -> int | None: ...
     def take_bytes_slices(self, name: str, row_indices: Sequence[int]) -> list[Ldv2BufferSlice] | None: ...
     def take_bytes_slices_and_i32(
         self,
@@ -121,6 +131,15 @@ class ChunkReaderV2:
         i32_col: str,
         row_indices: Sequence[int],
     ) -> tuple[list[Ldv2BufferSlice], list[int]] | None: ...
+    def take_bytes_slices_and_i32_into(
+        self,
+        bytes_col: str,
+        i32_col: str,
+        row_indices: Sequence[int],
+        dst_lbl_buf: Any,
+        dst_row_offset: int = 0,
+        label_itemsize: int = 8,
+    ) -> list[Ldv2BufferSlice] | None: ...
     def take_vlm_batch_fast(
         self,
         id_col: str,

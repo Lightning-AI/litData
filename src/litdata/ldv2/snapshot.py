@@ -196,6 +196,66 @@ class Snapshot:
         self._view_page_cache[cache_key] = by_uuid
         return by_uuid
 
+    def _prefetch_base_pages(self, page_indices: Iterable[int], *, concurrency: int = 32) -> None:
+        """Concurrently fetch & decode uncached base ``LDPG`` pages on remote stores in one batch."""
+        store = self._repo._get_store()
+        if store.is_local() or not hasattr(store, "get_many"):
+            return
+        hashes = self._root["base_pages"]["page_hashes"]
+        missing: list[tuple[int, str, str]] = []
+        for p_idx in page_indices:
+            if p_idx in self._base_page_cache:
+                continue
+            h_hex = _uuid_list_to_hex(hashes[p_idx])
+            missing.append((p_idx, h_hex, f"pages/{h_hex}.ldm"))
+        if len(missing) <= 1:
+            return
+        fetched = store.get_many([rel for _, _, rel in missing], concurrency=concurrency)
+        for (p_idx, h_hex, rel), raw in zip(missing, fetched):
+            raw_b = bytes(raw)
+            actual = rs.ldv2_blake3_128_hex(raw_b)
+            if actual != h_hex:
+                raise VerificationError(f"BLAKE3-128 mismatch for {rel} (got {actual})")
+            kind, entries_json = rs.ldv2_decode_dir_page(raw_b)
+            if kind != "base":
+                raise VerificationError(f"Expected base LDPG at {rel}")
+            self._base_page_cache[p_idx] = json.loads(entries_json)
+
+    def _prefetch_view_pages(
+        self,
+        view: dict[str, Any],
+        page_indices: Iterable[int],
+        base_rows_by_page: dict[int, dict[str, int]],
+        *,
+        concurrency: int = 32,
+    ) -> None:
+        """Concurrently fetch & decode uncached ``LDSV`` selection view pages on remote stores."""
+        store = self._repo._get_store()
+        if store.is_local() or not hasattr(store, "get_many"):
+            return
+        vname = str(view["view_name"])
+        vhashes = view["view_page_hashes"]
+        missing: list[tuple[int, str, str]] = []
+        for p_idx in page_indices:
+            cache_key = (vname, p_idx)
+            if cache_key in self._view_page_cache:
+                continue
+            h_hex = _uuid_list_to_hex(vhashes[p_idx])
+            if h_hex == _ZERO_HASH_HEX:
+                self._view_page_cache[cache_key] = {}
+                continue
+            missing.append((p_idx, h_hex, f"selections/{vname}/{h_hex}.lds"))
+        if len(missing) <= 1:
+            return
+        fetched = store.get_many([rel for _, _, rel in missing], concurrency=concurrency)
+        for (p_idx, h_hex, rel), raw in zip(missing, fetched):
+            raw_b = bytes(raw)
+            actual = rs.ldv2_blake3_128_hex(raw_b)
+            if actual != h_hex:
+                raise VerificationError(f"BLAKE3-128 mismatch for {rel} (got {actual})")
+            chunks = json.loads(rs.ldv2_decode_ldsv_page(raw_b, base_rows_by_page[p_idx]))
+            self._view_page_cache[(vname, p_idx)] = {c["chunk_uuid_hex"]: c for c in chunks}
+
     def _open_chunk_reader(self, rel_path: str, cache_key: str) -> Any:
         store = self._repo._get_store()
         if store.is_local():

@@ -982,6 +982,84 @@ int fused_jpeg_has_roi_accel() {
     return g_api.has_roi_accel ? 1 : 0;
 }
 
+static inline uint16_t read_u16_endian(const uint8_t* p, bool le) {
+    return le ? (uint16_t(p[0]) | (uint16_t(p[1]) << 8))
+              : ((uint16_t(p[0]) << 8) | uint16_t(p[1]));
+}
+
+static inline uint32_t read_u32_endian(const uint8_t* p, bool le) {
+    if (le) {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8)
+             | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    }
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16)
+         | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+static int parse_exif_orientation_fast(const uint8_t* data, size_t seg_start, size_t seg_end) {
+    if (seg_start + 14 > seg_end) return 1;
+    if (std::memcmp(data + seg_start, "Exif\0\0", 6) != 0) return 1;
+    size_t tiff = seg_start + 6;
+    bool le = false;
+    if (data[tiff] == 'I' && data[tiff + 1] == 'I') {
+        le = true;
+    } else if (data[tiff] == 'M' && data[tiff + 1] == 'M') {
+        le = false;
+    } else {
+        return 1;
+    }
+    if (read_u16_endian(data + tiff + 2, le) != 42) return 1;
+    uint32_t ifd_off = read_u32_endian(data + tiff + 4, le);
+    if (ifd_off < 8) return 1;
+    size_t ifd_pos = tiff + size_t(ifd_off);
+    if (ifd_pos + 2 > seg_end) return 1;
+    uint16_t num_entries = read_u16_endian(data + ifd_pos, le);
+    size_t entry_pos = ifd_pos + 2;
+    size_t max_entries = (seg_end - entry_pos) / 12;
+    if (num_entries < max_entries) max_entries = num_entries;
+    for (size_t i = 0; i < max_entries; ++i) {
+        uint16_t tag = read_u16_endian(data + entry_pos, le);
+        if (tag == 0x0112) {
+            uint16_t typ = read_u16_endian(data + entry_pos + 2, le);
+            uint32_t cnt = read_u32_endian(data + entry_pos + 4, le);
+            if (typ == 3 && cnt == 1) {
+                uint16_t orient = read_u16_endian(data + entry_pos + 8, le);
+                return (orient >= 1 && orient <= 8) ? int(orient) : 1;
+            }
+            return 1;
+        }
+        entry_pos += 12;
+    }
+    return 1;
+}
+
+static int jpeg_exif_orientation_fast(const uint8_t* data, size_t n) {
+    if (n < 4 || data[0] != 0xFF || data[1] != 0xD8) return 1;
+    size_t pos = 2;
+    while (pos < n) {
+        if (data[pos] != 0xFF) return 1;
+        while (pos < n && data[pos] == 0xFF) ++pos;
+        if (pos >= n) return 1;
+        uint8_t marker = data[pos++];
+        if (marker == 0xDA || marker == 0xD9) return 1;  // SOS or EOI
+        if (marker == 0x00 || marker == 0x01 || marker == 0xD8
+            || (marker >= 0xD0 && marker <= 0xD7)) {
+            continue;
+        }
+        if (pos + 2 > n) return 1;
+        size_t seg_len = (size_t(data[pos]) << 8) | size_t(data[pos + 1]);
+        if (seg_len < 2 || pos + seg_len > n) return 1;
+        if (marker == 0xE1 && seg_len >= 16) {
+            size_t seg_start = pos + 2;
+            if (std::memcmp(data + seg_start, "Exif\0\0", 6) == 0) {
+                return parse_exif_orientation_fast(data, seg_start, pos + seg_len);
+            }
+        }
+        pos += seg_len;
+    }
+    return 1;
+}
+
 int decode_jpeg_one(
     const uint8_t* jpeg_data,
     size_t jpeg_len,
@@ -1003,6 +1081,51 @@ int decode_jpeg_one(
         scale_min, scale_max, ratio_min, ratio_max,
         seed, use_roi_accel, fast_mode
     );
+}
+
+// Batch decode `count` JPEGs directly into contiguous output slices `out_base + i * out_stride`
+// in a single GIL-free FFI transition. Returns 0 if every image succeeded natively, or the
+// number of items requiring fallback/error inspection (per-item status written to `rc_out`,
+// where `-99` denotes non-identity EXIF orientation requiring PIL fallback).
+int decode_jpeg_batch(
+    const uintptr_t* jpeg_ptrs,
+    const size_t* jpeg_lens,
+    int count,
+    uint8_t* out_base,
+    size_t out_stride,
+    int out_h,
+    int out_w,
+    int layout,
+    int crop_mode,
+    int exp_x, int exp_y, int exp_w, int exp_h,
+    double scale_min, double scale_max,
+    double ratio_min, double ratio_max,
+    const uint64_t* seeds,
+    int use_roi_accel,
+    int fast_mode,
+    int* rc_out
+) {
+    int non_zero = 0;
+    for (int i = 0; i < count; ++i) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(jpeg_ptrs[i]);
+        size_t len = jpeg_lens[i];
+        int rc = 0;
+        if (ptr == nullptr || len == 0) {
+            rc = -1;
+        } else if (jpeg_exif_orientation_fast(ptr, len) != 1) {
+            rc = -99;
+        } else {
+            rc = decode_jpeg_impl(
+                ptr, len, out_base + size_t(i) * out_stride, out_h, out_w, layout, crop_mode,
+                exp_x, exp_y, exp_w, exp_h,
+                scale_min, scale_max, ratio_min, ratio_max,
+                seeds[i], use_roi_accel, fast_mode
+            );
+        }
+        rc_out[i] = rc;
+        if (rc != 0) ++non_zero;
+    }
+    return non_zero;
 }
 
 }  // extern "C"

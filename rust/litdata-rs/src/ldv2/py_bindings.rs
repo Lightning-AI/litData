@@ -1099,6 +1099,123 @@ impl PyChunkReaderV2 {
         res.map_err(to_py_err)
     }
 
+    /// Copy multiple fixed-width columns directly into caller-owned writable byte buffers
+    /// (e.g. a dict/tuple `PinnedBatchRing` slot) in a single GIL-free FFI call.
+    ///
+    /// Returns `False` (without mutating any destination buffer) if any column does not have a
+    /// direct unframed unencrypted fixed-width layout or if any destination buffer is too small.
+    #[pyo3(signature = (col_names, row_indices, dst_bufs, dst_row_offset=0, expected_row_bytes=None))]
+    pub fn take_fixed_columns_into(
+        &self,
+        py: Python<'_>,
+        col_names: Vec<String>,
+        row_indices: &Bound<'_, PyAny>,
+        dst_bufs: Vec<Bound<'_, PyAny>>,
+        dst_row_offset: usize,
+        expected_row_bytes: Option<Vec<usize>>,
+    ) -> PyResult<bool> {
+        let ncols = col_names.len();
+        if ncols == 0 || dst_bufs.len() != ncols {
+            return Ok(false);
+        }
+        if let Some(ref exp) = expected_row_bytes {
+            if exp.len() != ncols {
+                return Ok(false);
+            }
+        }
+        let mut layouts = Vec::with_capacity(ncols);
+        for (i, cname) in col_names.iter().enumerate() {
+            let Some(layout) = self.inner.fast_fixed_layout(cname).map_err(to_py_err)? else {
+                return Ok(false);
+            };
+            if let Some(ref exp) = expected_row_bytes {
+                if layout.elem_width != exp[i] {
+                    return Ok(false);
+                }
+            }
+            layouts.push(layout);
+        }
+        let indices = extract_row_indices_usize(row_indices)?;
+        if indices.is_empty() {
+            return Ok(true);
+        }
+        let num_rows = self.inner.header.num_rows as usize;
+        for &r in &indices {
+            if r >= num_rows {
+                return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
+            }
+        }
+        // Acquire all writable buffers and validate capacities + non-aliasing before any write (two-phase).
+        let mut wbufs = Vec::with_capacity(ncols);
+        let mut targets: Vec<(crate::pybuf::SendMutSlice, usize, usize)> =
+            Vec::with_capacity(ncols);
+        for (i, dst) in dst_bufs.iter().enumerate() {
+            let wbuf = WritablePyBuf::acquire(dst)?;
+            let dst_slice = wbuf.as_send_slice();
+            let row_w = layouts[i].elem_width;
+            let start = dst_row_offset
+                .checked_mul(row_w)
+                .ok_or_else(|| PyValueError::new_err("dst_row_offset overflow"))?;
+            let needed = indices
+                .len()
+                .checked_mul(row_w)
+                .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
+            let end = start
+                .checked_add(needed)
+                .ok_or_else(|| PyValueError::new_err("dst buffer end overflow"))?;
+            if end > dst_slice.len {
+                drop(wbuf);
+                drop(wbufs);
+                return Ok(false);
+            }
+            // SAFETY: `start + needed <= dst_slice.len` checked above.
+            #[allow(unsafe_code)]
+            let dst_ptr = unsafe { dst_slice.as_mut_ptr().add(start) };
+            if self.inner.backing_overlaps(dst_ptr, needed) {
+                drop(wbuf);
+                drop(wbufs);
+                return Err(PyValueError::new_err(
+                    "destination buffer aliases ChunkReaderV2 backing memory",
+                ));
+            }
+            targets.push((dst_slice, start, needed));
+            wbufs.push(wbuf);
+        }
+        let inner = Arc::clone(&self.inner);
+        let res: Result<bool, Ldv2Error> = py.detach(move || {
+            for (layout, (dst_slice, start, needed)) in layouts.iter().zip(targets) {
+                // SAFETY: each `wbuf` stays pinned until after `py.detach`, and `[start..start+needed]` is in bounds.
+                #[allow(unsafe_code)]
+                let target = unsafe {
+                    std::slice::from_raw_parts_mut(dst_slice.as_mut_ptr().add(start), needed)
+                };
+                inner.take_fixed_bytes_into_layout(layout, &indices, target)?;
+            }
+            Ok(true)
+        });
+        drop(wbufs);
+        res.map_err(to_py_err)
+    }
+
+    /// O(1) / offsets-only total element count across all rows of a non-nullable column.
+    /// Returns `None` if payload inspection is required (e.g. framed or nullable variable-length).
+    pub fn column_total_elements(&self, name: &str) -> PyResult<Option<u64>> {
+        self.inner.column_total_elements(name).map_err(to_py_err)
+    }
+
+    /// Offsets-only total element count across `row_indices` of a non-nullable column.
+    /// Returns `None` if payload inspection is required.
+    pub fn column_rows_elements(
+        &self,
+        name: &str,
+        row_indices: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<u64>> {
+        let indices = extract_row_indices_usize(row_indices)?;
+        self.inner
+            .column_rows_elements(name, &indices)
+            .map_err(to_py_err)
+    }
+
     /// Zero-copy `Ldv2BufferSlice` batch for an unencrypted `CODEC_NONE` `BINARY` column.
     pub fn take_bytes_slices(
         &self,
@@ -1166,6 +1283,94 @@ impl PyChunkReaderV2 {
             labels.push(i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap()));
         }
         Ok(Some((slices, labels)))
+    }
+
+    /// Single-call zero-copy JPEG slices + direct write of `INT32` labels into a caller-owned
+    /// contiguous `int64` (`label_itemsize=8`) or `int32` (`label_itemsize=4`) buffer
+    /// (e.g. a `PinnedBatchRing` label slot), avoiding Python `list[int]` + `torch.as_tensor`.
+    #[pyo3(signature = (bytes_col, i32_col, row_indices, dst_lbl_buf, dst_row_offset=0, label_itemsize=8))]
+    pub fn take_bytes_slices_and_i32_into(
+        &self,
+        bytes_col: &str,
+        i32_col: &str,
+        row_indices: &Bound<'_, PyAny>,
+        dst_lbl_buf: &Bound<'_, PyAny>,
+        dst_row_offset: usize,
+        label_itemsize: usize,
+    ) -> PyResult<Option<Vec<PyLdv2BufferSlice>>> {
+        if label_itemsize != 4 && label_itemsize != 8 {
+            return Ok(None);
+        }
+        let Some(bl) = self
+            .inner
+            .fast_varlen_layout(bytes_col)
+            .map_err(to_py_err)?
+        else {
+            return Ok(None);
+        };
+        if bl.is_utf8 {
+            return Ok(None);
+        }
+        let Some(il) = self.inner.fast_fixed_layout(i32_col).map_err(to_py_err)? else {
+            return Ok(None);
+        };
+        if il.logical_type_id != TYPE_I32 || il.elem_width != 4 {
+            return Ok(None);
+        }
+        let indices = extract_row_indices_usize(row_indices)?;
+        let wbuf = WritablePyBuf::acquire(dst_lbl_buf)?;
+        let dst_slice = wbuf.as_send_slice();
+        let start = dst_row_offset
+            .checked_mul(label_itemsize)
+            .ok_or_else(|| PyValueError::new_err("dst_row_offset overflow"))?;
+        let needed = indices
+            .len()
+            .checked_mul(label_itemsize)
+            .ok_or_else(|| PyValueError::new_err("label buffer byte length overflow"))?;
+        let end = start
+            .checked_add(needed)
+            .ok_or_else(|| PyValueError::new_err("label buffer end overflow"))?;
+        if end > dst_slice.len {
+            drop(wbuf);
+            return Ok(None);
+        }
+        // SAFETY: `start + needed <= dst_slice.len` checked above.
+        #[allow(unsafe_code)]
+        let dst_ptr = unsafe { dst_slice.as_mut_ptr().add(start) };
+        if self.inner.backing_overlaps(dst_ptr, needed) {
+            drop(wbuf);
+            return Err(PyValueError::new_err(
+                "destination label buffer aliases ChunkReaderV2 backing memory",
+            ));
+        }
+        let raw = self.inner.raw_bytes();
+        let backing = self.inner.backing_clone();
+        let num_rows = self.inner.header.num_rows as usize;
+        let mut slices = Vec::with_capacity(indices.len());
+        // SAFETY: `wbuf` is pinned writable for the duration of this loop and `[start..end]` is in bounds.
+        #[allow(unsafe_code)]
+        let dst_bytes = unsafe { std::slice::from_raw_parts_mut(dst_ptr, needed) };
+        for (i, r) in indices.into_iter().enumerate() {
+            if r >= num_rows {
+                return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
+            }
+            let (off, len) = self.inner.fast_varlen_span(&bl, r).map_err(to_py_err)?;
+            slices.push(PyLdv2BufferSlice {
+                backing: backing.clone(),
+                offset: off,
+                len,
+            });
+            let lo = il.base_off + r * il.row_stride;
+            let lbl = i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap());
+            let doff = i * label_itemsize;
+            if label_itemsize == 8 {
+                dst_bytes[doff..doff + 8].copy_from_slice(&(lbl as i64).to_ne_bytes());
+            } else {
+                dst_bytes[doff..doff + 4].copy_from_slice(&lbl.to_ne_bytes());
+            }
+        }
+        drop(wbuf);
+        Ok(Some(slices))
     }
 
     /// Single-call zero-copy VLM batch (`id: INT64`, `text: UTF8`, `images: LIST<BINARY>`).

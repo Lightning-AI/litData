@@ -1641,6 +1641,7 @@ def _iceoryx2_worker_entry(
     collate_fn: Callable | None,
     worker_init_fn: Callable | None,
     channel_cfg: Any,
+    has_custom_collate: bool = False,
 ) -> None:
     """Subprocess worker entry point for ``StreamingDataLoader(ipc_backend='iceoryx2')``."""
     from torch.utils.data._utils import worker as torch_worker
@@ -1655,7 +1656,28 @@ def _iceoryx2_worker_entry(
     ch = Iceoryx2SPSCChannel.from_config(channel_cfg, role="producer")
     try:
         it = iter(dataset)
-        if auto_collation:
+        use_fast_batch = auto_collation and it is dataset and type(dataset) is StreamingDataset
+        if use_fast_batch:
+            if not has_custom_collate and dataset._can_direct_tensor():
+                next_tensor = dataset._next_batch_tensor
+                while True:
+                    try:
+                        batch = next_tensor(batch_size, drop_last)
+                    except StopIteration:
+                        break
+                    if not ch.send(batch):
+                        return
+            else:
+                next_batch = dataset._next_batch
+                while True:
+                    try:
+                        items = next_batch(batch_size, drop_last)
+                    except StopIteration:
+                        break
+                    batch = collate_fn(items) if collate_fn is not None else items
+                    if not ch.send(batch):
+                        return
+        elif auto_collation:
             while True:
                 items = []
                 for _ in range(batch_size):
@@ -1754,6 +1776,7 @@ class _StreamingIceoryx2DataLoaderIter(_BaseDataLoaderIter):
                         loader.collate_fn,
                         loader.worker_init_fn,
                         cfg,
+                        bool(getattr(loader, "_has_custom_collate", False)),
                     ),
                     daemon=True,
                 )

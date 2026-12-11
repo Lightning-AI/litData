@@ -330,9 +330,31 @@ class _Ldv2StreamingDatasetBase:
         begins: list[int] = []
         raw_entries: list[tuple[int, int, dict[str, Any], list[int] | None, str | None]] = []
         raw_eff_lens: list[int] = []
-        for p_idx in range(num_pages):
-            if v_entry is not None and _uuid_list_to_hex(v_entry["view_page_hashes"][p_idx]) == _ZERO_HASH_HEX:
-                continue
+        needed_pages = [
+            p_idx
+            for p_idx in range(num_pages)
+            if not (v_entry is not None and _uuid_list_to_hex(v_entry["view_page_hashes"][p_idx]) == _ZERO_HASH_HEX)
+        ]
+        if not is_local and len(needed_pages) > 1:
+            snap._prefetch_base_pages(needed_pages)
+            if v_entry is not None:
+                base_rows_by_page = {
+                    p_idx: {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in snap._load_base_page(p_idx)}
+                    for p_idx in needed_pages
+                }
+                snap._prefetch_view_pages(v_entry, needed_pages, base_rows_by_page)
+
+        dyn_tok_layer_id = -1
+        dyn_tok_flid = -1
+        if dyn_tokens_cfg is not None:
+            c_meta = schema_by_name.get(dyn_tokens_cfg["col"])
+            if c_meta is not None:
+                res_entry = snap._resolution_by_logical_id().get(int(c_meta["logical_column_id"]))
+                if res_entry is not None:
+                    dyn_tok_layer_id = int(res_entry["layer_id"])
+                    dyn_tok_flid = int(res_entry["file_local_column_id"])
+
+        for p_idx in needed_pages:
             page_entries = snap._load_base_page(p_idx)
             v_chunks: dict[str, dict[str, Any]] | None = None
             if v_entry is not None:
@@ -354,21 +376,41 @@ class _Ldv2StreamingDatasetBase:
                 local_path = os.path.join(local_root, "chunks", cu[:2], f"{cu}.ld2") if is_local else None
                 if dyn_tokens_cfg is not None:
                     bs_tok = dyn_tokens_cfg["block_size"]
-                    if dyn_tokens_cfg["fixed_elems"] > 0 and surviving is None:
-                        total_toks = nrows * dyn_tokens_cfg["fixed_elems"]
+                    if dyn_tokens_cfg["fixed_elems"] > 0:
+                        total_toks = (len(surviving) if surviving is not None else nrows) * dyn_tokens_cfg[
+                            "fixed_elems"
+                        ]
                     else:
-                        cvals = snap._read_chunk_columns(
-                            p_idx,
-                            slot_idx,
-                            ent,
-                            [dyn_tokens_cfg["col"]],
-                            local_row_indices=surviving,
-                            sidecar_page_cache=self._sidecar_page_cache,
-                        )[dyn_tokens_cfg["col"]]
-                        if isinstance(cvals, np.ndarray):
-                            total_toks = int(cvals.size)
+                        fast_count: int | None = None
+                        if is_local and local_path is not None and dyn_tok_layer_id == 0:
+                            try:
+                                rdr = rs.ChunkReaderV2.open_file(
+                                    local_path,
+                                    self._repo._dek_map,
+                                    self._repo._require_encryption,
+                                )
+                                phys = rdr.column_id_to_name().get(dyn_tok_flid, dyn_tokens_cfg["col"])
+                                if surviving is None:
+                                    fast_count = rdr.column_total_elements(phys)
+                                else:
+                                    fast_count = rdr.column_rows_elements(phys, surviving)
+                            except Exception:
+                                fast_count = None
+                        if fast_count is not None:
+                            total_toks = int(fast_count)
                         else:
-                            total_toks = sum(int(np.asarray(x).size) for x in cvals if x is not None)
+                            cvals = snap._read_chunk_columns(
+                                p_idx,
+                                slot_idx,
+                                ent,
+                                [dyn_tokens_cfg["col"]],
+                                local_row_indices=surviving,
+                                sidecar_page_cache=self._sidecar_page_cache,
+                            )[dyn_tokens_cfg["col"]]
+                            if isinstance(cvals, np.ndarray):
+                                total_toks = int(cvals.size)
+                            else:
+                                total_toks = sum(int(np.asarray(x).size) for x in cvals if x is not None)
                     n_blocks = total_toks // bs_tok
                     if n_blocks <= 0:
                         continue
@@ -1072,6 +1114,54 @@ _LDV2_ELEM_DTYPE_TO_NP: dict[int, Any] = {
 }
 
 
+class _SharedReaderPool:
+    """Thread-safe bounded LRU of immutable ``ChunkReaderV2`` handles shared across thread workers."""
+
+    __slots__ = ("_cache", "_lock", "_max_entries")
+
+    def __init__(self, max_entries: int = 16) -> None:
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[tuple[str, bool], Any] = OrderedDict()
+        self._max_entries = max(1, int(max_entries))
+
+    def get_or_open(
+        self,
+        local_path: str,
+        dek_map: dict[int, bytes] | None,
+        require_encryption: bool,
+        *,
+        sequential: bool = False,
+    ) -> Any:
+        key = (local_path, sequential)
+        with self._lock:
+            rdr = self._cache.get(key)
+            if rdr is not None:
+                self._cache.move_to_end(key)
+                return rdr
+        rdr = rs.ChunkReaderV2.open_file(local_path, dek_map, require_encryption, sequential=sequential)
+        with self._lock:
+            existing = self._cache.get(key)
+            if existing is not None:
+                self._cache.move_to_end(key)
+                return existing
+            self._cache[key] = rdr
+            while len(self._cache) > self._max_entries:
+                self._cache.popitem(last=False)
+        return rdr
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"_max_entries": self._max_entries}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self._lock = threading.Lock()
+        self._cache = OrderedDict()
+        self._max_entries = int(state.get("_max_entries", 16))
+
+
 @dataclass(frozen=True)
 class Ldv2SharedPlan:
     """Immutable parent-built LDV2 shard plan shared across all threaded/process workers."""
@@ -1102,6 +1192,7 @@ class Ldv2SharedPlan:
     serializers: dict[str, Any] | None = None
     allow_pickle: bool = False
     projected_columns: list[str] | None = None
+    reader_pool: _SharedReaderPool = field(default_factory=_SharedReaderPool, compare=False, repr=False)
 
 
 def _ldv2_shard_order(n_chunks: int, shuffle: bool, epoch_seed: int) -> list[int]:
@@ -1205,10 +1296,7 @@ def build_ldv2_canonical_visits(
     from litdata.streaming.dataset import _replay_sampling
     from litdata.streaming.elastic import (
         _round_down_drop_first,
-        lockstep_stream_from_worker_seqs,
-        restripe_items,
         sample_in_epoch_from_state,
-        worker_plan_to_chunks,
     )
 
     ws = max(1, int(world_size))
@@ -1229,10 +1317,13 @@ def build_ldv2_canonical_visits(
 
     epoch_seed = plan.seed + int(epoch) * 0x9E37_79B9
     chunk_lengths = [int(c[2]) for c in plan.chunks]
-    seqs: list[list[tuple[int, int]]] = []
+    init_total_workers = init_world * init_nw
+    # Build O(num_chunks) per-worker slice tables instead of O(N_samples) row lists.
+    w_slices_all: list[list[tuple[int, int, int]]] = []
+    w_prefixes: list[list[int]] = []
+    seq_lens: list[int] = []
     for r in range(init_world):
         for w in range(init_nw):
-            seq: list[tuple[int, int]] = []
             w_slices = _ldv2_compute_worker_slices(
                 chunk_lengths,
                 shuffle=plan.shuffle,
@@ -1242,25 +1333,120 @@ def build_ldv2_canonical_visits(
                 num_workers=init_nw,
                 worker_id=w,
             )
-            for s_idx, slice_start, slice_end in w_slices:
-                nrows = chunk_lengths[s_idx]
-                rows = _ldv2_chunk_rows(nrows, s_idx, plan.shuffle, epoch_seed)
-                seq.extend((s_idx, rr) for rr in rows[slice_start:slice_end])
-            seqs.append(seq)
+            w_slices_all.append(w_slices)
+            pref = [0]
+            acc = 0
+            for _, s0, s1 in w_slices:
+                acc += s1 - s0
+                pref.append(acc)
+            w_prefixes.append(pref)
+            seq_lens.append(acc)
 
-    stream = lockstep_stream_from_worker_seqs(seqs, world_size=init_world, num_workers=init_nw, batch_size=init_bs)
-    plans = restripe_items(
-        stream,
-        world_size=ws,
-        num_workers=nw,
-        batch_size=bs,
-        drop_first=drop_first,
-        drop_last=drop_last,
-        granularity="item",
-    )
+    total = sum(seq_lens)
+    if drop_first >= total:
+        return [], drop_first
+
+    stop = total
+    if drop_last:
+        stride = ws * nw * bs
+        remaining_len = total - drop_first
+        stop = drop_first + (remaining_len // stride) * stride
+    if stop <= drop_first:
+        return [], drop_first
+
+    # Phase A: Analytic O(init_total_workers) fast-forward to `drop_first` over complete lockstep cycles.
+    # Cycle order matches `lockstep_stream_from_worker_seqs`: rank cycles fastest, then worker.
+    cycle_order = [r * init_nw + w for w in range(init_nw) for r in range(init_world)]
+    heads = [0] * init_total_workers
+    emitted = 0
+    while emitted < drop_first:
+        active = [gw for gw in cycle_order if heads[gw] < seq_lens[gw]]
+        if not active:
+            break
+        min_rem = min(seq_lens[gw] - heads[gw] for gw in active)
+        full_cycles_avail = min_rem // init_bs
+        if full_cycles_avail <= 0:
+            break
+        per_cycle = len(active) * init_bs
+        cycles_needed = (drop_first - emitted) // per_cycle
+        skip_cycles = min(full_cycles_avail, cycles_needed)
+        if skip_cycles <= 0:
+            break
+        delta = skip_cycles * init_bs
+        for gw in active:
+            heads[gw] += delta
+        emitted += skip_cycles * per_cycle
+
+    # Phase B: Step through lockstep batches in [emitted, stop), recording ONLY ranges landing on `worker_rank`.
     worker_rank = global_rank * nw + worker_id
-    chunks, _, item_lists = worker_plan_to_chunks(plans[worker_rank])
-    visits: list[tuple[int, list[int]]] = [(int(c), [int(r) for r in items]) for c, items in zip(chunks, item_lists)]
+    my_ranges: list[tuple[int, int, int]] = []  # (src_gw, src_start, src_end)
+    cycle_pos = 0
+    while emitted < stop:
+        src_gw = cycle_order[cycle_pos]
+        cycle_pos += 1
+        if cycle_pos == init_total_workers:
+            cycle_pos = 0
+        rem_src = seq_lens[src_gw] - heads[src_gw]
+        if rem_src <= 0:
+            continue
+        take = init_bs if rem_src >= init_bs else rem_src
+        src_start = heads[src_gw]
+        heads[src_gw] = src_start + take
+        run_lo = emitted
+        run_hi = emitted + take
+        emitted = run_hi
+        if run_hi <= drop_first:
+            continue
+        # Clip run to [drop_first, stop).
+        clip_lo = run_lo if run_lo >= drop_first else drop_first
+        clip_hi = run_hi if run_hi <= stop else stop
+        cur_src = src_start + (clip_lo - run_lo)
+        out_pos = clip_lo - drop_first
+        out_end = clip_hi - drop_first
+        while out_pos < out_end:
+            out_batch = out_pos // bs
+            dst_gw = (out_batch % ws) * nw + ((out_batch // ws) % nw)
+            rem_in_batch = bs - (out_pos % bs)
+            step = out_end - out_pos
+            if rem_in_batch < step:
+                step = rem_in_batch
+            if dst_gw == worker_rank:
+                if my_ranges and my_ranges[-1][0] == src_gw and my_ranges[-1][2] == cur_src:
+                    prev_gw, prev_s, _ = my_ranges[-1]
+                    my_ranges[-1] = (prev_gw, prev_s, cur_src + step)
+                else:
+                    my_ranges.append((src_gw, cur_src, cur_src + step))
+            cur_src += step
+            out_pos += step
+
+    # Phase C: Materialize ONLY this worker's ranges via sliced `feistel_permute_range`,
+    # coalescing adjacent runs belonging to the same chunk (identical to `worker_plan_to_chunks`).
+    visits: list[tuple[int, list[int]]] = []
+    for src_gw, r_start, r_end in my_ranges:
+        pref = w_prefixes[src_gw]
+        slices = w_slices_all[src_gw]
+        idx = bisect.bisect_right(pref, r_start) - 1
+        pos = r_start
+        while pos < r_end:
+            s_idx, s0, s1 = slices[idx]
+            seg_base = pref[idx]
+            seg_end = pref[idx + 1]
+            sub_end = r_end if r_end < seg_end else seg_end
+            local_lo = s0 + (pos - seg_base)
+            local_hi = s0 + (sub_end - seg_base)
+            nrows = chunk_lengths[s_idx]
+            if plan.shuffle and nrows > 1:
+                arr = np.empty(local_hi - local_lo, dtype=np.int64)
+                rs.feistel_permute_range(local_lo, local_hi - local_lo, nrows, epoch_seed + s_idx + 1, out=arr)
+                rows_list = arr.tolist()
+            else:
+                rows_list = list(range(local_lo, local_hi))
+            if visits and visits[-1][0] == s_idx:
+                visits[-1][1].extend(rows_list)
+            else:
+                visits.append((s_idx, rows_list))
+            pos = sub_end
+            idx += 1
 
     if replay_workers and state and local_yielded > 0:
         indexes = _replay_sampling(local_yielded, int(state.get("batch_size", bs)), nw)
@@ -1419,8 +1605,11 @@ class Ldv2FastWorkerIter:
                     if local_path is None:
                         continue
                     if self._open_s_idx != s_idx or self._reader is None:
-                        self._reader = rs.ChunkReaderV2.open_file(
-                            local_path, self._plan.dek_map, self._plan.require_encryption
+                        self._reader = self._plan.reader_pool.get_or_open(
+                            local_path,
+                            self._plan.dek_map,
+                            self._plan.require_encryption,
+                            sequential=False,
                         )
                         self._open_s_idx = s_idx
                         self._decoded_cols = None
@@ -1463,7 +1652,7 @@ class Ldv2FastWorkerIter:
                 continue
             if not use_del:
                 assert local_path is not None
-                self._reader = rs.ChunkReaderV2.open_file(
+                self._reader = self._plan.reader_pool.get_or_open(
                     local_path,
                     self._plan.dek_map,
                     self._plan.require_encryption,
@@ -1473,7 +1662,7 @@ class Ldv2FastWorkerIter:
             rmap = row_maps[s_idx] if row_maps is not None else None
             if self._plan.shuffle and nrows > 1:
                 order = np.empty(slice_len, dtype=np.int64)
-                rs.feistel_permute_range(slice_start, slice_end, nrows, self._epoch_seed + s_idx + 1, out=order)
+                rs.feistel_permute_range(slice_start, slice_len, nrows, self._epoch_seed + s_idx + 1, out=order)
                 self._logical_row_order = order
                 if rmap is not None:
                     self._row_order = np.asarray(rmap, dtype=np.int64)[order]
@@ -1745,6 +1934,14 @@ class Ldv2FastWorkerIter:
             if not (isinstance(img_slot, torch.Tensor) and isinstance(lbl_slot, torch.Tensor)):
                 return -1
             decode_into = dec.decode_into
+            decode_batch_into = getattr(dec, "decode_batch_into", None)
+            lbl_direct = (
+                lbl_slot.device.type == "cpu"
+                and lbl_slot.is_contiguous()
+                and lbl_slot.dtype in (torch.int64, torch.int32)
+            )
+            lbl_u8 = lbl_slot.view(torch.uint8).numpy().reshape(-1) if lbl_direct else None
+            lbl_itemsize = int(lbl_slot.element_size()) if lbl_direct else 0
             written = 0
             while written < batch_size:
                 avail = self._row_len - self._row_pos
@@ -1756,21 +1953,41 @@ class Ldv2FastWorkerIter:
                     avail = self._row_len - self._row_pos
                 take = min(batch_size - written, avail)
                 rows = self._take_row_indices(take)
+                if self._reader is not None and lbl_u8 is not None:
+                    slices = self._reader.take_bytes_slices_and_i32_into(
+                        "image", "label", rows, lbl_u8, written, lbl_itemsize
+                    )
+                    if slices is not None:
+                        if decode_batch_into is not None:
+                            decode_batch_into(slices, img_slot[written : written + take])
+                        else:
+                            for i in range(take):
+                                decode_into(memoryview(slices[i]), img_slot[written + i])
+                        written += take
+                        continue
                 pair = (
                     self._reader.take_bytes_slices_and_i32("image", "label", rows) if self._reader is not None else None
                 )
                 if pair is not None:
                     slices, labels = pair
-                    for i in range(take):
-                        decode_into(memoryview(slices[i]), img_slot[written + i])
+                    if decode_batch_into is not None:
+                        decode_batch_into(slices, img_slot[written : written + take])
+                    else:
+                        for i in range(take):
+                            decode_into(memoryview(slices[i]), img_slot[written + i])
                     lbl_slot[written : written + take] = torch.as_tensor(labels, dtype=lbl_slot.dtype)
                 else:
                     cols = self._get_decoded_cols()
                     imgs_col = cols["image"]
                     lbls_col = cols["label"]
-                    for i, r in enumerate(rows):
-                        decode_into(memoryview(imgs_col[r]), img_slot[written + i])
-                        lbl_slot[written + i] = int(lbls_col[r])
+                    if decode_batch_into is not None:
+                        decode_batch_into([imgs_col[r] for r in rows], img_slot[written : written + take])
+                        for i, r in enumerate(rows):
+                            lbl_slot[written + i] = int(lbls_col[r])
+                    else:
+                        for i, r in enumerate(rows):
+                            decode_into(memoryview(imgs_col[r]), img_slot[written + i])
+                            lbl_slot[written + i] = int(lbls_col[r])
                 written += take
             return written
 
@@ -1809,6 +2026,69 @@ class Ldv2FastWorkerIter:
                 )
                 if not ok:
                     # Roll back row cursor so caller fallback does not drop these `take` rows!
+                    self._row_pos = prev_pos
+                    return -1 if written == 0 else -2 - written
+                written += take
+            return written
+
+        # Generic multi-column fixed-width dict direct-into-slot fast path (e.g. LLM/tabular dict batches).
+        if (
+            mode == "generic"
+            and isinstance(slot, dict)
+            and (not plan.pytree_spec_json or plan.pytree_spec_json == "{}")
+            and not plan.use_delegate_cols
+            and len(plan.col_names) > 0
+            and set(slot.keys()) == set(plan.col_names)
+        ):
+            import torch
+
+            col_names = list(plan.col_names)
+            tid_to_torch = {
+                TYPE_I8: torch.int8,
+                TYPE_I16: torch.int16,
+                TYPE_I32: torch.int32,
+                TYPE_I64: torch.int64,
+                TYPE_U8: torch.uint8,
+                TYPE_F16: torch.float16,
+                TYPE_F32: torch.float32,
+                TYPE_F64: torch.float64,
+            }
+            dst_u8s: list[Any] = []
+            exp_bytes: list[int] = []
+            for cn in col_names:
+                t = slot[cn]
+                if not isinstance(t, torch.Tensor) or t.device.type != "cpu" or not t.is_contiguous() or t.ndim < 1:
+                    return -1
+                if t.shape[0] < batch_size:
+                    return -1
+                tid, ed = plan.col_types[cn]
+                eff_tid = ed if tid == TYPE_FIXED_TENSOR else tid
+                expected_dt = tid_to_torch.get(eff_tid) if eff_tid is not None else None
+                if expected_dt is None or t.dtype != expected_dt:
+                    return -1
+                row_elems = 1
+                for dim in t.shape[1:]:
+                    row_elems *= int(dim)
+                exp_bytes.append(row_elems * int(t.element_size()))
+                dst_u8s.append(t.view(torch.uint8).numpy().reshape(-1))
+            written = 0
+            while written < batch_size:
+                avail = self._row_len - self._row_pos
+                if avail <= 0:
+                    if not self._advance_shard():
+                        if written == 0 or (drop_last and written < batch_size):
+                            raise StopIteration
+                        return written
+                    avail = self._row_len - self._row_pos
+                take = min(batch_size - written, avail)
+                prev_pos = self._row_pos
+                rows = self._take_row_indices(take)
+                ok = (
+                    self._reader.take_fixed_columns_into(col_names, rows, dst_u8s, written, exp_bytes)
+                    if self._reader is not None
+                    else False
+                )
+                if not ok:
                     self._row_pos = prev_pos
                     return -1 if written == 0 else -2 - written
                 written += take

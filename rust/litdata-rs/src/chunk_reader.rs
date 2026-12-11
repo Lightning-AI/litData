@@ -24,9 +24,60 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Instant, UNIX_EPOCH};
+
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn monotonic_ms() -> u64 {
+    PROCESS_START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+#[cfg(unix)]
+static CACHED_PID: AtomicU32 = AtomicU32::new(0);
+#[cfg(unix)]
+static ATFORK_REGISTERED: std::sync::Once = std::sync::Once::new();
+
+#[cfg(unix)]
+extern "C" fn on_chunk_reader_fork_child() {
+    CACHED_PID.store(0, Ordering::Release);
+}
+
+#[inline]
+fn current_pid_fast() -> u32 {
+    #[cfg(unix)]
+    {
+        let p = CACHED_PID.load(Ordering::Acquire);
+        if p != 0 {
+            return p;
+        }
+        ATFORK_REGISTERED.call_once(|| {
+            // SAFETY: `on_chunk_reader_fork_child` is async-signal-safe (single atomic store).
+            unsafe {
+                let _ = libc::pthread_atfork(None, None, Some(on_chunk_reader_fork_child));
+            }
+        });
+        let actual = std::process::id();
+        CACHED_PID.store(actual, Ordering::Release);
+        actual
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::id()
+    }
+}
+
+fn default_stat_revalidate_ms() -> u64 {
+    std::env::var("LITDATA_CHUNK_STAT_TTL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(500)
+}
 
 pub const FRAMED_MAGIC: &[u8; 8] = b"LDFZ01\0\0";
 pub const ARROW_IPC_MAGIC: &[u8; 8] = b"LDARW01\0";
@@ -150,6 +201,7 @@ pub struct CachedChunk {
     identity: FileIdentity,
     mmap: Mmap,
     header: RwLock<Option<Arc<ChunkHeader>>>,
+    last_stat_ms: AtomicU64,
 }
 
 impl CachedChunk {
@@ -574,22 +626,34 @@ pub struct ChunkCache {
     pid: AtomicU32,
     chunks: RwLock<LruChunkMap>,
     frames: RwLock<LruFrameMap>,
+    stat_revalidate_ms: u64,
 }
 
 impl ChunkCache {
     pub fn new(max_chunks: usize, max_frame_entries: usize, max_frame_bytes: usize) -> Self {
+        Self::new_with_stat_ttl(max_chunks, max_frame_entries, max_frame_bytes, 0)
+    }
+
+    pub fn new_with_stat_ttl(
+        max_chunks: usize,
+        max_frame_entries: usize,
+        max_frame_bytes: usize,
+        stat_revalidate_ms: u64,
+    ) -> Self {
         Self {
-            pid: AtomicU32::new(std::process::id()),
+            pid: AtomicU32::new(current_pid_fast()),
             chunks: RwLock::new(LruChunkMap::new(max_chunks)),
             frames: RwLock::new(LruFrameMap::new(max_frame_entries, max_frame_bytes)),
+            stat_revalidate_ms,
         }
     }
 
     pub fn default_cache() -> Self {
-        Self::new(
+        Self::new_with_stat_ttl(
             DEFAULT_CHUNK_CACHE_CAP,
             DEFAULT_FRAME_CACHE_MAX_ENTRIES,
             DEFAULT_FRAME_CACHE_MAX_BYTES,
+            default_stat_revalidate_ms(),
         )
     }
 
@@ -597,7 +661,7 @@ impl ChunkCache {
     /// Acquire/Release locking.
     #[inline]
     fn check_fork(&self) {
-        let cur = std::process::id();
+        let cur = current_pid_fast();
         if self.pid.load(Ordering::Acquire) != cur {
             let mut c = self.chunks.write().unwrap_or_else(|p| p.into_inner());
             let mut f = self.frames.write().unwrap_or_else(|p| p.into_inner());
@@ -610,7 +674,7 @@ impl ChunkCache {
     }
 
     pub fn clear(&self) {
-        let cur = std::process::id();
+        let cur = current_pid_fast();
         let mut c = self.chunks.write().unwrap_or_else(|p| p.into_inner());
         let mut f = self.frames.write().unwrap_or_else(|p| p.into_inner());
         c.clear();
@@ -628,12 +692,30 @@ impl ChunkCache {
 
     pub fn get_or_open(&self, path: &str) -> Result<Arc<CachedChunk>, ChunkError> {
         self.check_fork();
+        let now_ms = if self.stat_revalidate_ms > 0 {
+            monotonic_ms()
+        } else {
+            0
+        };
+        // Fast path 1: within stat revalidation TTL, serve directly with ZERO stat() syscalls.
+        if self.stat_revalidate_ms > 0 {
+            let rd = self.chunks.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = rd.entries.get(path) {
+                let last = existing.last_stat_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last) < self.stat_revalidate_ms {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+        }
         let path_identity = stat_path_identity(Path::new(path))?;
-        // Fast path: read lock hit with matching file identity.
+        // Fast path 2: read lock hit with matching file identity.
         {
             let rd = self.chunks.read().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = rd.entries.get(path) {
                 if existing.identity == path_identity {
+                    if self.stat_revalidate_ms > 0 {
+                        existing.last_stat_ms.store(now_ms, Ordering::Relaxed);
+                    }
                     return Ok(Arc::clone(existing));
                 }
             }
@@ -669,6 +751,7 @@ impl ChunkCache {
             identity,
             mmap,
             header: RwLock::new(None),
+            last_stat_ms: AtomicU64::new(now_ms),
         });
 
         let prev_id = {

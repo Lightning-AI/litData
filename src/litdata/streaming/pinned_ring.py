@@ -17,6 +17,8 @@ from __future__ import annotations
 import queue
 import sys
 import threading
+import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -445,6 +447,39 @@ def _has_external_tensor_ref(slot: Any) -> bool:
     return False
 
 
+class _SlotReleaseHandle:
+    """One-shot callable handle that releases a ``PinnedBatchRing`` slot with zero per-batch Lock allocation."""
+
+    __slots__ = ("_generation", "_on_released", "_released", "_ring", "_slot_idx")
+
+    def __init__(
+        self,
+        ring: PinnedBatchRing,
+        slot_idx: int,
+        generation: int,
+        on_released: Callable[[], None] | None,
+    ) -> None:
+        self._ring = ring
+        self._slot_idx = slot_idx
+        self._generation = generation
+        self._on_released = on_released
+        self._released = False
+
+    def __call__(self, h2d_done_event: Any | None = None) -> None:
+        ring = self._ring
+        with ring._state_lock:
+            if self._released:
+                return
+            self._released = True
+            if ring._generation == self._generation and ring._in_use[self._slot_idx]:
+                ring._in_use[self._slot_idx] = False
+                ring._events[self._slot_idx] = h2d_done_event
+                ring._free.append(self._slot_idx)
+                ring._not_empty.notify()
+        if self._on_released is not None:
+            self._on_released()
+
+
 class PinnedBatchRing:
     """Ring of ``ring_size`` preallocated pinned host batch buffers with CUDA-event-safe recycling.
 
@@ -490,10 +525,11 @@ class PinnedBatchRing:
         self._spec: Any | None = spec
         self._init_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._not_empty = threading.Condition(self._state_lock)
         self._slots: list[Any] = []
         self._events: list[Any] = [None] * self.ring_size
         self._in_use: list[bool] = [False] * self.ring_size
-        self._free: queue.Queue[int] = queue.Queue(maxsize=self.ring_size)
+        self._free: deque[int] = deque()
         self._alias_replacements = 0
         self._generation = 0
         self._initialized = False
@@ -514,11 +550,13 @@ class PinnedBatchRing:
         with self._state_lock:
             self._spec = spec
             self._slots = slots
+            self._free.clear()
             for i in range(self.ring_size):
                 self._events[i] = None
                 self._in_use[i] = False
-                self._free.put_nowait(i)
+                self._free.append(i)
             self._initialized = True
+            self._not_empty.notify_all()
 
     @property
     def initialized(self) -> bool:
@@ -577,12 +615,26 @@ class PinnedBatchRing:
         """Acquire a free ring slot and wait for any pending H2D DMA event before returning it."""
         if not self._initialized:
             raise RuntimeError("PinnedBatchRing has not been initialized with a tensor spec yet.")
-        slot_idx = self._free.get(timeout=timeout)
+        # Single lock acquisition for pop + state transition (eliminates queue.Queue double-locking).
+        with self._state_lock:
+            if not self._free:
+                if timeout is None:
+                    while not self._free:
+                        self._not_empty.wait()
+                else:
+                    if timeout < 0:
+                        raise ValueError("'timeout' must be a non-negative number")
+                    deadline = time.monotonic() + timeout
+                    while not self._free:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise queue.Empty
+                        self._not_empty.wait(rem)
+            slot_idx = self._free.popleft()
+            ev = self._events[slot_idx]
+            self._events[slot_idx] = None
+            self._in_use[slot_idx] = True
         try:
-            with self._state_lock:
-                ev = self._events[slot_idx]
-                self._events[slot_idx] = None
-                self._in_use[slot_idx] = True
             if ev is not None:
                 ev.synchronize()
             if check_aliases and _has_external_tensor_ref(self._slots[slot_idx]):
@@ -599,7 +651,8 @@ class PinnedBatchRing:
         except BaseException:
             with self._state_lock:
                 self._in_use[slot_idx] = False
-                self._free.put_nowait(slot_idx)
+                self._free.append(slot_idx)
+                self._not_empty.notify()
             raise
 
     def release(self, slot_idx: int, h2d_done_event: Any | None = None) -> None:
@@ -609,7 +662,8 @@ class PinnedBatchRing:
                 return
             self._in_use[slot_idx] = False
             self._events[slot_idx] = h2d_done_event
-            self._free.put_nowait(slot_idx)
+            self._free.append(slot_idx)
+            self._not_empty.notify()
 
     def _release_for_generation(self, slot_idx: int, h2d_done_event: Any | None, generation: int) -> None:
         with self._state_lock:
@@ -617,7 +671,8 @@ class PinnedBatchRing:
                 return
             self._in_use[slot_idx] = False
             self._events[slot_idx] = h2d_done_event
-            self._free.put_nowait(slot_idx)
+            self._free.append(slot_idx)
+            self._not_empty.notify()
 
     def reset_for_new_epoch(self) -> None:
         """Reclaim all ring slots for a new epoch, replacing any slots still held by abandoned consumers."""
@@ -635,35 +690,19 @@ class PinnedBatchRing:
                             cuda_device=self._cuda_device_index,
                         )
             self._generation += 1
-            while True:
-                try:
-                    self._free.get_nowait()
-                except queue.Empty:
-                    break
+            self._free.clear()
             for idx in range(self.ring_size):
                 if idx in replacements:
                     self._slots[idx] = replacements[idx]
                 self._events[idx] = None
                 self._in_use[idx] = False
-                self._free.put_nowait(idx)
+                self._free.append(idx)
+            self._not_empty.notify_all()
 
     def make_release_callback(
         self, slot_idx: int, on_released: Callable[[], None] | None = None
     ) -> Callable[[Any | None], None]:
         """Return a one-shot callback that releases ``slot_idx`` and invokes ``on_released``."""
-        released = False
-        lock = threading.Lock()
         with self._state_lock:
             generation = self._generation
-
-        def _cb(h2d_done_event: Any | None = None) -> None:
-            nonlocal released
-            with lock:
-                if released:
-                    return
-                released = True
-            self._release_for_generation(slot_idx, h2d_done_event, generation)
-            if on_released is not None:
-                on_released()
-
-        return _cb
+        return _SlotReleaseHandle(self, slot_idx, generation, on_released)

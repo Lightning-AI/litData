@@ -356,15 +356,27 @@ pub fn decode_jpeg_to_chw(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String
             expected
         ));
     }
-    let mut out = vec![0u8; expected];
-    let (r_dst, gb) = out.split_at_mut(plane);
+    let mut out = Vec::<u8>::with_capacity(expected);
+    let spare = out.spare_capacity_mut();
+    let (r_dst, gb) = spare[..expected].split_at_mut(plane);
     let (g_dst, b_dst) = gb.split_at_mut(plane);
 
     if is_luma {
         if orientation == 1 {
-            r_dst.copy_from_slice(&pixels);
-            g_dst.copy_from_slice(&pixels);
-            b_dst.copy_from_slice(&pixels);
+            for ((r, g), (b, &y)) in r_dst
+                .iter_mut()
+                .zip(g_dst.iter_mut())
+                .zip(b_dst.iter_mut().zip(pixels.iter()))
+            {
+                r.write(y);
+                g.write(y);
+                b.write(y);
+            }
+            // SAFETY: all `expected == 3 * plane` bytes were initialized above.
+            #[allow(unsafe_code)]
+            unsafe {
+                out.set_len(expected);
+            }
             return Ok((out, h, w));
         }
         let (out_h, out_w) = if orientation >= 5 { (w, h) } else { (h, w) };
@@ -374,21 +386,36 @@ pub fn decode_jpeg_to_chw(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String
                 let (sy, sx) = orient_src_coords(orientation, dy, dx, h, w);
                 let y = pixels[sy * w + sx];
                 let di = row_dst + dx;
-                r_dst[di] = y;
-                g_dst[di] = y;
-                b_dst[di] = y;
+                r_dst[di].write(y);
+                g_dst[di].write(y);
+                b_dst[di].write(y);
             }
+        }
+        // SAFETY: `out_h * out_w == plane`, so every element in all 3 planes was initialized.
+        #[allow(unsafe_code)]
+        unsafe {
+            out.set_len(expected);
         }
         return Ok((out, out_h, out_w));
     }
 
     if orientation == 1 {
-        // Hot path (99%+ of ImageNet / VLM datasets): linear sequential HWC -> CHW deinterleave.
-        for i in 0..plane {
-            let p = i * 3;
-            r_dst[i] = pixels[p];
-            g_dst[i] = pixels[p + 1];
-            b_dst[i] = pixels[p + 2];
+        // Hot path (99%+ of ImageNet / VLM datasets): bounds-check-free HWC -> CHW deinterleave
+        // structured for LLVM NEON (vld3) / AVX2 auto-vectorization with zero redundant zero-fill.
+        for (((r, g), b), px) in r_dst
+            .iter_mut()
+            .zip(g_dst.iter_mut())
+            .zip(b_dst.iter_mut())
+            .zip(pixels.chunks_exact(3))
+        {
+            r.write(px[0]);
+            g.write(px[1]);
+            b.write(px[2]);
+        }
+        // SAFETY: `pixels.len() == expected == 3 * plane`, so every element was initialized.
+        #[allow(unsafe_code)]
+        unsafe {
+            out.set_len(expected);
         }
         return Ok((out, h, w));
     }
@@ -400,10 +427,15 @@ pub fn decode_jpeg_to_chw(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String
             let (sy, sx) = orient_src_coords(orientation, dy, dx, h, w);
             let sp = (sy * w + sx) * 3;
             let di = row_dst + dx;
-            r_dst[di] = pixels[sp];
-            g_dst[di] = pixels[sp + 1];
-            b_dst[di] = pixels[sp + 2];
+            r_dst[di].write(pixels[sp]);
+            g_dst[di].write(pixels[sp + 1]);
+            b_dst[di].write(pixels[sp + 2]);
         }
+    }
+    // SAFETY: `out_h * out_w == plane`, so every element in all 3 planes was initialized.
+    #[allow(unsafe_code)]
+    unsafe {
+        out.set_len(expected);
     }
     Ok((out, out_h, out_w))
 }
@@ -1385,14 +1417,34 @@ pub mod py_bindings {
         serde_json_to_py(py, &parsed, 0)
     }
 
+    thread_local! {
+        static NESTED_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(Vec::with_capacity(256));
+    }
+
     #[pyfunction]
     pub fn nested_dumps<'py>(
         py: Python<'py>,
         obj: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let mut out = Vec::with_capacity(64);
-        encode_nested_into(obj, &mut out, 0)?;
-        Ok(PyBytes::new(py, &out))
+        NESTED_SCRATCH.with(|cell| {
+            // Re-entrancy safe: if a custom __repr__/getter somehow re-enters nested_dumps,
+            // fall back to a local buffer instead of panicking on RefCell borrow.
+            if let Ok(mut out) = cell.try_borrow_mut() {
+                out.clear();
+                encode_nested_into(obj, &mut out, 0)?;
+                let res = PyBytes::new(py, &out);
+                if out.capacity() > 1024 * 1024 {
+                    out.clear();
+                    out.shrink_to(4096);
+                }
+                Ok(res)
+            } else {
+                let mut out = Vec::with_capacity(64);
+                encode_nested_into(obj, &mut out, 0)?;
+                Ok(PyBytes::new(py, &out))
+            }
+        })
     }
 
     #[pyfunction]
