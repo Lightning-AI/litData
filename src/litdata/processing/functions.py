@@ -12,6 +12,7 @@
 # limitations under the License.
 
 import concurrent.futures
+import contextlib
 import inspect
 import json
 import multiprocessing as mp
@@ -66,15 +67,19 @@ def _is_remote_file(path: str) -> bool:
     return obj.scheme in _SUPPORTED_PROVIDERS
 
 
-def _assert_supported_write_url(output_dir: Dir) -> None:
-    """optimize/map can upload only s3/gs/r2. azure:// and hf:// are read-side."""
+_V2_SUPPORTED_WRITE_PROVIDERS = ("s3", "gs", "gcs", "r2", "az", "azure", "abfs", "abfss")
+
+
+def _assert_supported_write_url(output_dir: Dir, *, output_format: Literal["v1", "v2"] = "v1") -> None:
+    """Validate destination URL scheme for ``optimize``/``map``."""
     if output_dir.url is None:
         return
     scheme = parse.urlparse(output_dir.url).scheme
-    if scheme and scheme not in _SUPPORTED_PROVIDERS:
+    supported = _V2_SUPPORTED_WRITE_PROVIDERS if output_format == "v2" else _SUPPORTED_PROVIDERS
+    if scheme and scheme not in supported:
         raise ValueError(
             f"Cannot write optimized data to `{scheme}://` ({output_dir.url}). "
-            f"Supported upload schemes: {', '.join(_SUPPORTED_PROVIDERS)}. "
+            f"Supported upload schemes: {', '.join(supported)}. "
             "Stream from azure:// or hf:// with StreamingDataset after uploading via s3/gs/r2 or a local copy."
         )
 
@@ -207,6 +212,8 @@ class LambdaDataChunkRecipe(DataChunkRecipe):
         existing_index: dict[str, Any] | None = None,
         storage_options: dict[str, Any] = {},
         key_fn: Callable[[Any], Any] | None = None,
+        output_format: Literal["v1", "v2"] = "v2",
+        mode: str | None = None,
     ):
         super().__init__(
             chunk_size=chunk_size,
@@ -217,6 +224,8 @@ class LambdaDataChunkRecipe(DataChunkRecipe):
             encryption=encryption,
             storage_options=storage_options,
             key_fn=key_fn,
+            output_format=output_format,
+            mode=mode,
         )
         self._fn = fn
         self._inputs = inputs
@@ -275,6 +284,8 @@ class QueueDataChunkRecipe(DataChunkRecipe):
         existing_index: dict[str, Any] | None = None,
         storage_options: dict[str, Any] = {},
         key_fn: Callable[[Any], Any] | None = None,
+        output_format: Literal["v1", "v2"] = "v2",
+        mode: str | None = None,
     ):
         super().__init__(
             chunk_size=chunk_size,
@@ -285,6 +296,8 @@ class QueueDataChunkRecipe(DataChunkRecipe):
             encryption=encryption,
             storage_options=storage_options,
             key_fn=key_fn,
+            output_format=output_format,
+            mode=mode,
         )
         self._fn = fn
         self._queue = queue
@@ -482,7 +495,7 @@ def optimize(
     verbose: bool = True,
     broadcast_paths: bool = False,
     key_fn: Callable[[Any], Any] | None = None,
-    format: Literal["v1", "v2"] = "v1",
+    format: Literal["v1", "v2"] | None = None,
 ) -> None:
     """This function converts a dataset into chunks, possibly in a distributed way.
 
@@ -545,8 +558,10 @@ def optimize(
         key_fn: Optional callable ``sample -> key`` (str or int). When set, writes a ``keys/``
             sidecar mapping each key to its sample ``index`` (and chunk location) for
             ``dataset[key]`` / ``dataset_update``.
-        format: Output storage format: ``"v1"`` (default LitData v1 binary chunks) or ``"v2"``
-            (LDV2 versioned columnar ``.ld2`` repository).
+        format: Output storage format: ``"v2"`` (default when ``litdata-rs`` is available — LDV2
+            versioned columnar ``.ld2`` repository) or ``"v1"`` (legacy LitData v1 binary chunks).
+            When ``None`` (default), uses ``"v2"`` unless ``TemporalArrayLoader`` is requested,
+            appending to an existing v1 dataset, or ``litdata-rs`` is unavailable.
     """
     _check_version_and_prompt_upgrade(__version__)
 
@@ -562,41 +577,35 @@ def optimize(
     if mode is not None and mode not in ["append", "overwrite"]:
         raise ValueError(f"The provided `mode` should be either `append` or `overwrite`. Found {mode}.")
 
+    if format is not None and format not in ("v1", "v2"):
+        raise ValueError(f"Unsupported `format`: {format!r}. Expected 'v1', 'v2', or None.")
+
+    from litdata._rust import require_ldv2_rs, rust_available
+    from litdata.streaming.temporal import TemporalArrayLoader
+
+    is_temporal = isinstance(item_loader, TemporalArrayLoader)
     if format == "v2":
-        if queue is not None:
-            raise ValueError("`format='v2'` does not support `queue` inputs; pass `inputs`.")
-        v2_inputs = inputs
-        assert v2_inputs is not None
-        import inspect
+        if is_temporal:
+            raise ValueError("TemporalArrayLoader is only supported with `format='v1'`.")
+        require_ldv2_rs()
+        resolved_format: Literal["v1", "v2"] = "v2"
+    elif format == "v1":
+        resolved_format = "v1"
+    else:
+        if is_temporal:
+            resolved_format = "v1"
+        elif not rust_available():
+            import warnings
 
-        from litdata.ldv2.repo import DatasetRepo
-        from litdata.utilities.format import _convert_bytes_to_int
-
-        resolved_chunk_bytes = (
-            _convert_bytes_to_int(chunk_bytes) if isinstance(chunk_bytes, str) else int(chunk_bytes or 64 * 1024 * 1024)
-        )
-        is_gen = inspect.isgeneratorfunction(fn)
-
-        def _iter_v2_records() -> Any:
-            for inp in v2_inputs:
-                if is_gen:
-                    for item in fn(inp):
-                        yield item if isinstance(item, dict) else {"value": item}
-                else:
-                    item = fn(inp)
-                    yield item if isinstance(item, dict) else {"value": item}
-
-        repo = DatasetRepo(output_dir, storage_options=storage_options)
-        repo.optimize(
-            None,
-            _iter_v2_records(),
-            chunk_size=chunk_size,
-            chunk_bytes=resolved_chunk_bytes,
-            mode=mode or "overwrite",
-        )
-        return None
-    if format != "v1":
-        raise ValueError(f"Unsupported `format`: {format!r}. Expected 'v1' or 'v2'.")
+            warnings.warn(
+                "`litdata-rs` is not installed or disabled via LITDATA_USE_RUST=0; falling back to legacy "
+                "`format='v1'`. Install `litdata-rs` to use LDV2 (`format='v2'`) by default.",
+                UserWarning,
+                stacklevel=2,
+            )
+            resolved_format = "v1"
+        else:
+            resolved_format = "v2"
 
     if isinstance(inputs, StreamingDataLoader) and batch_size is not None:
         raise ValueError("When providing a streaming dataloader, pass the batch_size to the dataloader directly.")
@@ -647,8 +656,29 @@ def optimize(
             output_dir = _get_work_dir().lstrip("/").rstrip("/") + "/" + output_dir.lstrip("/").rstrip("/")
             _output_dir = _resolve_dir(output_dir)
 
-        _assert_supported_write_url(_output_dir)
         storage_options = construct_storage_options(storage_options, _output_dir)
+
+        if format is None and resolved_format == "v2" and mode == "append":
+            from litdata.streaming.backend import detect_dataset_format
+
+            if detect_dataset_format(_output_dir, storage_options=storage_options)[0] == "v1" and (
+                read_index_file_content(_output_dir, storage_options) is not None
+            ):
+                resolved_format = "v1"
+
+        if format is None and resolved_format == "v2" and use_checkpoint and _output_dir.path:
+            ckpt_dir = os.path.join(_output_dir.path, ".checkpoints")
+            if os.path.isdir(ckpt_dir):
+                for fname in os.listdir(ckpt_dir):
+                    if fname.startswith("checkpoint-") and fname.endswith(".json"):
+                        with contextlib.suppress(Exception), open(os.path.join(ckpt_dir, fname)) as cf:
+                            ckpt_doc = json.load(cf)
+                            ckpt_chunks = ckpt_doc.get("chunks") or []
+                            if ckpt_chunks and "filename" in ckpt_chunks[0] and "num_rows" not in ckpt_chunks[0]:
+                                resolved_format = "v1"
+                                break
+
+        _assert_supported_write_url(_output_dir, output_format=resolved_format)
 
         if _output_dir.url is not None and "cloudspaces" in _output_dir.url:
             raise ValueError(
@@ -656,9 +686,14 @@ def optimize(
                 "\n HINT: You can either use `/teamspace/s3_connections/...` or `/teamspace/datasets/...`."
             )
 
-        _assert_dir_has_index_file(
-            _output_dir, mode=mode, use_checkpoint=use_checkpoint, storage_options=storage_options
-        )
+        if resolved_format == "v2":
+            from litdata.processing.writer_backend import assert_v2_output_dir_ready
+
+            assert_v2_output_dir_ready(_output_dir, mode=mode, storage_options=storage_options)
+        else:
+            _assert_dir_has_index_file(
+                _output_dir, mode=mode, use_checkpoint=use_checkpoint, storage_options=storage_options
+            )
 
         if not isinstance(inputs, StreamingDataLoader) and queue is None:
             assert inputs is not None
@@ -678,7 +713,9 @@ def optimize(
         state_dict = dict.fromkeys(range(num_workers), 0)
 
         existing_index_file_content = (
-            read_index_file_content(_output_dir, storage_options) if mode == "append" else None
+            read_index_file_content(_output_dir, storage_options)
+            if mode == "append" and resolved_format == "v1"
+            else None
         )
 
         if existing_index_file_content is not None:
@@ -724,6 +761,8 @@ def optimize(
                     existing_index=existing_index_file_content,
                     storage_options=storage_options,
                     key_fn=key_fn,
+                    output_format=resolved_format,
+                    mode=mode,
                 )
             else:
                 assert queue is not None
@@ -739,6 +778,8 @@ def optimize(
                     existing_index=existing_index_file_content,
                     storage_options=storage_options,
                     key_fn=key_fn,
+                    output_format=resolved_format,
+                    mode=mode,
                 )
             assert recipe is not None, "Recipe should be defined at this point."
             data_processor.run(recipe)
@@ -836,6 +877,20 @@ def merge_datasets(
     if any(input_dir == resolved_output_dir for input_dir in resolved_input_dirs):
         raise ValueError("The provided output_dir was found within the input_dirs. This isn't supported.")
 
+    from litdata.streaming.backend import detect_dataset_format
+
+    detected_fmts = [detect_dataset_format(d, storage_options=storage_options)[0] for d in resolved_input_dirs]
+    if any(f == "v2" for f in detected_fmts):
+        if not all(f == "v2" for f in detected_fmts):
+            raise ValueError("Cannot merge v1 and LDV2 datasets together.")
+        _merge_v2_datasets(
+            resolved_input_dirs,
+            resolved_output_dir,
+            max_workers=max_workers,
+            storage_options=storage_options,
+        )
+        return
+
     input_dirs_file_content = [read_index_file_content(input_dir, storage_options) for input_dir in resolved_input_dirs]
 
     if any(file_content is None for file_content in input_dirs_file_content):
@@ -925,3 +980,95 @@ def _save_index(index_json: dict, output_dir: Dir, storage_options: dict[str, An
 
             fs_provider = _get_fs_provider(output_dir.url, storage_options)
             fs_provider.upload_file(f.name, remote_path)
+
+
+def _merge_v2_datasets(
+    resolved_input_dirs: list[Dir],
+    resolved_output_dir: Dir,
+    *,
+    max_workers: int,
+    storage_options: dict[str, Any] | None = None,
+) -> None:
+    """Merge multiple LDV2 repositories into a single LDV2 repository with one atomic commit."""
+    from litdata.ldv2.pytree_codec import merge_pytree_specs
+    from litdata.ldv2.repo import COL_SCHEMA_FLAG_TOMBSTONED, DatasetRepo, _merge_schema_descs
+
+    opts = storage_options or None
+    out_repo = DatasetRepo(resolved_output_dir, storage_options=opts)
+    if out_repo.is_initialized():
+        raise ValueError("The output_dir already contains an optimized dataset")
+    out_store = out_repo._get_store()
+
+    all_entries: list[dict[str, Any]] = []
+    merged_schemas: list[dict[str, Any]] | None = None
+    merged_pytree: str = "{}"
+    copy_tasks: list[tuple[Any, str]] = []
+    seen_uuids: set[str] = set()
+    ref_col_ids: dict[str, int] | None = None
+
+    for in_dir in resolved_input_dirs:
+        in_repo = DatasetRepo(in_dir, storage_options=opts)
+        if not in_repo.is_initialized():
+            raise ValueError(f"Input directory `{in_dir.url or in_dir.path}` is not an initialized LDV2 dataset.")
+        snap = in_repo.branch("main").snapshot()
+        if snap._root.get("sidecar_layers"):
+            raise NotImplementedError("merge_datasets() does not yet support LDV2 datasets with sidecar layers.")
+        res_map = snap._resolution_by_logical_id()
+        sdescs: list[dict[str, Any]] = []
+        col_id_map: dict[str, int] = {}
+        for c in snap._root.get("schema", {}).get("columns", []):
+            if int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED:
+                continue
+            lid = int(c["logical_column_id"])
+            flid = int(res_map[lid]["file_local_column_id"])
+            col_id_map[c["name"]] = flid
+            sdescs.append(
+                {
+                    "logical_column_id": flid,
+                    "name": c["name"],
+                    "logical_type_id": int(c["logical_type_id"]),
+                    "elem_dtype_id": int(c.get("elem_dtype_id", 0)),
+                    "flags": int(c.get("flags", 0)),
+                    "list_depth": int(c.get("list_depth", 0)),
+                    "shape": list(c.get("shape") or []),
+                }
+            )
+        if ref_col_ids is None:
+            ref_col_ids = col_id_map
+        elif col_id_map != ref_col_ids:
+            raise ValueError("You are trying to merge datasets with different column layouts or data formats.")
+
+        merged_schemas = _merge_schema_descs(merged_schemas, sdescs)
+        snap_pytree = snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}"
+        merged_pytree = merge_pytree_specs(merged_pytree, snap_pytree)
+
+        in_store = in_repo._get_store()
+        num_pages = len(snap._root["base_pages"]["page_hashes"])
+        for p_idx in range(num_pages):
+            for ent in snap._load_base_page(p_idx):
+                cu = ent["chunk_uuid_hex"]
+                rel = f"chunks/{cu[:2]}/{cu}.ld2"
+                all_entries.append(dict(ent))
+                if cu not in seen_uuids:
+                    seen_uuids.add(cu)
+                    copy_tasks.append((in_store, rel))
+
+    def _copy_one(task: tuple[Any, str]) -> None:
+        src_store, rel = task
+        raw, _ = src_store.get(rel)
+        out_store.put(rel, raw, False)
+
+    _tqdm = _get_tqdm_iterator_if_available()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_copy_one, t) for t in copy_tasks]
+        for future in _tqdm(concurrent.futures.as_completed(futures), total=len(futures)):
+            future.result()
+
+    out_repo.commit_prewritten_chunks(
+        all_entries,
+        merged_schemas or [],
+        branch="main",
+        mode="create",
+        message="litdata.merge_datasets",
+        pytree_spec_json=merged_pytree,
+    )

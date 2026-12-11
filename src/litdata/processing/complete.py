@@ -16,18 +16,17 @@
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from litdata.constants import _INDEX_FILENAME
 from litdata.streaming.writer import BinaryWriter, _is_node_index_file, _is_worker_index_file
 
 
-def is_complete_dataset(input_dir: str) -> bool:
+def is_complete_dataset(input_dir: str | os.PathLike[str] | Any) -> bool:
     """Return True when a v1 ``index.json`` or LDV2 repository ref exists (ready to stream)."""
-    if os.path.isfile(os.path.join(input_dir, _INDEX_FILENAME)):
-        return True
-    return os.path.isfile(os.path.join(input_dir, "refs", "branches", "main")) and os.path.isdir(
-        os.path.join(input_dir, "snapshots")
-    )
+    from litdata.streaming.backend import is_complete_dataset_dir
+
+    return is_complete_dataset_dir(input_dir)
 
 
 def complete_dataset(input_dir: str) -> str:
@@ -44,6 +43,21 @@ def complete_dataset(input_dir: str) -> str:
 
     if not os.path.isdir(input_dir):
         raise FileNotFoundError(f"Dataset directory does not exist: {input_dir}")
+
+    staging_dir = os.path.join(input_dir, "staging")
+    if os.path.isdir(staging_dir):
+        from litdata.processing.writer_backend import finalize_v2_dataset
+        from litdata.streaming.resolver import Dir
+
+        summary = finalize_v2_dataset(
+            output_dir=Dir(path=input_dir),
+            cache_dir=input_dir,
+            mode=None,
+            run_id=None,
+            message="litdata.complete_dataset",
+        )
+        if summary.get("snapshot_id") is not None:
+            return input_dir
 
     files = os.listdir(input_dir)
     shards = [f for f in files if _is_worker_index_file(f) or _is_node_index_file(f)]

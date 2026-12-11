@@ -97,6 +97,15 @@ class FernetEncryption(Encryption):
     def decrypt(self, data: bytes) -> bytes:
         return self.fernet.decrypt(data)
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("fernet", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self.fernet = Fernet(self.key)
+
     def state_dict(self) -> dict[str, Any]:
         return {
             "algorithm": self.algorithm,

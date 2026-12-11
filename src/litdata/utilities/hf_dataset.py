@@ -101,13 +101,19 @@ def index_hf_dataset(dataset_url: str, cache_dir: str | None = None, storage_opt
 
 
 def _optimize_hf_output_has_index(output_dir: str, storage_options: dict | None = None) -> bool:
-    """True when ``output_dir`` already has ``index.json`` (local or remote)."""
+    """True when ``output_dir`` already contains a v1 (``index.json``) or v2 (``HEAD``) dataset."""
     from litdata.processing.utilities import construct_storage_options, read_index_file_content
+    from litdata.streaming.backend import detect_dataset_format
     from litdata.streaming.resolver import _resolve_dir
 
     resolved = _resolve_dir(output_dir)
     merged = construct_storage_options(storage_options or {}, resolved)
-    return read_index_file_content(resolved, merged) is not None
+    if read_index_file_content(resolved, merged) is not None:
+        return True
+    try:
+        return detect_dataset_format(resolved, storage_options=merged)[0] == "v2"
+    except Exception:
+        return False
 
 
 def optimize_hf(

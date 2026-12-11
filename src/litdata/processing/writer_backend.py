@@ -1,0 +1,469 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Pluggable LDV2 chunk-writer sink for ``litdata.optimize(..., format='v2')``.
+
+Integrates directly into ``DataProcessor`` / ``DataChunkRecipe`` so ``format='v2'`` shares
+100% of ``optimize()``'s multi-worker execution, queues, ``StreamingDataLoader`` inputs,
+``batch_size``, ``fast_dev_run``, ``compression``, ``encryption``, ``key_fn``,
+``use_checkpoint``, multi-node execution, and destination guards.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import uuid
+from typing import Any
+
+from litdata.ldv2.pytree_codec import (
+    materialize_ephemeral_paths,
+    merge_pytree_specs,
+    pack_samples_for_v2,
+)
+from litdata.ldv2.types import extract_v2_dek_map as _extract_v2_dek_map
+from litdata.streaming.resolver import Dir
+from litdata.utilities.format import _convert_bytes_to_int
+
+_V2_STAGING_PREFIX = "staging"
+_V2_MANIFEST_SUFFIX = ".manifest.json"
+_V2_CHECKPOINT_SUFFIX = ".checkpoint.json"
+
+
+def _resolve_v2_compression_codec(
+    compression: str | None, compression_level: str | None = None
+) -> tuple[int, int] | None:
+    """Map LitData ``compression`` / ``compression_level`` strings onto Contract 1 ``(codec_id, param)``."""
+    if not compression:
+        return None
+    raw = compression.lower().strip()
+    if ":" in raw:
+        name, param_str = raw.split(":", 1)
+        name = name.strip()
+        try:
+            explicit_level = int(param_str.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid compression level in {compression!r}") from exc
+    else:
+        name = raw
+        explicit_level = None
+
+    if name in ("zstd", "gzip"):
+        level = explicit_level if explicit_level is not None else 3
+        if (
+            explicit_level is None
+            and compression_level is not None
+            and compression_level not in ("chunk", "batch", "sample")
+        ):
+            with contextlib.suppress(TypeError, ValueError):
+                level = int(compression_level)
+        return (3, max(1, min(22, level)))  # CODEC_ZSTD = 3
+    if name == "lz4":
+        return (2, 0)  # CODEC_LZ4 = 2
+    raise ValueError(
+        f"Unsupported compression {compression!r} for format='v2'. Expected None, 'zstd[:level]', 'lz4', or 'gzip'."
+    )
+
+
+def _resolve_v2_target(output_dir: Dir, cache_dir: str | None = None) -> Dir:
+    """Resolve destination ``Dir`` for LDV2, falling back to ``cache_dir`` when ``output_dir`` is unset."""
+    if output_dir.url or output_dir.path:
+        return output_dir
+    if cache_dir:
+        return Dir(path=cache_dir)
+    raise ValueError("Neither output_dir nor cache_dir is set for LDV2 output")
+
+
+def assert_v2_output_dir_ready(
+    output_dir: Dir,
+    *,
+    mode: str | None,
+    storage_options: dict[str, Any] | None = None,
+) -> None:
+    """Verify LDV2 ``output_dir`` matches ``mode`` (mirroring ``_assert_dir_has_index_file``)."""
+    if mode in ("overwrite", "append"):
+        return
+    from litdata.ldv2.repo import DatasetRepo
+    from litdata.streaming.backend import is_complete_dataset_dir
+
+    repo = DatasetRepo(output_dir, storage_options=storage_options)
+    if repo.is_initialized() or is_complete_dataset_dir(output_dir, storage_options=storage_options):
+        raise RuntimeError(
+            f"The provided output directory `{output_dir.url or output_dir.path}` already contains an LDV2 dataset. "
+            "HINT: If you want to append/overwrite to the existing dataset, pass `mode='append'` or `mode='overwrite'`."
+        )
+
+
+def _staging_prefix(run_id: str) -> str:
+    return f"{_V2_STAGING_PREFIX}/{run_id}/"
+
+
+class V2ChunkSink:
+    """Per-worker LDV2 ``.ld2`` chunk writer compatible with ``DataWorkerProcess``.
+
+    Writes ``.ld2`` shards directly to ``Ldv2Store`` (local NVMe or remote object storage) and
+    records per-worker staging manifests under ``staging/<run_id>/`` on the same store so both
+    single-node and multi-node ``optimize(..., format='v2')`` commit atomically via ``WriterLease``.
+    """
+
+    def __init__(
+        self,
+        *,
+        cache_dir: str,
+        output_dir: Dir,
+        rank: int,
+        chunk_size: int | None,
+        chunk_bytes: int | str | None,
+        compression: str | None = None,
+        compression_level: str | None = None,
+        encryption: Any = None,
+        storage_options: dict[str, Any] | None = None,
+        mode: str | None = None,
+        run_id: str | None = None,
+        node_rank: int = 0,
+        serializers: dict[str, Any] | None = None,
+        allow_pickle: bool = False,
+        use_checkpoint: bool = False,
+        checkpoint_chunks_info: list[dict[str, Any]] | None = None,
+        checkpoint_next_index: int | None = None,
+        checkpoint_config: dict[str, Any] | None = None,
+    ) -> None:
+        self._cache_dir = cache_dir
+        self._output_dir = output_dir
+        self._rank = int(rank)
+        self._node_rank = int(node_rank)
+        self._mode = mode
+        self._run_id = run_id or uuid.uuid4().hex
+        self._chunk_size = int(chunk_size) if chunk_size is not None else 100_000
+        if chunk_bytes is None:
+            self._chunk_bytes = 64 * 1024 * 1024 if chunk_size is None else 0
+        elif isinstance(chunk_bytes, str):
+            self._chunk_bytes = _convert_bytes_to_int(chunk_bytes)
+        else:
+            self._chunk_bytes = int(chunk_bytes)
+        self._codec_pair = _resolve_v2_compression_codec(compression, compression_level)
+        self._dek_map, self._key_id = _extract_v2_dek_map(encryption)
+        self._storage_options = dict(storage_options) if storage_options else None
+        self._serializers = serializers
+        self._allow_pickle = allow_pickle
+        self._use_checkpoint = bool(use_checkpoint)
+
+        from litdata.ldv2.repo import DatasetRepo, _estimate_row_bytes
+
+        target_dir = _resolve_v2_target(output_dir, cache_dir)
+        self._output_dir = target_dir
+        self._estimate_row_bytes = _estimate_row_bytes
+        self._repo = DatasetRepo(
+            target_dir,
+            storage_options=self._storage_options,
+            dek_map=self._dek_map,
+            default_key_id=self._key_id,
+        )
+        self._buf: list[Any] = []
+        self._est_bytes = 0
+        self._col_ids: dict[str, int] | None = None
+        self._fixed_col_ids = False
+        self._pytree_spec_json: str = "{}"
+        if mode == "append" and self._repo.is_initialized():
+            base_snap = self._repo.branch("main").snapshot()
+            active_cols = base_snap._active_columns_by_name()
+            res_map = base_snap._resolution_by_logical_id()
+            self._col_ids = {
+                name: int(res_map[int(c["logical_column_id"])]["file_local_column_id"])
+                for name, c in active_cols.items()
+                if int(res_map[int(c["logical_column_id"])]["layer_id"]) == 0
+            }
+            self._fixed_col_ids = True
+            self._pytree_spec_json = base_snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}"
+
+        self._dir_entries: list[dict[str, Any]] = []
+        self._schema_descs: list[dict[str, Any]] | None = None
+        self._items_written = 0
+        self._base_inputs_done = 0
+        if use_checkpoint and checkpoint_chunks_info:
+            self._dir_entries = list(checkpoint_chunks_info)
+            self._items_written = sum(int(e.get("num_rows", 0)) for e in self._dir_entries)
+            self._base_inputs_done = int(checkpoint_next_index or self._items_written)
+            if isinstance(checkpoint_config, dict):
+                if checkpoint_config.get("schema_descs"):
+                    self._schema_descs = list(checkpoint_config["schema_descs"])
+                if checkpoint_config.get("pytree_spec_json"):
+                    self._pytree_spec_json = str(checkpoint_config["pytree_spec_json"])
+                if checkpoint_config.get("col_ids") and self._col_ids is None:
+                    self._col_ids = {str(k): int(v) for k, v in checkpoint_config["col_ids"].items()}
+        self._last_checkpoint_chunk_count = len(self._dir_entries)
+
+    def _estimate_sample_bytes(self, item: Any) -> int:
+        if isinstance(item, dict):
+            return self._estimate_row_bytes(item)
+        if isinstance(item, (bytes, bytearray, str)):
+            return max(len(item), 16)
+        if hasattr(item, "nbytes"):
+            return max(int(item.nbytes), 16)
+        if hasattr(item, "nelement") and hasattr(item, "element_size"):
+            return max(int(item.nelement()) * int(item.element_size()), 16)
+        return 256
+
+    def _flush_chunk(self) -> None:
+        if not self._buf:
+            return
+        from litdata._rust import require_ldv2_rs
+        from litdata.ldv2.repo import _merge_schema_descs
+        from litdata.ldv2.types import infer_and_pack_columns
+
+        rs = require_ldv2_rs()
+
+        packed_batch, chunk_pytree_spec = pack_samples_for_v2(
+            self._buf,
+            serializers=self._serializers,
+            allow_pickle=self._allow_pickle,
+        )
+        self._pytree_spec_json = merge_pytree_specs(self._pytree_spec_json, chunk_pytree_spec)
+
+        if isinstance(packed_batch, dict):
+            batch_keys = list(packed_batch.keys())
+        else:
+            batch_keys = list(dict.fromkeys(k for r in packed_batch for k in r))
+
+        if self._col_ids is None:
+            # Deterministic alphabetical column ID assignment across workers when creating a new dataset
+            # (PyTree leaf columns `__pt_0`, `__pt_1`, ... keep exact leaf order).
+            ordered_keys = batch_keys if all(k.startswith("__pt_") for k in batch_keys) else sorted(batch_keys)
+            self._col_ids = {k: i for i, k in enumerate(ordered_keys)}
+        elif not self._fixed_col_ids:
+            for k in sorted(batch_keys):
+                if k not in self._col_ids:
+                    self._col_ids[k] = len(self._col_ids)
+
+        codecs = dict.fromkeys(self._col_ids, self._codec_pair) if self._codec_pair is not None else None
+        nrows, rust_cols, sdescs = infer_and_pack_columns(packed_batch, self._col_ids, codecs=codecs)
+        self._schema_descs = _merge_schema_descs(self._schema_descs, sdescs)
+
+        chunk_uuid = uuid.uuid4().hex
+        w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": chunk_uuid}
+        dek = self._dek_map[self._key_id] if (self._key_id and self._dek_map) else None
+        if self._key_id is not None:
+            w_opts["key_id"] = self._key_id
+
+        c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
+        self._repo._get_store().put(f"chunks/{chunk_uuid[:2]}/{chunk_uuid}.ld2", c_bytes, False)
+        self._dir_entries.append(json.loads(dir_json))
+        self._items_written += nrows
+        self._buf.clear()
+        self._est_bytes = 0
+
+    def __setitem__(self, index: int, data: Any) -> None:
+        self._add_item(index, data)
+
+    def _add_item(self, index: int, data: Any) -> None:
+        # Flush BEFORE appending when the buffer already reached chunk_size/chunk_bytes so
+        # `save_checkpoint(inputs_done=self._index_counter)` aligns with the exact flushed boundary.
+        if self._buf and (
+            len(self._buf) >= self._chunk_size or (self._chunk_bytes > 0 and self._est_bytes >= self._chunk_bytes)
+        ):
+            self._flush_chunk()
+        # Eagerly capture any local file path strings before background downloaded-input cleanup deletes them.
+        item = materialize_ephemeral_paths(data, serializers=self._serializers, allow_pickle=self._allow_pickle)
+        self._buf.append(item)
+        self._est_bytes += self._estimate_sample_bytes(item)
+
+    def _write_staging_manifest(self, *, suffix: str = _V2_MANIFEST_SUFFIX, inputs_done: int | None = None) -> None:
+        payload: dict[str, Any] = {
+            "node_rank": self._node_rank,
+            "rank": self._rank,
+            "dir_entries": self._dir_entries,
+            "schema_descs": self._schema_descs or [],
+            "pytree_spec_json": self._pytree_spec_json,
+        }
+        if inputs_done is not None:
+            payload["inputs_done"] = int(inputs_done)
+        rel_key = f"{_staging_prefix(self._run_id)}node-{self._node_rank:04d}-worker-{self._rank:06d}{suffix}"
+        self._repo._get_store().put(rel_key, json.dumps(payload).encode("utf-8"), False)
+
+    def save_checkpoint(self, checkpoint_dir: str = ".checkpoints", inputs_done: int | None = None) -> str | None:
+        """Persist worker checkpoint state whenever a new ``.ld2`` chunk has been flushed."""
+        if len(self._dir_entries) == self._last_checkpoint_chunk_count:
+            return None
+        resolved_inputs = self._items_written if inputs_done is None else (self._base_inputs_done + int(inputs_done))
+        payload = {
+            "chunks": self._dir_entries,
+            "config": {
+                "schema_descs": self._schema_descs or [],
+                "pytree_spec_json": self._pytree_spec_json,
+                "col_ids": self._col_ids or {},
+            },
+            "inputs_done": resolved_inputs,
+            "samples_written": self._items_written,
+            "next_chunk_index": len(self._dir_entries),
+            "done_till_index": resolved_inputs,
+        }
+        rel_key = f"{checkpoint_dir.strip('/')}/checkpoint-{self._rank}.json"
+        self._repo._get_store().put(rel_key, json.dumps(payload).encode("utf-8"), False)
+        self._write_staging_manifest(suffix=_V2_CHECKPOINT_SUFFIX, inputs_done=resolved_inputs)
+        self._last_checkpoint_chunk_count = len(self._dir_entries)
+        return None
+
+    def done(self) -> list[str]:
+        self._flush_chunk()
+        self._write_staging_manifest(suffix=_V2_MANIFEST_SUFFIX)
+        # Chunks & manifests were written directly to Ldv2Store (local or cloud); no v1 uploader work.
+        return []
+
+
+def _reconcile_worker_manifests(
+    manifests: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Deterministically order worker manifests and reconcile schemas & ``pytree_spec_json``."""
+    from litdata.ldv2.repo import _merge_schema_descs
+
+    manifests.sort(key=lambda m: (int(m.get("node_rank", 0)), int(m.get("rank", 0))))
+    all_entries: list[dict[str, Any]] = []
+    merged_schemas: list[dict[str, Any]] | None = None
+    merged_pytree: str = "{}"
+    for m in manifests:
+        entries = m.get("dir_entries") or []
+        if not entries:
+            continue
+        all_entries.extend(entries)
+        sdescs = m.get("schema_descs") or []
+        if sdescs:
+            merged_schemas = _merge_schema_descs(merged_schemas, sdescs)
+        merged_pytree = merge_pytree_specs(merged_pytree, m.get("pytree_spec_json", "{}"))
+    return all_entries, merged_schemas or [], merged_pytree
+
+
+def mark_v2_node_ready(
+    *,
+    output_dir: Dir,
+    node_rank: int,
+    run_id: str,
+    storage_options: dict[str, Any] | None = None,
+) -> None:
+    """Publish a per-node completion sentinel on ``Ldv2Store`` for multi-node ``optimize(..., format='v2')``."""
+    from litdata.ldv2.repo import DatasetRepo
+
+    repo = DatasetRepo(output_dir, storage_options=storage_options)
+    rel_key = f"{_staging_prefix(run_id)}node-{int(node_rank):04d}.ready"
+    repo._get_store().put(rel_key, json.dumps({"node_rank": int(node_rank)}).encode("utf-8"), False)
+
+
+def wait_for_v2_nodes(
+    *,
+    output_dir: Dir,
+    num_nodes: int,
+    run_id: str,
+    storage_options: dict[str, Any] | None = None,
+    poll_interval_s: float = 1.0,
+) -> None:
+    """Wait until all ``num_nodes`` have published their LDV2 staging ready sentinel."""
+    import time
+
+    from litdata.ldv2.repo import DatasetRepo
+
+    repo = DatasetRepo(output_dir, storage_options=storage_options)
+    store = repo._get_store()
+    expected = {f"{_staging_prefix(run_id)}node-{nr:04d}.ready" for nr in range(num_nodes)}
+    while True:
+        listed = json.loads(store.list_prefix(_staging_prefix(run_id)))
+        found = {it["path"] for it in listed if it["path"].endswith(".ready")}
+        if expected.issubset(found):
+            break
+        time.sleep(poll_interval_s)
+
+
+def finalize_v2_dataset(
+    *,
+    output_dir: Dir,
+    cache_dir: str,
+    mode: str | None,
+    storage_options: dict[str, Any] | None = None,
+    encryption: Any = None,
+    run_id: str | None = None,
+    message: str = "",
+) -> dict[str, Any]:
+    """Commit all staged worker `.ld2` shards atomically into an LDV2 Snapshot on ``main``."""
+    target_dir = _resolve_v2_target(output_dir, cache_dir)
+    from litdata.ldv2.repo import DatasetRepo
+
+    dek_map, key_id = _extract_v2_dek_map(encryption)
+    repo = DatasetRepo(
+        target_dir,
+        storage_options=storage_options,
+        dek_map=dek_map,
+        default_key_id=key_id,
+    )
+    store = repo._get_store()
+
+    prefix = _staging_prefix(run_id) if run_id else f"{_V2_STAGING_PREFIX}/"
+    listed = json.loads(store.list_prefix(prefix))
+    manifest_keys = sorted(it["path"] for it in listed if it["path"].endswith(_V2_MANIFEST_SUFFIX))
+    checkpoint_keys = sorted(it["path"] for it in listed if it["path"].endswith(_V2_CHECKPOINT_SUFFIX))
+    ready_keys = sorted(it["path"] for it in listed if it["path"].endswith(".ready"))
+    # If a run crashed before workers wrote final manifests, recover from checkpoint manifests if present.
+    source_keys = manifest_keys if manifest_keys else checkpoint_keys
+
+    manifests: list[dict[str, Any]] = []
+    for rel_key in source_keys:
+        raw, _ = store.get(rel_key)
+        manifests.append(json.loads(raw.decode("utf-8")))
+
+    all_entries, merged_schemas, merged_pytree = _reconcile_worker_manifests(manifests)
+
+    # Clean up staging manifests/checkpoints/ready markers after loading them (safe even if commit is no-op)
+    for rel_key in manifest_keys + checkpoint_keys + ready_keys:
+        with contextlib.suppress(OSError, FileNotFoundError):
+            store.delete(rel_key)
+    if store.is_local() and target_dir.path:
+        import os
+
+        for rel_d in [_staging_prefix(run_id).rstrip("/"), _V2_STAGING_PREFIX] if run_id else [_V2_STAGING_PREFIX]:
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.join(target_dir.path, rel_d))
+
+    if not all_entries:
+        return {"size": 0, "num_bytes": 0, "num_chunks": 0, "snapshot_id": None}
+
+    if mode == "append" and repo.is_initialized():
+        snap = repo.branch("main").append_prewritten_chunks(
+            all_entries,
+            merged_schemas,
+            message=message or "litdata.optimize append",
+            key_id=key_id,
+            pytree_spec_json=merged_pytree,
+        )
+    else:
+        commit_mode = "overwrite" if mode == "overwrite" else "create"
+        snap = repo.commit_prewritten_chunks(
+            all_entries,
+            merged_schemas,
+            branch="main",
+            mode=commit_mode,
+            message=message or "litdata.optimize",
+            key_id=key_id,
+            pytree_spec_json=merged_pytree,
+        )
+
+    return {
+        "size": snap.total_rows,
+        "num_bytes": snap.total_bytes,
+        "num_chunks": snap.total_chunks,
+        "snapshot_id": snap.id,
+    }
+
+
+__all__ = [
+    "V2ChunkSink",
+    "assert_v2_output_dir_ready",
+    "finalize_v2_dataset",
+    "mark_v2_node_ready",
+    "wait_for_v2_nodes",
+]

@@ -773,6 +773,7 @@ def iter_key_indexes(
     when you need a durable sidecar for ``dataset_update`` / keyed reads.
     """
     from litdata.constants import _TQDM_AVAILABLE
+    from litdata.streaming.backend import detect_dataset_format
     from litdata.streaming.cache import Cache
     from litdata.streaming.resolver import _resolve_dir
     from litdata.streaming.sampler import ChunkedIndex
@@ -780,6 +781,32 @@ def iter_key_indexes(
     resolved = _resolve_dir(input_dir)
     if resolved.path is None or not os.path.isdir(resolved.path):
         raise FileNotFoundError(f"Dataset directory not found: {input_dir}")
+
+    detected_fmt, _ = detect_dataset_format(resolved.path)
+    if detected_fmt == "v2":
+        from litdata.streaming.dataset import StreamingDataset
+
+        ds = StreamingDataset(resolved.path, shuffle=False)
+        total = len(ds)
+        pbar: Any = None
+        if verbose and _TQDM_AVAILABLE:
+            from tqdm.auto import tqdm as _tqdm
+
+            pbar = _tqdm(total=total, desc="Building keys index", unit="sample")
+        global_index = 0
+        try:
+            for sample in ds:
+                yield normalize_key(key_fn(sample)), global_index
+                global_index += 1
+                if pbar is not None:
+                    pbar.update(1)
+        finally:
+            if pbar is not None:
+                pbar.close()
+            ds._backend.close()
+        if global_index != total:
+            raise RuntimeError(f"Key scan produced {global_index} samples but dataset reports {total}.")
+        return
 
     index_path = os.path.join(resolved.path, _INDEX_FILENAME)
     if not os.path.isfile(index_path):
@@ -789,11 +816,11 @@ def iter_key_indexes(
     intervals = cache.get_chunk_intervals()
     total = len(cache)
 
-    pbar: Any = None
+    v1_pbar: Any = None
     if verbose and _TQDM_AVAILABLE:
         from tqdm.auto import tqdm as _tqdm
 
-        pbar = _tqdm(total=total, desc="Building keys index", unit="sample")
+        v1_pbar = _tqdm(total=total, desc="Building keys index", unit="sample")
 
     global_index = 0
     try:
@@ -811,11 +838,11 @@ def iter_key_indexes(
                 ]
                 yield normalize_key(key_fn(sample)), global_index
                 global_index += 1
-                if pbar is not None:
-                    pbar.update(1)
+                if v1_pbar is not None:
+                    v1_pbar.update(1)
     finally:
-        if pbar is not None:
-            pbar.close()
+        if v1_pbar is not None:
+            v1_pbar.close()
         # Release Windows file locks from mmap before callers rewrite chunks.
         item_loader = getattr(cache._reader, "_item_loader", None)
         close_open = getattr(item_loader, "_close_open_chunk", None)
@@ -864,7 +891,32 @@ def build_keys_index(
     # Load+close before enrich: enrich rewrites index.json via write_keys_store, and
     # Windows cannot os.replace a file that still has an open handle.
     index_path = os.path.join(resolved.path, _INDEX_FILENAME)
-    with open(index_path, encoding="utf-8") as f:
-        index_json = json.load(f)
-    enrich_keys_with_chunks(dataset_dir, index_json)
+    if os.path.isfile(index_path):
+        with open(index_path, encoding="utf-8") as f:
+            index_json = json.load(f)
+        enrich_keys_with_chunks(dataset_dir, index_json)
+    else:
+        v2_layout = _v2_chunk_layout_for_keys(resolved.path)
+        if v2_layout is not None:
+            enrich_keys_with_chunks(dataset_dir, v2_layout)
     return out
+
+
+def _v2_chunk_layout_for_keys(dataset_dir: str) -> dict[str, Any] | None:
+    """Build a minimal ``{"chunks": [{"chunk_size": N}, ...]}`` map from an LDV2 snapshot."""
+    from litdata.streaming.backend import detect_dataset_format
+
+    if detect_dataset_format(dataset_dir)[0] != "v2":
+        return None
+    from litdata.ldv2.repo import DatasetRepo
+
+    repo = DatasetRepo(dataset_dir)
+    if not repo.is_initialized():
+        return None
+    snap = repo.branch("main").snapshot()
+    chunks: list[dict[str, Any]] = []
+    num_pages = len(snap._root["base_pages"]["page_hashes"])
+    for p_idx in range(num_pages):
+        for ent in snap._load_base_page(p_idx):
+            chunks.append({"chunk_size": int(ent["num_rows"])})
+    return {"chunks": chunks}

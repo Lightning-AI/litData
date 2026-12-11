@@ -83,17 +83,25 @@ class DatasetUpdate:
             raise FileNotFoundError(f"Dataset directory not found: {input_dir}")
 
         self._dir = resolved.path
-        index_path = os.path.join(self._dir, _INDEX_FILENAME)
-        if not os.path.isfile(index_path):
-            raise FileNotFoundError(f"Missing {_INDEX_FILENAME} in {self._dir}. Did you run optimize()?")
+        from litdata.streaming.backend import detect_dataset_format
+
+        detected_fmt, _ = detect_dataset_format(self._dir)
+        self._is_v2 = detected_fmt == "v2"
+        self._index: dict[str, Any] = {}
+        self._v2_repo: Any = None
+        self._v2_snap: Any = None
+        self._v2_entries: list[tuple[int, int, dict[str, Any]]] = []
+
+        if not self._is_v2:
+            index_path = os.path.join(self._dir, _INDEX_FILENAME)
+            if not os.path.isfile(index_path):
+                raise FileNotFoundError(f"Missing {_INDEX_FILENAME} in {self._dir}. Did you run optimize()?")
         if not has_keys_index(self._dir):
             raise FileNotFoundError(
                 f"Missing {_KEYS_DIRNAME}/ key index in {self._dir}. "
                 "Re-run optimize(..., key_fn=...) or call build_keys_index(dir, key_fn)."
             )
 
-        with open(index_path, encoding="utf-8") as f:
-            self._index: dict[str, Any] = json.load(f)
         self._key_index = KeyIndex(self._dir)
         self._pending: dict[str | int, Any] = {}
         self._entered = False
@@ -102,9 +110,24 @@ class DatasetUpdate:
         # Build global_index → (chunk_list_index, local_offset) and chunk intervals
         self._chunk_starts: list[int] = []
         start = 0
-        for chunk in self._index["chunks"]:
-            self._chunk_starts.append(start)
-            start += int(chunk["chunk_size"])
+        if self._is_v2:
+            from litdata.ldv2.repo import DatasetRepo
+
+            self._v2_repo = DatasetRepo(self._dir)
+            self._v2_snap = self._v2_repo.branch("main").snapshot()
+            num_pages = len(self._v2_snap._root["base_pages"]["page_hashes"])
+            for p_idx in range(num_pages):
+                for slot_idx, ent in enumerate(self._v2_snap._load_base_page(p_idx)):
+                    self._v2_entries.append((p_idx, slot_idx, dict(ent)))
+                    self._chunk_starts.append(start)
+                    start += int(ent["num_rows"])
+        else:
+            index_path = os.path.join(self._dir, _INDEX_FILENAME)
+            with open(index_path, encoding="utf-8") as f:
+                self._index = json.load(f)
+            for chunk in self._index["chunks"]:
+                self._chunk_starts.append(start)
+                start += int(chunk["chunk_size"])
         self._length = start
 
     def __enter__(self) -> DatasetUpdate:
@@ -141,7 +164,7 @@ class DatasetUpdate:
         if missing:
             raise KeyError(f"Unknown dataset key: {missing[0]!r}")
 
-        # Group pending updates by chunk index in index["chunks"]
+        # Group pending updates by chunk index
         updates_by_chunk: dict[int, dict[int, Any]] = defaultdict(dict)
         for key, sample in self._pending.items():
             global_index, chunk_i, _chunk_off = resolved[key]
@@ -150,6 +173,12 @@ class DatasetUpdate:
             else:
                 local_i = global_index - self._chunk_starts[chunk_i]
             updates_by_chunk[chunk_i][local_i] = sample
+
+        if self._is_v2:
+            self._commit_v2(updates_by_chunk)
+            self._pending.clear()
+            self._committed = True
+            return
 
         config = self._index["config"]
         compression = config.get("compression")
@@ -168,6 +197,126 @@ class DatasetUpdate:
         self._pending.clear()
         self._committed = True
         self._sync_studio_read_cache()
+
+    def _commit_v2(self, updates_by_chunk: dict[int, dict[int, Any]]) -> None:
+        """Atomically replace samples in touched LDV2 chunks via MVCC copy-on-write commit."""
+        import uuid
+
+        from litdata._rust import require_ldv2_rs
+        from litdata.ldv2._helpers import _hex_to_uuid_list
+        from litdata.ldv2.leases import WriterLease
+        from litdata.ldv2.pytree_codec import merge_pytree_specs, pack_samples_for_v2
+        from litdata.ldv2.stream import Ldv2StreamingDataset
+        from litdata.ldv2.types import (
+            COL_SCHEMA_FLAG_NULLABLE,
+            SAFE_WIDENINGS,
+            TYPE_FIXED_TENSOR,
+            TYPE_VAR_TENSOR,
+            infer_and_pack_columns,
+        )
+
+        rs = require_ldv2_rs()
+        repo = self._v2_repo
+        branch = repo.branch("main")
+        ref_doc, ref_meta = branch.head_ref()
+        snap = self._v2_snap
+        if snap._root.get("sidecar_layers"):
+            raise NotImplementedError("dataset_update() does not yet support LDV2 datasets with sidecar layers.")
+
+        active_cols = snap._active_columns_by_name()
+        res_map = snap._resolution_by_logical_id()
+        base_cols = {
+            name: c for name, c in active_cols.items() if int(res_map[int(c["logical_column_id"])]["layer_id"]) == 0
+        }
+        col_ids = {
+            name: int(res_map[int(c["logical_column_id"])]["file_local_column_id"]) for name, c in base_cols.items()
+        }
+        existing_pytree = snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}"
+
+        ds_reader = Ldv2StreamingDataset(repo, snapshot_id=snap.id, shuffle=False, leases=False)
+        store = repo._get_store()
+        tx_id = uuid.uuid4().hex
+        new_root = json.loads(json.dumps(snap._root))
+        touched_pages: dict[int, list[dict[str, Any]]] = {}
+        new_ca_keys: list[str] = []
+        merged_pytree = existing_pytree
+
+        try:
+            with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=snap.id) as lease:
+                for chunk_i, local_updates in updates_by_chunk.items():
+                    p_idx, slot_idx, old_ent = self._v2_entries[chunk_i]
+                    n_rows = int(old_ent["num_rows"])
+                    samples = [ds_reader.read_chunk_row(chunk_i, r, is_global=False) for r in range(n_rows)]
+                    for local_i, new_sample in local_updates.items():
+                        samples[local_i] = new_sample
+
+                    packed_batch, chunk_pytree = pack_samples_for_v2(samples)
+                    merged_pytree = merge_pytree_specs(merged_pytree, chunk_pytree)
+
+                    batch_keys = (
+                        list(packed_batch.keys())
+                        if isinstance(packed_batch, dict)
+                        else list(dict.fromkeys(k for r in packed_batch for k in r))
+                    )
+                    if set(batch_keys) != set(col_ids.keys()):
+                        raise ValueError(
+                            "Updated sample is incompatible with the dataset data_format. "
+                            f"Expected columns {sorted(col_ids.keys())}, got {sorted(batch_keys)}."
+                        )
+
+                    nrows, rust_cols, sdescs = infer_and_pack_columns(packed_batch, col_ids)
+                    for sd in sdescs:
+                        bc = base_cols[sd["name"]]
+                        b_tid = int(bc["logical_type_id"])
+                        i_tid = int(sd["logical_type_id"])
+                        if {b_tid, i_tid} == {TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR} and int(bc["elem_dtype_id"]) == int(
+                            sd["elem_dtype_id"]
+                        ):
+                            if b_tid == TYPE_FIXED_TENSOR and i_tid == TYPE_VAR_TENSOR:
+                                for rc in new_root["schema"]["columns"]:
+                                    if rc["name"] == sd["name"]:
+                                        rc["logical_type_id"] = TYPE_VAR_TENSOR
+                                        rc["shape"] = [0] * len(rc.get("shape", []))
+                        elif b_tid != i_tid and b_tid not in SAFE_WIDENINGS.get(i_tid, set()):
+                            raise ValueError(
+                                f"Updated sample column {sd['name']!r} is incompatible with dataset schema "
+                                f"(expected type_id={b_tid}, got {i_tid})."
+                            )
+                        if int(sd["flags"]) & COL_SCHEMA_FLAG_NULLABLE:
+                            for rc in new_root["schema"]["columns"]:
+                                if rc["name"] == sd["name"]:
+                                    rc["flags"] = int(rc["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+
+                    new_uuid = uuid.uuid4().hex
+                    w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": new_uuid}
+                    c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), None)
+                    store.put(f"chunks/{new_uuid[:2]}/{new_uuid}.ld2", c_bytes, False)
+                    new_ent = json.loads(dir_json)
+
+                    if p_idx not in touched_pages:
+                        touched_pages[p_idx] = [dict(e) for e in snap._load_base_page(p_idx)]
+                    touched_pages[p_idx][slot_idx] = new_ent
+
+                for p_idx, page_entries in touched_pages.items():
+                    p_bytes, p_hash_hex = rs.ldv2_encode_base_dir_page(json.dumps(page_entries))
+                    p_path = f"pages/{p_hash_hex}.ldm"
+                    store.put(p_path, p_bytes, False)
+                    new_ca_keys.append(p_path)
+                    new_root["base_pages"]["page_hashes"][p_idx] = _hex_to_uuid_list(p_hash_hex)
+
+                new_root["schema"]["pytree_spec_json"] = merged_pytree
+                repo._commit_new_snapshot(
+                    branch_name="main",
+                    parent_ref_doc=ref_doc,
+                    parent_ref_meta=ref_meta,
+                    new_root=new_root,
+                    tx_id=tx_id,
+                    lease=lease,
+                    newly_written_ca_keys=new_ca_keys,
+                    message="litdata.dataset_update",
+                )
+        finally:
+            ds_reader.close_readers()
 
     def _sync_studio_read_cache(self) -> None:
         """Copy the updated dataset into the Studio chunk cache.
@@ -197,6 +346,12 @@ class DatasetUpdate:
 
     def _locate(self, global_index: int) -> tuple[int, int]:
         if global_index < 0 or global_index >= self._length:
+            raise IndexError(global_index)
+        if self._is_v2:
+            for chunk_i, start in enumerate(self._chunk_starts):
+                size = int(self._v2_entries[chunk_i][2]["num_rows"])
+                if start <= global_index < start + size:
+                    return chunk_i, global_index - start
             raise IndexError(global_index)
         # linear scan is fine for typical chunk counts; chunks are contiguous
         for chunk_i, start in enumerate(self._chunk_starts):

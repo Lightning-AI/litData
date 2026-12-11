@@ -1,0 +1,564 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""PyTree and LitData serializer codec bridge for LDV2 ``pytree_spec_json``.
+
+Flat native dictionaries of LDV2-supported primitives, strings, bytes, NumPy arrays, and
+homogeneous primitive lists bypass this codec completely (``pytree_spec_json == "{}"``) so
+hot columnar fast paths incur zero extra overhead.
+
+Rich LitData samples — tuples, lists, nested dicts, bare scalars/tensors, ``PIL.Image``,
+``torch.Tensor``, media descriptors (``Jpeg``, ``Image``, ``Video``, ``Audio``, ``Graph``,
+``Mesh``, ``Pdf``, ``Nifti``, ``File``, ``Text``), local media file paths, and custom
+``Serializer`` instances — are mapped cleanly onto LDV2 columns with self-describing
+``pytree_spec_json`` metadata stored in ``LDSM.schema.pytree_spec_json``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+from copy import copy
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from litdata.streaming.serializers import Serializer
+    from litdata.utilities._pytree import TreeSpec
+
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+_NATIVE_NP_DTYPES = frozenset(
+    {
+        np.dtype(np.bool_),
+        np.dtype(np.int8),
+        np.dtype(np.int16),
+        np.dtype(np.int32),
+        np.dtype(np.int64),
+        np.dtype(np.uint8),
+        np.dtype(np.uint16),
+        np.dtype(np.uint32),
+        np.dtype(np.uint64),
+        np.dtype(np.float16),
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+    }
+)
+_TORCH_TO_NP_NATIVE: dict[str, Any] = {
+    "bool": np.bool_,
+    "int8": np.int8,
+    "int16": np.int16,
+    "int32": np.int32,
+    "int64": np.int64,
+    "uint8": np.uint8,
+    "float16": np.float16,
+    "float32": np.float32,
+    "float64": np.float64,
+}
+
+
+def _looks_like_existing_file(s: str) -> bool:
+    if not s or len(s) >= 4096 or "\x00" in s or "\n" in s or "\r" in s:
+        return False
+    if "/" not in s and "\\" not in s and "." not in s:
+        return False
+    return os.path.isfile(s)
+
+
+def _is_native_list(val: list[Any]) -> bool:
+    if not val:
+        return True
+    first = val[0]
+    if first is None:
+        return False
+    if isinstance(first, (bool, np.bool_)):
+        return all(isinstance(x, (bool, np.bool_)) for x in val)
+    if isinstance(first, (int, np.integer)):
+        return all(
+            isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)) and _I64_MIN <= int(x) <= _I64_MAX
+            for x in val
+        )
+    if isinstance(first, (float, np.floating)):
+        return all(isinstance(x, (float, np.floating, int, np.integer)) and not isinstance(x, bool) for x in val)
+    if isinstance(first, str):
+        return all(isinstance(x, str) and not _looks_like_existing_file(x) for x in val)
+    if isinstance(first, (bytes, bytearray, memoryview)):
+        return all(isinstance(x, (bytes, bytearray, memoryview)) for x in val)
+    return False
+
+
+def _is_native_v2_value(val: Any, custom_serializers: list[Serializer]) -> bool:
+    if val is None:
+        return True
+    if custom_serializers:
+        for ser in custom_serializers:
+            if ser.can_serialize(val):
+                return False
+    if isinstance(val, (bool, np.bool_)):
+        return True
+    if isinstance(val, (int, np.integer)):
+        return _I64_MIN <= int(val) <= _I64_MAX
+    if isinstance(val, (float, np.floating)):
+        return True
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return True
+    if isinstance(val, str):
+        return not _looks_like_existing_file(val)
+    if isinstance(val, np.ndarray):
+        return val.ndim >= 1 and val.dtype in _NATIVE_NP_DTYPES
+    if isinstance(val, list):
+        return _is_native_list(val)
+    return False
+
+
+def _custom_serializer_list(serializers: dict[str, Serializer] | None) -> list[Serializer]:
+    if not serializers:
+        return []
+    from litdata.streaming.serializers import _SERIALIZERS
+
+    out: list[Serializer] = []
+    for k, ser in serializers.items():
+        default_ser = _SERIALIZERS.get(k)
+        if default_ser is None or type(ser) is not type(default_ser):
+            out.append(ser)
+    return out
+
+
+class _MaterializedTaggedValue:
+    """Eagerly serialized local file payload captured at `_add_item` before input cache cleanup."""
+
+    __slots__ = ("tagged_bytes",)
+
+    def __init__(self, tagged_bytes: bytes) -> None:
+        self.tagged_bytes = tagged_bytes
+
+
+def materialize_ephemeral_paths(
+    item: Any,
+    *,
+    serializers: dict[str, Serializer] | None = None,
+    allow_pickle: bool = False,
+) -> Any:
+    """Eagerly read & serialize any existing local file path strings inside ``item``.
+
+    Called at ``V2ChunkSink._add_item`` time so background downloaded-input deletion
+    (``delete_cached_files=True``) cannot unlink a file before ``_flush_chunk`` runs.
+    """
+    if isinstance(item, str):
+        if _looks_like_existing_file(item):
+            from litdata.streaming.serializers import _get_serializers
+
+            ser_map = _get_serializers(serializers, allow_pickle=allow_pickle)
+            return _MaterializedTaggedValue(_serialize_one_tagged(item, ser_map))
+        return item
+    if type(item) is dict:
+        out_d: dict[Any, Any] | None = None
+        for k, v in item.items():
+            mv = materialize_ephemeral_paths(v, serializers=serializers, allow_pickle=allow_pickle)
+            if mv is not v:
+                if out_d is None:
+                    out_d = dict(item)
+                out_d[k] = mv
+        return out_d if out_d is not None else item
+    if type(item) is tuple:
+        changed = False
+        new_items = []
+        for v in item:
+            mv = materialize_ephemeral_paths(v, serializers=serializers, allow_pickle=allow_pickle)
+            if mv is not v:
+                changed = True
+            new_items.append(mv)
+        return tuple(new_items) if changed else item
+    if type(item) is list:
+        changed = False
+        new_items = []
+        for v in item:
+            mv = materialize_ephemeral_paths(v, serializers=serializers, allow_pickle=allow_pickle)
+            if mv is not v:
+                changed = True
+            new_items.append(mv)
+        return new_items if changed else item
+    return item
+
+
+def _serialize_one_tagged(val: Any, ser_map: dict[str, Serializer]) -> bytes:
+    if isinstance(val, _MaterializedTaggedValue):
+        return val.tagged_bytes
+    for ser_name, ser in ser_map.items():
+        if ser.can_serialize(val):
+            blob, fmt = ser.serialize(val)
+            tag = (fmt or ser_name).encode("utf-8")
+            if len(tag) > 0xFFFF:
+                raise ValueError(f"Serializer tag too long ({len(tag)} bytes)")
+            return struct.pack("<H", len(tag)) + tag + bytes(blob)
+    raise ValueError(f"The provided item isn't serializable: {val!r} (type={type(val).__name__})")
+
+
+def _try_pack_native_torch_column(
+    values: list[Any], custom_serializers: list[Serializer]
+) -> tuple[list[Any], dict[str, Any]] | None:
+    """If all non-null values are compatible CPU torch.Tensors of the same dtype and ndim >= 1,
+    convert to native NumPy arrays (preserving zero-copy columnar storage & TokensLoader support).
+    """
+    if custom_serializers:
+        return None
+    non_null = [v for v in values if v is not None]
+    if not non_null:
+        return None
+    try:
+        import torch
+    except ImportError:
+        return None
+
+    if not all(isinstance(v, torch.Tensor) for v in non_null):
+        return None
+
+    first = non_null[0]
+    dtype_str = str(first.dtype).removeprefix("torch.")
+    if dtype_str not in _TORCH_TO_NP_NATIVE and dtype_str != "bfloat16":
+        return None
+
+    first_ndim = first.ndim
+    if first_ndim < 1:
+        return None
+
+    if not all(v.dtype == first.dtype and v.ndim == first_ndim for v in non_null):
+        return None
+
+    converted: list[Any] = []
+    for v in values:
+        if v is None:
+            converted.append(None)
+        elif dtype_str == "bfloat16":
+            converted.append(v.detach().cpu().contiguous().view(torch.uint16).numpy())
+        else:
+            converted.append(v.detach().cpu().contiguous().numpy())
+    return converted, {"kind": "torch", "dtype": dtype_str}
+
+
+def _pack_column_values(
+    values: list[Any],
+    *,
+    ser_map: dict[str, Serializer],
+    custom_serializers: list[Serializer],
+) -> tuple[list[Any], dict[str, Any] | None]:
+    """Pack one column's Python values into LDV2-native values + optional codec descriptor."""
+    non_null = [v for v in values if v is not None]
+    if not non_null:
+        return values, None
+
+    # 1. Pure LDV2-native check (must also be type-consistent across rows, e.g. no int+str mix)
+    if all(_is_native_v2_value(v, custom_serializers) for v in non_null):
+        # Verify rows won't clash on Python type category (e.g. int mixed with str or ndarray rank mismatch)
+        kinds = set()
+        ndims = set()
+        np_dtypes = set()
+        list_elem_kinds = set()
+        for v in non_null:
+            if isinstance(v, (bool, np.bool_)):
+                kinds.add("bool")
+            elif isinstance(v, (int, np.integer)):
+                kinds.add("int")
+            elif isinstance(v, (float, np.floating)):
+                kinds.add("float")
+            elif isinstance(v, str):
+                kinds.add("str")
+            elif isinstance(v, (bytes, bytearray, memoryview)):
+                kinds.add("bytes")
+            elif isinstance(v, np.ndarray):
+                kinds.add("ndarray")
+                ndims.add(v.ndim)
+                np_dtypes.add(v.dtype)
+            elif isinstance(v, list):
+                kinds.add("list")
+                if v:
+                    e0 = v[0]
+                    if isinstance(e0, (bool, np.bool_)):
+                        list_elem_kinds.add("bool")
+                    elif isinstance(e0, (int, np.integer)):
+                        list_elem_kinds.add("int")
+                    elif isinstance(e0, (float, np.floating)):
+                        list_elem_kinds.add("float")
+                    elif isinstance(e0, str):
+                        list_elem_kinds.add("str")
+                    else:
+                        list_elem_kinds.add("bytes")
+        compatible_scalar = kinds <= {"int", "float"} or len(kinds) == 1
+        compatible_ndarray = len(ndims) <= 1 and len(np_dtypes) <= 1
+        compatible_list = len(list_elem_kinds) <= 1 or list_elem_kinds <= {"int", "float"}
+        if compatible_scalar and compatible_ndarray and compatible_list:
+            return values, None
+
+    # 2. Native torch.Tensor fast path (zero-copy columnar storage + TokensLoader compatibility)
+    torch_packed = _try_pack_native_torch_column(values, custom_serializers)
+    if torch_packed is not None:
+        return torch_packed
+
+    # 3. LitData Serializer tagged envelope (100% parity with PIL, Jpeg, Video, Audio, Graph, Mesh, custom)
+    encoded: list[bytes | None] = [None if v is None else _serialize_one_tagged(v, ser_map) for v in values]
+    return encoded, {"kind": "tagged"}
+
+
+def pack_samples_for_v2(
+    samples: list[Any],
+    *,
+    serializers: dict[str, Serializer] | None = None,
+    allow_pickle: bool = False,
+) -> tuple[dict[str, list[Any]] | list[dict[str, Any]], str]:
+    """Convert arbitrary LitData samples into LDV2 columnar data + ``pytree_spec_json``.
+
+    Returns ``(columnar_or_rows, pytree_spec_json)``.
+    For flat native dictionaries with no custom serializer overrides, returns ``(samples, "{}")``
+    with zero extra allocation.
+    """
+    if not samples:
+        return samples, "{}"
+
+    from litdata.streaming.serializers import _get_serializers
+
+    custom_sers = _custom_serializer_list(serializers)
+    ser_map = _get_serializers(serializers, allow_pickle=allow_pickle)
+
+    # Case 1: All samples are flat plain dicts with string keys (no nested dicts/tuples/rich lists).
+    def _has_nested_container(d: dict[str, Any]) -> bool:
+        for v in d.values():
+            if isinstance(v, (dict, tuple)):
+                return True
+            if isinstance(v, list) and not _is_native_list(v):
+                return True
+        return False
+
+    if all(type(s) is dict and all(isinstance(k, str) for k in s) and not _has_nested_container(s) for s in samples):
+        col_names = list(dict.fromkeys(k for s in samples for k in s))
+        if col_names:
+            col_data: dict[str, list[Any]] = {}
+            col_codecs: dict[str, dict[str, Any]] = {}
+            for cname in col_names:
+                raw_vals = [s.get(cname) for s in samples]
+                packed_vals, codec = _pack_column_values(raw_vals, ser_map=ser_map, custom_serializers=custom_sers)
+                col_data[cname] = packed_vals
+                if codec is not None:
+                    col_codecs[cname] = codec
+            if not col_codecs:
+                # 100% pure native flat dict -> empty spec "{}" (zero decode overhead!)
+                return samples, "{}"
+            spec_doc = {"v": 1, "kind": "dict", "col_codecs": col_codecs}
+            return col_data, json.dumps(spec_doc, separators=(",", ":"), sort_keys=True)
+
+    # Case 2: Non-dict samples (tuples, lists, bare torch.Tensor, bare PIL.Image, nested dicts, scalars)
+    # Try uniform PyTree flattening first so tuples `(img, label)` & bare tensors become columnar!
+    try:
+        from litdata.utilities._pytree import tree_flatten, treespec_dumps
+
+        first_leaves, first_spec = tree_flatten(samples[0])
+        first_spec_str = treespec_dumps(first_spec)
+        if first_leaves:
+            all_leaves: list[list[Any]] = [first_leaves]
+            uniform_spec = True
+            for s in samples[1:]:
+                lv, sp = tree_flatten(s)
+                if len(lv) != len(first_leaves) or treespec_dumps(sp) != first_spec_str:
+                    uniform_spec = False
+                    break
+                all_leaves.append(lv)
+            if uniform_spec:
+                leaf_cols = [f"__pt_{i}" for i in range(len(first_leaves))]
+                col_data = {}
+                col_codecs = {}
+                for i, cname in enumerate(leaf_cols):
+                    raw_vals = [lv[i] for lv in all_leaves]
+                    packed_vals, codec = _pack_column_values(raw_vals, ser_map=ser_map, custom_serializers=custom_sers)
+                    col_data[cname] = packed_vals
+                    if codec is not None:
+                        col_codecs[cname] = codec
+                spec_doc = {
+                    "v": 1,
+                    "kind": "pytree",
+                    "tree_spec": first_spec_str,
+                    "leaf_cols": leaf_cols,
+                    "col_codecs": col_codecs,
+                }
+                return col_data, json.dumps(spec_doc, separators=(",", ":"), sort_keys=True)
+    except Exception:
+        # Fall back to Case 3 self-describing per-row serialization for heterogeneous/unflattenable objects.
+        raw_col = [_serialize_one_tagged(s, ser_map) for s in samples]
+        spec_doc = {"v": 1, "kind": "tagged_row", "col": "__pt_raw"}
+        return {"__pt_raw": raw_col}, json.dumps(spec_doc, separators=(",", ":"), sort_keys=True)
+
+    # Case 3: Heterogeneous structure across rows (or empty container) -> single self-describing tagged column
+    raw_col = [_serialize_one_tagged(s, ser_map) for s in samples]
+    spec_doc = {"v": 1, "kind": "tagged_row", "col": "__pt_raw"}
+    return {"__pt_raw": raw_col}, json.dumps(spec_doc, separators=(",", ":"), sort_keys=True)
+
+
+def parse_pytree_spec(pytree_spec_json: str | None) -> dict[str, Any] | None:
+    """Parse ``LDSM.schema.pytree_spec_json``; return ``None`` for native flat dicts."""
+    if not pytree_spec_json or pytree_spec_json == "{}":
+        return None
+    doc = json.loads(pytree_spec_json)
+    if not isinstance(doc, dict) or not doc.get("kind"):
+        return None
+    if doc["kind"] == "pytree" and "_parsed_tree_spec" not in doc:
+        from litdata.utilities._pytree import treespec_loads
+
+        doc["_parsed_tree_spec"] = treespec_loads(doc["tree_spec"])
+    return doc
+
+
+def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
+    """Reconcile ``pytree_spec_json`` across chunks and workers."""
+    a_empty = not spec_a or spec_a == "{}"
+    b_empty = not spec_b or spec_b == "{}"
+    if a_empty and b_empty:
+        return "{}"
+    if a_empty:
+        return spec_b or "{}"
+    if b_empty:
+        return spec_a or "{}"
+    if spec_a == spec_b:
+        return spec_a or "{}"
+
+    da = json.loads(spec_a or "{}")
+    db = json.loads(spec_b or "{}")
+    if da.get("kind") != db.get("kind"):
+        raise ValueError(
+            "The config isn't consistent between chunks: "
+            f"Incompatible sample structures across chunks/workers: {da.get('kind')!r} vs {db.get('kind')!r}"
+        )
+    kind = da["kind"]
+    if kind == "tagged_row":
+        return spec_a or "{}"
+    if kind == "pytree" and (da.get("tree_spec") != db.get("tree_spec") or da.get("leaf_cols") != db.get("leaf_cols")):
+        raise ValueError(
+            "The config isn't consistent between chunks: Incompatible PyTree structures across chunks/workers"
+        )
+
+    merged_codecs = dict(da.get("col_codecs", {}))
+    for cname, codec in db.get("col_codecs", {}).items():
+        existing = merged_codecs.get(cname)
+        if existing is None:
+            merged_codecs[cname] = codec
+        elif existing != codec:
+            raise ValueError(
+                "The config isn't consistent between chunks: "
+                f"Incompatible column codec for {cname!r} across workers: {existing!r} vs {codec!r}"
+            )
+    out = dict(da)
+    out["col_codecs"] = merged_codecs
+    return json.dumps(out, separators=(",", ":"), sort_keys=True)
+
+
+class PyTreeRowDecoder:
+    """Stateful, fast per-worker decoder for LDV2 ``pytree_spec_json`` schemas."""
+
+    def __init__(
+        self,
+        pytree_spec_json: str | None,
+        *,
+        serializers: dict[str, Serializer] | None = None,
+        allow_pickle: bool = False,
+    ) -> None:
+        self.meta = parse_pytree_spec(pytree_spec_json)
+        self._serializers = serializers
+        self._allow_pickle = allow_pickle
+        self._ser_map: dict[str, Serializer] | None = None
+        self._configured: dict[str, Serializer] = {}
+        self._tree_spec: TreeSpec | None = self.meta.get("_parsed_tree_spec") if self.meta else None
+
+    @property
+    def active(self) -> bool:
+        return self.meta is not None
+
+    def _get_ser(self, data_format: str) -> Serializer:
+        cached = self._configured.get(data_format)
+        if cached is not None:
+            return cached
+        if self._ser_map is None:
+            from litdata.streaming.serializers import _get_serializers
+
+            self._ser_map = _get_serializers(self._serializers, allow_pickle=self._allow_pickle)
+        key = data_format.split(":", 1)[0]
+        base = self._ser_map.get(key)
+        if base is None:
+            raise KeyError(f"Unknown LitData serializer format {data_format!r} (key={key!r})")
+        ser = copy(base)
+        ser.setup(data_format)
+        self._configured[data_format] = ser
+        return ser
+
+    def _decode_tagged(self, raw: bytes | bytearray | memoryview | None) -> Any:
+        if raw is None:
+            return None
+        mv = memoryview(raw)
+        if len(mv) < 2:
+            raise ValueError("Corrupt tagged serialized cell (truncated length prefix)")
+        tag_len = struct.unpack_from("<H", mv, 0)[0]
+        if len(mv) < 2 + tag_len:
+            raise ValueError("Corrupt tagged serialized cell (truncated tag)")
+        fmt = bytes(mv[2 : 2 + tag_len]).decode("utf-8")
+        payload = bytes(mv[2 + tag_len :])
+        return self._get_ser(fmt).deserialize(payload)
+
+    @staticmethod
+    def _decode_torch(val: Any, dtype_str: str) -> Any:
+        if val is None:
+            return None
+        import torch
+
+        arr = np.asarray(val)
+        if not arr.flags.writeable:
+            arr = arr.copy()
+        t = torch.from_numpy(arr)
+        if dtype_str == "bfloat16":
+            return t.view(torch.bfloat16)
+        return t
+
+    def _decode_cell(self, cname: str, val: Any, col_codecs: dict[str, dict[str, Any]]) -> Any:
+        codec = col_codecs.get(cname)
+        if codec is None or val is None:
+            return val
+        ck = codec["kind"]
+        if ck == "torch":
+            return self._decode_torch(val, codec["dtype"])
+        if ck == "tagged":
+            return self._decode_tagged(val)
+        return val
+
+    def decode_row(self, row: dict[str, Any], *, projected_columns: list[str] | None = None) -> Any:
+        meta = self.meta
+        if meta is None:
+            return row
+        kind = meta["kind"]
+        col_codecs = meta.get("col_codecs", {})
+
+        if kind == "tagged_row":
+            return self._decode_tagged(row.get(meta["col"]))
+
+        if kind == "dict":
+            if not col_codecs:
+                return row
+            return {k: self._decode_cell(k, v, col_codecs) for k, v in row.items()}
+
+        if kind == "pytree":
+            leaf_cols: list[str] = meta["leaf_cols"]
+            # If caller explicitly projected a subset of columns, return dict of decoded projected columns
+            if projected_columns is not None and set(projected_columns) != set(leaf_cols):
+                return {k: self._decode_cell(k, v, col_codecs) for k, v in row.items()}
+            leaves = [self._decode_cell(c, row.get(c), col_codecs) for c in leaf_cols]
+            assert self._tree_spec is not None
+            from litdata.utilities._pytree import tree_unflatten
+
+            return tree_unflatten(leaves, self._tree_spec)
+
+        return row
