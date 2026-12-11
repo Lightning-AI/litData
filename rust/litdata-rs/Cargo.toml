@@ -11,13 +11,13 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["cloud"]
-cloud = ["dep:bytes", "dep:futures", "dep:object_store", "dep:tokio", "dep:url"]
+cloud = ["dep:futures", "dep:object_store", "dep:tokio", "dep:url"]
 python = ["dep:pyo3"]
 extension-module = ["python", "pyo3/extension-module"]
 
 [dependencies]
 blake3 = "1.5"
-bytes = { version = "1", optional = true }
+bytes = "1"
 crc32c = "0.6"
 flate2 = "1.1"
 futures = { version = "0.3", optional = true }

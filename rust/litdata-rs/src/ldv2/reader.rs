@@ -7,7 +7,9 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use memmap2::Mmap;
+use rayon::prelude::*;
 
 use crate::ldv2::codecs::{
     bitpack_decode, bitpack_encoded_len, decompress_frame, verify_stripe_crcs, BitpackParam,
@@ -36,14 +38,24 @@ use crate::ldv2::format::{
 pub(crate) struct SparseBacking {
     pub total_len: u64,
     /// Sorted, non-overlapping, merged byte ranges `(start_offset, bytes)`.
-    pub segments: Vec<(u64, Vec<u8>)>,
+    pub segments: Vec<(u64, Bytes)>,
 }
 
 impl SparseBacking {
-    pub(crate) fn from_segments(total_len: u64, mut segments: Vec<(u64, Vec<u8>)>) -> Self {
+    pub(crate) fn from_segments(total_len: u64, segments: Vec<(u64, Vec<u8>)>) -> Self {
+        Self::from_bytes_segments(
+            total_len,
+            segments
+                .into_iter()
+                .map(|(s, v)| (s, Bytes::from(v)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn from_bytes_segments(total_len: u64, mut segments: Vec<(u64, Bytes)>) -> Self {
         segments.retain(|(_, b)| !b.is_empty());
         segments.sort_unstable_by_key(|(s, _)| *s);
-        let mut merged: Vec<(u64, Vec<u8>)> = Vec::with_capacity(segments.len());
+        let mut merged: Vec<(u64, Bytes)> = Vec::with_capacity(segments.len());
         for (start, bytes) in segments {
             if let Some((prev_start, prev_bytes)) = merged.last_mut() {
                 let prev_end = prev_start.saturating_add(prev_bytes.len() as u64);
@@ -51,7 +63,11 @@ impl SparseBacking {
                     let next_end = start.saturating_add(bytes.len() as u64);
                     if next_end > prev_end {
                         let skip = (prev_end - start) as usize;
-                        prev_bytes.extend_from_slice(&bytes[skip..]);
+                        let mut combined =
+                            Vec::with_capacity(prev_bytes.len() + bytes.len() - skip);
+                        combined.extend_from_slice(prev_bytes);
+                        combined.extend_from_slice(&bytes[skip..]);
+                        *prev_bytes = Bytes::from(combined);
                     }
                     continue;
                 }
@@ -67,8 +83,13 @@ impl SparseBacking {
 
 #[derive(Clone)]
 pub(crate) enum Backing {
-    Owned(Arc<Vec<u8>>),
+    Owned(Bytes),
     Mmap(Arc<Mmap>),
+    /// Zero-copy memory-mapped prefix of length `len` (e.g. `.ldcb` NodeCache entry before its 16B footer).
+    MmapSlice {
+        mmap: Arc<Mmap>,
+        len: usize,
+    },
     Sparse(Arc<SparseBacking>),
 }
 
@@ -76,8 +97,9 @@ impl Backing {
     #[inline]
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Owned(v) => v.as_slice(),
+            Self::Owned(v) => v.as_ref(),
             Self::Mmap(m) => m.as_ref(),
+            Self::MmapSlice { mmap, len } => &mmap[..*len],
             Self::Sparse(_) => &[],
         }
     }
@@ -87,6 +109,7 @@ impl Backing {
         match self {
             Self::Owned(v) => v.len() as u64,
             Self::Mmap(m) => m.len() as u64,
+            Self::MmapSlice { len, .. } => *len as u64,
             Self::Sparse(s) => s.total_len,
         }
     }
@@ -108,6 +131,7 @@ impl Backing {
         match self {
             Self::Owned(v) => Ok(&v[off as usize..end as usize]),
             Self::Mmap(m) => Ok(&m[off as usize..end as usize]),
+            Self::MmapSlice { mmap, .. } => Ok(&mmap[off as usize..end as usize]),
             Self::Sparse(s) => {
                 // `s.segments` is sorted and non-overlapping; find the last segment with start <= off.
                 let idx = s
@@ -221,6 +245,7 @@ impl ChunkReaderV2 {
         match &self.backing {
             Backing::Owned(v) => check(v),
             Backing::Mmap(m) => check(m),
+            Backing::MmapSlice { mmap, len } => check(&mmap[..*len]),
             Backing::Sparse(sp) => sp.segments.iter().any(|(_, b)| check(b)),
         }
     }
@@ -234,8 +259,36 @@ impl ChunkReaderV2 {
         key_ring: Option<&KeyRing>,
         require_encryption: bool,
     ) -> Ldv2Result<Self> {
+        Self::open_bytes_shared_with_options(Bytes::from(bytes), key_ring, require_encryption)
+    }
+
+    pub fn open_bytes_shared_with_options(
+        bytes: Bytes,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<Self> {
         Self::open_backing(
-            Backing::Owned(Arc::new(bytes)),
+            Backing::Owned(bytes),
+            key_ring,
+            DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
+            require_encryption,
+        )
+    }
+
+    pub fn open_mmap_slice_with_options(
+        mmap: Arc<Mmap>,
+        len: usize,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<Self> {
+        if len > mmap.len() {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "mmap slice len {len} exceeds mmap len {}",
+                mmap.len()
+            )));
+        }
+        Self::open_backing(
+            Backing::MmapSlice { mmap, len },
             key_ring,
             DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
             require_encryption,
@@ -258,6 +311,22 @@ impl ChunkReaderV2 {
     ) -> Ldv2Result<Self> {
         Self::open_backing(
             Backing::Sparse(Arc::new(SparseBacking::from_segments(total_len, segments))),
+            key_ring,
+            DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
+            require_encryption,
+        )
+    }
+
+    pub fn open_sparse_bytes_with_options(
+        total_len: u64,
+        segments: Vec<(u64, Bytes)>,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<Self> {
+        Self::open_backing(
+            Backing::Sparse(Arc::new(SparseBacking::from_bytes_segments(
+                total_len, segments,
+            ))),
             key_ring,
             DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
             require_encryption,
@@ -1706,8 +1775,19 @@ impl ChunkReaderV2 {
             .ok_or_else(|| Ldv2Error::InvalidFormat("group decoded size overflow".into()))?;
         let max_safe_alloc = frames.len().saturating_mul(self.max_frame_alloc);
         let mut out = Vec::with_capacity(total_bytes.min(max_safe_alloc));
-        for (fi, fd) in frames.iter().enumerate() {
-            out.extend_from_slice(&self.decode_group_frame(g, fi, fd)?);
+        if frames.len() >= 2 && total_bytes >= 64 * 1024 {
+            let decoded: Ldv2Result<Vec<Vec<u8>>> = frames
+                .par_iter()
+                .enumerate()
+                .map(|(fi, fd)| self.decode_group_frame(g, fi, fd))
+                .collect();
+            for chunk in decoded? {
+                out.extend_from_slice(&chunk);
+            }
+        } else {
+            for (fi, fd) in frames.iter().enumerate() {
+                out.extend_from_slice(&self.decode_group_frame(g, fi, fd)?);
+            }
         }
         Ok(Cow::Owned(out))
     }
@@ -2042,14 +2122,33 @@ impl ChunkReaderV2 {
         let frames = self.read_column_frame_table(desc)?;
         let num_rows = self.header.num_rows as usize;
         let max_safe_alloc = frames.len().saturating_mul(self.max_frame_alloc);
+        let total_uncomp_est: usize = frames
+            .iter()
+            .map(|fd| fd.uncomp_len as usize)
+            .fold(0usize, |a, b| a.saturating_add(b));
+        let decode_all_frames = || -> Ldv2Result<Vec<Vec<u8>>> {
+            if frames.len() >= 2 && total_uncomp_est >= 64 * 1024 {
+                frames
+                    .par_iter()
+                    .enumerate()
+                    .map(|(fi, fd)| self.decode_column_frame(desc, fi, fd))
+                    .collect()
+            } else {
+                frames
+                    .iter()
+                    .enumerate()
+                    .map(|(fi, fd)| self.decode_column_frame(desc, fi, fd))
+                    .collect()
+            }
+        };
 
         match desc.encoding_id {
             ENC_FIXED_WIDTH => {
                 if desc.logical_type_id == TYPE_BOOL {
+                    let decoded_frames = decode_all_frames()?;
                     let mut out =
                         Vec::with_capacity(num_rows.min(max_safe_alloc.saturating_mul(8)));
-                    for (fi, fd) in frames.iter().enumerate() {
-                        let fbytes = self.decode_column_frame(desc, fi, fd)?;
+                    for (fd, fbytes) in frames.iter().zip(decoded_frames) {
                         let expected = bitmap_bytes(fd.row_count);
                         if fbytes.len() != expected {
                             return Err(Ldv2Error::InvalidFormat(
@@ -2069,9 +2168,9 @@ impl ChunkReaderV2 {
                 let total_bytes = num_rows.checked_mul(row_w).ok_or_else(|| {
                     Ldv2Error::InvalidFormat("framed FIXED_WIDTH size overflow".into())
                 })?;
+                let decoded_frames = decode_all_frames()?;
                 let mut out = Vec::with_capacity(total_bytes.min(max_safe_alloc));
-                for (fi, fd) in frames.iter().enumerate() {
-                    let fbytes = self.decode_column_frame(desc, fi, fd)?;
+                for (fd, fbytes) in frames.iter().zip(decoded_frames) {
                     let expected = (fd.row_count as usize).checked_mul(row_w).ok_or_else(|| {
                         Ldv2Error::InvalidFormat("framed FIXED_WIDTH frame overflow".into())
                     })?;
@@ -2103,12 +2202,12 @@ impl ChunkReaderV2 {
                     })
                     .fold(0usize, |a, b| a.saturating_add(b))
                     .min(max_safe_alloc);
+                let decoded_frames = decode_all_frames()?;
                 let mut out_offs =
                     Vec::with_capacity(num_rows.saturating_add(1).min(max_safe_alloc / 4 + 1));
                 out_offs.push(0u64);
                 let mut out_data = Vec::with_capacity(est_payload);
-                for (fi, fd) in frames.iter().enumerate() {
-                    let fbytes = self.decode_column_frame(desc, fi, fd)?;
+                for (fd, fbytes) in frames.iter().zip(decoded_frames) {
                     let rc = fd.row_count as usize;
                     let hdr_len = rc
                         .checked_add(1)
@@ -2159,8 +2258,8 @@ impl ChunkReaderV2 {
                 };
                 let mut merged_levels: Vec<Vec<u64>> = (0..k).map(|_| vec![0u64]).collect();
                 let mut out_data = Vec::new();
-                for (fi, fd) in frames.iter().enumerate() {
-                    let fbytes = self.decode_column_frame(desc, fi, fd)?;
+                let decoded_frames = decode_all_frames()?;
+                for (fd, fbytes) in frames.iter().zip(decoded_frames) {
                     let mut pos = 0usize;
                     let mut prev_count = fd.row_count as usize;
                     let mut frame_levels = Vec::with_capacity(k);
@@ -2250,14 +2349,14 @@ impl ChunkReaderV2 {
                     })
                     .fold(0usize, |a, b| a.saturating_add(b))
                     .min(max_safe_alloc);
+                let decoded_frames = decode_all_frames()?;
                 let mut row_offsets =
                     Vec::with_capacity(num_rows.saturating_add(1).min(max_safe_alloc / 4 + 1));
                 row_offsets.push(0u64);
                 let mut row_shapes =
                     Vec::with_capacity(num_rows.saturating_mul(ndim).min(max_safe_alloc / 4 + 1));
                 let mut out_data = Vec::with_capacity(est_payload);
-                for (fi, fd) in frames.iter().enumerate() {
-                    let fbytes = self.decode_column_frame(desc, fi, fd)?;
+                for (fd, fbytes) in frames.iter().zip(decoded_frames) {
                     let rc = fd.row_count as usize;
                     let off_bytes = rc
                         .checked_add(1)

@@ -1063,14 +1063,24 @@ class DatasetRepo:
             w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": chunk_uuid}
             if enc_key_id is not None:
                 w_opts["key_id"] = enc_key_id
-            c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
-            self._get_store().put(f"chunks/{chunk_uuid[:2]}/{chunk_uuid}.ld2", c_bytes, False)
+            store = self._get_store()
+            chunk_rel = f"chunks/{chunk_uuid[:2]}/{chunk_uuid}.ld2"
+            if hasattr(store, "write_and_put_chunk"):
+                dir_json = store.write_and_put_chunk(
+                    chunk_rel, rust_cols, json.dumps(w_opts), dek, async_upload=not store.is_local()
+                )
+            else:
+                c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
+                store.put(chunk_rel, c_bytes, False)
             dir_entries.append(json.loads(dir_json))
             total_rows += nrows
 
         if columnar_batches:
             for batch in records:
                 _write_packed(batch)
+            store = self._get_store()
+            if hasattr(store, "flush_uploads"):
+                store.flush_uploads()
             return dir_entries, schema_descs, total_rows, []
 
         def _flush() -> None:
@@ -1087,6 +1097,9 @@ class DatasetRepo:
             if len(buf) >= max_rows or (chunk_bytes > 0 and est_bytes >= chunk_bytes):
                 _flush()
         _flush()
+        store = self._get_store()
+        if hasattr(store, "flush_uploads"):
+            store.flush_uploads()
         return dir_entries, schema_descs, total_rows, []
 
     def _pack_and_upload_base_pages(
@@ -1103,14 +1116,20 @@ class DatasetRepo:
         page_hashes: list[list[int]] = []
         page_rows: list[int] = []
         ca_keys: list[str] = []
+        to_upload: list[tuple[str, bytes, bool]] = []
         for i in range(0, len(dir_entries), per_page):
             chunk_slice = dir_entries[i : i + per_page]
             p_bytes, p_hash_hex = rs.ldv2_encode_base_dir_page(json.dumps(chunk_slice))
             p_path = f"pages/{p_hash_hex}.ldm"
-            store.put(p_path, p_bytes, False)  # Always unconditional PutObject (resurrection guard!)
+            to_upload.append((p_path, p_bytes, False))  # Always unconditional PutObject (resurrection guard!)
             ca_keys.append(p_path)
             page_hashes.append(_hex_to_uuid_list(p_hash_hex))
             page_rows.append(sum(int(e["num_rows"]) for e in chunk_slice))
+        if len(to_upload) > 1 and hasattr(store, "put_many"):
+            store.put_many(to_upload, 32)
+        else:
+            for p_path, p_bytes, no_cache in to_upload:
+                store.put(p_path, p_bytes, no_cache)
         return page_hashes, page_rows, ca_keys
 
     def _commit_new_snapshot(

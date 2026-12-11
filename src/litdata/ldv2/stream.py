@@ -1332,6 +1332,27 @@ class Ldv2FastWorkerIter:
         self._row_len = 0
         self._micro_buf: list[Any] = []
         self._micro_pos = 0
+        self._prefetcher: Any = None
+        self._prefetch_eligible: bool = False
+        if delegate is not None:
+            try:
+                store = delegate._repo._get_store()
+                if not store.is_local() and hasattr(rs, "Ldv2Prefetcher"):
+                    meta = delegate._ensure_chunk_index()
+                    total_base_cols = sum(
+                        1 for r in meta["snap"]._resolution_by_logical_id().values() if int(r["layer_id"]) == 0
+                    )
+                    if not meta["has_sidecars"] and (total_base_cols == 0 or len(plan.col_names) >= total_base_cols):
+                        self._prefetcher = rs.Ldv2Prefetcher(
+                            store,
+                            max_inflight=3,
+                            dek_map=plan.dek_map,
+                            require_encryption=plan.require_encryption,
+                        )
+                        self._prefetch_eligible = True
+            except Exception:
+                self._prefetcher = None
+                self._prefetch_eligible = False
         self._pytree_decoder: PyTreeRowDecoder | None = (
             PyTreeRowDecoder(
                 plan.pytree_spec_json,
@@ -1351,6 +1372,10 @@ class Ldv2FastWorkerIter:
                 self._copy_vlm_bytes = False
 
     def close(self) -> None:
+        if self._prefetcher is not None:
+            with contextlib.suppress(Exception):
+                self._prefetcher.cancel_all()
+            self._prefetcher = None
         self._reader = None
         self._open_s_idx = -1
         self._decoded_cols = None
@@ -1359,6 +1384,26 @@ class Ldv2FastWorkerIter:
         self._logical_row_order: np.ndarray | None = None
         self._row_pos = 0
         self._row_len = 0
+
+    def _schedule_prefetch_ahead(self) -> None:
+        pf = self._prefetcher
+        if pf is None or not self._prefetch_eligible:
+            return
+        chunks = self._plan.chunks
+        if self._elastic_visits is not None:
+            end = min(len(self._elastic_visits), self._shard_cursor + 3)
+            for idx in range(self._shard_cursor, end):
+                next_s_idx = self._elastic_visits[idx][0]
+                cu, lp, nrows = chunks[next_s_idx]
+                if lp is None and nrows > 0:
+                    pf.schedule(next_s_idx, f"chunks/{cu[:2]}/{cu}.ld2", f"chunk:{cu}")
+        else:
+            end = min(len(self._my_shards), self._shard_cursor + 3)
+            for idx in range(self._shard_cursor, end):
+                next_s_idx = self._my_shards[idx][0]
+                cu, lp, nrows = chunks[next_s_idx]
+                if lp is None and nrows > 0:
+                    pf.schedule(next_s_idx, f"chunks/{cu[:2]}/{cu}.ld2", f"chunk:{cu}")
 
     def _advance_shard(self) -> bool:
         row_maps = self._plan.chunk_row_maps
@@ -1392,6 +1437,7 @@ class Ldv2FastWorkerIter:
                     self._row_order = logical_arr
                 self._row_pos = 0
                 self._row_len = len(local_rows)
+                self._schedule_prefetch_ahead()
                 return True
             self._reader = None
             self._open_s_idx = -1
@@ -1447,6 +1493,7 @@ class Ldv2FastWorkerIter:
             self._row_pos = self._skip_pending
             self._skip_pending = 0
             self._row_len = slice_len
+            self._schedule_prefetch_ahead()
             return True
         return False
 
@@ -1471,6 +1518,7 @@ class Ldv2FastWorkerIter:
         state["_flat_tokens"] = None
         state["_open_s_idx"] = -1
         state["_pytree_decoder"] = None
+        state["_prefetcher"] = None
         return state
 
     def _get_pytree_decoder(self) -> PyTreeRowDecoder | None:
@@ -1495,12 +1543,35 @@ class Ldv2FastWorkerIter:
         if self._decoded_cols is None:
             plan = self._plan
             if plan.use_delegate_cols and self._delegate is not None:
-                meta = self._delegate._ensure_chunk_index()
-                meta_idx = plan.meta_indices[self._open_s_idx] if plan.meta_indices is not None else self._open_s_idx
-                self._decoded_cols = self._delegate._get_decoded_cols_for_chunk(meta_idx, meta)
+                prefetched_reader = None
+                if self._prefetcher is not None:
+                    with contextlib.suppress(Exception):
+                        prefetched_reader = self._prefetcher.take_reader(self._open_s_idx)
+                if prefetched_reader is not None:
+                    meta = self._delegate._ensure_chunk_index()
+                    snap = meta["snap"]
+                    active = snap._active_columns_by_name()
+                    res_map = snap._resolution_by_logical_id()
+                    id_to_name = prefetched_reader.column_id_to_name()
+                    phys_names = [
+                        id_to_name.get(int(res_map[int(active[cn]["logical_column_id"])]["file_local_column_id"]), cn)
+                        for cn in plan.col_names
+                    ]
+                    raw_cols = prefetched_reader.read_columns(phys_names)
+                    out: dict[str, Any] = {}
+                    for cname, raw_col in zip(plan.col_names, raw_cols):
+                        tid, ed = plan.col_types[cname]
+                        out[cname] = decode_rust_column(raw_col, tid, ed)
+                    self._decoded_cols = out
+                else:
+                    meta = self._delegate._ensure_chunk_index()
+                    meta_idx = (
+                        plan.meta_indices[self._open_s_idx] if plan.meta_indices is not None else self._open_s_idx
+                    )
+                    self._decoded_cols = self._delegate._get_decoded_cols_for_chunk(meta_idx, meta)
             else:
                 raw_cols = self._reader.read_columns(plan.col_names)
-                out: dict[str, Any] = {}
+                out = {}
                 for cname, raw_col in zip(plan.col_names, raw_cols):
                     tid, ed = plan.col_types[cname]
                     out[cname] = decode_rust_column(raw_col, tid, ed)

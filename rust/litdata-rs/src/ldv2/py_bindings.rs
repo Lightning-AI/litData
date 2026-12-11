@@ -31,12 +31,14 @@ use crate::ldv2::manifest::{
 };
 use crate::ldv2::planner::{plan_ranges, ByteRange, RangePlannerConfig};
 use crate::ldv2::reader::{Backing, ChunkReaderV2, DecodedColumn, DecodedValues};
-use crate::ldv2::store::{check_local_fs_safety, check_not_fuse, Ldv2Store};
+use crate::ldv2::store::{
+    check_local_fs_safety, check_not_fuse, Ldv2AsyncUploader, Ldv2Prefetcher, Ldv2Store,
+};
 use crate::ldv2::writer::{
     write_chunk_to_file, write_chunk_to_vec, ChunkWriteOptions, ColumnInput, ColumnPayload,
     WrittenChunk,
 };
-use crate::pybuf::WritablePyBuf;
+use crate::pybuf::{ReadOnlyPyBuf, WritablePyBuf};
 
 create_exception!(_litdata_rs, Ldv2CasConflictError, PyException);
 
@@ -304,6 +306,19 @@ impl TryFrom<PySidecarChunkDirEntryJson> for SidecarChunkDirEntry {
     }
 }
 
+/// Extracts raw bytes from any C-contiguous Python buffer (`bytes`, `bytearray`, `memoryview`,
+/// NumPy `ndarray`) via the C buffer protocol in a single memcpy without Python sequence iteration.
+fn extract_bytes_fast(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
+    }
+    if let Ok(buf) = ReadOnlyPyBuf::acquire(obj) {
+        let s = buf.as_send_slice();
+        return Ok(unsafe { s.as_bytes() }.to_vec());
+    }
+    obj.extract::<Vec<u8>>()
+}
+
 fn parse_column_inputs(cols: &Bound<'_, PyList>) -> PyResult<Vec<ColumnInput>> {
     let mut out = Vec::with_capacity(cols.len());
     for item in cols.iter() {
@@ -321,7 +336,7 @@ fn parse_column_inputs(cols: &Bound<'_, PyList>) -> PyResult<Vec<ColumnInput>> {
             .ok_or_else(|| PyValueError::new_err("column missing kind"))?
             .extract()?;
         let validity: Option<Vec<u8>> = match d.get_item("validity")? {
-            Some(v) if !v.is_none() => Some(v.extract()?),
+            Some(v) if !v.is_none() => Some(extract_bytes_fast(&v)?),
             _ => None,
         };
         let codec_id: u8 = d
@@ -350,10 +365,10 @@ fn parse_column_inputs(cols: &Bound<'_, PyList>) -> PyResult<Vec<ColumnInput>> {
                     .get_item("logical_type_id")?
                     .ok_or_else(|| PyValueError::new_err("scalar needs logical_type_id"))?
                     .extract()?,
-                data: d
-                    .get_item("data")?
-                    .ok_or_else(|| PyValueError::new_err("scalar needs data"))?
-                    .extract()?,
+                data: extract_bytes_fast(
+                    &d.get_item("data")?
+                        .ok_or_else(|| PyValueError::new_err("scalar needs data"))?,
+                )?,
             },
             "fixed_tensor" => ColumnPayload::FixedTensor {
                 elem_dtype_id: d
@@ -364,10 +379,10 @@ fn parse_column_inputs(cols: &Bound<'_, PyList>) -> PyResult<Vec<ColumnInput>> {
                     .get_item("shape")?
                     .ok_or_else(|| PyValueError::new_err("fixed_tensor needs shape"))?
                     .extract()?,
-                data: d
-                    .get_item("data")?
-                    .ok_or_else(|| PyValueError::new_err("fixed_tensor needs data"))?
-                    .extract()?,
+                data: extract_bytes_fast(
+                    &d.get_item("data")?
+                        .ok_or_else(|| PyValueError::new_err("fixed_tensor needs data"))?,
+                )?,
             },
             "varlen" => ColumnPayload::VarLen {
                 is_utf8: d
@@ -379,10 +394,10 @@ fn parse_column_inputs(cols: &Bound<'_, PyList>) -> PyResult<Vec<ColumnInput>> {
                     .get_item("offsets")?
                     .ok_or_else(|| PyValueError::new_err("varlen needs offsets"))?
                     .extract()?,
-                data: d
-                    .get_item("data")?
-                    .ok_or_else(|| PyValueError::new_err("varlen needs data"))?
-                    .extract()?,
+                data: extract_bytes_fast(
+                    &d.get_item("data")?
+                        .ok_or_else(|| PyValueError::new_err("varlen needs data"))?,
+                )?,
             },
             "list_varlen" => ColumnPayload::ListVarLen {
                 elem_dtype_id: d
@@ -398,10 +413,10 @@ fn parse_column_inputs(cols: &Bound<'_, PyList>) -> PyResult<Vec<ColumnInput>> {
                     .get_item("offset_levels")?
                     .ok_or_else(|| PyValueError::new_err("list_varlen needs offset_levels"))?
                     .extract()?,
-                data: d
-                    .get_item("data")?
-                    .ok_or_else(|| PyValueError::new_err("list_varlen needs data"))?
-                    .extract()?,
+                data: extract_bytes_fast(
+                    &d.get_item("data")?
+                        .ok_or_else(|| PyValueError::new_err("list_varlen needs data"))?,
+                )?,
             },
             "var_tensor" => ColumnPayload::VarTensor {
                 elem_dtype_id: d
@@ -420,10 +435,10 @@ fn parse_column_inputs(cols: &Bound<'_, PyList>) -> PyResult<Vec<ColumnInput>> {
                     .get_item("row_shapes")?
                     .ok_or_else(|| PyValueError::new_err("var_tensor needs row_shapes"))?
                     .extract()?,
-                data: d
-                    .get_item("data")?
-                    .ok_or_else(|| PyValueError::new_err("var_tensor needs data"))?
-                    .extract()?,
+                data: extract_bytes_fast(
+                    &d.get_item("data")?
+                        .ok_or_else(|| PyValueError::new_err("var_tensor needs data"))?,
+                )?,
             },
             "blob_ref" => {
                 let rows_json: String = d
@@ -456,10 +471,10 @@ fn parse_column_inputs(cols: &Bound<'_, PyList>) -> PyResult<Vec<ColumnInput>> {
                     .get_item("frame_offsets")?
                     .ok_or_else(|| PyValueError::new_err("temporal_array needs frame_offsets"))?
                     .extract()?,
-                data: d
-                    .get_item("data")?
-                    .ok_or_else(|| PyValueError::new_err("temporal_array needs data"))?
-                    .extract()?,
+                data: extract_bytes_fast(
+                    &d.get_item("data")?
+                        .ok_or_else(|| PyValueError::new_err("temporal_array needs data"))?,
+                )?,
             },
             "arrow_passthrough" => ColumnPayload::ArrowPassthrough {
                 frames: d
@@ -1484,7 +1499,8 @@ pub fn ldv2_plan_ranges(
 
 #[pyclass(frozen, name = "Ldv2Store")]
 pub struct PyLdv2Store {
-    inner: Ldv2Store,
+    inner: Arc<Ldv2Store>,
+    uploader: Ldv2AsyncUploader,
 }
 
 #[pymethods]
@@ -1536,8 +1552,10 @@ impl PyLdv2Store {
             }
             None => None,
         };
-        let inner = Ldv2Store::open(uri, &opts, allow_unsafe_local_fs, cache).map_err(to_py_err)?;
-        Ok(Self { inner })
+        let inner =
+            Arc::new(Ldv2Store::open(uri, &opts, allow_unsafe_local_fs, cache).map_err(to_py_err)?);
+        let uploader = Ldv2AsyncUploader::new(Arc::clone(&inner), 2);
+        Ok(Self { inner, uploader })
     }
 
     pub fn uri(&self) -> &str {
@@ -1576,7 +1594,7 @@ impl PyLdv2Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (rel_path, cache_key, chunk_bytes, col_flids, fallback_names, row_indices=None, dek_map=None, require_encryption=false))]
+    #[pyo3(signature = (rel_path, cache_key, chunk_bytes, col_flids, fallback_names, row_indices=None, dek_map=None, require_encryption=false, dir_spans_json=None, footer_off=0, footer_len=0))]
     pub fn read_chunk_columns_remote(
         &self,
         py: Python<'_>,
@@ -1588,17 +1606,30 @@ impl PyLdv2Store {
         row_indices: Option<Vec<u32>>,
         dek_map: Option<&Bound<'_, PyDict>>,
         require_encryption: bool,
+        dir_spans_json: Option<&str>,
+        footer_off: u64,
+        footer_len: u32,
     ) -> PyResult<(Vec<Py<PyAny>>, u64, usize)> {
         let key_ring = parse_key_ring(dek_map)?;
+        let parsed_spans: Option<Vec<DirSpanEntry>> = match dir_spans_json {
+            Some(js) if !js.is_empty() => Some(
+                serde_json::from_str::<Vec<DirSpanEntry>>(js)
+                    .map_err(|e| PyValueError::new_err(format!("invalid dir_spans_json: {e}")))?,
+            ),
+            _ => None,
+        };
         let (cols, bytes_fetched, http_reqs) = py
             .detach(|| {
-                self.inner.read_chunk_columns_remote(
+                self.inner.read_chunk_columns_remote_with_spans(
                     rel_path,
                     cache_key,
                     chunk_bytes,
                     &col_flids,
                     &fallback_names,
                     row_indices.as_deref(),
+                    parsed_spans.as_deref(),
+                    footer_off,
+                    footer_len,
                     key_ring.as_ref(),
                     require_encryption,
                 )
@@ -1609,6 +1640,87 @@ impl PyLdv2Store {
             .map(|c| decoded_column_to_py(py, c))
             .collect::<PyResult<Vec<_>>>()?;
         Ok((py_cols, bytes_fetched, http_reqs))
+    }
+
+    /// Fused zero-bounce chunk write + upload directly from Rust (avoids 128 MB Rust->PyBytes->Rust copy).
+    /// When `async_upload=True` on cloud stores, enqueues the PUT on a bounded background Tokio queue;
+    /// call `flush_uploads()` before writing checkpoints or staging manifests.
+    #[pyo3(signature = (rel_path, columns, opts_json, dek=None, async_upload=false))]
+    pub fn write_and_put_chunk(
+        &self,
+        py: Python<'_>,
+        rel_path: &str,
+        columns: &Bound<'_, PyList>,
+        opts_json: &str,
+        dek: Option<&[u8]>,
+        async_upload: bool,
+    ) -> PyResult<String> {
+        let cols = parse_column_inputs(columns)?;
+        let (num_rows, mut opts) = build_write_options(opts_json, dek)?;
+        let rel = rel_path.to_string();
+        let dir_entry = py
+            .detach(|| -> Ldv2Result<PyBaseChunkDirEntryJson> {
+                let res = write_chunk_to_vec(num_rows, cols, &opts);
+                if let Some((_, ref mut key)) = opts.encryption {
+                    zeroize::Zeroize::zeroize(key);
+                }
+                let written = res?;
+                let dir_entry = build_base_chunk_dir_entry(&written)?;
+                let entry_json = PyBaseChunkDirEntryJson::from(&dir_entry);
+                if async_upload {
+                    self.uploader.submit(rel, written.bytes, false)?;
+                } else {
+                    self.inner.put(&rel, written.bytes, false)?;
+                }
+                Ok(entry_json)
+            })
+            .map_err(to_py_err)?;
+        serde_json::to_string(&dir_entry).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    pub fn flush_uploads(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.uploader.flush()).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (items, concurrency=32))]
+    pub fn put_many(
+        &self,
+        py: Python<'_>,
+        items: Vec<(String, Vec<u8>, bool)>,
+        concurrency: usize,
+    ) -> PyResult<usize> {
+        let prepared: Vec<(String, bytes::Bytes, bool)> = items
+            .into_iter()
+            .map(|(rel, data, no_cache)| (rel, bytes::Bytes::from(data), no_cache))
+            .collect();
+        let n = prepared.len();
+        py.detach(|| self.inner.put_many(prepared, concurrency))
+            .map_err(to_py_err)?;
+        Ok(n)
+    }
+
+    #[pyo3(signature = (rel_paths, concurrency=32))]
+    pub fn get_many<'py>(
+        &self,
+        py: Python<'py>,
+        rel_paths: Vec<String>,
+        concurrency: usize,
+    ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        let bufs = py
+            .detach(|| self.inner.get_many(&rel_paths, concurrency))
+            .map_err(to_py_err)?;
+        Ok(bufs.into_iter().map(|b| PyBytes::new(py, &b)).collect())
+    }
+
+    #[pyo3(signature = (rel_paths, concurrency=32))]
+    pub fn delete_many(
+        &self,
+        py: Python<'_>,
+        rel_paths: Vec<String>,
+        concurrency: usize,
+    ) -> PyResult<()> {
+        py.detach(|| self.inner.delete_many(&rel_paths, concurrency))
+            .map_err(to_py_err)
     }
 
     pub fn get_range<'py>(
@@ -2022,6 +2134,50 @@ pub fn ldv2_ingest_image_files(
     serde_json::to_string(&entries).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+#[pyclass(frozen, name = "Ldv2Prefetcher")]
+pub struct PyLdv2Prefetcher {
+    inner: Ldv2Prefetcher,
+}
+
+#[pymethods]
+impl PyLdv2Prefetcher {
+    #[new]
+    #[pyo3(signature = (store, max_inflight=3, dek_map=None, require_encryption=false))]
+    pub fn new(
+        store: &PyLdv2Store,
+        max_inflight: usize,
+        dek_map: Option<&Bound<'_, PyDict>>,
+        require_encryption: bool,
+    ) -> PyResult<Self> {
+        let key_ring = parse_key_ring(dek_map)?.map(Arc::new);
+        Ok(Self {
+            inner: Ldv2Prefetcher::new(
+                Arc::clone(&store.inner),
+                key_ring,
+                require_encryption,
+                max_inflight,
+            ),
+        })
+    }
+
+    pub fn schedule(&self, key: usize, rel_path: String, cache_key: String) -> PyResult<bool> {
+        self.inner
+            .schedule(key, rel_path, cache_key)
+            .map_err(to_py_err)
+    }
+
+    pub fn take_reader(&self, py: Python<'_>, key: usize) -> PyResult<Option<PyChunkReaderV2>> {
+        let reader = py
+            .detach(|| self.inner.take_reader(key))
+            .map_err(to_py_err)?;
+        Ok(reader.map(|inner| PyChunkReaderV2 { inner }))
+    }
+
+    pub fn cancel_all(&self) {
+        self.inner.cancel_all();
+    }
+}
+
 pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "Ldv2CasConflictError",
@@ -2030,6 +2186,7 @@ pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLdv2BufferSlice>()?;
     m.add_class::<PyChunkReaderV2>()?;
     m.add_class::<PyLdv2Store>()?;
+    m.add_class::<PyLdv2Prefetcher>()?;
     m.add_function(wrap_pyfunction!(ldv2_write_chunk, m)?)?;
     m.add_function(wrap_pyfunction!(ldv2_write_chunk_file, m)?)?;
     m.add_function(wrap_pyfunction!(ldv2_find_non_jpeg_indices, m)?)?;

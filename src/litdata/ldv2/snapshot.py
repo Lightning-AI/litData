@@ -257,6 +257,7 @@ class Snapshot:
                     else reader.take_columns_rows(phys_names, local_row_indices)
                 )
             else:
+                spans = base_entry.get("spans")
                 raw_cols, _, _ = store.read_chunk_columns_remote(
                     base_rel,
                     f"chunk:{cu}",
@@ -266,6 +267,9 @@ class Snapshot:
                     row_indices=local_row_indices,
                     dek_map=self._repo._dek_map,
                     require_encryption=self._repo._require_encryption,
+                    dir_spans_json=json.dumps(spans) if spans else None,
+                    footer_off=int(base_entry.get("footer_off", 0)),
+                    footer_len=int(base_entry.get("footer_len", 0)),
                 )
             for (logical_name, c_meta, _), raw_col in zip(base_cols_to_read, raw_cols):
                 target_tid = int(c_meta["logical_type_id"])
@@ -299,6 +303,7 @@ class Snapshot:
                     else s_reader.take_columns_rows(s_phys_names, local_row_indices)
                 )
             else:
+                s_spans = slot.get("spans")
                 s_raw_cols, _, _ = store.read_chunk_columns_remote(
                     sidecar_rel,
                     f"sidecar:{su}",
@@ -308,6 +313,9 @@ class Snapshot:
                     row_indices=local_row_indices,
                     dek_map=self._repo._dek_map,
                     require_encryption=self._repo._require_encryption,
+                    dir_spans_json=json.dumps(s_spans) if s_spans else None,
+                    footer_off=int(slot.get("footer_off", 0)),
+                    footer_len=int(slot.get("footer_len", 0)),
                 )
             for (logical_name, c_meta, _), raw_col in zip(col_specs, s_raw_cols):
                 target_tid = int(c_meta["logical_type_id"])

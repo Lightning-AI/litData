@@ -1253,3 +1253,307 @@ fn test_audit_regressions_rust_core_and_store() {
         )
         .is_err());
 }
+
+#[test]
+fn test_wave2_parallel_frame_encode_decode_plain_and_encrypted() {
+    let n = 4096u32;
+    let mut fixed_bytes = Vec::with_capacity((n as usize) * 64);
+    let mut var_offsets = Vec::with_capacity((n as usize) + 1);
+    let mut var_data = Vec::new();
+    var_offsets.push(0u64);
+    for i in 0..n {
+        for j in 0..16u32 {
+            fixed_bytes.extend_from_slice(&(i.wrapping_mul(31).wrapping_add(j)).to_le_bytes());
+        }
+        let s = format!("row-{i:06}-payload-{}", "abcde".repeat(8));
+        var_data.extend_from_slice(s.as_bytes());
+        var_offsets.push(var_data.len() as u64);
+    }
+
+    for encrypted in [false, true] {
+        let mut cols = vec![
+            ColumnInput {
+                column_id: 0,
+                name: "emb".into(),
+                payload: ColumnPayload::FixedTensor {
+                    elem_dtype_id: TYPE_U32,
+                    shape: vec![16],
+                    data: fixed_bytes.clone(),
+                },
+                validity: None,
+                codec_id: CODEC_ZSTD,
+                codec_param: 1,
+                explicit_group_id: None,
+                force_standalone: true,
+            },
+            ColumnInput {
+                column_id: 1,
+                name: "text".into(),
+                payload: ColumnPayload::VarLen {
+                    is_utf8: true,
+                    offsets: var_offsets.clone(),
+                    data: var_data.clone(),
+                },
+                validity: None,
+                codec_id: CODEC_ZSTD,
+                codec_param: 1,
+                explicit_group_id: None,
+                force_standalone: true,
+            },
+        ];
+        // Also exercise a multi-frame ColumnGroup
+        let mut lbl_a = Vec::with_capacity((n as usize) * 8);
+        let mut lbl_b = Vec::with_capacity((n as usize) * 8);
+        for i in 0..n {
+            lbl_a.extend_from_slice(&(i as i64).to_le_bytes());
+            lbl_b.extend_from_slice(&((i as i64) * -3).to_le_bytes());
+        }
+        cols.push(ColumnInput {
+            column_id: 2,
+            name: "a".into(),
+            payload: ColumnPayload::Scalar {
+                logical_type_id: TYPE_I64,
+                data: lbl_a,
+            },
+            validity: None,
+            codec_id: CODEC_ZSTD,
+            codec_param: 1,
+            explicit_group_id: Some(0),
+            force_standalone: false,
+        });
+        cols.push(ColumnInput {
+            column_id: 3,
+            name: "b".into(),
+            payload: ColumnPayload::Scalar {
+                logical_type_id: TYPE_I64,
+                data: lbl_b,
+            },
+            validity: None,
+            codec_id: CODEC_ZSTD,
+            codec_param: 1,
+            explicit_group_id: Some(0),
+            force_standalone: false,
+        });
+
+        let dek = [0x42u8; 32];
+        let opts = ChunkWriteOptions {
+            max_frame_rows: 512,
+            max_frame_uncompressed_bytes: 32 * 1024,
+            encryption: if encrypted { Some((7, dek)) } else { None },
+            ..ChunkWriteOptions::default()
+        };
+        let written = write_chunk_to_vec(n, cols, &opts).unwrap();
+        let kr = if encrypted {
+            let mut ring = KeyRing::new();
+            ring.insert(7u32, dek).unwrap();
+            Some(ring)
+        } else {
+            None
+        };
+        let reader =
+            ChunkReaderV2::open_bytes_with_options(written.bytes, kr.as_ref(), encrypted).unwrap();
+        let emb = reader.read_column("emb").unwrap();
+        let text = reader.read_column("text").unwrap();
+        let col_a = reader.read_column("a").unwrap();
+        let col_b = reader.read_column("b").unwrap();
+        match emb.values {
+            DecodedValues::Fixed { data, .. } => assert_eq!(data, fixed_bytes),
+            other => panic!("expected fixed emb, got {other:?}"),
+        }
+        match text.values {
+            DecodedValues::VarLen { offsets, data, .. } => {
+                assert_eq!(offsets, var_offsets);
+                assert_eq!(data, var_data);
+            }
+            other => panic!("expected varlen text, got {other:?}"),
+        }
+        match col_a.values {
+            DecodedValues::Fixed { data, .. } => {
+                assert_eq!(data.len(), (n as usize) * 8);
+                assert_eq!(i64::from_le_bytes(data[0..8].try_into().unwrap()), 0);
+                let last = ((n as usize) - 1) * 8;
+                assert_eq!(
+                    i64::from_le_bytes(data[last..last + 8].try_into().unwrap()),
+                    (n - 1) as i64
+                );
+            }
+            other => panic!("expected fixed col_a, got {other:?}"),
+        }
+        match col_b.values {
+            DecodedValues::Fixed { data, .. } => {
+                let last = ((n as usize) - 1) * 8;
+                assert_eq!(
+                    i64::from_le_bytes(data[last..last + 8].try_into().unwrap()),
+                    ((n - 1) as i64) * -3
+                );
+            }
+            other => panic!("expected fixed col_b, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "cloud")]
+#[test]
+fn test_wave2_cloud_1rtt_prefetch_mmap_cache_and_bulk_ops() {
+    use std::sync::Arc;
+
+    use crate::ldv2::cache::NodeCache;
+    use crate::ldv2::manifest::build_base_chunk_dir_entry;
+    use crate::ldv2::store::{Ldv2AsyncUploader, Ldv2Prefetcher, Ldv2Store};
+
+    let n = 1024u32;
+    // 5 MiB big column so chunk_bytes > cloud_default().min_range_chunk_bytes (4 MiB).
+    let mut big_payload = Vec::with_capacity((n as usize) * 5120);
+    let mut small_labels = Vec::with_capacity((n as usize) * 4);
+    for i in 0..n {
+        big_payload.extend(std::iter::repeat_n((i & 0xFF) as u8, 5120));
+        small_labels.extend_from_slice(&(i as i32 * 5).to_le_bytes());
+    }
+    let cols = vec![
+        ColumnInput {
+            column_id: 0,
+            name: "big".into(),
+            payload: ColumnPayload::FixedTensor {
+                elem_dtype_id: TYPE_U8,
+                shape: vec![5120],
+                data: big_payload,
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            explicit_group_id: None,
+            force_standalone: true,
+        },
+        ColumnInput {
+            column_id: 1,
+            name: "label".into(),
+            payload: ColumnPayload::Scalar {
+                logical_type_id: TYPE_I32,
+                data: small_labels.clone(),
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            explicit_group_id: None,
+            force_standalone: true,
+        },
+    ];
+    let written = write_chunk_to_vec(n, cols, &ChunkWriteOptions::default()).unwrap();
+    let chunk_bytes = written.bytes.len() as u64;
+    let dir_entry = build_base_chunk_dir_entry(&written).unwrap();
+    assert!(!dir_entry.spans.is_empty());
+
+    let uri = format!(
+        "memory://wave2-cloud-{}",
+        uuid_to_hex(&generate_uuid_v4().unwrap())
+    );
+    let cdir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(NodeCache::open(cdir.path(), &uri, 256 * 1024, 32 * 1024 * 1024).unwrap());
+    let store =
+        Arc::new(Ldv2Store::open(&uri, &HashMap::new(), true, Some(cache.clone())).unwrap());
+
+    // Async uploader + flush
+    let uploader = Ldv2AsyncUploader::new(Arc::clone(&store), 2);
+    uploader
+        .submit("chunks/aa/c1.ld2".into(), written.bytes.clone(), false)
+        .unwrap();
+    uploader.flush().unwrap();
+
+    // 1. 1-RTT DirSpanEntry projection: projecting only "label" should execute in 1 single parallel RTT
+    //    with coalesced (label+footer) + header (<= 2 range GETs vs 3 in 2 RTTs) and fetch < 1% of bytes!
+    let (decoded, bytes_fetched, http_reqs) = store
+        .read_chunk_columns_remote_with_spans(
+            "chunks/aa/c1.ld2",
+            "c1-span-test",
+            chunk_bytes,
+            &[1],
+            &["label".to_string()],
+            None,
+            Some(&dir_entry.spans),
+            dir_entry.header.footer_off,
+            dir_entry.header.footer_len,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(
+        http_reqs <= 2,
+        "DirSpanEntry 1-RTT projection with adjacent span+footer must coalesce to <=2 range GETs (got {http_reqs})"
+    );
+    assert!(
+        bytes_fetched < chunk_bytes / 100,
+        "1-RTT projection should skip the 5 MiB 'big' column (fetched={bytes_fetched}, total={chunk_bytes})"
+    );
+    match &decoded[0].values {
+        DecodedValues::Fixed { data, .. } => assert_eq!(data, &small_labels),
+        other => panic!("expected fixed label, got {other:?}"),
+    }
+
+    // 2. Ldv2Prefetcher + zero-copy mmap NodeCache hit + tamper recovery
+    let prefetcher = Ldv2Prefetcher::new(Arc::clone(&store), None, false, 2);
+    assert!(prefetcher
+        .schedule(0, "chunks/aa/c1.ld2".into(), "c1-full".into())
+        .unwrap());
+    let r1 = prefetcher
+        .take_reader(0)
+        .unwrap()
+        .expect("prefetched reader");
+    assert_eq!(r1.header.num_rows, n);
+    // Second open hits zero-copy mmap cache (0 extra remote fetches)
+    let r2 = store
+        .open_chunk_reader_remote("chunks/aa/c1.ld2", "c1-full", None, false)
+        .unwrap();
+    assert_eq!(r2.header.num_rows, n);
+    // Corrupt the cached .ldcb file on disk -> open_chunk_reader_remote must auto-evict and recover from remote!
+    for entry in walkdir_ldcb(cdir.path()) {
+        let mut raw = std::fs::read(&entry).unwrap();
+        if raw.len() > 32 {
+            raw[20] ^= 0xFF;
+            std::fs::write(&entry, &raw).unwrap();
+        }
+    }
+    let r3 = store
+        .open_chunk_reader_remote("chunks/aa/c1.ld2", "c1-full", None, false)
+        .unwrap();
+    assert_eq!(r3.header.num_rows, n);
+    prefetcher.cancel_all();
+
+    // 3. put_many / get_many / delete_many roundtrip
+    let bulk_items: Vec<(String, bytes::Bytes, bool)> = (0..8)
+        .map(|i| {
+            (
+                format!("pages/p{i}.ldpg"),
+                bytes::Bytes::from(format!("page-payload-{i}")),
+                false,
+            )
+        })
+        .collect();
+    let paths: Vec<String> = bulk_items.iter().map(|(p, _, _)| p.clone()).collect();
+    let metas = store.put_many(bulk_items, 4).unwrap();
+    assert_eq!(metas.len(), 8);
+    let fetched = store.get_many(&paths, 4).unwrap();
+    for (i, b) in fetched.iter().enumerate() {
+        assert_eq!(b.as_ref(), format!("page-payload-{i}").as_bytes());
+    }
+    store.delete_many(&paths, 4).unwrap();
+    assert!(store.get(&paths[0]).is_err());
+}
+
+#[cfg(feature = "cloud")]
+fn walkdir_ldcb(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("ldcb") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}

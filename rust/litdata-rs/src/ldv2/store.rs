@@ -16,9 +16,14 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+#[cfg(feature = "cloud")]
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+#[cfg(feature = "cloud")]
+use std::sync::RwLock;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -28,16 +33,15 @@ use crate::ldv2::format::{
     generate_uuid_v4, uuid_to_hex, FileTrailer, Ldv2Error, Ldv2Result, FILE_HEADER_SIZE,
     FILE_TRAILER_SIZE, FOOTER_AUTH_TAG_SIZE,
 };
-use crate::ldv2::planner::{plan_ranges, ByteRange, RangePlannerConfig};
+use crate::ldv2::manifest::DirSpanEntry;
+use crate::ldv2::planner::{plan_full_projection, plan_ranges, ByteRange, RangePlannerConfig};
 use crate::ldv2::reader::{ChunkReaderV2, DecodedColumn};
 
 #[cfg(feature = "cloud")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 #[cfg(feature = "cloud")]
-use bytes::Bytes;
-#[cfg(feature = "cloud")]
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 #[cfg(feature = "cloud")]
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 #[cfg(feature = "cloud")]
@@ -78,26 +82,46 @@ pub struct PutResultMeta {
 // =============================================================================
 
 #[cfg(feature = "cloud")]
-fn fork_safe_runtime() -> Ldv2Result<&'static tokio::runtime::Runtime> {
-    static RT_STATE: Mutex<Option<(u32, &'static tokio::runtime::Runtime)>> = Mutex::new(None);
+pub(crate) fn fork_safe_runtime() -> Ldv2Result<&'static tokio::runtime::Runtime> {
+    static RT_PID: AtomicU32 = AtomicU32::new(0);
+    static RT_PTR: AtomicPtr<tokio::runtime::Runtime> = AtomicPtr::new(std::ptr::null_mut());
+    static RT_INIT_LOCK: Mutex<()> = Mutex::new(());
+
     let pid = std::process::id();
-    let mut guard = RT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((owner_pid, rt)) = *guard {
-        if owner_pid == pid {
-            return Ok(rt);
+    if RT_PID.load(Ordering::Acquire) == pid {
+        let ptr = RT_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return Ok(unsafe { &*ptr });
         }
-        // Forked child! Deliberately DO NOT drop the parent's dead Tokio runtime
-        // (dropping it in a forked child would deadlock waiting on dead threads).
     }
+
+    let _guard = RT_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if RT_PID.load(Ordering::Acquire) == pid {
+        let ptr = RT_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return Ok(unsafe { &*ptr });
+        }
+    }
+    // Forked child or first init: deliberately never drop an inherited parent runtime.
+    let worker_threads = std::env::var("LITDATA_LDV2_IO_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(4, 16))
+                .unwrap_or(8)
+        });
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(worker_threads)
         .thread_name("ldv2-io")
         .enable_all()
         .build()
         .map_err(|e| Ldv2Error::Io(format!("failed to create Tokio runtime: {e}")))?;
-    let leaked: &'static tokio::runtime::Runtime = Box::leak(Box::new(rt));
-    *guard = Some((pid, leaked));
-    Ok(leaked)
+    let leaked: *mut tokio::runtime::Runtime = Box::into_raw(Box::new(rt));
+    RT_PTR.store(leaked, Ordering::Release);
+    RT_PID.store(pid, Ordering::Release);
+    Ok(unsafe { &*leaked })
 }
 
 // =============================================================================
@@ -695,7 +719,7 @@ struct CloudObjectStore {
     normalized_uri: String,
     opts: HashMap<String, String>,
     base_prefix: String,
-    client: Mutex<Option<(u32, Arc<dyn ObjectStore>)>>,
+    client: RwLock<Option<(u32, Arc<dyn ObjectStore>)>>,
 }
 
 #[cfg(feature = "cloud")]
@@ -780,7 +804,15 @@ impl CloudObjectStore {
 
     fn store_for_pid(&self) -> Ldv2Result<Arc<dyn ObjectStore>> {
         let pid = std::process::id();
-        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let guard = self.client.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((owner_pid, store)) = guard.as_ref() {
+                if *owner_pid == pid {
+                    return Ok(Arc::clone(store));
+                }
+            }
+        }
+        let mut guard = self.client.write().unwrap_or_else(|e| e.into_inner());
         if let Some((owner_pid, store)) = guard.as_ref() {
             if *owner_pid == pid {
                 return Ok(Arc::clone(store));
@@ -909,7 +941,7 @@ impl CloudObjectStore {
             normalized_uri,
             opts,
             base_prefix,
-            client: Mutex::new(Some((std::process::id(), store))),
+            client: RwLock::new(Some((std::process::id(), store))),
         })
     }
 
@@ -972,7 +1004,7 @@ impl CloudObjectStore {
         attrs
     }
 
-    fn get(&self, rel: &str) -> Ldv2Result<GetResultBytes> {
+    fn get_bytes(&self, rel: &str) -> Ldv2Result<(Bytes, ObjectSummary)> {
         let path = self.full_path(rel)?;
         let rt = fork_safe_runtime()?;
         let store = self.store_for_pid()?;
@@ -980,10 +1012,15 @@ impl CloudObjectStore {
             let res = store.get(&path).await.map_err(Self::map_err)?;
             let meta = self.meta_to_summary(&res.meta);
             let bytes = res.bytes().await.map_err(Self::map_err)?;
-            Ok(GetResultBytes {
-                data: bytes.to_vec(),
-                meta,
-            })
+            Ok((bytes, meta))
+        })
+    }
+
+    fn get(&self, rel: &str) -> Ldv2Result<GetResultBytes> {
+        let (bytes, meta) = self.get_bytes(rel)?;
+        Ok(GetResultBytes {
+            data: bytes.to_vec(),
+            meta,
         })
     }
 
@@ -1003,7 +1040,7 @@ impl CloudObjectStore {
         })
     }
 
-    fn get_ranges(&self, rel: &str, ranges: &[ByteRange]) -> Ldv2Result<Vec<Vec<u8>>> {
+    fn get_ranges_bytes(&self, rel: &str, ranges: &[ByteRange]) -> Ldv2Result<Vec<Bytes>> {
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
@@ -1015,11 +1052,125 @@ impl CloudObjectStore {
         let rt = fork_safe_runtime()?;
         let store = self.store_for_pid()?;
         rt.block_on(async move {
-            let res = store
+            store
                 .get_ranges(&path, &std_ranges)
                 .await
-                .map_err(Self::map_err)?;
-            Ok(res.into_iter().map(|b| b.to_vec()).collect())
+                .map_err(Self::map_err)
+        })
+    }
+
+    fn get_ranges(&self, rel: &str, ranges: &[ByteRange]) -> Ldv2Result<Vec<Vec<u8>>> {
+        Ok(self
+            .get_ranges_bytes(rel, ranges)?
+            .into_iter()
+            .map(|b| b.to_vec())
+            .collect())
+    }
+
+    fn put_many(
+        &self,
+        items: Vec<(String, Bytes, bool)>,
+        concurrency: usize,
+    ) -> Ldv2Result<Vec<PutResultMeta>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::with_capacity(items.len());
+        for (idx, (rel, data, no_cache)) in items.into_iter().enumerate() {
+            prepared.push((idx, self.full_path(&rel)?, data, no_cache));
+        }
+        let rt = fork_safe_runtime()?;
+        let store = self.store_for_pid()?;
+        let conc = concurrency.clamp(1, 64);
+        rt.block_on(async move {
+            let mut results: Vec<Option<PutResultMeta>> = vec![None; prepared.len()];
+            let mut stream =
+                futures::stream::iter(prepared.into_iter().map(|(idx, path, data, no_cache)| {
+                    let s = Arc::clone(&store);
+                    async move {
+                        let opts = PutOptions {
+                            mode: PutMode::Overwrite,
+                            attributes: Self::make_attrs(no_cache),
+                            ..Default::default()
+                        };
+                        let res = s
+                            .put_opts(&path, PutPayload::from(data), opts)
+                            .await
+                            .map_err(Self::map_err)?;
+                        Ok::<_, Ldv2Error>((
+                            idx,
+                            PutResultMeta {
+                                e_tag: res.e_tag,
+                                version: res.version,
+                            },
+                        ))
+                    }
+                }))
+                .buffer_unordered(conc);
+            while let Some(item) = stream.next().await {
+                let (idx, meta) = item?;
+                results[idx] = Some(meta);
+            }
+            Ok(results.into_iter().map(|m| m.unwrap()).collect())
+        })
+    }
+
+    fn get_many(&self, rels: &[String], concurrency: usize) -> Ldv2Result<Vec<Bytes>> {
+        if rels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::with_capacity(rels.len());
+        for (idx, rel) in rels.iter().enumerate() {
+            prepared.push((idx, self.full_path(rel)?));
+        }
+        let rt = fork_safe_runtime()?;
+        let store = self.store_for_pid()?;
+        let conc = concurrency.clamp(1, 64);
+        rt.block_on(async move {
+            let mut results: Vec<Option<Bytes>> = vec![None; prepared.len()];
+            let mut stream = futures::stream::iter(prepared.into_iter().map(|(idx, path)| {
+                let s = Arc::clone(&store);
+                async move {
+                    let res = s.get(&path).await.map_err(Self::map_err)?;
+                    let bytes = res.bytes().await.map_err(Self::map_err)?;
+                    Ok::<_, Ldv2Error>((idx, bytes))
+                }
+            }))
+            .buffer_unordered(conc);
+            while let Some(item) = stream.next().await {
+                let (idx, data) = item?;
+                results[idx] = Some(data);
+            }
+            Ok(results.into_iter().map(|b| b.unwrap()).collect())
+        })
+    }
+
+    fn delete_many(&self, rels: &[String], concurrency: usize) -> Ldv2Result<()> {
+        if rels.is_empty() {
+            return Ok(());
+        }
+        let mut prepared = Vec::with_capacity(rels.len());
+        for rel in rels {
+            prepared.push(self.full_path(rel)?);
+        }
+        let rt = fork_safe_runtime()?;
+        let store = self.store_for_pid()?;
+        let conc = concurrency.clamp(1, 64);
+        rt.block_on(async move {
+            let mut stream = futures::stream::iter(prepared.into_iter().map(|path| {
+                let s = Arc::clone(&store);
+                async move {
+                    match s.delete(&path).await {
+                        Ok(()) | Err(OsError::NotFound { .. }) => Ok(()),
+                        Err(e) => Err(Self::map_err(e)),
+                    }
+                }
+            }))
+            .buffer_unordered(conc);
+            while let Some(res) = stream.next().await {
+                res?;
+            }
+            Ok(())
         })
     }
 
@@ -1206,9 +1357,9 @@ pub struct Ldv2Store {
 }
 
 struct HeaderTailFetch {
-    hdr_bytes: Vec<u8>,
+    hdr_bytes: Bytes,
     tail_off: u64,
-    tail_bytes: Vec<u8>,
+    tail_bytes: Bytes,
     bytes_fetched: u64,
     http_reqs: usize,
 }
@@ -1234,6 +1385,7 @@ impl Ldv2Store {
             }
             #[cfg(not(feature = "cloud"))]
             {
+                let _ = storage_options;
                 return Err(Ldv2Error::UnsupportedFeature(
                     "litdata-rs built without 'cloud' feature (object_store)".into(),
                 ));
@@ -1317,7 +1469,18 @@ impl Ldv2Store {
         }
     }
 
-    fn get_ranges_raw(&self, rel: &str, ranges: &[ByteRange]) -> Ldv2Result<Vec<Vec<u8>>> {
+    fn get_bytes(&self, rel: &str) -> Ldv2Result<(Bytes, ObjectSummary)> {
+        match &self.backend {
+            StoreBackend::Local(l) => {
+                let res = l.get(rel)?;
+                Ok((Bytes::from(res.data), res.meta))
+            }
+            #[cfg(feature = "cloud")]
+            StoreBackend::Cloud(c) => c.get_bytes(rel),
+        }
+    }
+
+    fn get_ranges_bytes(&self, rel: &str, ranges: &[ByteRange]) -> Ldv2Result<Vec<Bytes>> {
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
@@ -1325,12 +1488,60 @@ impl Ldv2Store {
             StoreBackend::Local(l) => {
                 let mut v = Vec::with_capacity(ranges.len());
                 for r in ranges {
-                    v.push(l.get_range(rel, r.start, r.end)?);
+                    v.push(Bytes::from(l.get_range(rel, r.start, r.end)?));
                 }
                 Ok(v)
             }
             #[cfg(feature = "cloud")]
-            StoreBackend::Cloud(c) => c.get_ranges(rel, ranges),
+            StoreBackend::Cloud(c) => c.get_ranges_bytes(rel, ranges),
+        }
+    }
+
+    pub fn put_many(
+        &self,
+        items: Vec<(String, Bytes, bool)>,
+        concurrency: usize,
+    ) -> Ldv2Result<Vec<PutResultMeta>> {
+        let _ = concurrency;
+        match &self.backend {
+            StoreBackend::Local(l) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (rel, data, _) in items {
+                    out.push(l.atomic_write(&rel, &data)?);
+                }
+                Ok(out)
+            }
+            #[cfg(feature = "cloud")]
+            StoreBackend::Cloud(c) => c.put_many(items, concurrency),
+        }
+    }
+
+    pub fn get_many(&self, rels: &[String], concurrency: usize) -> Ldv2Result<Vec<Bytes>> {
+        let _ = concurrency;
+        match &self.backend {
+            StoreBackend::Local(l) => {
+                let mut out = Vec::with_capacity(rels.len());
+                for rel in rels {
+                    out.push(Bytes::from(l.get(rel)?.data));
+                }
+                Ok(out)
+            }
+            #[cfg(feature = "cloud")]
+            StoreBackend::Cloud(c) => c.get_many(rels, concurrency),
+        }
+    }
+
+    pub fn delete_many(&self, rels: &[String], concurrency: usize) -> Ldv2Result<()> {
+        let _ = concurrency;
+        match &self.backend {
+            StoreBackend::Local(l) => {
+                for rel in rels {
+                    l.delete(rel)?;
+                }
+                Ok(())
+            }
+            #[cfg(feature = "cloud")]
+            StoreBackend::Cloud(c) => c.delete_many(rels, concurrency),
         }
     }
 
@@ -1340,30 +1551,96 @@ impl Ldv2Store {
         tail_start: u64,
         chunk_bytes: u64,
     ) -> Ldv2Result<HeaderTailFetch> {
-        let bufs = self.get_ranges_raw(
+        let mut bufs = self.get_ranges_bytes(
             rel,
             &[
                 ByteRange::new(0, FILE_HEADER_SIZE as u64),
                 ByteRange::new(tail_start, chunk_bytes),
             ],
         )?;
-        let bytes_fetched = (bufs[0].len() + bufs[1].len()) as u64;
+        let tail_bytes = bufs.pop().unwrap_or_default();
+        let hdr_bytes = bufs.pop().unwrap_or_default();
+        let bytes_fetched = (hdr_bytes.len() + tail_bytes.len()) as u64;
         Ok(HeaderTailFetch {
-            hdr_bytes: bufs[0].clone(),
+            hdr_bytes,
             tail_off: tail_start,
-            tail_bytes: bufs[1].clone(),
+            tail_bytes,
             bytes_fetched,
             http_reqs: 2,
         })
     }
 
-    /// Contract 3 §1.2 Range-Planned Remote Column Projection:
-    /// - Hits NVMe `NodeCache` with 0 HTTP requests if the full chunk is already cached.
-    /// - For chunks above the small-chunk threshold, fetches only the 64B header + tail footer
-    ///   (1 coalesced HTTP/2 call), plans exact column byte ranges via `plan_ranges`, and:
-    ///   - if requested columns cover `< 70%` of the chunk, fetches ONLY the needed column byte
-    ///     ranges over parallel HTTP/2 `Range:` GETs (skipping unused columns completely!);
-    ///   - if `>= 70%`, collapses to 1 full-chunk GET (populating `NodeCache` if configured).
+    /// Attempts a zero-copy `mmap` hit in `NodeCache` (on Unix) before falling back to verified
+    /// `try_get_exact`. Returns `Ok(Some(reader))` on hit.
+    fn try_open_cached_full_chunk(
+        &self,
+        cache: &NodeCache,
+        cache_key: &str,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<Option<ChunkReaderV2>> {
+        if let Some((mmap, payload_len)) = cache.try_mmap_verified_entry(cache_key)? {
+            match ChunkReaderV2::open_mmap_slice_with_options(
+                mmap,
+                payload_len,
+                key_ring,
+                require_encryption,
+            ) {
+                Ok(reader) => return Ok(Some(reader)),
+                Err(Ldv2Error::Corruption(_)) | Err(Ldv2Error::InvalidFormat(_)) => {
+                    // Corrupt cached file detected by Header/Footer CRC -> evict & fall back to remote.
+                    cache.remove_exact(cache_key);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(full) = cache.try_get_exact(cache_key)? {
+            let reader =
+                ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption)?;
+            return Ok(Some(reader));
+        }
+        Ok(None)
+    }
+
+    /// Selects `DirSpanEntry` spans covering all requested `col_flids` for 1-RTT projection.
+    fn select_dir_spans_for_flids(
+        dir_spans: &[DirSpanEntry],
+        col_flids: &[usize],
+    ) -> Option<Vec<DirSpanEntry>> {
+        if dir_spans.is_empty() || col_flids.is_empty() {
+            return None;
+        }
+        let mut selected: Vec<DirSpanEntry> = Vec::with_capacity(col_flids.len());
+        let mut need_groups = false;
+        for &flid in col_flids {
+            let Ok(cid) = u32::try_from(flid) else {
+                return None;
+            };
+            if let Some(sp) = dir_spans.iter().find(|s| s.kind == 0 && s.id == cid) {
+                selected.push(*sp);
+            } else {
+                need_groups = true;
+            }
+        }
+        if need_groups {
+            let mut found_group = false;
+            for sp in dir_spans.iter().filter(|s| s.kind == 1) {
+                selected.push(*sp);
+                found_group = true;
+            }
+            if !found_group {
+                return None;
+            }
+        }
+        if selected.is_empty() {
+            None
+        } else {
+            Some(selected)
+        }
+    }
+
+    /// Contract 3 §1.2 Range-Planned Remote Column Projection (default 2-RTT entry point).
     #[allow(clippy::too_many_arguments)]
     pub fn read_chunk_columns_remote(
         &self,
@@ -1373,6 +1650,44 @@ impl Ldv2Store {
         col_flids: &[usize],
         fallback_names: &[String],
         row_indices: Option<&[u32]>,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
+        self.read_chunk_columns_remote_with_spans(
+            rel,
+            cache_key,
+            chunk_bytes_hint,
+            col_flids,
+            fallback_names,
+            row_indices,
+            None,
+            0,
+            0,
+            key_ring,
+            require_encryption,
+        )
+    }
+
+    /// Contract 3 §1.2 Range-Planned Remote Column Projection with **1-RTT `DirSpanEntry` fast path**:
+    /// - Hits NVMe `NodeCache` via zero-copy `mmap` with 0 HTTP requests when cached.
+    /// - When `LDPG` `dir_spans` + `(footer_off, footer_len)` are provided:
+    ///   - Runs `plan_full_projection` immediately before any network I/O;
+    ///   - If `collapsed_to_full_object`, issues **1 single full-chunk GET** (no header+tail RTT!);
+    ///   - Otherwise, issues **1 single parallel `get_ranges`** covering `[0..64]`,
+    ///     `[footer_off..chunk_bytes]`, and the uncached column spans (**1 RTT total**!).
+    /// - Falls back seamlessly to header+tail discovery when `dir_spans` are absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_chunk_columns_remote_with_spans(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        chunk_bytes_hint: u64,
+        col_flids: &[usize],
+        fallback_names: &[String],
+        row_indices: Option<&[u32]>,
+        dir_spans: Option<&[DirSpanEntry]>,
+        footer_off: u64,
+        footer_len: u32,
         key_ring: Option<&KeyRing>,
         require_encryption: bool,
     ) -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
@@ -1404,13 +1719,19 @@ impl Ldv2Store {
             }
         };
 
-        // 1. Fast NVMe NodeCache full-chunk hit -> ZERO HTTP requests!
+        // 1. Fast NVMe NodeCache zero-copy full-chunk hit -> ZERO HTTP requests!
         if let Some(cache) = &self.cache {
-            if let Some(full) = cache.try_get_exact(cache_key)? {
-                let reader =
-                    ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption)?;
-                let cols = decode_from_reader(&reader)?;
-                return Ok((cols, 0, 0));
+            if let Some(reader) =
+                self.try_open_cached_full_chunk(cache, cache_key, key_ring, require_encryption)?
+            {
+                match decode_from_reader(&reader) {
+                    Ok(cols) => return Ok((cols, 0, 0)),
+                    Err(Ldv2Error::Corruption(_)) => {
+                        // Corrupt cached body detected by frame/stripe CRC -> evict & re-fetch from remote.
+                        cache.remove_exact(cache_key);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
 
@@ -1431,34 +1752,182 @@ impl Ldv2Store {
             planner_cfg.min_range_chunk_bytes.max(128 * 1024)
         };
 
-        // 2. Small chunks or caller requesting all columns: single full-chunk GET.
-        // Validate chunk integrity / AEAD / require_encryption BEFORE caching in NodeCache!
+        // 2. Small chunks or caller requesting all columns: single full-chunk GET (zero-copy Bytes).
         if chunk_bytes <= small_threshold || col_flids.is_empty() {
-            let (full, from_cache) = match &self.cache {
-                Some(cache) => match cache.try_get_exact(cache_key)? {
-                    Some(hit) => (hit, true),
-                    None => (self.get(rel)?.data, false),
-                },
-                None => (self.get(rel)?.data, false),
-            };
-            let fetched = if from_cache { 0 } else { full.len() as u64 };
-            let reqs = usize::from(!from_cache);
-            let reader =
-                ChunkReaderV2::open_bytes_with_options(full.clone(), key_ring, require_encryption)?;
+            let (full, _) = self.get_bytes(rel)?;
+            let fetched = full.len() as u64;
+            let reader = ChunkReaderV2::open_bytes_shared_with_options(
+                full.clone(),
+                key_ring,
+                require_encryption,
+            )?;
             let cols = decode_from_reader(&reader)?;
-            if !from_cache {
-                if let Some(cache) = &self.cache {
-                    let _ = cache.put_verified_exact(cache_key, &full);
-                }
+            if let Some(cache) = &self.cache {
+                let _ = cache.put_verified_exact(cache_key, &full);
             }
-            return Ok((cols, fetched, reqs));
+            return Ok((cols, fetched, 1));
         }
 
-        // 3. Fetch 64B FileHeader + <=8 KiB tail (typical LDV2 footer is ~1-2 KiB; larger footers fetch remainder).
         const TAIL_PROBE: u64 = 8 * 1024;
         const MAX_FOOTER_BYTES: u64 = 64 * 1024 * 1024;
-        let tail_start = chunk_bytes.saturating_sub(TAIL_PROBE);
         let hdr_cache_key = format!("hdr:{cache_key}");
+
+        // 2.5. 1-RTT DirSpanEntry Fast Path (Contract 3 §1.2):
+        // Uses `LDPG` span metadata + `(footer_off, footer_len)` directly — eliminates RTT #1!
+        if let Some(spans) = dir_spans {
+            let footer_hint_valid = footer_off >= FILE_HEADER_SIZE as u64
+                && footer_off < chunk_bytes
+                && footer_len > 0
+                && (footer_len as u64) <= MAX_FOOTER_BYTES
+                && footer_off.saturating_add(footer_len as u64) <= chunk_bytes;
+            if footer_hint_valid {
+                if let Some(selected_spans) = Self::select_dir_spans_for_flids(spans, col_flids) {
+                    let plan = plan_full_projection(&selected_spans, chunk_bytes, planner_cfg);
+                    if plan.collapsed_to_full_object {
+                        // 1 RTT, 1 HTTP GET instead of 3!
+                        let (full, _) = self.get_bytes(rel)?;
+                        let fetched = full.len() as u64;
+                        let reader = ChunkReaderV2::open_bytes_shared_with_options(
+                            full.clone(),
+                            key_ring,
+                            require_encryption,
+                        )?;
+                        let cols = decode_from_reader(&reader)?;
+                        if let Some(cache) = &self.cache {
+                            let _ = cache.put_verified_exact(cache_key, &full);
+                        }
+                        return Ok((cols, fetched, 1));
+                    }
+
+                    // 1 RTT parallel get_ranges covering header + exact footer + uncached column spans,
+                    // coalescing adjacent header/span and span/footer ranges within `coalesce_gap`!
+                    let mut raw_misses: Vec<ByteRange> = Vec::with_capacity(2 + plan.ranges.len());
+                    let mut segments: Vec<(u64, Bytes)> = Vec::with_capacity(2 + plan.ranges.len());
+
+                    let mut have_hdr = false;
+                    if let Some(cache) = &self.cache {
+                        if let Some(packed) = cache.try_get_exact(&hdr_cache_key)? {
+                            if packed.len() >= FILE_HEADER_SIZE + 8 {
+                                let t_off = u64::from_le_bytes(
+                                    packed[FILE_HEADER_SIZE..FILE_HEADER_SIZE + 8]
+                                        .try_into()
+                                        .unwrap(),
+                                );
+                                if t_off <= footer_off {
+                                    let pb = Bytes::from(packed);
+                                    segments.push((0u64, pb.slice(..FILE_HEADER_SIZE)));
+                                    segments.push((t_off, pb.slice(FILE_HEADER_SIZE + 8..)));
+                                    have_hdr = true;
+                                }
+                            }
+                        }
+                    }
+                    if !have_hdr {
+                        raw_misses.push(ByteRange::new(0, FILE_HEADER_SIZE as u64));
+                        raw_misses.push(ByteRange::new(footer_off, chunk_bytes));
+                    }
+                    let mut uncached_span_ranges: Vec<(ByteRange, String)> =
+                        Vec::with_capacity(plan.ranges.len());
+                    for r in &plan.ranges {
+                        let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
+                        if let Some(cache) = &self.cache {
+                            if let Some(hit) = cache.try_get_exact(&sk)? {
+                                segments.push((r.start, Bytes::from(hit)));
+                                continue;
+                            }
+                        }
+                        raw_misses.push(*r);
+                        uncached_span_ranges.push((*r, sk));
+                    }
+
+                    let mut bytes_fetched: u64 = 0;
+                    let mut http_reqs: usize = 0;
+                    let mut fetched_hdr: Option<Bytes> = None;
+                    let mut fetched_tail: Option<(u64, Bytes)> = None;
+                    let mut unverified_spans: Vec<(String, Bytes)> = Vec::new();
+
+                    if !raw_misses.is_empty() {
+                        let merged_plan = plan_ranges(&raw_misses, chunk_bytes, planner_cfg);
+                        if merged_plan.collapsed_to_full_object {
+                            let (full, _) = self.get_bytes(rel)?;
+                            bytes_fetched = full.len() as u64;
+                            http_reqs = 1;
+                            let reader = ChunkReaderV2::open_bytes_shared_with_options(
+                                full.clone(),
+                                key_ring,
+                                require_encryption,
+                            )?;
+                            let cols = decode_from_reader(&reader)?;
+                            if let Some(cache) = &self.cache {
+                                let _ = cache.put_verified_exact(cache_key, &full);
+                            }
+                            return Ok((cols, bytes_fetched, http_reqs));
+                        }
+                        http_reqs = merged_plan.ranges.len();
+                        let fetched_bufs = self.get_ranges_bytes(rel, &merged_plan.ranges)?;
+                        let mut fetched_segs: Vec<(u64, Bytes)> =
+                            Vec::with_capacity(fetched_bufs.len());
+                        for (r, buf) in merged_plan.ranges.iter().zip(fetched_bufs) {
+                            bytes_fetched += buf.len() as u64;
+                            if !have_hdr && r.start == 0 && buf.len() >= FILE_HEADER_SIZE {
+                                fetched_hdr = Some(buf.slice(..FILE_HEADER_SIZE));
+                            }
+                            if !have_hdr
+                                && r.start <= footer_off
+                                && r.end >= chunk_bytes
+                                && (footer_off - r.start) as usize <= buf.len()
+                            {
+                                let rel_off = (footer_off - r.start) as usize;
+                                fetched_tail = Some((footer_off, buf.slice(rel_off..)));
+                            }
+                            fetched_segs.push((r.start, buf));
+                        }
+                        for (sr, sk) in &uncached_span_ranges {
+                            for (seg_start, seg_buf) in &fetched_segs {
+                                let seg_end = seg_start.saturating_add(seg_buf.len() as u64);
+                                if *seg_start <= sr.start && sr.end <= seg_end {
+                                    let lo = (sr.start - *seg_start) as usize;
+                                    let hi = (sr.end - *seg_start) as usize;
+                                    unverified_spans.push((sk.clone(), seg_buf.slice(lo..hi)));
+                                    break;
+                                }
+                            }
+                        }
+                        segments.extend(fetched_segs);
+                    }
+
+                    // Verify header + footer + all column CRCs/AEAD BEFORE caching!
+                    if let Ok(sparse_reader) = ChunkReaderV2::open_sparse_bytes_with_options(
+                        chunk_bytes,
+                        segments,
+                        key_ring,
+                        require_encryption,
+                    ) {
+                        if let Ok(cols) = decode_from_reader(&sparse_reader) {
+                            if let Some(cache) = &self.cache {
+                                if let (Some(h), Some((t_off, t_buf))) = (fetched_hdr, fetched_tail)
+                                {
+                                    let mut packed =
+                                        Vec::with_capacity(FILE_HEADER_SIZE + 8 + t_buf.len());
+                                    packed.extend_from_slice(&h);
+                                    packed.extend_from_slice(&t_off.to_le_bytes());
+                                    packed.extend_from_slice(&t_buf);
+                                    let _ = cache.put_verified_exact(&hdr_cache_key, &packed);
+                                }
+                                for (sk, buf) in unverified_spans {
+                                    let _ = cache.put_verified_exact(&sk, &buf);
+                                }
+                            }
+                            return Ok((cols, bytes_fetched, http_reqs));
+                        }
+                    }
+                    // If the hint was stale/incomplete (e.g. grouped column mismatch), fall through cleanly to standard discovery.
+                }
+            }
+        }
+
+        // 3. Standard discovery: fetch 64B FileHeader + <=8 KiB tail.
+        let tail_start = chunk_bytes.saturating_sub(TAIL_PROBE);
         let mut bytes_fetched: u64 = 0;
         let mut http_reqs: usize = 0;
 
@@ -1468,14 +1937,17 @@ impl Ldv2Store {
         };
         let (hdr_bytes, mut tail_off, mut tail_bytes) = match cached_hdr {
             Some(packed) if packed.len() >= FILE_HEADER_SIZE + 8 => {
-                let h = packed[..FILE_HEADER_SIZE].to_vec();
                 let t_off = u64::from_le_bytes(
                     packed[FILE_HEADER_SIZE..FILE_HEADER_SIZE + 8]
                         .try_into()
                         .unwrap(),
                 );
-                let t_buf = packed[FILE_HEADER_SIZE + 8..].to_vec();
-                (h, t_off, t_buf)
+                let pb = Bytes::from(packed);
+                (
+                    pb.slice(..FILE_HEADER_SIZE),
+                    t_off,
+                    pb.slice(FILE_HEADER_SIZE + 8..),
+                )
             }
             _ => {
                 let fetched = self.fetch_header_and_tail(rel, tail_start, chunk_bytes)?;
@@ -1526,13 +1998,13 @@ impl Ldv2Store {
                 combined.extend_from_slice(&extra);
                 combined.extend_from_slice(&tail_bytes);
                 tail_off = needed_footer_off;
-                tail_bytes = combined;
+                tail_bytes = Bytes::from(combined);
             }
         }
 
         // Validate FileHeader + FileTrailer + Footer CRC32C / HMAC-SHA256 + require_encryption
         // BEFORE persisting `hdr:{cache_key}` in NodeCache (prevents remote cache poisoning!).
-        let header_reader = ChunkReaderV2::open_sparse_with_options(
+        let header_reader = ChunkReaderV2::open_sparse_bytes_with_options(
             chunk_bytes,
             vec![(0, hdr_bytes.clone()), (tail_off, tail_bytes.clone())],
             key_ring,
@@ -1565,49 +2037,42 @@ impl Ldv2Store {
 
         let plan = plan_ranges(&needed_ranges, chunk_bytes, planner_cfg);
         if plan.collapsed_to_full_object {
-            // Requested columns cover >= 70% of chunk -> single full-chunk GET; verify BEFORE caching.
-            let (full, from_cache) = match &self.cache {
-                Some(cache) => match cache.try_get_exact(cache_key)? {
-                    Some(hit) => (hit, true),
-                    None => (self.get(rel)?.data, false),
-                },
-                None => (self.get(rel)?.data, false),
-            };
-            if !from_cache {
-                bytes_fetched += full.len() as u64;
-                http_reqs += 1;
-            }
-            let reader =
-                ChunkReaderV2::open_bytes_with_options(full.clone(), key_ring, require_encryption)?;
+            // Requested columns cover >= 70% of chunk -> single full-chunk GET (zero-copy Bytes).
+            let (full, _) = self.get_bytes(rel)?;
+            bytes_fetched += full.len() as u64;
+            http_reqs += 1;
+            let reader = ChunkReaderV2::open_bytes_shared_with_options(
+                full.clone(),
+                key_ring,
+                require_encryption,
+            )?;
             let cols = decode_from_reader(&reader)?;
-            if !from_cache {
-                if let Some(cache) = &self.cache {
-                    let _ = cache.put_verified_exact(cache_key, &full);
-                }
+            if let Some(cache) = &self.cache {
+                let _ = cache.put_verified_exact(cache_key, &full);
             }
             return Ok((cols, bytes_fetched, http_reqs));
         }
 
-        // Sparse column projection -> fetch ONLY coalesced needed byte ranges!
+        // Sparse column projection -> fetch ONLY coalesced needed byte ranges (zero-copy Bytes)!
         let mut segments = Vec::with_capacity(2 + plan.ranges.len());
         segments.push((0u64, hdr_bytes));
         segments.push((tail_off, tail_bytes));
-        let mut unverified_spans: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut unverified_spans: Vec<(String, Bytes)> = Vec::new();
 
         if let Some(cache) = &self.cache {
             let mut misses: Vec<ByteRange> = Vec::new();
-            let mut hit_segs: Vec<(u64, Vec<u8>)> = Vec::new();
+            let mut hit_segs: Vec<(u64, Bytes)> = Vec::new();
             for r in &plan.ranges {
                 let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
                 if let Some(hit) = cache.try_get_exact(&sk)? {
-                    hit_segs.push((r.start, hit));
+                    hit_segs.push((r.start, Bytes::from(hit)));
                 } else {
                     misses.push(*r);
                 }
             }
             segments.extend(hit_segs);
             if !misses.is_empty() {
-                let fetched_bufs = self.get_ranges_raw(rel, &misses)?;
+                let fetched_bufs = self.get_ranges_bytes(rel, &misses)?;
                 http_reqs += misses.len();
                 for (r, buf) in misses.into_iter().zip(fetched_bufs) {
                     bytes_fetched += buf.len() as u64;
@@ -1617,7 +2082,7 @@ impl Ldv2Store {
                 }
             }
         } else {
-            let fetched_bufs = self.get_ranges_raw(rel, &plan.ranges)?;
+            let fetched_bufs = self.get_ranges_bytes(rel, &plan.ranges)?;
             http_reqs += plan.ranges.len();
             for (r, buf) in plan.ranges.into_iter().zip(fetched_bufs) {
                 bytes_fetched += buf.len() as u64;
@@ -1625,7 +2090,7 @@ impl Ldv2Store {
             }
         }
 
-        let sparse_reader = ChunkReaderV2::open_sparse_with_options(
+        let sparse_reader = ChunkReaderV2::open_sparse_bytes_with_options(
             chunk_bytes,
             segments,
             key_ring,
@@ -1639,6 +2104,35 @@ impl Ldv2Store {
             }
         }
         Ok((cols, bytes_fetched, http_reqs))
+    }
+
+    /// Opens and verifies a ready `ChunkReaderV2` from `NodeCache` or remote storage (used by
+    /// `Ldv2Prefetcher` to pre-stage upcoming chunks off the worker's critical path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_chunk_reader_remote(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<ChunkReaderV2> {
+        if let Some(cache) = &self.cache {
+            if let Some(reader) =
+                self.try_open_cached_full_chunk(cache, cache_key, key_ring, require_encryption)?
+            {
+                return Ok(reader);
+            }
+        }
+        let (full, _) = self.get_bytes(rel)?;
+        let reader = ChunkReaderV2::open_bytes_shared_with_options(
+            full.clone(),
+            key_ring,
+            require_encryption,
+        )?;
+        if let Some(cache) = &self.cache {
+            let _ = cache.put_verified_exact(cache_key, &full);
+        }
+        Ok(reader)
     }
 
     /// Executes Contract 3 §1.2 Range Planner coalescing + parallel HTTP/2 `object_store::get_ranges`
@@ -1705,6 +2199,7 @@ impl Ldv2Store {
     }
 
     pub fn put(&self, rel: &str, data: Vec<u8>, no_cache: bool) -> Ldv2Result<PutResultMeta> {
+        let _ = no_cache;
         match &self.backend {
             StoreBackend::Local(l) => l.atomic_write(rel, &data),
             #[cfg(feature = "cloud")]
@@ -1718,6 +2213,7 @@ impl Ldv2Store {
         data: Vec<u8>,
         no_cache: bool,
     ) -> Ldv2Result<PutResultMeta> {
+        let _ = no_cache;
         match &self.backend {
             StoreBackend::Local(l) => l.put_if_not_exists(rel, &data),
             #[cfg(feature = "cloud")]
@@ -1733,6 +2229,7 @@ impl Ldv2Store {
         expected_version: Option<String>,
         no_cache: bool,
     ) -> Ldv2Result<PutResultMeta> {
+        let _ = (&expected_version, no_cache);
         match &self.backend {
             StoreBackend::Local(l) => l.put_if_match(rel, &data, expected_etag.as_deref()),
             #[cfg(feature = "cloud")]
@@ -1809,5 +2306,221 @@ impl Ldv2Store {
         )?;
         let _ = self.delete(&probe);
         Ok(())
+    }
+}
+
+// =============================================================================
+// Bounded Async Chunk Prefetcher & Uploader (Tokio-backed, Fork-Safe)
+// =============================================================================
+
+#[cfg(feature = "cloud")]
+type PrefetchHandle = tokio::task::JoinHandle<Ldv2Result<Arc<ChunkReaderV2>>>;
+#[cfg(not(feature = "cloud"))]
+type PrefetchHandle = std::thread::JoinHandle<Ldv2Result<Arc<ChunkReaderV2>>>;
+
+/// Bounded asynchronous chunk prefetcher backed by `Ldv2Store`'s Tokio runtime.
+/// Overlaps upcoming cloud/NVMe chunk fetch + verification with GPU/worker batch consumption.
+pub struct Ldv2Prefetcher {
+    store: Arc<Ldv2Store>,
+    key_ring: Option<Arc<KeyRing>>,
+    require_encryption: bool,
+    max_inflight: usize,
+    owner_pid: u32,
+    tasks: Mutex<HashMap<usize, PrefetchHandle>>,
+}
+
+impl Ldv2Prefetcher {
+    pub fn new(
+        store: Arc<Ldv2Store>,
+        key_ring: Option<Arc<KeyRing>>,
+        require_encryption: bool,
+        max_inflight: usize,
+    ) -> Self {
+        Self {
+            store,
+            key_ring,
+            require_encryption,
+            max_inflight: max_inflight.clamp(1, 32),
+            owner_pid: std::process::id(),
+            tasks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn schedule(&self, key: usize, rel_path: String, cache_key: String) -> Ldv2Result<bool> {
+        if std::process::id() != self.owner_pid {
+            return Ok(false);
+        }
+        let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(&key) || guard.len() >= self.max_inflight {
+            return Ok(false);
+        }
+        let store = Arc::clone(&self.store);
+        let kr = self.key_ring.clone();
+        let req_enc = self.require_encryption;
+        #[cfg(feature = "cloud")]
+        let handle = {
+            let rt = fork_safe_runtime()?;
+            rt.spawn_blocking(move || {
+                store
+                    .open_chunk_reader_remote(&rel_path, &cache_key, kr.as_deref(), req_enc)
+                    .map(Arc::new)
+            })
+        };
+        #[cfg(not(feature = "cloud"))]
+        let handle = std::thread::Builder::new()
+            .name("ldv2-prefetch".into())
+            .spawn(move || {
+                store
+                    .open_chunk_reader_remote(&rel_path, &cache_key, kr.as_deref(), req_enc)
+                    .map(Arc::new)
+            })
+            .map_err(|e| Ldv2Error::Io(format!("failed to spawn prefetcher thread: {e}")))?;
+        guard.insert(key, handle);
+        Ok(true)
+    }
+
+    pub fn take_reader(&self, key: usize) -> Ldv2Result<Option<Arc<ChunkReaderV2>>> {
+        if std::process::id() != self.owner_pid {
+            return Ok(None);
+        }
+        let handle = {
+            let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&key)
+        };
+        let Some(handle) = handle else {
+            return Ok(None);
+        };
+        #[cfg(feature = "cloud")]
+        {
+            let rt = fork_safe_runtime()?;
+            let res = rt
+                .block_on(handle)
+                .map_err(|e| Ldv2Error::Io(format!("prefetch task failed: {e}")))??;
+            Ok(Some(res))
+        }
+        #[cfg(not(feature = "cloud"))]
+        {
+            let res = handle
+                .join()
+                .map_err(|_| Ldv2Error::Io("prefetch thread panicked".into()))??;
+            Ok(Some(res))
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        if std::process::id() != self.owner_pid {
+            return;
+        }
+        let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "cloud")]
+        for (_, h) in guard.drain() {
+            h.abort();
+        }
+        #[cfg(not(feature = "cloud"))]
+        guard.clear();
+    }
+}
+
+impl Drop for Ldv2Prefetcher {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
+#[cfg(feature = "cloud")]
+type UploadHandle = tokio::task::JoinHandle<Ldv2Result<PutResultMeta>>;
+#[cfg(not(feature = "cloud"))]
+type UploadHandle = std::thread::JoinHandle<Ldv2Result<PutResultMeta>>;
+
+/// Bounded async upload queue that overlaps `.ld2` chunk PUTs with packing/compressing the next chunk.
+pub struct Ldv2AsyncUploader {
+    store: Arc<Ldv2Store>,
+    max_inflight: usize,
+    owner_pid: u32,
+    inflight: Mutex<std::collections::VecDeque<UploadHandle>>,
+}
+
+impl Ldv2AsyncUploader {
+    pub fn new(store: Arc<Ldv2Store>, max_inflight: usize) -> Self {
+        Self {
+            store,
+            max_inflight: max_inflight.clamp(1, 16),
+            owner_pid: std::process::id(),
+            inflight: Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    fn join_one(handle: UploadHandle) -> Ldv2Result<PutResultMeta> {
+        #[cfg(feature = "cloud")]
+        {
+            let rt = fork_safe_runtime()?;
+            rt.block_on(handle)
+                .map_err(|e| Ldv2Error::Io(format!("async upload task failed: {e}")))?
+        }
+        #[cfg(not(feature = "cloud"))]
+        {
+            handle
+                .join()
+                .map_err(|_| Ldv2Error::Io("async upload thread panicked".into()))?
+        }
+    }
+
+    pub fn submit(&self, rel_path: String, data: Vec<u8>, no_cache: bool) -> Ldv2Result<()> {
+        if self.store.is_local() || std::process::id() != self.owner_pid {
+            self.store.put(&rel_path, data, no_cache)?;
+            return Ok(());
+        }
+        // Apply backpressure: if at capacity, await the oldest in-flight upload first.
+        let oldest = {
+            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= self.max_inflight {
+                guard.pop_front()
+            } else {
+                None
+            }
+        };
+        if let Some(h) = oldest {
+            Self::join_one(h)?;
+        }
+
+        let store = Arc::clone(&self.store);
+        #[cfg(feature = "cloud")]
+        let handle = {
+            let rt = fork_safe_runtime()?;
+            rt.spawn_blocking(move || store.put(&rel_path, data, no_cache))
+        };
+        #[cfg(not(feature = "cloud"))]
+        let handle = std::thread::Builder::new()
+            .name("ldv2-upload".into())
+            .spawn(move || store.put(&rel_path, data, no_cache))
+            .map_err(|e| Ldv2Error::Io(format!("failed to spawn upload thread: {e}")))?;
+
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(handle);
+        Ok(())
+    }
+
+    pub fn flush(&self) -> Ldv2Result<()> {
+        if std::process::id() != self.owner_pid {
+            return Ok(());
+        }
+        let handles: Vec<UploadHandle> = {
+            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain(..).collect()
+        };
+        let mut first_err: Option<Ldv2Error> = None;
+        for h in handles {
+            if let Err(e) = Self::join_one(h) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }

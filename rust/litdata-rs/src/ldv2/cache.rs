@@ -20,11 +20,14 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 #[cfg(not(target_os = "linux"))]
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
+#[cfg(unix)]
+use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -176,9 +179,10 @@ pub struct NodeCache {
     flight_lock_path: PathBuf,
     pub block_size: u64,
     pub max_bytes: u64,
-    pub stats: CacheStats,
-    approx_bytes: AtomicU64,
+    pub stats: Arc<CacheStats>,
+    approx_bytes: Arc<AtomicU64>,
     write_ops: AtomicU64,
+    evict_in_flight: Arc<AtomicBool>,
 }
 
 impl NodeCache {
@@ -237,9 +241,10 @@ impl NodeCache {
             flight_lock_path,
             block_size: block_size.max(4096),
             max_bytes,
-            stats: CacheStats::default(),
-            approx_bytes: AtomicU64::new(0),
+            stats: Arc::new(CacheStats::default()),
+            approx_bytes: Arc::new(AtomicU64::new(0)),
             write_ops: AtomicU64::new(0),
+            evict_in_flight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -352,7 +357,39 @@ impl NodeCache {
         let approx = self.approx_bytes.fetch_add(entry_sz, Ordering::Relaxed) + entry_sz;
         let ops = self.write_ops.fetch_add(1, Ordering::Relaxed) + 1;
         if self.max_bytes > 0 && (approx > self.max_bytes || ops.is_multiple_of(64)) {
-            let _ = self.evict_preserving(None, Some(path));
+            // For small test caches (< 1 MiB) or hard-cap 2x overrun, evict synchronously for deterministic bounds.
+            // For normal production NVMe caches (>= 1 MiB), offload directory walking to a single coalesced
+            // background thread so hot remote reads never stall on 256-shard readdir+stat!
+            if self.max_bytes < 1024 * 1024 || approx > self.max_bytes.saturating_mul(2) {
+                let _ = self.evict_preserving(None, Some(path));
+            } else if self
+                .evict_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let root = self.root.clone();
+                let budget = self.max_bytes;
+                let preserve_owned = path.to_path_buf();
+                let approx_ref = Arc::clone(&self.approx_bytes);
+                let stats_ref = Arc::clone(&self.stats);
+                let flag_ref = Arc::clone(&self.evict_in_flight);
+                let spawned = std::thread::Builder::new()
+                    .name("ldv2-cache-evict".into())
+                    .spawn(move || {
+                        let _ = evict_dir_preserving(
+                            &root,
+                            budget,
+                            Some(preserve_owned.as_path()),
+                            &approx_ref,
+                            &stats_ref,
+                        );
+                        flag_ref.store(false, Ordering::Release);
+                    });
+                if spawned.is_err() {
+                    self.evict_in_flight.store(false, Ordering::Release);
+                    let _ = self.evict_preserving(None, Some(path));
+                }
+            }
         }
         Ok(())
     }
@@ -363,6 +400,79 @@ impl NodeCache {
         let key_hash = blake3_128(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
         self.write_entry_atomic(&path, payload)
+    }
+
+    /// Removes a specific cached entry (e.g. if a zero-copy mmap read detects corruption).
+    pub fn remove_exact(&self, cache_key: &str) {
+        let key_hash = blake3_128(cache_key.as_bytes());
+        let path = self.entry_path(&key_hash);
+        if fs::remove_file(&path).is_ok() {
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Zero-copy `mmap` lookup for immutable full-chunk `.ldcb` entries whose payload integrity is
+    /// verified by `ChunkReaderV2` (Header + Footer CRC32C/HMAC + per-frame/stripe CRCs/AEAD).
+    /// Avoids a 64 MB heap allocation and 64 MB `xxh3_64` re-hash on every cache hit!
+    #[cfg(unix)]
+    pub fn try_mmap_verified_entry(
+        &self,
+        cache_key: &str,
+    ) -> Ldv2Result<Option<(Arc<Mmap>, usize)>> {
+        let key_hash = blake3_128(cache_key.as_bytes());
+        let path = self.entry_path(&key_hash);
+        let f = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Ldv2Error::Io(e.to_string())),
+        };
+        let meta = f.metadata()?;
+        let len = meta.len() as usize;
+        if len < CACHE_FOOTER_SIZE {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let payload_len = len - CACHE_FOOTER_SIZE;
+        let mmap = unsafe { memmap2::MmapOptions::new().map(&f)? };
+        let footer = &mmap[payload_len..];
+        let magic = &footer[0..4];
+        let ver_flags = u32::from_le_bytes(footer[4..8].try_into().unwrap());
+        if magic != CACHE_FOOTER_MAGIC || ver_flags != CACHE_FOOTER_VER_FLAGS {
+            drop(mmap);
+            drop(f);
+            let _ = fs::remove_file(&path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        // Best-effort LRU touch when entry mtime is older than 60s.
+        if let Ok(mt) = meta.modified() {
+            let now = SystemTime::now();
+            if now.duration_since(mt).unwrap_or_default() >= Duration::from_secs(60) {
+                if let Ok(wf) = OpenOptions::new().write(true).open(&path) {
+                    let _ = wf.set_modified(now);
+                }
+            }
+        }
+        self.stats
+            .cache_hit_bytes
+            .fetch_add(payload_len as u64, Ordering::Relaxed);
+        Ok(Some((Arc::new(mmap), payload_len)))
+    }
+
+    #[cfg(not(unix))]
+    pub fn try_mmap_verified_entry(
+        &self,
+        _cache_key: &str,
+    ) -> Ldv2Result<Option<(Arc<memmap2::Mmap>, usize)>> {
+        Ok(None)
     }
 
     /// Lock-free verified lookup of a cached entry without fetching on miss.
@@ -567,86 +677,99 @@ impl NodeCache {
         preserve: Option<&Path>,
     ) -> Ldv2Result<u64> {
         let budget = target_bytes.unwrap_or(self.max_bytes);
-        let now = SystemTime::now();
-        let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-        let mut total = 0u64;
-
-        for shard in fs::read_dir(&self.root)? {
-            let shard = shard?;
-            if !shard.file_type()?.is_dir() {
-                continue;
-            }
-            for item in fs::read_dir(shard.path())? {
-                let item = item?;
-                let path = item.path();
-                let name = item.file_name();
-                let name_str = name.to_string_lossy();
-                let meta = match item.metadata() {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-
-                // Clean up abandoned .tmp.<pid>.* only if > 1h old AND pid not alive
-                if let Some(rest) = name_str.strip_prefix(".tmp.") {
-                    let age = now.duration_since(mtime).unwrap_or_default();
-                    #[cfg(unix)]
-                    let alive = rest
-                        .split('.')
-                        .next()
-                        .and_then(|s| s.parse::<i32>().ok())
-                        .filter(|&pid| pid > 0)
-                        .is_some_and(|pid| {
-                            let rc = unsafe { libc::kill(pid, 0) };
-                            rc == 0
-                                || std::io::Error::last_os_error().raw_os_error()
-                                    == Some(libc::EPERM)
-                        });
-                    #[cfg(not(unix))]
-                    let alive = {
-                        let _ = rest;
-                        false
-                    };
-                    if age > Duration::from_secs(3600) && !alive {
-                        let _ = fs::remove_file(&path);
-                    }
-                    continue;
-                }
-
-                if name_str.ends_with(".ldcb") {
-                    let sz = meta.len();
-                    total += sz;
-                    entries.push((path, sz, mtime));
-                }
-            }
-        }
-
-        if total <= budget {
-            self.approx_bytes.store(total, Ordering::Relaxed);
-            return Ok(0);
-        }
-
-        // Oldest mtime first (open-fd semantics guarantee active readers keep reading safely!)
-        entries.sort_by_key(|(_, _, mtime)| *mtime);
-        let mut evicted = 0u64;
-        for (path, sz, _) in entries {
-            if total <= budget {
-                break;
-            }
-            if preserve.is_some_and(|p| p == path) {
-                continue;
-            }
-            if fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(sz);
-                evicted += sz;
-            }
-        }
-        self.approx_bytes.store(total, Ordering::Relaxed);
-        self.stats
-            .eviction_bytes
-            .fetch_add(evicted, Ordering::Relaxed);
-        Ok(evicted)
+        evict_dir_preserving(
+            &self.root,
+            budget,
+            preserve,
+            &self.approx_bytes,
+            &self.stats,
+        )
     }
+}
+
+fn evict_dir_preserving(
+    root: &Path,
+    budget: u64,
+    preserve: Option<&Path>,
+    approx_bytes: &AtomicU64,
+    stats: &CacheStats,
+) -> Ldv2Result<u64> {
+    let now = SystemTime::now();
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total = 0u64;
+
+    for shard in fs::read_dir(root)? {
+        let shard = shard?;
+        if !shard.file_type()?.is_dir() {
+            continue;
+        }
+        for item in fs::read_dir(shard.path())? {
+            let item = item?;
+            let path = item.path();
+            let name = item.file_name();
+            let name_str = name.to_string_lossy();
+            let meta = match item.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+            // Clean up abandoned .tmp.<pid>.* only if > 1h old AND pid not alive
+            if let Some(rest) = name_str.strip_prefix(".tmp.") {
+                let age = now.duration_since(mtime).unwrap_or_default();
+                #[cfg(unix)]
+                let alive = rest
+                    .split('.')
+                    .next()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .filter(|&pid| pid > 0)
+                    .is_some_and(|pid| {
+                        let rc = unsafe { libc::kill(pid, 0) };
+                        rc == 0
+                            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                    });
+                #[cfg(not(unix))]
+                let alive = {
+                    let _ = rest;
+                    false
+                };
+                if age > Duration::from_secs(3600) && !alive {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
+
+            if name_str.ends_with(".ldcb") {
+                let sz = meta.len();
+                total += sz;
+                entries.push((path, sz, mtime));
+            }
+        }
+    }
+
+    if total <= budget {
+        approx_bytes.store(total, Ordering::Relaxed);
+        return Ok(0);
+    }
+
+    // Oldest mtime first (open-fd semantics guarantee active readers keep reading safely!)
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut evicted = 0u64;
+    for (path, sz, _) in entries {
+        if total <= budget {
+            break;
+        }
+        if preserve.is_some_and(|p| p == path) {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(sz);
+            evicted += sz;
+        }
+    }
+    approx_bytes.store(total, Ordering::Relaxed);
+    stats.eviction_bytes.fetch_add(evicted, Ordering::Relaxed);
+    Ok(evicted)
 }
 
 /// Helper to read an exact range directly from an open local file without mutating its cursor.

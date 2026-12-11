@@ -5,9 +5,12 @@
 //! domain-separated `AES-256-GCM` + `FooterAuthTag`, and canonical `xxHash3-64`
 //! `schema_fingerprint`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
+
+use rayon::prelude::*;
 
 use crate::ldv2::codecs::{
     bitpack_encode, compress_frame, compute_scalar_zone_map, compute_stripe_crcs, BitpackParam,
@@ -696,8 +699,37 @@ pub fn write_chunk_to_vec(
         }
     }
 
-    // Start assembling output buffer: reserve 64 B for FileHeader.
-    let mut out = vec![0u8; FILE_HEADER_SIZE];
+    // Start assembling output buffer: pre-size to avoid ~20 realloc+memcpy doublings up to 64 MB.
+    let est_payload_bytes: usize = columns_in
+        .iter()
+        .map(|c| match &c.payload {
+            ColumnPayload::Scalar { data, .. } | ColumnPayload::FixedTensor { data, .. } => {
+                data.len()
+            }
+            ColumnPayload::VarLen { offsets, data, .. } => offsets.len() * 8 + data.len(),
+            ColumnPayload::ListVarLen {
+                offset_levels,
+                data,
+                ..
+            } => offset_levels.iter().map(|v| v.len() * 8).sum::<usize>() + data.len(),
+            ColumnPayload::VarTensor {
+                row_offsets,
+                row_shapes,
+                data,
+                ..
+            } => row_offsets.len() * 8 + row_shapes.len() * 4 + data.len(),
+            ColumnPayload::TemporalArray {
+                clip_offsets,
+                frame_offsets,
+                data,
+            } => (clip_offsets.len() + frame_offsets.len()) * 8 + data.len(),
+            ColumnPayload::BlobRef { rows } => rows.len() * 32,
+            ColumnPayload::VideoSegment { rows } => rows.len() * 56,
+            ColumnPayload::ArrowPassthrough { frames } => frames.iter().map(|(_, b)| b.len()).sum(),
+        })
+        .fold(FILE_HEADER_SIZE + 4096, |a, b| a.saturating_add(b));
+    let mut out = Vec::with_capacity(est_payload_bytes);
+    out.resize(FILE_HEADER_SIZE, 0);
     let mut any_stripe_crcs = false;
 
     // -------------------------------------------------------------------------
@@ -791,13 +823,24 @@ pub fn write_chunk_to_vec(
             let max_bytes = effective_frame_bytes(opts, encrypted, group_codec_id);
             let rows_per_frame =
                 compute_fixed_rows_per_frame(opts.max_frame_rows, max_bytes, row_stride);
-            let mut frames = Vec::new();
+            let mut frame_specs: Vec<(u32, u32, u32)> = Vec::new();
             let mut first_row = 0u32;
             let mut frame_id = 0u32;
             while first_row < num_rows {
                 let rc = (num_rows - first_row).min(rows_per_frame);
-                let slice = &packed
-                    [(first_row as usize) * row_stride..((first_row + rc) as usize) * row_stride];
+                frame_specs.push((frame_id, first_row, rc));
+                first_row += rc;
+                frame_id += 1;
+            }
+            if frame_specs.len() > MAX_FRAME_COUNT as usize {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "group frame_count {} exceeds MAX_FRAME_COUNT ({MAX_FRAME_COUNT})",
+                    frame_specs.len()
+                )));
+            }
+            let encode_one = |&(fid, frow, rc): &(u32, u32, u32)| -> Ldv2Result<EncodedFrame> {
+                let slice =
+                    &packed[(frow as usize) * row_stride..((frow + rc) as usize) * row_stride];
                 let (fc, fp, mut stored) =
                     compress_frame(group_codec_id, group_codec_param, None, slice)?;
                 let slice_u32 = u32::try_from(slice.len())
@@ -806,8 +849,8 @@ pub fn write_chunk_to_vec(
                     stored = keys.encrypt_stream(
                         STREAM_KIND_GROUP_DATA,
                         gid_u32,
-                        frame_id,
-                        first_row,
+                        fid,
+                        frow,
                         rc,
                         fc,
                         fp,
@@ -818,26 +861,47 @@ pub fn write_chunk_to_vec(
                 let stored_u32 = u32::try_from(stored.len()).map_err(|_| {
                     Ldv2Error::InvalidArgument("compressed group frame exceeds u32".into())
                 })?;
-                let comp_off = (out.len() as u64) - data_off;
                 let crc = crc32c::crc32c(&stored);
-                out.extend_from_slice(&stored);
-                frames.push(FrameDescriptor {
-                    first_row,
+                Ok(EncodedFrame {
+                    first_row: frow,
                     row_count: rc,
-                    comp_off,
-                    comp_len: stored_u32,
+                    codec_id: fc,
+                    codec_param: fp,
                     uncomp_len: slice_u32,
                     crc32c_stored: crc,
-                    frame_flags: FrameDescriptor::pack_frame_flags(fc, fp, encrypted),
+                    stored: stored_u32_checked(stored, stored_u32)?,
+                })
+            };
+            let encoded_frames: Vec<EncodedFrame> =
+                if frame_specs.len() >= 2 && total_uncomp >= 64 * 1024 {
+                    frame_specs
+                        .par_iter()
+                        .map(encode_one)
+                        .collect::<Ldv2Result<Vec<_>>>()?
+                } else {
+                    frame_specs
+                        .iter()
+                        .map(encode_one)
+                        .collect::<Ldv2Result<Vec<_>>>()?
+                };
+            let mut frames = Vec::with_capacity(encoded_frames.len());
+            for ef in encoded_frames {
+                let comp_off = (out.len() as u64) - data_off;
+                let stored_u32 = ef.stored.len() as u32;
+                out.extend_from_slice(&ef.stored);
+                frames.push(FrameDescriptor {
+                    first_row: ef.first_row,
+                    row_count: ef.row_count,
+                    comp_off,
+                    comp_len: stored_u32,
+                    uncomp_len: ef.uncomp_len,
+                    crc32c_stored: ef.crc32c_stored,
+                    frame_flags: FrameDescriptor::pack_frame_flags(
+                        ef.codec_id,
+                        ef.codec_param,
+                        encrypted,
+                    ),
                 });
-                first_row += rc;
-                frame_id += 1;
-            }
-            if frames.len() > MAX_FRAME_COUNT as usize {
-                return Err(Ldv2Error::InvalidArgument(format!(
-                    "group frame_count {} exceeds MAX_FRAME_COUNT ({MAX_FRAME_COUNT})",
-                    frames.len()
-                )));
             }
             let data_len = (out.len() as u64) - data_off;
             pad_to(&mut out, 64);
@@ -1068,15 +1132,15 @@ pub fn write_chunk_to_vec(
                 pad_to(&mut out, align);
             }
             let data_off = out.len() as u64;
-            let raw_payload: Vec<u8> = match &col.payload {
+            let raw_payload: Cow<'_, [u8]> = match &col.payload {
                 ColumnPayload::Scalar {
                     logical_type_id,
                     data,
                 } => {
                     if *logical_type_id == TYPE_BOOL {
-                        pack_bool_bitmap(data)
+                        Cow::Owned(pack_bool_bitmap(data))
                     } else {
-                        data.clone()
+                        Cow::Borrowed(data.as_slice())
                     }
                 }
                 ColumnPayload::FixedTensor {
@@ -1090,7 +1154,10 @@ pub fn write_chunk_to_vec(
                         let elems_per_row = checked_shape_product(shape)?;
                         let elem_w = primitive_byte_width(*elem_dtype_id).unwrap();
                         let row_native = elems_per_row * elem_w;
-                        let mut encoded = Vec::new();
+                        let packed_row =
+                            crate::ldv2::codecs::bitpack_encoded_len(elems_per_row, bp.bit_width);
+                        let mut encoded =
+                            Vec::with_capacity((num_rows as usize).saturating_mul(packed_row));
                         for r in 0..num_rows as usize {
                             let row_slice = &data[r * row_native..(r + 1) * row_native];
                             encoded.extend_from_slice(&bitpack_encode(
@@ -1099,28 +1166,28 @@ pub fn write_chunk_to_vec(
                                 row_slice,
                             )?);
                         }
-                        encoded
+                        Cow::Owned(encoded)
                     } else {
-                        data.clone()
+                        Cow::Borrowed(data.as_slice())
                     }
                 }
                 ColumnPayload::VarLen { data, .. }
                 | ColumnPayload::ListVarLen { data, .. }
                 | ColumnPayload::VarTensor { data, .. }
-                | ColumnPayload::TemporalArray { data, .. } => data.clone(),
+                | ColumnPayload::TemporalArray { data, .. } => Cow::Borrowed(data.as_slice()),
                 ColumnPayload::BlobRef { rows } => {
                     let mut b = Vec::with_capacity(rows.len() * 32);
                     for r in rows {
                         b.extend_from_slice(&r.to_le_bytes());
                     }
-                    b
+                    Cow::Owned(b)
                 }
                 ColumnPayload::VideoSegment { rows } => {
                     let mut b = Vec::with_capacity(rows.len() * 56);
                     for r in rows {
                         b.extend_from_slice(&r.to_le_bytes());
                     }
-                    b
+                    Cow::Owned(b)
                 }
                 ColumnPayload::ArrowPassthrough { .. } => unreachable!(),
             };
@@ -1161,11 +1228,23 @@ pub fn write_chunk_to_vec(
                 _ => None,
             };
 
-            let raw_frames: Vec<(u32, u32, Vec<u8>)> =
+            let raw_frames =
                 build_column_raw_frames(num_rows, &col.payload, opts.max_frame_rows, max_bytes)?;
-
-            let mut frames = Vec::with_capacity(raw_frames.len());
-            for (frame_id, (first_row, rc, raw_frame)) in raw_frames.into_iter().enumerate() {
+            if raw_frames.len() > MAX_FRAME_COUNT as usize {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "column frame_count {} exceeds MAX_FRAME_COUNT ({MAX_FRAME_COUNT})",
+                    raw_frames.len()
+                )));
+            }
+            let total_raw_bytes: usize = raw_frames
+                .iter()
+                .map(|(_, _, rf)| rf.len())
+                .fold(0usize, |a, b| a.saturating_add(b));
+            let encode_col_frame = |(frame_id, (first_row, rc, raw_frame)): (
+                usize,
+                &RawFrame<'_>,
+            )|
+             -> Ldv2Result<EncodedFrame> {
                 if raw_frame.len() > DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize {
                     return Err(Ldv2Error::InvalidArgument(format!(
                         "column '{}' frame {} uncompressed size {} exceeds 64 MiB wire cap",
@@ -1175,7 +1254,7 @@ pub fn write_chunk_to_vec(
                     )));
                 }
                 let (fc, fp, mut stored) =
-                    compress_frame(codec_id, codec_param, bitpack_dtype, &raw_frame)?;
+                    compress_frame(codec_id, codec_param, bitpack_dtype, raw_frame)?;
                 let raw_u32 = u32::try_from(raw_frame.len())
                     .map_err(|_| Ldv2Error::InvalidArgument("column frame exceeds u32".into()))?;
                 if let Some(keys) = &chunk_keys {
@@ -1183,8 +1262,8 @@ pub fn write_chunk_to_vec(
                         STREAM_KIND_COLUMN_DATA,
                         col_id,
                         frame_id as u32,
-                        first_row,
-                        rc,
+                        *first_row,
+                        *rc,
                         fc,
                         fp,
                         raw_u32,
@@ -1194,24 +1273,51 @@ pub fn write_chunk_to_vec(
                 let stored_u32 = u32::try_from(stored.len()).map_err(|_| {
                     Ldv2Error::InvalidArgument("compressed column frame exceeds u32".into())
                 })?;
-                let comp_off = (out.len() as u64) - data_off;
                 let crc = crc32c::crc32c(&stored);
-                out.extend_from_slice(&stored);
-                frames.push(FrameDescriptor {
-                    first_row,
-                    row_count: rc,
-                    comp_off,
-                    comp_len: stored_u32,
+                Ok(EncodedFrame {
+                    first_row: *first_row,
+                    row_count: *rc,
+                    codec_id: fc,
+                    codec_param: fp,
                     uncomp_len: raw_u32,
                     crc32c_stored: crc,
-                    frame_flags: FrameDescriptor::pack_frame_flags(fc, fp, encrypted),
+                    stored: stored_u32_checked(stored, stored_u32)?,
+                })
+            };
+
+            let encoded_frames: Vec<EncodedFrame> =
+                if raw_frames.len() >= 2 && total_raw_bytes >= 64 * 1024 {
+                    raw_frames
+                        .par_iter()
+                        .enumerate()
+                        .map(encode_col_frame)
+                        .collect::<Ldv2Result<Vec<_>>>()?
+                } else {
+                    raw_frames
+                        .iter()
+                        .enumerate()
+                        .map(encode_col_frame)
+                        .collect::<Ldv2Result<Vec<_>>>()?
+                };
+
+            let mut frames = Vec::with_capacity(encoded_frames.len());
+            for ef in encoded_frames {
+                let comp_off = (out.len() as u64) - data_off;
+                let stored_u32 = ef.stored.len() as u32;
+                out.extend_from_slice(&ef.stored);
+                frames.push(FrameDescriptor {
+                    first_row: ef.first_row,
+                    row_count: ef.row_count,
+                    comp_off,
+                    comp_len: stored_u32,
+                    uncomp_len: ef.uncomp_len,
+                    crc32c_stored: ef.crc32c_stored,
+                    frame_flags: FrameDescriptor::pack_frame_flags(
+                        ef.codec_id,
+                        ef.codec_param,
+                        encrypted,
+                    ),
                 });
-            }
-            if frames.len() > MAX_FRAME_COUNT as usize {
-                return Err(Ldv2Error::InvalidArgument(format!(
-                    "column frame_count {} exceeds MAX_FRAME_COUNT ({MAX_FRAME_COUNT})",
-                    frames.len()
-                )));
             }
             let data_len = (out.len() as u64) - data_off;
 
@@ -1689,16 +1795,28 @@ fn compute_fixed_rows_per_frame(max_rows: u32, max_bytes: usize, row_stride: usi
     max_rows.max(1).min(by_bytes)
 }
 
+struct EncodedFrame {
+    first_row: u32,
+    row_count: u32,
+    codec_id: u8,
+    codec_param: u8,
+    uncomp_len: u32,
+    crc32c_stored: u32,
+    stored: Vec<u8>,
+}
+
+type RawFrame<'a> = (u32, u32, Cow<'a, [u8]>);
+
 /// Partitions a column's rows into dual-bounded raw uncompressed frame payloads
-/// (`(first_row, row_count, frame_bytes)`).
-fn build_column_raw_frames(
+/// (`(first_row, row_count, frame_bytes)`), borrowing contiguous slices zero-copy where possible.
+fn build_column_raw_frames<'a>(
     num_rows: u32,
-    payload: &ColumnPayload,
+    payload: &'a ColumnPayload,
     max_rows: u32,
     max_bytes: usize,
-) -> Ldv2Result<Vec<(u32, u32, Vec<u8>)>> {
+) -> Ldv2Result<Vec<RawFrame<'a>>> {
     let max_rows = max_rows.max(1);
-    let mut frames = Vec::new();
+    let mut frames: Vec<(u32, u32, Cow<'a, [u8]>)> = Vec::new();
 
     match payload {
         ColumnPayload::Scalar {
@@ -1710,7 +1828,7 @@ fn build_column_raw_frames(
                 while first < num_rows {
                     let rc = (num_rows - first).min(max_rows);
                     let packed = pack_bool_bitmap(&data[first as usize..(first + rc) as usize]);
-                    frames.push((first, rc, packed));
+                    frames.push((first, rc, Cow::Owned(packed)));
                     first += rc;
                 }
             } else {
@@ -1720,7 +1838,7 @@ fn build_column_raw_frames(
                 while first < num_rows {
                     let rc = (num_rows - first).min(rpf);
                     let slice = &data[(first as usize) * w..((first + rc) as usize) * w];
-                    frames.push((first, rc, slice.to_vec()));
+                    frames.push((first, rc, Cow::Borrowed(slice)));
                     first += rc;
                 }
             }
@@ -1738,7 +1856,7 @@ fn build_column_raw_frames(
                 let rc = (num_rows - first).min(rpf);
                 let slice =
                     &data[(first as usize) * row_bytes..((first + rc) as usize) * row_bytes];
-                frames.push((first, rc, slice.to_vec()));
+                frames.push((first, rc, Cow::Borrowed(slice)));
                 first += rc;
             }
         }
@@ -1751,7 +1869,7 @@ fn build_column_raw_frames(
                 for r in &rows[first as usize..(first + rc) as usize] {
                     buf.extend_from_slice(&r.to_le_bytes());
                 }
-                frames.push((first, rc, buf));
+                frames.push((first, rc, Cow::Owned(buf)));
                 first += rc;
             }
         }
@@ -1764,7 +1882,7 @@ fn build_column_raw_frames(
                 for r in &rows[first as usize..(first + rc) as usize] {
                     buf.extend_from_slice(&r.to_le_bytes());
                 }
-                frames.push((first, rc, buf));
+                frames.push((first, rc, Cow::Owned(buf)));
                 first += rc;
             }
         }
@@ -1792,7 +1910,7 @@ fn build_column_raw_frames(
                     buf.extend_from_slice(&rel.to_le_bytes());
                 }
                 buf.extend_from_slice(frame_data);
-                frames.push((first as u32, rc as u32, buf));
+                frames.push((first as u32, rc as u32, Cow::Owned(buf)));
                 first = end;
             }
         }
@@ -1821,7 +1939,7 @@ fn build_column_raw_frames(
                 }
                 let rc = end - first;
                 let buf = encode_list_frame(offset_levels, data, first, end, elem_w)?;
-                frames.push((first as u32, rc as u32, buf));
+                frames.push((first as u32, rc as u32, Cow::Owned(buf)));
                 first = end;
             }
         }
@@ -1830,21 +1948,21 @@ fn build_column_raw_frames(
             frame_offsets,
             data,
         } => {
-            let levels = vec![clip_offsets.clone(), frame_offsets.clone()];
+            let levels = [clip_offsets.as_slice(), frame_offsets.as_slice()];
             let n = num_rows as usize;
             let mut first = 0usize;
             while first < n {
                 let mut end = first + 1;
                 while end < n && (end - first) < max_rows as usize {
-                    let est = estimate_list_frame_bytes(&levels, first, end + 1, 1);
+                    let est = estimate_list_frame_bytes_slices(&levels, first, end + 1, 1);
                     if est > max_bytes {
                         break;
                     }
                     end += 1;
                 }
                 let rc = end - first;
-                let buf = encode_list_frame(&levels, data, first, end, 1)?;
-                frames.push((first as u32, rc as u32, buf));
+                let buf = encode_list_frame_slices(&levels, data, first, end, 1)?;
+                frames.push((first as u32, rc as u32, Cow::Owned(buf)));
                 first = end;
             }
         }
@@ -1887,20 +2005,25 @@ fn build_column_raw_frames(
                 buf.extend_from_slice(
                     &data[(base_elem as usize) * elem_w..(end_elem as usize) * elem_w],
                 );
-                frames.push((first as u32, rc as u32, buf));
+                frames.push((first as u32, rc as u32, Cow::Owned(buf)));
                 first = end;
             }
         }
         ColumnPayload::ArrowPassthrough { frames: ipc_frames } => {
             let mut first = 0u32;
             for (rc, bytes) in ipc_frames {
-                frames.push((first, *rc, bytes.clone()));
+                frames.push((first, *rc, Cow::Borrowed(bytes.as_slice())));
                 first += *rc;
             }
         }
     }
 
     Ok(frames)
+}
+
+#[inline]
+fn stored_u32_checked(stored: Vec<u8>, _len: u32) -> Ldv2Result<Vec<u8>> {
+    Ok(stored)
 }
 
 fn estimate_list_frame_bytes(
@@ -1920,8 +2043,50 @@ fn estimate_list_frame_bytes(
     align_up_usize(hdr_u32s * 4, 8).unwrap() + (hi - lo) * elem_w
 }
 
+fn estimate_list_frame_bytes_slices(
+    levels: &[&[u64]],
+    start: usize,
+    end: usize,
+    elem_w: usize,
+) -> usize {
+    let mut lo = start;
+    let mut hi = end;
+    let mut hdr_u32s = 0usize;
+    for lvl in levels {
+        hdr_u32s += (hi - lo) + 1;
+        lo = lvl[lo] as usize;
+        hi = lvl[hi] as usize;
+    }
+    align_up_usize(hdr_u32s * 4, 8).unwrap() + (hi - lo) * elem_w
+}
+
 fn encode_list_frame(
     levels: &[Vec<u64>],
+    data: &[u8],
+    start: usize,
+    end: usize,
+    elem_w: usize,
+) -> Ldv2Result<Vec<u8>> {
+    let mut lo = start;
+    let mut hi = end;
+    let mut buf = Vec::new();
+    for lvl in levels {
+        let base = lvl[lo];
+        for &v in &lvl[lo..=hi] {
+            let rel = u32::try_from(v - base)
+                .map_err(|_| Ldv2Error::InvalidArgument("framed list offset exceeds u32".into()))?;
+            buf.extend_from_slice(&rel.to_le_bytes());
+        }
+        lo = lvl[lo] as usize;
+        hi = lvl[hi] as usize;
+    }
+    pad_to(&mut buf, 8);
+    buf.extend_from_slice(&data[lo * elem_w..hi * elem_w]);
+    Ok(buf)
+}
+
+fn encode_list_frame_slices(
+    levels: &[&[u64]],
     data: &[u8],
     start: usize,
     end: usize,

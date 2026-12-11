@@ -271,8 +271,15 @@ class V2ChunkSink:
         if self._key_id is not None:
             w_opts["key_id"] = self._key_id
 
-        c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
-        self._repo._get_store().put(f"chunks/{chunk_uuid[:2]}/{chunk_uuid}.ld2", c_bytes, False)
+        store = self._repo._get_store()
+        chunk_rel = f"chunks/{chunk_uuid[:2]}/{chunk_uuid}.ld2"
+        if hasattr(store, "write_and_put_chunk"):
+            dir_json = store.write_and_put_chunk(
+                chunk_rel, rust_cols, json.dumps(w_opts), dek, async_upload=not store.is_local()
+            )
+        else:
+            c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
+            store.put(chunk_rel, c_bytes, False)
         self._dir_entries.append(json.loads(dir_json))
         self._items_written += nrows
         self._buf.clear()
@@ -330,13 +337,19 @@ class V2ChunkSink:
             "done_till_index": resolved_inputs,
         }
         rel_key = f"{checkpoint_dir.strip('/')}/checkpoint-{self._rank}.json"
-        self._repo._get_store().put(rel_key, json.dumps(payload).encode("utf-8"), False)
+        store = self._repo._get_store()
+        if hasattr(store, "flush_uploads"):
+            store.flush_uploads()
+        store.put(rel_key, json.dumps(payload).encode("utf-8"), False)
         self._write_staging_manifest(suffix=_V2_CHECKPOINT_SUFFIX, inputs_done=resolved_inputs)
         self._last_checkpoint_chunk_count = len(self._dir_entries)
         return None
 
     def done(self) -> list[str]:
         self._flush_chunk()
+        store = self._repo._get_store()
+        if hasattr(store, "flush_uploads"):
+            store.flush_uploads()
         self._write_staging_manifest(suffix=_V2_MANIFEST_SUFFIX)
         # Chunks & manifests were written directly to Ldv2Store (local or cloud); no v1 uploader work.
         return []
@@ -556,16 +569,26 @@ def finalize_v2_dataset(
     source_keys = _select_worker_staging_keys(manifest_keys, checkpoint_keys)
 
     manifests: list[dict[str, Any]] = []
-    for rel_key in source_keys:
-        raw, _ = store.get(rel_key)
-        manifests.append(json.loads(raw.decode("utf-8")))
+    if len(source_keys) > 1 and hasattr(store, "get_many"):
+        raw_blobs = store.get_many(source_keys, 32)
+        for raw in raw_blobs:
+            manifests.append(json.loads(raw.decode("utf-8")))
+    else:
+        for rel_key in source_keys:
+            raw, _ = store.get(rel_key)
+            manifests.append(json.loads(raw.decode("utf-8")))
 
     all_entries, merged_schemas, merged_pytree, non_empty_manifests = _reconcile_worker_manifests(manifests)
 
     def _cleanup_staging() -> None:
-        for rel_key in manifest_keys + checkpoint_keys + ready_keys:
+        all_del = manifest_keys + checkpoint_keys + ready_keys
+        if len(all_del) > 1 and hasattr(store, "delete_many"):
             with contextlib.suppress(OSError, FileNotFoundError):
-                store.delete(rel_key)
+                store.delete_many(all_del, 32)
+        else:
+            for rel_key in all_del:
+                with contextlib.suppress(OSError, FileNotFoundError):
+                    store.delete(rel_key)
         if store.is_local() and target_dir.path:
             import os
 

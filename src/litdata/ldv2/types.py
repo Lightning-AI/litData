@@ -531,7 +531,7 @@ def infer_and_pack_columns(
             le_dtype = TYPE_ID_TO_NP_DTYPE[tid]
             arr = np.ascontiguousarray(raw, dtype=le_dtype)
             if arr.ndim == 1:
-                data_bytes = arr.view(np.uint8).tobytes() if tid == TYPE_BOOL else arr.tobytes()
+                data_bytes = arr.view(np.uint8) if tid == TYPE_BOOL else arr
                 rust_inputs.append(
                     {
                         "column_id": cid,
@@ -557,7 +557,7 @@ def infer_and_pack_columns(
                 )
             else:
                 shape = [int(d) for d in arr.shape[1:]]
-                data_bytes = arr.view(np.uint8).tobytes() if tid == TYPE_BOOL else arr.tobytes()
+                data_bytes = arr.view(np.uint8) if tid == TYPE_BOOL else arr
                 rust_inputs.append(
                     {
                         "column_id": cid,
@@ -669,7 +669,7 @@ def infer_and_pack_columns(
                     "name": name,
                     "kind": "scalar",
                     "logical_type_id": tid,
-                    "data": arr.tobytes(),
+                    "data": arr,
                     "validity": validity_bmp,
                     "codec_id": codec_id,
                     "codec_param": codec_param,
@@ -696,7 +696,7 @@ def infer_and_pack_columns(
                     "name": name,
                     "kind": "scalar",
                     "logical_type_id": tid,
-                    "data": arr.tobytes(),
+                    "data": arr,
                     "validity": validity_bmp,
                     "codec_id": codec_id,
                     "codec_param": codec_param,
@@ -727,7 +727,7 @@ def infer_and_pack_columns(
                     "kind": "varlen",
                     "is_utf8": True,
                     "offsets": offsets,
-                    "data": bytes(buf),
+                    "data": buf,
                     "validity": validity_bmp,
                     "codec_id": codec_id,
                     "codec_param": codec_param,
@@ -758,7 +758,7 @@ def infer_and_pack_columns(
                     "kind": "varlen",
                     "is_utf8": False,
                     "offsets": offsets,
-                    "data": bytes(buf),
+                    "data": buf,
                     "validity": validity_bmp,
                     "codec_id": codec_id,
                     "codec_param": codec_param,
@@ -786,7 +786,7 @@ def infer_and_pack_columns(
             if len(set(shapes)) == 1 and shapes[0] == ():
                 zero_val = np.zeros((), dtype=le_dtype).item()
                 arr = np.asarray([zero_val if v is None else v.item() for v in raw_list], dtype=le_dtype)
-                data_bytes = arr.view(np.uint8).tobytes() if tid == TYPE_BOOL else arr.tobytes()
+                data_bytes = arr.view(np.uint8) if tid == TYPE_BOOL else arr
                 rust_inputs.append(
                     {
                         "column_id": cid,
@@ -816,7 +816,7 @@ def infer_and_pack_columns(
                 stacked = np.stack(
                     [zero_elem if v is None else np.ascontiguousarray(v, dtype=le_dtype) for v in raw_list]
                 )
-                data_bytes = stacked.view(np.uint8).tobytes() if tid == TYPE_BOOL else stacked.tobytes()
+                data_bytes = stacked.view(np.uint8) if tid == TYPE_BOOL else stacked
                 rust_inputs.append(
                     {
                         "column_id": cid,
@@ -867,7 +867,7 @@ def infer_and_pack_columns(
                         "shape_dims": shape_dims,
                         "row_offsets": row_offsets,
                         "row_shapes": row_shapes,
-                        "data": bytes(buf),
+                        "data": buf,
                         "validity": validity_bmp,
                         "codec_id": codec_id,
                         "codec_param": codec_param,
@@ -904,7 +904,7 @@ def infer_and_pack_columns(
                         "kind": "varlen",
                         "is_utf8": True,
                         "offsets": offsets,
-                        "data": bytes(buf),
+                        "data": buf,
                         "validity": validity_bmp,
                         "codec_id": codec_id,
                         "codec_param": codec_param,
@@ -939,7 +939,7 @@ def infer_and_pack_columns(
                         "elem_dtype_id": TYPE_UTF8,
                         "list_depth": 1,
                         "offset_levels": [lvl0, lvl1],
-                        "data": bytes(buf),
+                        "data": buf,
                         "validity": validity_bmp,
                         "codec_id": codec_id,
                         "codec_param": codec_param,
@@ -974,7 +974,7 @@ def infer_and_pack_columns(
                         "elem_dtype_id": TYPE_BINARY,
                         "list_depth": 1,
                         "offset_levels": [lvl0, lvl1],
-                        "data": bytes(buf),
+                        "data": buf,
                         "validity": validity_bmp,
                         "codec_id": codec_id,
                         "codec_param": codec_param,
@@ -1115,7 +1115,7 @@ def infer_and_pack_columns(
                     "kind": "varlen",
                     "is_utf8": True,
                     "offsets": offsets,
-                    "data": bytes(buf),
+                    "data": buf,
                     "validity": validity_bmp,
                     "codec_id": codec_id,
                     "codec_param": codec_param,
