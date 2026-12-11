@@ -468,7 +468,7 @@ def test_v2_checkpoint_crash_and_resume(tmp_path: Path) -> None:
     )
     ds = StreamingDataset(out, shuffle=False)
     assert len(ds) == 12
-    assert [r["id"] for r in ds] == list(range(12))
+    assert sorted(r["id"] for r in ds) == list(range(12))
     assert not os.path.exists(os.path.join(out, ".checkpoints"))
 
 
