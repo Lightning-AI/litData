@@ -1194,14 +1194,31 @@ class StreamingDataset(IterableDataset):
         meta = delegate._ensure_chunk_index()
         pytree_spec = meta.get("pytree_spec_json", "{}")
         selected_fields = list(fields) if fields is not None else None
-        if selected_fields is not None and (not pytree_spec or pytree_spec == "{}") and not meta.get("dynamic_tokens"):
-            # Flat native LDV2 dict: project only the requested columns and single row (no wasted I/O).
+        known_cols = set(meta.get("col_names", ()))
+        pt_dec = None
+        can_project_flat = False
+        if selected_fields is not None and not meta.get("dynamic_tokens"):
+            if not pytree_spec or pytree_spec == "{}":
+                can_project_flat = True
+            elif all(k in known_cols for k in selected_fields):
+                from litdata.ldv2.pytree_codec import PyTreeRowDecoder
+
+                pt_dec = PyTreeRowDecoder(
+                    pytree_spec,
+                    serializers=None,
+                    allow_pickle=bool(getattr(delegate, "allow_pickle", False)),
+                )
+                if pt_dec.meta is not None and pt_dec.meta.get("kind") == "dict":
+                    can_project_flat = True
+        freshly_decoded_single_row = False
+        if can_project_flat:
+            assert selected_fields is not None
+            # Project only the requested columns and single row (no wasted I/O on unrequested fields).
             from bisect import bisect_right
 
             begins = meta["begins"]
             chunk_idx = bisect_right(begins, index) - 1
             local_row = index - begins[chunk_idx]
-            known_cols = set(meta.get("col_names", ()))
             for k in selected_fields:
                 if k not in known_cols:
                     raise KeyError(f"Unknown field {k!r}.")
@@ -1217,6 +1234,9 @@ class StreamingDataset(IterableDataset):
                 sidecar_page_cache=delegate._sidecar_page_cache,
             )
             raw_item: Any = {k: cols_dict[k][0] for k in selected_fields}
+            if pt_dec is not None and pt_dec.active:
+                raw_item = pt_dec.decode_row(raw_item, projected_columns=selected_fields)
+            freshly_decoded_single_row = True
         else:
             raw_item = delegate.read_global_index(
                 index,
@@ -1236,7 +1256,10 @@ class StreamingDataset(IterableDataset):
             if start + frames > int(arr.shape[0]):
                 raise IndexError(f"Window [{start}:{start + frames}] exceeds field {k!r} length {arr.shape[0]}.")
             sliced = arr[start : start + frames]
-            out[k] = sliced.clone() if hasattr(sliced, "clone") else sliced.copy()
+            if freshly_decoded_single_row and start == 0 and frames == int(arr.shape[0]):
+                out[k] = sliced
+            else:
+                out[k] = sliced.clone() if hasattr(sliced, "clone") else sliced.copy()
         return out
 
     async def aread_window(
@@ -1255,7 +1278,9 @@ class StreamingDataset(IterableDataset):
         child tasks, but an SDK/thread fallback may finish its underlying I/O afterward.
         """
         if self._backend.format_name == "v2":
-            return self._v2_read_window(index, start, frames, fields, max_concurrent_reads)
+            import asyncio
+
+            return await asyncio.to_thread(self._v2_read_window, index, start, frames, fields, max_concurrent_reads)
         window_reader, chunked_index = self._prepare_window_request(index, start, frames, max_concurrent_reads)
         return await window_reader.read(chunked_index, start, frames, fields, max_concurrent_reads)
 

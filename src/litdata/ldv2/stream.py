@@ -1463,17 +1463,20 @@ class Ldv2FastWorkerIter:
                 continue
             if not use_del:
                 assert local_path is not None
-                self._reader = rs.ChunkReaderV2.open_file(local_path, self._plan.dek_map, self._plan.require_encryption)
+                self._reader = rs.ChunkReaderV2.open_file(
+                    local_path,
+                    self._plan.dek_map,
+                    self._plan.require_encryption,
+                    sequential=not self._plan.shuffle,
+                )
             self._open_s_idx = s_idx
             rmap = row_maps[s_idx] if row_maps is not None else None
             if self._plan.shuffle and nrows > 1:
-                order = np.empty(nrows, dtype=np.int64)
-                rs.feistel_permute_range(0, nrows, nrows, self._epoch_seed + s_idx + 1, out=order)
-                if slice_start > 0 or slice_end < nrows:
-                    order = order[slice_start:slice_end]
+                order = np.empty(slice_len, dtype=np.int64)
+                rs.feistel_permute_range(slice_start, slice_end, nrows, self._epoch_seed + s_idx + 1, out=order)
                 self._logical_row_order = order
                 if rmap is not None:
-                    self._row_order = np.asarray([rmap[int(r)] for r in order], dtype=np.int64)
+                    self._row_order = np.asarray(rmap, dtype=np.int64)[order]
                 else:
                     self._row_order = order
             elif rmap is not None:
@@ -1578,13 +1581,13 @@ class Ldv2FastWorkerIter:
                 self._decoded_cols = out
         return self._decoded_cols
 
-    def _take_row_indices(self, take: int) -> list[int]:
+    def _take_row_indices(self, take: int) -> Any:
         pos = self._row_pos
         end = pos + take
         self._row_pos = end
         if self._row_order is not None:
-            return self._row_order[pos:end].tolist()
-        return list(range(pos, end))
+            return self._row_order[pos:end]
+        return np.arange(pos, end, dtype=np.int64)
 
     def _apply_transform(self, item: Any) -> Any:
         t = self._plan.transform

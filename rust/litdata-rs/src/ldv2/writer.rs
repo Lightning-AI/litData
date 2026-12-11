@@ -13,8 +13,8 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use crate::ldv2::codecs::{
-    bitpack_encode, compress_frame, compute_scalar_zone_map, compute_stripe_crcs, BitpackParam,
-    ZoneMapStats,
+    bitpack_encode_into, compress_frame, compute_scalar_zone_map, compute_stripe_crcs,
+    BitpackParam, ZoneMapStats,
 };
 use crate::ldv2::crypto::{
     ChunkKeys, STREAM_KIND_COLUMN_DATA, STREAM_KIND_COLUMN_FRAME_TABLE,
@@ -1156,15 +1156,29 @@ pub fn write_chunk_to_vec(
                         let row_native = elems_per_row * elem_w;
                         let packed_row =
                             crate::ldv2::codecs::bitpack_encoded_len(elems_per_row, bp.bit_width);
-                        let mut encoded =
-                            Vec::with_capacity((num_rows as usize).saturating_mul(packed_row));
-                        for r in 0..num_rows as usize {
-                            let row_slice = &data[r * row_native..(r + 1) * row_native];
-                            encoded.extend_from_slice(&bitpack_encode(
-                                *elem_dtype_id,
-                                bp,
-                                row_slice,
-                            )?);
+                        let n_rows = num_rows as usize;
+                        let total_packed = n_rows.checked_mul(packed_row).ok_or_else(|| {
+                            Ldv2Error::InvalidArgument("BITPACK encoded size overflow".into())
+                        })?;
+                        let mut encoded = vec![0u8; total_packed];
+                        if total_packed >= 256 * 1024 && n_rows >= 4 {
+                            encoded
+                                .par_chunks_exact_mut(packed_row)
+                                .enumerate()
+                                .try_for_each(|(r, dst_row)| {
+                                    let row_slice = &data[r * row_native..(r + 1) * row_native];
+                                    bitpack_encode_into(*elem_dtype_id, bp, row_slice, dst_row)
+                                })?;
+                        } else {
+                            for r in 0..n_rows {
+                                let row_slice = &data[r * row_native..(r + 1) * row_native];
+                                bitpack_encode_into(
+                                    *elem_dtype_id,
+                                    bp,
+                                    row_slice,
+                                    &mut encoded[r * packed_row..(r + 1) * packed_row],
+                                )?;
+                            }
                         }
                         Cow::Owned(encoded)
                     } else {

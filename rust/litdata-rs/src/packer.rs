@@ -1321,7 +1321,8 @@ pub mod py_bindings {
         /// `input_ids_buf`, `position_ids_buf`, `attention_mask_buf`, `source_ids_buf`,
         /// `cu_seqlens_buf`, `cu_seqlens_lens`, `num_docs`, `component_weights`,
         /// `last_tags`, `lane_ids`).
-        #[pyo3(signature = (tokens_concat, doc_offsets, *, source_ids=None, lane_ids=None, tags=None))]
+        #[pyo3(signature = (tokens_concat, doc_offsets, *, source_ids=None, lane_ids=None, tags=None, include_weights=true))]
+        #[allow(clippy::too_many_arguments)]
         pub fn push_batch<'py>(
             &self,
             py: Python<'py>,
@@ -1330,6 +1331,7 @@ pub mod py_bindings {
             source_ids: Option<&Bound<'py, PyAny>>,
             lane_ids: Option<&Bound<'py, PyAny>>,
             tags: Option<&Bound<'py, PyAny>>,
+            include_weights: bool,
         ) -> PyResult<Bound<'py, PyDict>> {
             let tok_buf = ReadOnlyPyBuf::acquire(tokens_concat)?;
             if !tok_buf.is_native_i64() || !tok_buf.len_bytes().is_multiple_of(8) {
@@ -1508,15 +1510,19 @@ pub mod py_bindings {
             d.set_item("cu_seqlens_buf", cu_ba)?;
             d.set_item("cu_seqlens_lens", plan.cu_seqlens_lens)?;
             d.set_item("num_docs", plan.num_docs)?;
-            let weights_list = PyList::empty(py);
-            for wvec in &plan.component_weights {
-                let wd = PyDict::new(py);
-                for &(sid, w) in wvec {
-                    wd.set_item(sid, w)?;
+            if include_weights {
+                let weights_list = PyList::empty(py);
+                for wvec in &plan.component_weights {
+                    let wd = PyDict::new(py);
+                    for &(sid, w) in wvec {
+                        wd.set_item(sid, w)?;
+                    }
+                    weights_list.append(wd)?;
                 }
-                weights_list.append(wd)?;
+                d.set_item("component_weights", weights_list)?;
+            } else {
+                d.set_item("component_weights", py.None())?;
             }
-            d.set_item("component_weights", weights_list)?;
             d.set_item("last_tags", plan.last_tags)?;
             d.set_item("lane_ids", plan.lane_ids)?;
             Ok(d)

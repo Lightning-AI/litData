@@ -38,7 +38,7 @@ use crate::ldv2::writer::{
     write_chunk_to_file, write_chunk_to_vec, ChunkWriteOptions, ColumnInput, ColumnPayload,
     WrittenChunk,
 };
-use crate::pybuf::{ReadOnlyPyBuf, WritablePyBuf};
+use crate::pybuf::{BufferIntKind, ReadOnlyPyBuf, WritablePyBuf};
 
 create_exception!(_litdata_rs, Ldv2CasConflictError, PyException);
 
@@ -304,6 +304,112 @@ impl TryFrom<PySidecarChunkDirEntryJson> for SidecarChunkDirEntry {
             zone_maps: j.zone_maps,
         })
     }
+}
+
+/// Extracts non-negative row indices from either a contiguous integer NumPy array (`int64`,
+/// `uint64`, `int32`, `uint32`) via the C buffer protocol (zero Python int boxing!) or any
+/// Python sequence (`list[int]`, `tuple[int]`, `range`).
+fn extract_row_indices_usize(obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+    if let Ok(buf) = ReadOnlyPyBuf::acquire(obj) {
+        if let Some(kind) = buf.int_kind() {
+            let s = buf.as_send_slice();
+            let raw = unsafe { s.as_bytes() };
+            match kind {
+                BufferIntKind::I64 => {
+                    let mut out = Vec::with_capacity(raw.len() / 8);
+                    for c in raw.chunks_exact(8) {
+                        let v = i64::from_ne_bytes(c.try_into().unwrap());
+                        if v < 0 {
+                            return Err(PyValueError::new_err(format!("negative row index: {v}")));
+                        }
+                        out.push(v as usize);
+                    }
+                    return Ok(out);
+                }
+                BufferIntKind::U64 => {
+                    let mut out = Vec::with_capacity(raw.len() / 8);
+                    for c in raw.chunks_exact(8) {
+                        let v = u64::from_ne_bytes(c.try_into().unwrap());
+                        out.push(usize::try_from(v).map_err(|_| {
+                            PyValueError::new_err(format!("row index overflows usize: {v}"))
+                        })?);
+                    }
+                    return Ok(out);
+                }
+                BufferIntKind::I32 => {
+                    let mut out = Vec::with_capacity(raw.len() / 4);
+                    for c in raw.chunks_exact(4) {
+                        let v = i32::from_ne_bytes(c.try_into().unwrap());
+                        if v < 0 {
+                            return Err(PyValueError::new_err(format!("negative row index: {v}")));
+                        }
+                        out.push(v as usize);
+                    }
+                    return Ok(out);
+                }
+                BufferIntKind::U32 => {
+                    let mut out = Vec::with_capacity(raw.len() / 4);
+                    for c in raw.chunks_exact(4) {
+                        out.push(u32::from_ne_bytes(c.try_into().unwrap()) as usize);
+                    }
+                    return Ok(out);
+                }
+                _ => {}
+            }
+        }
+    }
+    obj.extract::<Vec<usize>>()
+}
+
+/// Extracts `u32` row indices via zero-boxing C buffer protocol or Python sequence fallback.
+fn extract_row_indices_u32(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
+    if let Ok(buf) = ReadOnlyPyBuf::acquire(obj) {
+        if let Some(kind) = buf.int_kind() {
+            let s = buf.as_send_slice();
+            let raw = unsafe { s.as_bytes() };
+            match kind {
+                BufferIntKind::I64 => {
+                    let mut out = Vec::with_capacity(raw.len() / 8);
+                    for c in raw.chunks_exact(8) {
+                        let v = i64::from_ne_bytes(c.try_into().unwrap());
+                        out.push(u32::try_from(v).map_err(|_| {
+                            PyValueError::new_err(format!("row index out of u32 range: {v}"))
+                        })?);
+                    }
+                    return Ok(out);
+                }
+                BufferIntKind::U64 => {
+                    let mut out = Vec::with_capacity(raw.len() / 8);
+                    for c in raw.chunks_exact(8) {
+                        let v = u64::from_ne_bytes(c.try_into().unwrap());
+                        out.push(u32::try_from(v).map_err(|_| {
+                            PyValueError::new_err(format!("row index out of u32 range: {v}"))
+                        })?);
+                    }
+                    return Ok(out);
+                }
+                BufferIntKind::I32 => {
+                    let mut out = Vec::with_capacity(raw.len() / 4);
+                    for c in raw.chunks_exact(4) {
+                        let v = i32::from_ne_bytes(c.try_into().unwrap());
+                        out.push(u32::try_from(v).map_err(|_| {
+                            PyValueError::new_err(format!("row index out of u32 range: {v}"))
+                        })?);
+                    }
+                    return Ok(out);
+                }
+                BufferIntKind::U32 => {
+                    let mut out = Vec::with_capacity(raw.len() / 4);
+                    for c in raw.chunks_exact(4) {
+                        out.push(u32::from_ne_bytes(c.try_into().unwrap()));
+                    }
+                    return Ok(out);
+                }
+                _ => {}
+            }
+        }
+    }
+    obj.extract::<Vec<u32>>()
 }
 
 /// Extracts raw bytes from any C-contiguous Python buffer (`bytes`, `bytearray`, `memoryview`,
@@ -687,6 +793,46 @@ impl PyLdv2BufferSlice {
     }
 }
 
+/// Zero-copy writable buffer owning a decoded Rust `Box<[u8]>`, exposed to NumPy via PEP 3118
+/// (`np.frombuffer(buf, dtype=...)` yields a writable array with ZERO extra copies).
+#[pyclass(frozen, name = "Ldv2OwnedBuffer")]
+pub struct PyLdv2OwnedBuffer {
+    data: Box<[u8]>,
+}
+
+#[pymethods]
+impl PyLdv2OwnedBuffer {
+    fn __len__(&self) -> usize {
+        self.data.len()
+    }
+
+    fn tobytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.data)
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut pyo3::ffi::Py_buffer,
+        flags: c_int,
+    ) -> PyResult<()> {
+        let this = slf.borrow();
+        let ptr = this.data.as_ptr() as *mut std::ffi::c_void;
+        let rc = pyo3::ffi::PyBuffer_FillInfo(
+            view,
+            slf.as_ptr(),
+            ptr,
+            this.data.len() as isize,
+            0, // writable: uniquely owned Box<[u8]> never mutated by Rust after construction
+            flags,
+        );
+        if rc != 0 {
+            return Err(PyErr::fetch(slf.py()));
+        }
+        Ok(())
+    }
+}
+
 #[pyclass(frozen, name = "ChunkReaderV2")]
 pub struct PyChunkReaderV2 {
     inner: Arc<ChunkReaderV2>,
@@ -695,21 +841,23 @@ pub struct PyChunkReaderV2 {
 #[pymethods]
 impl PyChunkReaderV2 {
     #[staticmethod]
-    #[pyo3(signature = (path, dek_map=None, require_encryption=false))]
+    #[pyo3(signature = (path, dek_map=None, require_encryption=false, sequential=false))]
     pub fn open_file(
         py: Python<'_>,
         path: &str,
         dek_map: Option<&Bound<'_, PyDict>>,
         require_encryption: bool,
+        sequential: bool,
     ) -> PyResult<Self> {
         let kr = parse_key_ring(dek_map)?;
         let path_owned = path.to_owned();
         let inner = py
             .detach(move || {
-                ChunkReaderV2::open_file_with_options(
+                ChunkReaderV2::open_file_with_advise(
                     Path::new(&path_owned),
                     kr.as_ref(),
                     require_encryption,
+                    sequential,
                 )
             })
             .map_err(to_py_err)?;
@@ -831,10 +979,11 @@ impl PyChunkReaderV2 {
         &self,
         py: Python<'py>,
         name: &str,
-        row_indices: Vec<u32>,
+        row_indices: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
+        let indices = extract_row_indices_u32(row_indices)?;
         let col = py
-            .detach(|| self.inner.take_column_rows(name, &row_indices))
+            .detach(|| self.inner.take_column_rows(name, &indices))
             .map_err(to_py_err)?;
         decoded_column_to_py(py, col)
     }
@@ -843,12 +992,13 @@ impl PyChunkReaderV2 {
         &self,
         py: Python<'py>,
         names: Vec<String>,
-        row_indices: Vec<u32>,
+        row_indices: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<Py<PyAny>>> {
+        let indices = extract_row_indices_u32(row_indices)?;
         let cols = py
             .detach(|| {
                 let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                self.inner.take_columns_rows(&refs, &row_indices)
+                self.inner.take_columns_rows(&refs, &indices)
             })
             .map_err(to_py_err)?;
         cols.into_iter()
@@ -862,28 +1012,25 @@ impl PyChunkReaderV2 {
         &self,
         py: Python<'py>,
         name: &str,
-        row_indices: Vec<usize>,
+        row_indices: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Bound<'py, PyByteArray>>> {
         let Some(layout) = self.inner.fast_fixed_layout(name).map_err(to_py_err)? else {
             return Ok(None);
         };
-        let total = row_indices
+        let indices = extract_row_indices_usize(row_indices)?;
+        let total = indices
             .len()
             .checked_mul(layout.elem_width)
             .ok_or_else(|| PyValueError::new_err("batch byte size overflow"))?;
         let inner = Arc::clone(&self.inner);
-        let col_name = name.to_owned();
         let out = py
-            .detach(move || -> Ldv2Result<Option<Vec<u8>>> {
+            .detach(move || -> Ldv2Result<Vec<u8>> {
                 let mut buf = vec![0u8; total];
-                if inner.take_fixed_bytes_into(&col_name, &row_indices, &mut buf)? {
-                    Ok(Some(buf))
-                } else {
-                    Ok(None)
-                }
+                inner.take_fixed_bytes_into_layout(&layout, &indices, &mut buf)?;
+                Ok(buf)
             })
             .map_err(to_py_err)?;
-        Ok(out.map(|b| PyByteArray::new(py, &b)))
+        Ok(Some(PyByteArray::new(py, &out)))
     }
 
     /// GIL-free zero-allocation batch copy of a fixed-width column directly into a caller-owned
@@ -893,7 +1040,7 @@ impl PyChunkReaderV2 {
         &self,
         py: Python<'_>,
         name: &str,
-        row_indices: Vec<usize>,
+        row_indices: &Bound<'_, PyAny>,
         dst_buf: &Bound<'_, PyAny>,
         dst_row_offset: usize,
         expected_row_bytes: Option<usize>,
@@ -906,7 +1053,8 @@ impl PyChunkReaderV2 {
                 return Ok(false);
             }
         }
-        if row_indices.is_empty() {
+        let indices = extract_row_indices_usize(row_indices)?;
+        if indices.is_empty() {
             return Ok(true);
         }
         let wbuf = WritablePyBuf::acquire(dst_buf)?;
@@ -914,7 +1062,7 @@ impl PyChunkReaderV2 {
         let start_byte = dst_row_offset
             .checked_mul(layout.elem_width)
             .ok_or_else(|| PyValueError::new_err("dst_row_offset overflow"))?;
-        let needed = row_indices
+        let needed = indices
             .len()
             .checked_mul(layout.elem_width)
             .ok_or_else(|| PyValueError::new_err("batch byte size overflow"))?;
@@ -937,15 +1085,15 @@ impl PyChunkReaderV2 {
             ));
         }
         let inner = Arc::clone(&self.inner);
-        let col_name = name.to_owned();
         let res = py.detach(move || -> Ldv2Result<bool> {
             let dst = dst_slice;
             // SAFETY: `wbuf` keeps the pinned Py_buffer alive until after `py.detach` returns,
-            // `needed > 0` (since `row_indices` is non-empty and `elem_width > 0`), and bounds
+            // `needed > 0` (since `indices` is non-empty and `elem_width > 0`), and bounds
             // were validated above.
             let target =
                 unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().add(start_byte), needed) };
-            inner.take_fixed_bytes_into(&col_name, &row_indices, target)
+            inner.take_fixed_bytes_into_layout(&layout, &indices, target)?;
+            Ok(true)
         });
         drop(wbuf);
         res.map_err(to_py_err)
@@ -955,14 +1103,15 @@ impl PyChunkReaderV2 {
     pub fn take_bytes_slices(
         &self,
         name: &str,
-        row_indices: Vec<usize>,
+        row_indices: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Vec<PyLdv2BufferSlice>>> {
         let Some(layout) = self.inner.fast_varlen_layout(name).map_err(to_py_err)? else {
             return Ok(None);
         };
+        let indices = extract_row_indices_usize(row_indices)?;
         let backing = self.inner.backing_clone();
-        let mut out = Vec::with_capacity(row_indices.len());
-        for r in row_indices {
+        let mut out = Vec::with_capacity(indices.len());
+        for r in indices {
             let (off, len) = self.inner.fast_varlen_span(&layout, r).map_err(to_py_err)?;
             out.push(PyLdv2BufferSlice {
                 backing: backing.clone(),
@@ -979,7 +1128,7 @@ impl PyChunkReaderV2 {
         &self,
         bytes_col: &str,
         i32_col: &str,
-        row_indices: Vec<usize>,
+        row_indices: &Bound<'_, PyAny>,
     ) -> PyResult<Option<(Vec<PyLdv2BufferSlice>, Vec<i32>)>> {
         let Some(bl) = self
             .inner
@@ -997,12 +1146,13 @@ impl PyChunkReaderV2 {
         if il.logical_type_id != TYPE_I32 || il.elem_width != 4 {
             return Ok(None);
         }
+        let indices = extract_row_indices_usize(row_indices)?;
         let raw = self.inner.raw_bytes();
         let backing = self.inner.backing_clone();
         let num_rows = self.inner.header.num_rows as usize;
-        let mut slices = Vec::with_capacity(row_indices.len());
-        let mut labels = Vec::with_capacity(row_indices.len());
-        for r in row_indices {
+        let mut slices = Vec::with_capacity(indices.len());
+        let mut labels = Vec::with_capacity(indices.len());
+        for r in indices {
             if r >= num_rows {
                 return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
             }
@@ -1030,7 +1180,7 @@ impl PyChunkReaderV2 {
         id_col: &str,
         text_col: &str,
         images_col: &str,
-        row_indices: Vec<usize>,
+        row_indices: &Bound<'_, PyAny>,
         copy_bytes: bool,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let Some(idl) = self.inner.fast_fixed_layout(id_col).map_err(to_py_err)? else {
@@ -1052,6 +1202,7 @@ impl PyChunkReaderV2 {
         else {
             return Ok(None);
         };
+        let indices = extract_row_indices_usize(row_indices)?;
         let raw = self.inner.raw_bytes();
         let backing = self.inner.backing_clone();
         let num_rows = self.inner.header.num_rows as usize;
@@ -1063,7 +1214,7 @@ impl PyChunkReaderV2 {
         let out_list = PyList::empty(py);
         let mut img_spans: Vec<(usize, usize)> = Vec::with_capacity(8);
 
-        for r in row_indices {
+        for r in indices {
             if r >= num_rows {
                 return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
             }
@@ -1115,7 +1266,7 @@ impl PyChunkReaderV2 {
         py: Python<'py>,
         str_cols: Vec<String>,
         i64_cols: Vec<String>,
-        row_indices: Vec<usize>,
+        row_indices: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let mut slayouts = Vec::with_capacity(str_cols.len());
         for c in &str_cols {
@@ -1137,10 +1288,11 @@ impl PyChunkReaderV2 {
             }
             ilayouts.push((PyString::new(py, c), l));
         }
+        let indices = extract_row_indices_usize(row_indices)?;
         let raw = self.inner.raw_bytes();
         let num_rows = self.inner.header.num_rows as usize;
         let out_list = PyList::empty(py);
-        for r in row_indices {
+        for r in indices {
             if r >= num_rows {
                 return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
             }
@@ -1180,7 +1332,13 @@ fn decoded_column_to_py(py: Python<'_>, col: DecodedColumn) -> PyResult<Py<PyAny
             d.set_item("kind", "fixed")?;
             d.set_item("row_byte_width", row_byte_width)?;
             d.set_item("shape", shape)?;
-            d.set_item("data", PyBytes::new(py, &data))?;
+            let buf = Bound::new(
+                py,
+                PyLdv2OwnedBuffer {
+                    data: data.into_boxed_slice(),
+                },
+            )?;
+            d.set_item("data", buf)?;
         }
         DecodedValues::VarLen {
             is_utf8,
@@ -1202,7 +1360,20 @@ fn decoded_column_to_py(py: Python<'_>, col: DecodedColumn) -> PyResult<Py<PyAny
             d.set_item("elem_dtype_id", elem_dtype_id)?;
             d.set_item("list_depth", list_depth)?;
             d.set_item("offset_levels", offset_levels)?;
-            d.set_item("data", PyBytes::new(py, &data))?;
+            if matches!(
+                elem_dtype_id,
+                crate::ldv2::format::TYPE_BINARY | crate::ldv2::format::TYPE_UTF8
+            ) {
+                d.set_item("data", PyBytes::new(py, &data))?;
+            } else {
+                let buf = Bound::new(
+                    py,
+                    PyLdv2OwnedBuffer {
+                        data: data.into_boxed_slice(),
+                    },
+                )?;
+                d.set_item("data", buf)?;
+            }
         }
         DecodedValues::VarTensor {
             elem_dtype_id,
@@ -1216,7 +1387,13 @@ fn decoded_column_to_py(py: Python<'_>, col: DecodedColumn) -> PyResult<Py<PyAny
             d.set_item("shape_dims", shape_dims)?;
             d.set_item("row_offsets", row_offsets)?;
             d.set_item("row_shapes", row_shapes)?;
-            d.set_item("data", PyBytes::new(py, &data))?;
+            let buf = Bound::new(
+                py,
+                PyLdv2OwnedBuffer {
+                    data: data.into_boxed_slice(),
+                },
+            )?;
+            d.set_item("data", buf)?;
         }
         DecodedValues::BlobRef(rows) => {
             d.set_item("kind", "blob_ref")?;
@@ -2184,6 +2361,7 @@ pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<Ldv2CasConflictError>(),
     )?;
     m.add_class::<PyLdv2BufferSlice>()?;
+    m.add_class::<PyLdv2OwnedBuffer>()?;
     m.add_class::<PyChunkReaderV2>()?;
     m.add_class::<PyLdv2Store>()?;
     m.add_class::<PyLdv2Prefetcher>()?;

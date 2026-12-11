@@ -1539,6 +1539,285 @@ fn test_wave2_cloud_1rtt_prefetch_mmap_cache_and_bulk_ops() {
     assert!(store.get(&paths[0]).is_err());
 }
 
+#[test]
+fn test_wave3_swar_bitpack_and_direct_row_slicing() {
+    use crate::ldv2::codecs::{bitpack_decode_into, bitpack_encode_into};
+
+    // 1. SWAR BITPACK exhaustive width sweep (1..=32) with partial final blocks + padding rejection
+    for w in 1u8..=32 {
+        let param = BitpackParam {
+            bit_width: w,
+            zigzag: false,
+        };
+        let mask = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
+        for count in [1usize, 7, 8, 9, 15, 16, 17, 63, 64, 131] {
+            let mut raw = Vec::with_capacity(count * 4);
+            for i in 0..count {
+                let v = ((i as u32).wrapping_mul(2654435761) ^ (w as u32 * 97)) & mask;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let enc_len = crate::ldv2::codecs::bitpack_encoded_len(count, w);
+            let mut packed = vec![0u8; enc_len];
+            bitpack_encode_into(TYPE_U32, param, &raw, &mut packed).unwrap();
+            let mut decoded = vec![0u8; raw.len()];
+            bitpack_decode_into(TYPE_U32, param, &packed, count, &mut decoded).unwrap();
+            assert_eq!(
+                decoded, raw,
+                "SWAR BITPACK mismatch at w={w}, count={count}"
+            );
+
+            // Corrupt trailing padding on partial block must be rejected
+            if count % 8 != 0 {
+                let mut bad = packed.clone();
+                *bad.last_mut().unwrap() |= 0x80;
+                if bad != packed {
+                    assert!(
+                        bitpack_decode_into(TYPE_U32, param, &bad, count, &mut decoded).is_err(),
+                        "non-zero trailing padding must be rejected at w={w}, count={count}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Direct row-indexed slicing in take_column_rows for:
+    //    - framed FIXED_WIDTH (ZSTD + BOOL)
+    //    - unframed BITPACK FIXED_TENSOR (width 17 = LLM tokens)
+    //    - unframed depth-1 LIST_VARLEN
+    //    - unframed VAR_TENSOR
+    //    - unframed TEMPORAL_ARRAY
+    let n = 64u32;
+    let mut fixed_f = Vec::with_capacity((n as usize) * 8);
+    let mut bool_f = Vec::with_capacity(n as usize);
+    let mut bp_tokens = Vec::with_capacity((n as usize) * 16 * 4);
+    let mut list_offs = vec![0u64];
+    let mut list_data = Vec::new();
+    let mut vt_offs = vec![0u64];
+    let mut vt_shapes = Vec::new();
+    let mut vt_data = Vec::new();
+    let mut clip_offs = vec![0u64];
+    let mut frame_offs = vec![0u64];
+    let mut temporal_data = Vec::new();
+
+    for i in 0..n {
+        fixed_f.extend_from_slice(&(i as i64 * 13).to_le_bytes());
+        bool_f.push((i & 1) as u8);
+        for t in 0..16u32 {
+            let tok = (i * 1000 + t) & ((1 << 17) - 1);
+            bp_tokens.extend_from_slice(&tok.to_le_bytes());
+        }
+        let cnt = (i % 5) + 1;
+        for j in 0..cnt {
+            list_data.extend_from_slice(&((i * 10 + j) as i32).to_le_bytes());
+        }
+        list_offs.push((list_data.len() / 4) as u64);
+
+        let rows_d = (i % 3) + 1;
+        vt_shapes.push(rows_d);
+        vt_shapes.push(2);
+        for j in 0..(rows_d * 2) {
+            vt_data.extend_from_slice(&((i as f32) + (j as f32) * 0.25).to_le_bytes());
+        }
+        vt_offs.push((vt_data.len() / 4) as u64);
+
+        let nf = (i % 4) + 1;
+        for f in 0..nf {
+            let payload = format!("clip{i}_f{f}");
+            temporal_data.extend_from_slice(payload.as_bytes());
+            frame_offs.push(temporal_data.len() as u64);
+        }
+        clip_offs.push((frame_offs.len() - 1) as u64);
+    }
+
+    let cols = vec![
+        ColumnInput {
+            column_id: 0,
+            name: "framed_i64".into(),
+            payload: ColumnPayload::Scalar {
+                logical_type_id: TYPE_I64,
+                data: fixed_f,
+            },
+            validity: None,
+            codec_id: CODEC_ZSTD,
+            codec_param: 1,
+            explicit_group_id: None,
+            force_standalone: true,
+        },
+        ColumnInput {
+            column_id: 1,
+            name: "framed_bool".into(),
+            payload: ColumnPayload::Scalar {
+                logical_type_id: TYPE_BOOL,
+                data: bool_f,
+            },
+            validity: None,
+            codec_id: CODEC_ZSTD,
+            codec_param: 1,
+            explicit_group_id: None,
+            force_standalone: true,
+        },
+        ColumnInput {
+            column_id: 2,
+            name: "bp_toks".into(),
+            payload: ColumnPayload::FixedTensor {
+                elem_dtype_id: TYPE_U32,
+                shape: vec![16],
+                data: bp_tokens,
+            },
+            validity: None,
+            codec_id: CODEC_BITPACK,
+            codec_param: BitpackParam {
+                bit_width: 17,
+                zigzag: false,
+            }
+            .to_wire(),
+            explicit_group_id: None,
+            force_standalone: true,
+        },
+        ColumnInput {
+            column_id: 3,
+            name: "list_i32".into(),
+            payload: ColumnPayload::ListVarLen {
+                elem_dtype_id: TYPE_I32,
+                list_depth: 1,
+                offset_levels: vec![list_offs],
+                data: list_data,
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            explicit_group_id: None,
+            force_standalone: true,
+        },
+        ColumnInput {
+            column_id: 4,
+            name: "vt_f32".into(),
+            payload: ColumnPayload::VarTensor {
+                elem_dtype_id: TYPE_F32,
+                shape_dims: vec![0, 2],
+                row_offsets: vt_offs,
+                row_shapes: vt_shapes,
+                data: vt_data,
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            explicit_group_id: None,
+            force_standalone: true,
+        },
+        ColumnInput {
+            column_id: 5,
+            name: "clip".into(),
+            payload: ColumnPayload::TemporalArray {
+                clip_offsets: clip_offs,
+                frame_offsets: frame_offs,
+                data: temporal_data,
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            explicit_group_id: None,
+            force_standalone: true,
+        },
+    ];
+
+    let opts = ChunkWriteOptions {
+        max_frame_rows: 8,
+        ..ChunkWriteOptions::default()
+    };
+    let written = write_chunk_to_vec(n, cols, &opts).unwrap();
+    let reader = ChunkReaderV2::open_bytes(written.bytes, None).unwrap();
+    let pick = [63u32, 0, 17, 9, 42];
+    for cname in [
+        "framed_i64",
+        "framed_bool",
+        "bp_toks",
+        "list_i32",
+        "vt_f32",
+        "clip",
+    ] {
+        let taken1 = reader.take_column_rows(cname, &pick).unwrap();
+        // Second call hits cached offsets CRC verification!
+        let taken2 = reader.take_column_rows(cname, &pick).unwrap();
+        assert_eq!(taken1, taken2);
+        let full = reader.read_column(cname).unwrap();
+        // Verify exact row parity against single-row takes
+        for (pos, &r) in pick.iter().enumerate() {
+            let single = reader.take_column_rows(cname, &[r]).unwrap();
+            assert_eq!(single.num_rows, 1);
+            match (&taken1.values, &single.values) {
+                (
+                    DecodedValues::Fixed {
+                        row_byte_width: w,
+                        data: d_all,
+                        ..
+                    },
+                    DecodedValues::Fixed { data: d_one, .. },
+                ) => {
+                    assert_eq!(&d_all[pos * *w..(pos + 1) * *w], d_one.as_slice());
+                }
+                (
+                    DecodedValues::ListVarLen {
+                        offset_levels: l_all,
+                        data: d_all,
+                        ..
+                    },
+                    DecodedValues::ListVarLen {
+                        offset_levels: l_one,
+                        data: d_one,
+                        ..
+                    },
+                ) => {
+                    let s = l_all[0][pos] as usize * 4;
+                    let e = l_all[0][pos + 1] as usize * 4;
+                    assert_eq!(&d_all[s..e], d_one.as_slice());
+                    assert_eq!(l_one[0][1] - l_one[0][0], l_all[0][pos + 1] - l_all[0][pos]);
+                }
+                (
+                    DecodedValues::VarTensor {
+                        row_offsets: o_all,
+                        row_shapes: sh_all,
+                        data: d_all,
+                        ..
+                    },
+                    DecodedValues::VarTensor {
+                        row_shapes: sh_one,
+                        data: d_one,
+                        ..
+                    },
+                ) => {
+                    let s = o_all[pos] as usize * 4;
+                    let e = o_all[pos + 1] as usize * 4;
+                    assert_eq!(&d_all[s..e], d_one.as_slice());
+                    assert_eq!(&sh_all[pos * 2..(pos + 1) * 2], sh_one.as_slice());
+                }
+                (
+                    DecodedValues::TemporalArray {
+                        clip_offsets: c_all,
+                        frame_offsets: f_all,
+                        data: d_all,
+                    },
+                    DecodedValues::TemporalArray {
+                        clip_offsets: c_one,
+                        frame_offsets: f_one,
+                        data: d_one,
+                    },
+                ) => {
+                    let fc_s = c_all[pos] as usize;
+                    let fc_e = c_all[pos + 1] as usize;
+                    assert_eq!(fc_e - fc_s, c_one[1] as usize);
+                    let b_s = f_all[fc_s] as usize;
+                    let b_e = f_all[fc_e] as usize;
+                    assert_eq!(&d_all[b_s..b_e], d_one.as_slice());
+                    assert_eq!(f_one.len() - 1, fc_e - fc_s);
+                }
+                _ => panic!("mismatched decoded variants for {cname}"),
+            }
+        }
+        assert_eq!(full.num_rows, n as usize);
+    }
+}
+
 #[cfg(feature = "cloud")]
 fn walkdir_ldcb(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();

@@ -25,6 +25,10 @@ class Ldv2BufferSlice:
     def __getitem__(self, key: int) -> int: ...
     def tobytes(self) -> bytes: ...
 
+class Ldv2OwnedBuffer:
+    def __len__(self) -> int: ...
+    def tobytes(self) -> bytes: ...
+
 class ChunkReader:
     def __init__(
         self,
@@ -81,6 +85,7 @@ class ChunkReaderV2:
         path: str,
         dek_map: dict[int, bytes] | None = None,
         require_encryption: bool = False,
+        sequential: bool = False,
     ) -> ChunkReaderV2: ...
     @staticmethod
     def from_bytes(
@@ -241,6 +246,7 @@ class RustSequencePacker:
         source_ids: Any = None,
         lane_ids: Any = None,
         tags: Any = None,
+        include_weights: bool = True,
     ) -> dict[str, Any]: ...
     def to_state(self, lane_id: int = 0) -> Any: ...
 

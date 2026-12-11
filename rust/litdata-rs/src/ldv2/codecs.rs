@@ -150,40 +150,127 @@ pub const fn bitpack_encoded_len(elem_count: usize, w: u8) -> usize {
     elem_count.div_ceil(8) * (w as usize)
 }
 
-/// Packs 8 `u32` values (each guaranteed `<= (1u64 << w) - 1`) into `w` bytes (LSB-first).
+/// Packs 8 `u32` values (each guaranteed `<= (1u64 << w) - 1`) into `w` bytes (LSB-first)
+/// using branch-free SWAR `u128` register packing.
 #[inline]
 fn pack_block8(vals: &[u32; 8], w: u8, out: &mut [u8]) {
     let w_usize = w as usize;
     debug_assert_eq!(out.len(), w_usize);
-    out.fill(0);
-    for (k, &v) in vals.iter().enumerate() {
-        let bit_pos = k * w_usize;
-        let byte_idx = bit_pos >> 3;
-        let bit_shift = bit_pos & 7;
-        let shifted = (v as u64) << bit_shift;
-        let shifted_bytes = shifted.to_le_bytes();
-        let bytes_needed = (bit_shift + w_usize).div_ceil(8);
-        for j in 0..bytes_needed {
-            out[byte_idx + j] |= shifted_bytes[j];
+    match w {
+        8 => {
+            out[0] = vals[0] as u8;
+            out[1] = vals[1] as u8;
+            out[2] = vals[2] as u8;
+            out[3] = vals[3] as u8;
+            out[4] = vals[4] as u8;
+            out[5] = vals[5] as u8;
+            out[6] = vals[6] as u8;
+            out[7] = vals[7] as u8;
         }
+        16 => {
+            for k in 0..8 {
+                let b = (vals[k] as u16).to_le_bytes();
+                out[k * 2] = b[0];
+                out[k * 2 + 1] = b[1];
+            }
+        }
+        32 => {
+            for k in 0..8 {
+                out[k * 4..k * 4 + 4].copy_from_slice(&vals[k].to_le_bytes());
+            }
+        }
+        1..=15 => {
+            let wu = w as u32;
+            let acc: u128 = (vals[0] as u128)
+                | ((vals[1] as u128) << wu)
+                | ((vals[2] as u128) << (wu * 2))
+                | ((vals[3] as u128) << (wu * 3))
+                | ((vals[4] as u128) << (wu * 4))
+                | ((vals[5] as u128) << (wu * 5))
+                | ((vals[6] as u128) << (wu * 6))
+                | ((vals[7] as u128) << (wu * 7));
+            out.copy_from_slice(&acc.to_le_bytes()[..w_usize]);
+        }
+        17..=31 => {
+            let wu = w as u32;
+            let lower: u128 = (vals[0] as u128)
+                | ((vals[1] as u128) << wu)
+                | ((vals[2] as u128) << (wu * 2))
+                | ((vals[3] as u128) << (wu * 3));
+            let upper: u128 = (vals[4] as u128)
+                | ((vals[5] as u128) << wu)
+                | ((vals[6] as u128) << (wu * 2))
+                | ((vals[7] as u128) << (wu * 3));
+            let shift = wu * 4;
+            let lo = lower | (upper << shift);
+            let hi = upper >> (128 - shift);
+            out[..16].copy_from_slice(&lo.to_le_bytes());
+            out[16..].copy_from_slice(&hi.to_le_bytes()[..(w_usize - 16)]);
+        }
+        _ => unreachable!("BITPACK bit_width validated to 1..=32"),
     }
 }
 
-/// Unpacks 8 `u32` values from `w` bytes (LSB-first).
+/// Unpacks 8 `u32` values from `w` bytes (LSB-first) using branch-free SWAR `u128` extraction.
 #[inline]
 fn unpack_block8(inp: &[u8], w: u8, out: &mut [u32; 8]) {
     let w_usize = w as usize;
     debug_assert_eq!(inp.len(), w_usize);
-    let mask = bit_mask(w);
-    for (k, slot) in out.iter_mut().enumerate() {
-        let bit_pos = k * w_usize;
-        let byte_idx = bit_pos >> 3;
-        let bit_shift = bit_pos & 7;
-        let bytes_needed = (bit_shift + w_usize).div_ceil(8);
-        let mut raw = [0u8; 8];
-        raw[..bytes_needed].copy_from_slice(&inp[byte_idx..byte_idx + bytes_needed]);
-        let val = (u64::from_le_bytes(raw) >> bit_shift) & mask;
-        *slot = val as u32;
+    match w {
+        8 => {
+            out[0] = inp[0] as u32;
+            out[1] = inp[1] as u32;
+            out[2] = inp[2] as u32;
+            out[3] = inp[3] as u32;
+            out[4] = inp[4] as u32;
+            out[5] = inp[5] as u32;
+            out[6] = inp[6] as u32;
+            out[7] = inp[7] as u32;
+        }
+        16 => {
+            for k in 0..8 {
+                out[k] = u16::from_le_bytes([inp[k * 2], inp[k * 2 + 1]]) as u32;
+            }
+        }
+        32 => {
+            for k in 0..8 {
+                out[k] = u32::from_le_bytes(inp[k * 4..k * 4 + 4].try_into().unwrap());
+            }
+        }
+        1..=15 => {
+            let mut buf = [0u8; 16];
+            buf[..w_usize].copy_from_slice(inp);
+            let acc = u128::from_le_bytes(buf);
+            let mask = ((1u64 << w) - 1) as u32;
+            let wu = w as u32;
+            out[0] = (acc as u32) & mask;
+            out[1] = ((acc >> wu) as u32) & mask;
+            out[2] = ((acc >> (wu * 2)) as u32) & mask;
+            out[3] = ((acc >> (wu * 3)) as u32) & mask;
+            out[4] = ((acc >> (wu * 4)) as u32) & mask;
+            out[5] = ((acc >> (wu * 5)) as u32) & mask;
+            out[6] = ((acc >> (wu * 6)) as u32) & mask;
+            out[7] = ((acc >> (wu * 7)) as u32) & mask;
+        }
+        17..=31 => {
+            let lo = u128::from_le_bytes(inp[..16].try_into().unwrap());
+            let mut hb = [0u8; 16];
+            hb[..(w_usize - 16)].copy_from_slice(&inp[16..]);
+            let hi = u128::from_le_bytes(hb);
+            let wu = w as u32;
+            let shift = wu * 4;
+            let upper = (lo >> shift) | (hi << (128 - shift));
+            let mask = ((1u64 << w) - 1) as u32;
+            out[0] = (lo as u32) & mask;
+            out[1] = ((lo >> wu) as u32) & mask;
+            out[2] = ((lo >> (wu * 2)) as u32) & mask;
+            out[3] = ((lo >> (wu * 3)) as u32) & mask;
+            out[4] = (upper as u32) & mask;
+            out[5] = ((upper >> wu) as u32) & mask;
+            out[6] = ((upper >> (wu * 2)) as u32) & mask;
+            out[7] = ((upper >> (wu * 3)) as u32) & mask;
+        }
+        _ => unreachable!("BITPACK bit_width validated to 1..=32"),
     }
 }
 
@@ -215,14 +302,31 @@ pub fn choose_bitpack_param(
     }
 
     if is_unsigned_int(dtype_id) {
-        let mut max_v: u64 = 0;
-        for chunk in native_bytes.chunks_exact(elem_w) {
-            let v = read_unsigned_le(dtype_id, chunk);
-            if v > u32::MAX as u64 {
-                return Ok(None);
+        let max_v: u64 = match dtype_id {
+            TYPE_BOOL | TYPE_U8 => native_bytes.iter().copied().max().unwrap_or(0) as u64,
+            TYPE_U16 => native_bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]) as u64)
+                .max()
+                .unwrap_or(0),
+            TYPE_U32 => native_bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64)
+                .max()
+                .unwrap_or(0),
+            TYPE_U64 => {
+                let mut m = 0u64;
+                for c in native_bytes.chunks_exact(8) {
+                    let v = u64::from_le_bytes(c.try_into().unwrap());
+                    if v > u32::MAX as u64 {
+                        return Ok(None);
+                    }
+                    m = m.max(v);
+                }
+                m
             }
-            max_v = max_v.max(v);
-        }
+            _ => unreachable!(),
+        };
         let bits = if max_v == 0 {
             1
         } else {
@@ -233,13 +337,49 @@ pub fn choose_bitpack_param(
             zigzag: false,
         }))
     } else {
-        let mut min_v: i64 = i64::MAX;
-        let mut max_v: i64 = i64::MIN;
-        for chunk in native_bytes.chunks_exact(elem_w) {
-            let v = read_signed_le(dtype_id, chunk);
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-        }
+        let (min_v, max_v): (i64, i64) = match dtype_id {
+            TYPE_I8 => {
+                let mut lo = i8::MAX;
+                let mut hi = i8::MIN;
+                for &b in native_bytes {
+                    let v = b as i8;
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (lo as i64, hi as i64)
+            }
+            TYPE_I16 => {
+                let mut lo = i16::MAX;
+                let mut hi = i16::MIN;
+                for c in native_bytes.chunks_exact(2) {
+                    let v = i16::from_le_bytes([c[0], c[1]]);
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (lo as i64, hi as i64)
+            }
+            TYPE_I32 => {
+                let mut lo = i32::MAX;
+                let mut hi = i32::MIN;
+                for c in native_bytes.chunks_exact(4) {
+                    let v = i32::from_le_bytes(c.try_into().unwrap());
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (lo as i64, hi as i64)
+            }
+            TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
+                let mut lo = i64::MAX;
+                let mut hi = i64::MIN;
+                for c in native_bytes.chunks_exact(8) {
+                    let v = i64::from_le_bytes(c.try_into().unwrap());
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (lo, hi)
+            }
+            _ => unreachable!(),
+        };
         let type_bits = (elem_w * 8) as u8;
         if min_v >= 0 {
             let max_unsigned_limit = bit_mask((type_bits - 1).min(32));
@@ -258,11 +398,8 @@ pub fn choose_bitpack_param(
         if min_v < i32::MIN as i64 || max_v > i32::MAX as i64 {
             return Ok(None);
         }
-        let mut max_zz: u32 = 0;
-        for chunk in native_bytes.chunks_exact(elem_w) {
-            let v = read_signed_le(dtype_id, chunk) as i32;
-            max_zz = max_zz.max(zigzag_encode_i32(v));
-        }
+        // Monotonicity of zigzag: max(zigzag(v)) over [min_v, max_v] is max(zigzag(min_v), zigzag(max_v))!
+        let max_zz = zigzag_encode_i32(min_v as i32).max(zigzag_encode_i32(max_v as i32));
         let bits = if max_zz == 0 {
             1
         } else {
@@ -272,6 +409,189 @@ pub fn choose_bitpack_param(
             bit_width: bits,
             zigzag: true,
         }))
+    }
+}
+
+/// Monomorphized inner loop for encoding native little-endian elements into BITPACK wire bytes.
+#[inline]
+fn bitpack_encode_loop<F>(
+    native_bytes: &[u8],
+    elem_w: usize,
+    w: u8,
+    out: &mut [u8],
+    mut convert: F,
+) -> Ldv2Result<()>
+where
+    F: FnMut(&[u8]) -> Ldv2Result<u32>,
+{
+    let w_usize = w as usize;
+    let block_in_bytes = 8 * elem_w;
+    let full_blocks = native_bytes.len() / block_in_bytes;
+    let mut vals = [0u32; 8];
+    for bi in 0..full_blocks {
+        let base = bi * block_in_bytes;
+        for (k, slot) in vals.iter_mut().enumerate() {
+            let off = base + k * elem_w;
+            *slot = convert(&native_bytes[off..off + elem_w])?;
+        }
+        pack_block8(&vals, w, &mut out[bi * w_usize..(bi + 1) * w_usize]);
+    }
+    let rem_start = full_blocks * block_in_bytes;
+    if rem_start < native_bytes.len() {
+        vals = [0u32; 8];
+        for (k, chunk) in native_bytes[rem_start..].chunks_exact(elem_w).enumerate() {
+            vals[k] = convert(chunk)?;
+        }
+        pack_block8(
+            &vals,
+            w,
+            &mut out[full_blocks * w_usize..(full_blocks + 1) * w_usize],
+        );
+    }
+    Ok(())
+}
+
+/// Encodes native little-endian integer bytes directly into a pre-allocated BITPACK output slice.
+pub fn bitpack_encode_into(
+    dtype_id: u16,
+    param: BitpackParam,
+    native_bytes: &[u8],
+    out: &mut [u8],
+) -> Ldv2Result<()> {
+    param.validate_for_dtype(dtype_id, false)?;
+    let elem_w = primitive_byte_width(dtype_id).unwrap();
+    if !native_bytes.len().is_multiple_of(elem_w) {
+        return Err(Ldv2Error::InvalidArgument(
+            "native_bytes not a multiple of element width".into(),
+        ));
+    }
+    let count = native_bytes.len() / elem_w;
+    let w = param.bit_width;
+    let out_len = bitpack_encoded_len(count, w);
+    if out.len() != out_len {
+        return Err(Ldv2Error::InvalidArgument(format!(
+            "bitpack_encode_into output slice len {} != expected {out_len}",
+            out.len()
+        )));
+    }
+    let mask = bit_mask(w);
+    let mask32 = mask as u32;
+    let err_u = |v: u64| {
+        Ldv2Error::InvalidArgument(format!(
+            "unsigned value {v} exceeds {w}-bit BITPACK mask {mask}"
+        ))
+    };
+    let err_s = |v: i64| {
+        Ldv2Error::InvalidArgument(format!(
+            "signed value {v} outside UNSIGNED {w}-bit BITPACK range [0..={mask}]"
+        ))
+    };
+    let err_zz_dom = |v: i64| {
+        Ldv2Error::InvalidArgument(format!("signed value {v} outside 32-bit ZIGZAG domain"))
+    };
+    let err_zz_mask = |zz: u32, v: i64| {
+        Ldv2Error::InvalidArgument(format!(
+            "zigzag value {zz} (from {v}) exceeds {w}-bit BITPACK mask {mask}"
+        ))
+    };
+
+    match (dtype_id, param.zigzag) {
+        (TYPE_BOOL | TYPE_U8, _) => bitpack_encode_loop(native_bytes, 1, w, out, |c| {
+            let v = c[0] as u32;
+            if v > mask32 {
+                return Err(err_u(v as u64));
+            }
+            Ok(v)
+        }),
+        (TYPE_U16, _) => bitpack_encode_loop(native_bytes, 2, w, out, |c| {
+            let v = u16::from_le_bytes([c[0], c[1]]) as u32;
+            if v > mask32 {
+                return Err(err_u(v as u64));
+            }
+            Ok(v)
+        }),
+        (TYPE_U32, _) => bitpack_encode_loop(native_bytes, 4, w, out, |c| {
+            let v = u32::from_le_bytes(c.try_into().unwrap());
+            if v > mask32 {
+                return Err(err_u(v as u64));
+            }
+            Ok(v)
+        }),
+        (TYPE_U64, _) => bitpack_encode_loop(native_bytes, 8, w, out, |c| {
+            let v = u64::from_le_bytes(c.try_into().unwrap());
+            if v > mask {
+                return Err(err_u(v));
+            }
+            Ok(v as u32)
+        }),
+        (TYPE_I8, false) => bitpack_encode_loop(native_bytes, 1, w, out, |c| {
+            let v = c[0] as i8;
+            if v < 0 || (v as u32) > mask32 {
+                return Err(err_s(v as i64));
+            }
+            Ok(v as u32)
+        }),
+        (TYPE_I16, false) => bitpack_encode_loop(native_bytes, 2, w, out, |c| {
+            let v = i16::from_le_bytes([c[0], c[1]]);
+            if v < 0 || (v as u32) > mask32 {
+                return Err(err_s(v as i64));
+            }
+            Ok(v as u32)
+        }),
+        (TYPE_I32, false) => bitpack_encode_loop(native_bytes, 4, w, out, |c| {
+            let v = i32::from_le_bytes(c.try_into().unwrap());
+            if v < 0 || (v as u32) > mask32 {
+                return Err(err_s(v as i64));
+            }
+            Ok(v as u32)
+        }),
+        (TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS, false) => {
+            bitpack_encode_loop(native_bytes, 8, w, out, |c| {
+                let v = i64::from_le_bytes(c.try_into().unwrap());
+                if v < 0 || (v as u64) > mask {
+                    return Err(err_s(v));
+                }
+                Ok(v as u32)
+            })
+        }
+        (TYPE_I8, true) => bitpack_encode_loop(native_bytes, 1, w, out, |c| {
+            let v = (c[0] as i8) as i32;
+            let zz = zigzag_encode_i32(v);
+            if zz > mask32 {
+                return Err(err_zz_mask(zz, v as i64));
+            }
+            Ok(zz)
+        }),
+        (TYPE_I16, true) => bitpack_encode_loop(native_bytes, 2, w, out, |c| {
+            let v = i16::from_le_bytes([c[0], c[1]]) as i32;
+            let zz = zigzag_encode_i32(v);
+            if zz > mask32 {
+                return Err(err_zz_mask(zz, v as i64));
+            }
+            Ok(zz)
+        }),
+        (TYPE_I32, true) => bitpack_encode_loop(native_bytes, 4, w, out, |c| {
+            let v = i32::from_le_bytes(c.try_into().unwrap());
+            let zz = zigzag_encode_i32(v);
+            if zz > mask32 {
+                return Err(err_zz_mask(zz, v as i64));
+            }
+            Ok(zz)
+        }),
+        (TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS, true) => {
+            bitpack_encode_loop(native_bytes, 8, w, out, |c| {
+                let v = i64::from_le_bytes(c.try_into().unwrap());
+                if v < i32::MIN as i64 || v > i32::MAX as i64 {
+                    return Err(err_zz_dom(v));
+                }
+                let zz = zigzag_encode_i32(v as i32);
+                if zz > mask32 {
+                    return Err(err_zz_mask(zz, v));
+                }
+                Ok(zz)
+            })
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -289,72 +609,136 @@ pub fn bitpack_encode(
         ));
     }
     let count = native_bytes.len() / elem_w;
-    let w = param.bit_width;
-    let mask = bit_mask(w);
-    let out_len = bitpack_encoded_len(count, w);
+    let out_len = bitpack_encoded_len(count, param.bit_width);
     let mut out = vec![0u8; out_len];
+    bitpack_encode_into(dtype_id, param, native_bytes, &mut out)?;
+    Ok(out)
+}
 
+/// Monomorphized inner loop for decoding BITPACK blocks directly into a pre-allocated output slice.
+#[inline]
+fn bitpack_decode_loop<const ELEM_W: usize, F>(
+    packed: &[u8],
+    w: u8,
+    elem_count: usize,
+    out: &mut [u8],
+    mut write_elem: F,
+) -> Ldv2Result<()>
+where
+    F: FnMut(u32, &mut [u8]),
+{
+    let w_usize = w as usize;
+    let full_blocks = elem_count / 8;
     let mut block_vals = [0u32; 8];
-    let mut block_idx = 0usize;
-    let mut in_block = 0usize;
 
-    for chunk in native_bytes.chunks_exact(elem_w) {
-        let u: u32 = if is_unsigned_int(dtype_id) {
-            let v = read_unsigned_le(dtype_id, chunk);
-            if v > mask {
-                return Err(Ldv2Error::InvalidArgument(format!(
-                    "unsigned value {v} exceeds {w}-bit BITPACK mask {mask}"
-                )));
-            }
-            v as u32
-        } else if !param.zigzag {
-            let v = read_signed_le(dtype_id, chunk);
-            if v < 0 || (v as u64) > mask {
-                return Err(Ldv2Error::InvalidArgument(format!(
-                    "signed value {v} outside UNSIGNED {w}-bit BITPACK range [0..={mask}]"
-                )));
-            }
-            v as u32
-        } else {
-            let v = read_signed_le(dtype_id, chunk);
-            if v < i32::MIN as i64 || v > i32::MAX as i64 {
-                return Err(Ldv2Error::InvalidArgument(format!(
-                    "signed value {v} outside 32-bit ZIGZAG domain"
-                )));
-            }
-            let zz = zigzag_encode_i32(v as i32);
-            if (zz as u64) > mask {
-                return Err(Ldv2Error::InvalidArgument(format!(
-                    "zigzag value {zz} (from {v}) exceeds {w}-bit BITPACK mask {mask}"
-                )));
-            }
-            zz
-        };
-
-        block_vals[in_block] = u;
-        in_block += 1;
-        if in_block == 8 {
-            let w_usize = w as usize;
-            pack_block8(
-                &block_vals,
-                w,
-                &mut out[block_idx * w_usize..(block_idx + 1) * w_usize],
-            );
-            block_vals = [0u32; 8];
-            in_block = 0;
-            block_idx += 1;
+    for bi in 0..full_blocks {
+        unpack_block8(
+            &packed[bi * w_usize..(bi + 1) * w_usize],
+            w,
+            &mut block_vals,
+        );
+        let dst_base = bi * 8 * ELEM_W;
+        for (k, &u) in block_vals.iter().enumerate() {
+            let off = dst_base + k * ELEM_W;
+            write_elem(u, &mut out[off..off + ELEM_W]);
         }
     }
-    if in_block > 0 {
-        let w_usize = w as usize;
-        pack_block8(
-            &block_vals,
+
+    let rem = elem_count - full_blocks * 8;
+    if rem > 0 {
+        unpack_block8(
+            &packed[full_blocks * w_usize..(full_blocks + 1) * w_usize],
             w,
-            &mut out[block_idx * w_usize..(block_idx + 1) * w_usize],
+            &mut block_vals,
         );
+        let dst_base = full_blocks * 8 * ELEM_W;
+        for (k, &u) in block_vals[..rem].iter().enumerate() {
+            let off = dst_base + k * ELEM_W;
+            write_elem(u, &mut out[off..off + ELEM_W]);
+        }
+        // Reject non-zero trailing padded slots in partial final block.
+        for &pad in &block_vals[rem..8] {
+            if pad != 0 {
+                return Err(Ldv2Error::InvalidFormat(
+                    "non-zero trailing element padding in partial BITPACK block".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decodes BITPACK wire bytes directly into a pre-allocated native little-endian output slice.
+pub fn bitpack_decode_into(
+    dtype_id: u16,
+    param: BitpackParam,
+    packed: &[u8],
+    elem_count: usize,
+    out: &mut [u8],
+) -> Ldv2Result<()> {
+    param.validate_for_dtype(dtype_id, false)?;
+    let elem_w = primitive_byte_width(dtype_id).unwrap();
+    let w = param.bit_width;
+    let expected_len = bitpack_encoded_len(elem_count, w);
+    if packed.len() != expected_len {
+        return Err(Ldv2Error::InvalidFormat(format!(
+            "BITPACK byte length mismatch: expected {expected_len}, got {}",
+            packed.len()
+        )));
+    }
+    let expected_out = elem_count
+        .checked_mul(elem_w)
+        .ok_or_else(|| Ldv2Error::InvalidFormat("bitpack_decode size overflow".into()))?;
+    if out.len() != expected_out {
+        return Err(Ldv2Error::InvalidArgument(format!(
+            "bitpack_decode_into output slice len {} != expected {expected_out}",
+            out.len()
+        )));
     }
 
-    Ok(out)
+    match (dtype_id, param.zigzag) {
+        (TYPE_U8, _) => bitpack_decode_loop::<1, _>(packed, w, elem_count, out, |u, dst| {
+            dst[0] = u as u8;
+        }),
+        (TYPE_U16, _) => bitpack_decode_loop::<2, _>(packed, w, elem_count, out, |u, dst| {
+            dst.copy_from_slice(&(u as u16).to_le_bytes());
+        }),
+        (TYPE_U32, _) => bitpack_decode_loop::<4, _>(packed, w, elem_count, out, |u, dst| {
+            dst.copy_from_slice(&u.to_le_bytes());
+        }),
+        (TYPE_U64, _) => bitpack_decode_loop::<8, _>(packed, w, elem_count, out, |u, dst| {
+            dst.copy_from_slice(&(u as u64).to_le_bytes());
+        }),
+        (TYPE_I8, false) => bitpack_decode_loop::<1, _>(packed, w, elem_count, out, |u, dst| {
+            dst[0] = u as u8;
+        }),
+        (TYPE_I8, true) => bitpack_decode_loop::<1, _>(packed, w, elem_count, out, |u, dst| {
+            dst[0] = (zigzag_decode_i32(u) as i8) as u8;
+        }),
+        (TYPE_I16, false) => bitpack_decode_loop::<2, _>(packed, w, elem_count, out, |u, dst| {
+            dst.copy_from_slice(&(u as i16).to_le_bytes());
+        }),
+        (TYPE_I16, true) => bitpack_decode_loop::<2, _>(packed, w, elem_count, out, |u, dst| {
+            dst.copy_from_slice(&(zigzag_decode_i32(u) as i16).to_le_bytes());
+        }),
+        (TYPE_I32, false) => bitpack_decode_loop::<4, _>(packed, w, elem_count, out, |u, dst| {
+            dst.copy_from_slice(&(u as i32).to_le_bytes());
+        }),
+        (TYPE_I32, true) => bitpack_decode_loop::<4, _>(packed, w, elem_count, out, |u, dst| {
+            dst.copy_from_slice(&zigzag_decode_i32(u).to_le_bytes());
+        }),
+        (TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS, false) => {
+            bitpack_decode_loop::<8, _>(packed, w, elem_count, out, |u, dst| {
+                dst.copy_from_slice(&(u as i64).to_le_bytes());
+            })
+        }
+        (TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS, true) => {
+            bitpack_decode_loop::<8, _>(packed, w, elem_count, out, |u, dst| {
+                dst.copy_from_slice(&(zigzag_decode_i32(u) as i64).to_le_bytes());
+            })
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Decodes BITPACK wire bytes back into `elem_count` native little-endian elements.
@@ -366,40 +750,11 @@ pub fn bitpack_decode(
 ) -> Ldv2Result<Vec<u8>> {
     param.validate_for_dtype(dtype_id, false)?;
     let elem_w = primitive_byte_width(dtype_id).unwrap();
-    let w = param.bit_width;
-    let expected_len = bitpack_encoded_len(elem_count, w);
-    if packed.len() != expected_len {
-        return Err(Ldv2Error::InvalidFormat(format!(
-            "BITPACK byte length mismatch: expected {expected_len}, got {}",
-            packed.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(
-        elem_count
-            .checked_mul(elem_w)
-            .ok_or_else(|| Ldv2Error::InvalidFormat("bitpack_decode size overflow".into()))?,
-    );
-    let w_usize = w as usize;
-    let mut remaining = elem_count;
-    let mut block_vals = [0u32; 8];
-
-    for block in packed.chunks_exact(w_usize) {
-        unpack_block8(block, w, &mut block_vals);
-        let take = remaining.min(8);
-        for &u in &block_vals[..take] {
-            write_decoded_elem(dtype_id, param.zigzag, u, &mut out);
-        }
-        // Check that trailing padded slots in the partial final block are zero (reject corrupt padding).
-        for &pad in &block_vals[take..8] {
-            if pad != 0 {
-                return Err(Ldv2Error::InvalidFormat(
-                    "non-zero trailing element padding in partial BITPACK block".into(),
-                ));
-            }
-        }
-        remaining -= take;
-    }
-
+    let out_len = elem_count
+        .checked_mul(elem_w)
+        .ok_or_else(|| Ldv2Error::InvalidFormat("bitpack_decode size overflow".into()))?;
+    let mut out = vec![0u8; out_len];
+    bitpack_decode_into(dtype_id, param, packed, elem_count, &mut out)?;
     Ok(out)
 }
 
@@ -422,49 +777,6 @@ fn read_signed_le(dtype_id: u16, bytes: &[u8]) -> i64 {
         TYPE_I32 => i32::from_le_bytes(bytes.try_into().unwrap()) as i64,
         TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
             i64::from_le_bytes(bytes.try_into().unwrap())
-        }
-        _ => unreachable!(),
-    }
-}
-
-#[inline]
-fn write_decoded_elem(dtype_id: u16, zigzag: bool, u: u32, out: &mut Vec<u8>) {
-    match dtype_id {
-        TYPE_U8 => out.push(u as u8),
-        TYPE_U16 => out.extend_from_slice(&(u as u16).to_le_bytes()),
-        TYPE_U32 => out.extend_from_slice(&u.to_le_bytes()),
-        TYPE_U64 => out.extend_from_slice(&(u as u64).to_le_bytes()),
-        TYPE_I8 => {
-            let v = if zigzag {
-                zigzag_decode_i32(u) as i8
-            } else {
-                u as i8
-            };
-            out.push(v as u8);
-        }
-        TYPE_I16 => {
-            let v = if zigzag {
-                zigzag_decode_i32(u) as i16
-            } else {
-                u as i16
-            };
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        TYPE_I32 => {
-            let v = if zigzag {
-                zigzag_decode_i32(u)
-            } else {
-                u as i32
-            };
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
-            let v = if zigzag {
-                zigzag_decode_i32(u) as i64
-            } else {
-                u as i64
-            };
-            out.extend_from_slice(&v.to_le_bytes());
         }
         _ => unreachable!(),
     }

@@ -1136,17 +1136,21 @@ def infer_and_pack_columns(
     return num_rows, rust_inputs, schema_descs
 
 
-def _decode_fixed_array(type_id: int, data: bytes) -> np.ndarray:
-    """Decode raw bytes for any Contract 1 primitive type (including BF16 & FP8 views)."""
+def _decode_fixed_array(type_id: int, data: Any) -> np.ndarray:
+    """Decode raw bytes or writable Rust owned buffer for any Contract 1 primitive type (including BF16 & FP8 views)."""
+    is_ro_bytes = isinstance(data, bytes)
     if type_id == TYPE_BOOL:
-        return np.frombuffer(data, dtype=np.uint8).astype(np.bool_).copy()
+        arr = np.frombuffer(data, dtype=np.bool_)
+        return arr.copy() if is_ro_bytes else arr
     if type_id == TYPE_BF16:
         u16 = np.frombuffer(data, dtype="<u2")
-        return (u16.astype(np.uint32) << 16).view(np.float32).copy()
+        return (u16.astype(np.uint32) << 16).view(np.float32)
     if type_id in (TYPE_FP8_E4M3FN, TYPE_FP8_E5M2):
-        return np.frombuffer(data, dtype=np.uint8).copy()
+        arr = np.frombuffer(data, dtype=np.uint8)
+        return arr.copy() if is_ro_bytes else arr
     np_dt = TYPE_ID_TO_NP_DTYPE[type_id]
-    return np.frombuffer(data, dtype=np_dt).copy()
+    arr = np.frombuffer(data, dtype=np_dt)
+    return arr.copy() if is_ro_bytes else arr
 
 
 def decode_rust_column(

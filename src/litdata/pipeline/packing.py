@@ -827,6 +827,100 @@ class PackOp(Operator):
             return self._process_wrap(record, tokens, domain)
         return self._process_bin_fit(record, tokens, domain)
 
+    def process_batch(self, records: Sequence[PipelineRecord]) -> list[PipelineRecord]:
+        """Vectorized batch packing path via GIL-free ``RustSequencePacker.push_batch``."""
+        if not records:
+            return []
+        if self._rust_packer is None or len(records) == 1:
+            out: list[PipelineRecord] = []
+            for rec in records:
+                out.extend(self.process(rec))
+            return out
+
+        tok_arrays: list[np.ndarray] = []
+        sids: list[int] = []
+        lids: list[int] = []
+        tags: list[int] = []
+        total_tok = 0
+        for rec in records:
+            toks = _extract_token_array(rec.payload, self.field)
+            if len(toks) == 0:
+                continue
+            arr = np.ascontiguousarray(toks, dtype=np.int64)
+            tag = self._rust_tag_seq
+            self._rust_tag_seq += 1
+            self._rust_records[tag] = rec
+            tok_arrays.append(arr)
+            sids.append(int(rec.source_id))
+            lids.append(int(rec.lane_id))
+            tags.append(tag)
+            total_tok += int(arr.size)
+
+        if not tok_arrays:
+            return []
+
+        offsets = np.empty(len(tok_arrays) + 1, dtype=np.int64)
+        offsets[0] = 0
+        pos = 0
+        for i, arr in enumerate(tok_arrays):
+            pos += int(arr.size)
+            offsets[i + 1] = pos
+        tokens_concat = np.concatenate(tok_arrays) if total_tok > 0 else np.empty(0, dtype=np.int64)
+        raw = self._rust_packer.push_batch(
+            tokens_concat,
+            offsets,
+            source_ids=np.asarray(sids, dtype=np.int64),
+            lane_ids=np.asarray(lids, dtype=np.int64),
+            tags=np.asarray(tags, dtype=np.uint64),
+        )
+
+        n_out = int(raw["num_emitted"])
+        if n_out == 0:
+            return []
+        sl = int(raw["seq_len"])
+        input_ids = np.frombuffer(raw["input_ids_buf"], dtype=np.int64).reshape(n_out, sl)
+        position_ids = np.frombuffer(raw["position_ids_buf"], dtype=np.int64).reshape(n_out, sl)
+        attention_mask = np.frombuffer(raw["attention_mask_buf"], dtype=np.bool_).reshape(n_out, sl)
+        cu_flat = np.frombuffer(raw["cu_seqlens_buf"], dtype=np.int32)
+        cu_lens = raw["cu_seqlens_lens"]
+        num_docs_list = raw["num_docs"]
+        weights_list = raw["component_weights"]
+        last_tags = raw["last_tags"]
+        out_lanes = raw["lane_ids"]
+
+        emitted: list[PipelineRecord] = []
+        cu_pos = 0
+        for i in range(n_out):
+            cl = int(cu_lens[i])
+            tag = int(last_tags[i])
+            last = self._rust_records.get(tag)
+            assert last is not None, f"Missing record metadata for packer tag {tag}"
+            payload = {
+                "input_ids": input_ids[i],
+                "position_ids": position_ids[i],
+                "cu_seqlens": cu_flat[cu_pos : cu_pos + cl],
+                "attention_mask": attention_mask[i],
+                "num_docs": int(num_docs_list[i]),
+            }
+            cu_pos += cl
+            emitted.append(
+                PipelineRecord(
+                    payload=payload,
+                    lane_id=int(out_lanes[i]),
+                    seq_id=last.seq_id,
+                    source_id=last.source_id,
+                    source_name=last.source_name,
+                    chunk_id=last.chunk_id,
+                    item_id=last.item_id,
+                    component_weights=dict(weights_list[i]),
+                    source_cursor_after=last.source_cursor_after,
+                )
+            )
+        if len(self._rust_records) > max(256, self.num_bins * 8):
+            live = set(self._rust_packer.active_tags())
+            self._rust_records = {k: v for k, v in self._rust_records.items() if k in live}
+        return emitted
+
     def _flush_lane(self, lane_id: int, *, is_lane_end: bool) -> list[PipelineRecord]:
         if self._rust_packer is not None:
             raw_entries = self._rust_packer.flush_lane(int(lane_id), is_lane_end=bool(is_lane_end))

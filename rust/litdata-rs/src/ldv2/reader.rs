@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -12,7 +13,7 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::ldv2::codecs::{
-    bitpack_decode, bitpack_encoded_len, decompress_frame, verify_stripe_crcs, BitpackParam,
+    bitpack_decode_into, bitpack_encoded_len, decompress_frame, verify_stripe_crcs, BitpackParam,
 };
 use crate::ldv2::crypto::{
     ChunkKeys, KeyRing, GCM_TAG_SIZE, STREAM_KIND_COLUMN_DATA, STREAM_KIND_COLUMN_FRAME_TABLE,
@@ -225,6 +226,26 @@ pub struct ChunkReaderV2 {
     pub blob_ref_tables: Option<BlobRefTables>,
     chunk_keys: Option<ChunkKeys>,
     max_frame_alloc: usize,
+    verified_offsets_crc: Box<[AtomicBool]>,
+    advise_dontneed_on_drop: bool,
+}
+
+impl Drop for ChunkReaderV2 {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.advise_dontneed_on_drop {
+            if let Backing::Mmap(ref m) = self.backing {
+                if Arc::strong_count(m) == 1 {
+                    // SAFETY: `m` is an immutable, read-only, file-backed `Mmap` with no other
+                    // `Arc` clones alive (strong_count == 1). `MADV_DONTNEED` merely releases
+                    // clean file-backed page-cache pages right before unmapping.
+                    unsafe {
+                        let _ = m.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ChunkReaderV2 {
@@ -381,19 +402,35 @@ impl ChunkReaderV2 {
         key_ring: Option<&KeyRing>,
         require_encryption: bool,
     ) -> Ldv2Result<Self> {
+        Self::open_file_with_advise(path, key_ring, require_encryption, false)
+    }
+
+    /// Opens an `.ld2` chunk with explicit page-cache advice:
+    /// - `sequential == true`: `MADV_SEQUENTIAL` + `MADV_DONTNEED` on last `Drop` (ideal for full-shard streaming).
+    /// - `sequential == false`: `MADV_RANDOM` (ideal for column-projected or point lookups).
+    pub fn open_file_with_advise(
+        path: &Path,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+        sequential: bool,
+    ) -> Ldv2Result<Self> {
         let file = File::open(path)?;
         // SAFETY: LDV2 chunks are immutable write-once files.
         let mmap = unsafe { Mmap::map(&file)? };
-        // Hint random access so column-projected reads (header + single column span + footer)
-        // do not trigger multi-MiB kernel sequential readahead on cold storage / large read_ahead_kb VMs.
         #[cfg(unix)]
-        let _ = mmap.advise(memmap2::Advice::Random);
-        Self::open_backing(
+        let _ = mmap.advise(if sequential {
+            memmap2::Advice::Sequential
+        } else {
+            memmap2::Advice::Random
+        });
+        let mut reader = Self::open_backing(
             Backing::Mmap(Arc::new(mmap)),
             key_ring,
             DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
             require_encryption,
-        )
+        )?;
+        reader.advise_dontneed_on_drop = sequential;
+        Ok(reader)
     }
 
     #[cfg(feature = "python")]
@@ -901,6 +938,11 @@ impl ChunkReaderV2 {
         // Validate region packing & pairwise non-overlap inside [64 .. footer_off)
         validate_all_regions(&header, footer_off, &groups, &columns, &shape_table)?;
 
+        let verified_offsets_crc: Box<[AtomicBool]> = (0..columns.len())
+            .map(|_| AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
         Ok(Self {
             backing,
             header,
@@ -919,6 +961,8 @@ impl ChunkReaderV2 {
             blob_ref_tables,
             chunk_keys,
             max_frame_alloc,
+            verified_offsets_crc,
+            advise_dontneed_on_drop: false,
         })
     }
 
@@ -1171,7 +1215,7 @@ impl ChunkReaderV2 {
         let values = if desc.is_framed() {
             self.decode_framed_column_full(desc, &shape, validity.as_deref())?
         } else {
-            self.decode_unframed_column_full(desc, &shape, validity.as_deref())?
+            self.decode_unframed_column_full(idx, desc, &shape, validity.as_deref())?
         };
 
         Ok(DecodedColumn {
@@ -1351,14 +1395,142 @@ impl ChunkReaderV2 {
             });
         }
 
+        if !desc.is_framed()
+            && desc.encoding_id == ENC_FIXED_WIDTH
+            && desc.codec_id == CODEC_BITPACK
+        {
+            let dtype = if desc.logical_type_id == TYPE_FIXED_TENSOR {
+                desc.elem_dtype_id
+            } else {
+                desc.logical_type_id
+            };
+            let bp = BitpackParam::from_wire(desc.codec_param)?;
+            bp.validate_for_dtype(dtype, false)?;
+            let row_w = standalone_fixed_row_bytes(desc, &shape)?;
+            let elems_per_row = row_w / primitive_byte_width(dtype).unwrap();
+            if elems_per_row >= 8 {
+                let packed_row = bitpack_encoded_len(elems_per_row, bp.bit_width);
+                let data = self.slice_range(desc.data_off, desc.data_len)?;
+                let expected_packed = (self.header.num_rows as usize)
+                    .checked_mul(packed_row)
+                    .ok_or_else(|| Ldv2Error::InvalidFormat("BITPACK data_len overflow".into()))?;
+                if data.len() != expected_packed {
+                    return Err(Ldv2Error::InvalidFormat(
+                        "unframed BITPACK data_len mismatch".into(),
+                    ));
+                }
+                let mut out = vec![0u8; row_indices.len() * row_w];
+                for (i, &r) in row_indices.iter().enumerate() {
+                    let ri = r as usize;
+                    bitpack_decode_into(
+                        dtype,
+                        bp,
+                        &data[ri * packed_row..(ri + 1) * packed_row],
+                        elems_per_row,
+                        &mut out[i * row_w..(i + 1) * row_w],
+                    )?;
+                }
+                return Ok(DecodedColumn {
+                    column_id: desc.column_id,
+                    name: name.to_string(),
+                    logical_type_id: desc.logical_type_id,
+                    elem_dtype_id: desc.elem_dtype_id,
+                    num_rows: row_indices.len(),
+                    validity,
+                    values: DecodedValues::Fixed {
+                        row_byte_width: row_w,
+                        shape,
+                        data: out,
+                    },
+                });
+            }
+        }
+
+        // Framed FIXED_WIDTH random-row fast path (decode ONLY touched frames!)
+        if desc.is_framed() && desc.encoding_id == ENC_FIXED_WIDTH {
+            let frames = self.read_column_frame_table(desc)?;
+            let mut cache: HashMap<usize, Vec<u8>> = HashMap::new();
+            if desc.logical_type_id == TYPE_BOOL {
+                let mut out = Vec::with_capacity(row_indices.len());
+                for &r in row_indices {
+                    let fi = find_frame_for_row(&frames, r)?;
+                    let frame_data = match cache.get(&fi) {
+                        Some(v) => v,
+                        None => {
+                            let dec = self.decode_column_frame(desc, fi, &frames[fi])?;
+                            let rc = frames[fi].row_count;
+                            if dec.len() != bitmap_bytes(rc) {
+                                return Err(Ldv2Error::InvalidFormat(
+                                    "framed BOOL bitmap length mismatch".into(),
+                                ));
+                            }
+                            validate_trailing_bitmap_zero_reader(&dec, rc)?;
+                            cache.insert(fi, dec);
+                            cache.get(&fi).unwrap()
+                        }
+                    };
+                    let local_r = (r - frames[fi].first_row) as usize;
+                    out.push((frame_data[local_r >> 3] >> (local_r & 7)) & 1);
+                }
+                return Ok(DecodedColumn {
+                    column_id: desc.column_id,
+                    name: name.to_string(),
+                    logical_type_id: desc.logical_type_id,
+                    elem_dtype_id: desc.elem_dtype_id,
+                    num_rows: row_indices.len(),
+                    validity,
+                    values: DecodedValues::Fixed {
+                        row_byte_width: 1,
+                        shape,
+                        data: out,
+                    },
+                });
+            }
+            let width = standalone_fixed_row_bytes(desc, &shape)?;
+            let mut out = Vec::with_capacity(row_indices.len() * width);
+            for &r in row_indices {
+                let fi = find_frame_for_row(&frames, r)?;
+                let frame_data = match cache.get(&fi) {
+                    Some(v) => v,
+                    None => {
+                        let dec = self.decode_column_frame(desc, fi, &frames[fi])?;
+                        let expected = (frames[fi].row_count as usize) * width;
+                        if dec.len() != expected {
+                            return Err(Ldv2Error::InvalidFormat(
+                                "framed FIXED_WIDTH length mismatch".into(),
+                            ));
+                        }
+                        if desc.logical_type_id == TYPE_FIXED_TENSOR
+                            && desc.elem_dtype_id == TYPE_BOOL
+                        {
+                            validate_bool_bytes(&dec)?;
+                        }
+                        cache.insert(fi, dec);
+                        cache.get(&fi).unwrap()
+                    }
+                };
+                let local_r = (r - frames[fi].first_row) as usize;
+                let base = local_r * width;
+                out.extend_from_slice(&frame_data[base..base + width]);
+            }
+            return Ok(DecodedColumn {
+                column_id: desc.column_id,
+                name: name.to_string(),
+                logical_type_id: desc.logical_type_id,
+                elem_dtype_id: desc.elem_dtype_id,
+                num_rows: row_indices.len(),
+                validity,
+                values: DecodedValues::Fixed {
+                    row_byte_width: width,
+                    shape,
+                    data: out,
+                },
+            });
+        }
+
         if !desc.is_framed() && desc.encoding_id == ENC_VARLEN {
             let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
-            let crc = crc32c::crc32c(offs_raw);
-            if crc != desc.offsets_crc32c {
-                return Err(Ldv2Error::Corruption(
-                    "VARLEN offsets CRC32C mismatch".into(),
-                ));
-            }
+            self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "VARLEN")?;
             let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
             let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
             out_offs.push(0u64);
@@ -1396,6 +1568,207 @@ impl ChunkReaderV2 {
                     data: out_data,
                 },
             });
+        }
+
+        // Direct random-row fast path for unframed depth-1 numeric LIST_VARLEN
+        if !desc.is_framed()
+            && desc.encoding_id == ENC_LIST_VARLEN
+            && desc.list_depth == 1
+            && !matches!(desc.elem_dtype_id, TYPE_UTF8 | TYPE_BINARY)
+        {
+            let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
+            self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "LIST")?;
+            let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
+            let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
+            let total_elems = (data_raw.len() / elem_w) as u64;
+            let expected_offs_len = (self.header.num_rows as usize + 1) * 8;
+            if offs_raw.len() == expected_offs_len && data_raw.len().is_multiple_of(elem_w) {
+                let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
+                out_offs.push(0u64);
+                let mut out_data = Vec::new();
+                for &r in row_indices {
+                    let ri = r as usize;
+                    let s = u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap());
+                    let e = u64::from_le_bytes(
+                        offs_raw[(ri + 1) * 8..(ri + 2) * 8].try_into().unwrap(),
+                    );
+                    if e < s || e > total_elems {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "LIST_VARLEN offset out of bounds".into(),
+                        ));
+                    }
+                    let slice = &data_raw[(s as usize) * elem_w..(e as usize) * elem_w];
+                    if desc.elem_dtype_id == TYPE_BOOL {
+                        validate_bool_bytes(slice)?;
+                    }
+                    out_data.extend_from_slice(slice);
+                    out_offs.push((out_data.len() / elem_w) as u64);
+                }
+                return Ok(DecodedColumn {
+                    column_id: desc.column_id,
+                    name: name.to_string(),
+                    logical_type_id: desc.logical_type_id,
+                    elem_dtype_id: desc.elem_dtype_id,
+                    num_rows: row_indices.len(),
+                    validity,
+                    values: DecodedValues::ListVarLen {
+                        elem_dtype_id: desc.elem_dtype_id,
+                        list_depth: 1,
+                        offset_levels: vec![out_offs],
+                        data: out_data,
+                    },
+                });
+            }
+        }
+
+        // Direct random-row fast path for unframed VAR_TENSOR
+        if !desc.is_framed() && desc.encoding_id == ENC_VAR_TENSOR {
+            let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
+            self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "VAR_TENSOR")?;
+            let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
+            let ndim = shape.len();
+            let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
+            let num_rows = self.header.num_rows as usize;
+            let off_bytes = (num_rows + 1) * 8;
+            let shapes_start = align_up_usize(off_bytes, 64).ok_or_else(|| {
+                Ldv2Error::InvalidFormat("VAR_TENSOR shapes align overflow".into())
+            })?;
+            let shapes_bytes = num_rows * ndim * 4;
+            if data_raw.len().is_multiple_of(elem_w)
+                && shapes_start + shapes_bytes == offs_raw.len()
+            {
+                let total_elems = (data_raw.len() / elem_w) as u64;
+                let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
+                out_offs.push(0u64);
+                let mut out_shapes = Vec::with_capacity(row_indices.len() * ndim);
+                let mut out_data = Vec::new();
+                for &r in row_indices {
+                    let ri = r as usize;
+                    let s = u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap());
+                    let e = u64::from_le_bytes(
+                        offs_raw[(ri + 1) * 8..(ri + 2) * 8].try_into().unwrap(),
+                    );
+                    if e < s || e > total_elems {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "VAR_TENSOR offset out of bounds".into(),
+                        ));
+                    }
+                    let sh_base = shapes_start + ri * ndim * 4;
+                    let mut prod = 1u64;
+                    for d in 0..ndim {
+                        let dim = u32::from_le_bytes(
+                            offs_raw[sh_base + d * 4..sh_base + (d + 1) * 4]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        if shape[d] != 0 && dim != shape[d] {
+                            return Err(Ldv2Error::InvalidFormat(
+                                "VAR_TENSOR fixed dimension mismatch".into(),
+                            ));
+                        }
+                        prod = prod.checked_mul(dim as u64).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("VAR_TENSOR row shape overflow".into())
+                        })?;
+                        out_shapes.push(dim);
+                    }
+                    if prod != e - s {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "VAR_TENSOR row shape product mismatch".into(),
+                        ));
+                    }
+                    let slice = &data_raw[(s as usize) * elem_w..(e as usize) * elem_w];
+                    if desc.elem_dtype_id == TYPE_BOOL {
+                        validate_bool_bytes(slice)?;
+                    }
+                    out_data.extend_from_slice(slice);
+                    out_offs.push((out_data.len() / elem_w) as u64);
+                }
+                return Ok(DecodedColumn {
+                    column_id: desc.column_id,
+                    name: name.to_string(),
+                    logical_type_id: desc.logical_type_id,
+                    elem_dtype_id: desc.elem_dtype_id,
+                    num_rows: row_indices.len(),
+                    validity,
+                    values: DecodedValues::VarTensor {
+                        elem_dtype_id: desc.elem_dtype_id,
+                        shape_dims: shape,
+                        row_offsets: out_offs,
+                        row_shapes: out_shapes,
+                        data: out_data,
+                    },
+                });
+            }
+        }
+
+        // Direct random-row fast path for unframed TEMPORAL_ARRAY
+        if !desc.is_framed() && desc.encoding_id == ENC_TEMPORAL_ARRAY {
+            let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
+            self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "LIST")?;
+            let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
+            let num_rows = self.header.num_rows as usize;
+            let clip_bytes = (num_rows + 1) * 8;
+            if clip_bytes <= offs_raw.len() {
+                let total_frames = u64::from_le_bytes(
+                    offs_raw[num_rows * 8..(num_rows + 1) * 8]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                if let Some(frame_start) = align_up_usize(clip_bytes, 64) {
+                    let frame_bytes = (total_frames + 1) * 8;
+                    if frame_start + frame_bytes == offs_raw.len() {
+                        let mut out_clip_offs = Vec::with_capacity(row_indices.len() + 1);
+                        out_clip_offs.push(0u64);
+                        let mut out_frame_offs = Vec::new();
+                        out_frame_offs.push(0u64);
+                        let mut out_data = Vec::new();
+                        for &r in row_indices {
+                            let ri = r as usize;
+                            let cs = u64::from_le_bytes(
+                                offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap(),
+                            ) as usize;
+                            let ce = u64::from_le_bytes(
+                                offs_raw[(ri + 1) * 8..(ri + 2) * 8].try_into().unwrap(),
+                            ) as usize;
+                            if ce < cs || ce > total_frames {
+                                return Err(Ldv2Error::InvalidFormat(
+                                    "TEMPORAL_ARRAY clip offset out of bounds".into(),
+                                ));
+                            }
+                            for f in cs..ce {
+                                let fs_off = frame_start + f * 8;
+                                let fs = u64::from_le_bytes(
+                                    offs_raw[fs_off..fs_off + 8].try_into().unwrap(),
+                                );
+                                let fe = u64::from_le_bytes(
+                                    offs_raw[fs_off + 8..fs_off + 16].try_into().unwrap(),
+                                );
+                                if fe < fs || fe > desc.data_len {
+                                    return Err(Ldv2Error::InvalidFormat(
+                                        "TEMPORAL_ARRAY frame offset out of bounds".into(),
+                                    ));
+                                }
+                                out_data.extend_from_slice(&data_raw[fs as usize..fe as usize]);
+                                out_frame_offs.push(out_data.len() as u64);
+                            }
+                            out_clip_offs.push((out_frame_offs.len() - 1) as u64);
+                        }
+                        return Ok(DecodedColumn {
+                            column_id: desc.column_id,
+                            name: name.to_string(),
+                            logical_type_id: desc.logical_type_id,
+                            elem_dtype_id: desc.elem_dtype_id,
+                            num_rows: row_indices.len(),
+                            validity,
+                            values: DecodedValues::TemporalArray {
+                                clip_offsets: out_clip_offs,
+                                frame_offsets: out_frame_offs,
+                                data: out_data,
+                            },
+                        });
+                    }
+                }
+            }
         }
 
         // Framed VARLEN random-row fast path (decode only touched frames!)
@@ -1792,8 +2165,29 @@ impl ChunkReaderV2 {
         Ok(Cow::Owned(out))
     }
 
+    #[inline]
+    fn verify_offsets_crc_once(
+        &self,
+        col_idx: usize,
+        offs_raw: &[u8],
+        expected_crc: u32,
+        label: &str,
+    ) -> Ldv2Result<()> {
+        if self.verified_offsets_crc[col_idx].load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if crc32c::crc32c(offs_raw) != expected_crc {
+            return Err(Ldv2Error::Corruption(format!(
+                "{label} offsets CRC32C mismatch"
+            )));
+        }
+        self.verified_offsets_crc[col_idx].store(true, Ordering::Release);
+        Ok(())
+    }
+
     fn decode_unframed_column_full(
         &self,
+        col_idx: usize,
         desc: &ColumnDescriptor,
         shape: &[u32],
         validity: Option<&[u8]>,
@@ -1858,15 +2252,29 @@ impl ChunkReaderV2 {
                     let total_out = num_rows.checked_mul(row_w).ok_or_else(|| {
                         Ldv2Error::InvalidFormat("BITPACK output overflow".into())
                     })?;
-                    let mut out = Vec::with_capacity(total_out.min(64 * 1024));
-                    for r in 0..num_rows {
-                        let dec = bitpack_decode(
-                            dtype,
-                            bp,
-                            &data[r * packed_row..(r + 1) * packed_row],
-                            elems_per_row,
+                    let mut out = vec![0u8; total_out];
+                    if total_out >= 256 * 1024 && num_rows >= 4 {
+                        out.par_chunks_exact_mut(row_w).enumerate().try_for_each(
+                            |(r, dst_row)| {
+                                bitpack_decode_into(
+                                    dtype,
+                                    bp,
+                                    &data[r * packed_row..(r + 1) * packed_row],
+                                    elems_per_row,
+                                    dst_row,
+                                )
+                            },
                         )?;
-                        out.extend_from_slice(&dec);
+                    } else {
+                        for r in 0..num_rows {
+                            bitpack_decode_into(
+                                dtype,
+                                bp,
+                                &data[r * packed_row..(r + 1) * packed_row],
+                                elems_per_row,
+                                &mut out[r * row_w..(r + 1) * row_w],
+                            )?;
+                        }
                     }
                     Ok(DecodedValues::Fixed {
                         row_byte_width: row_w,
@@ -1896,11 +2304,7 @@ impl ChunkReaderV2 {
             }
             ENC_VARLEN => {
                 let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
-                if crc32c::crc32c(offs_raw) != desc.offsets_crc32c {
-                    return Err(Ldv2Error::Corruption(
-                        "VARLEN offsets CRC32C mismatch".into(),
-                    ));
-                }
+                self.verify_offsets_crc_once(col_idx, offs_raw, desc.offsets_crc32c, "VARLEN")?;
                 let offsets = parse_u64_offsets(offs_raw, num_rows, Some(data.len() as u64))?;
                 let is_utf8 = desc.logical_type_id == TYPE_UTF8;
                 if is_utf8 {
@@ -1918,9 +2322,7 @@ impl ChunkReaderV2 {
             }
             ENC_LIST_VARLEN | ENC_TEMPORAL_ARRAY => {
                 let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
-                if crc32c::crc32c(offs_raw) != desc.offsets_crc32c {
-                    return Err(Ldv2Error::Corruption("LIST offsets CRC32C mismatch".into()));
-                }
+                self.verify_offsets_crc_once(col_idx, offs_raw, desc.offsets_crc32c, "LIST")?;
                 let is_var_elem = matches!(desc.elem_dtype_id, TYPE_UTF8 | TYPE_BINARY);
                 let k = if desc.encoding_id == ENC_TEMPORAL_ARRAY {
                     2usize
@@ -2015,11 +2417,7 @@ impl ChunkReaderV2 {
             }
             ENC_VAR_TENSOR => {
                 let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
-                if crc32c::crc32c(offs_raw) != desc.offsets_crc32c {
-                    return Err(Ldv2Error::Corruption(
-                        "VAR_TENSOR offsets CRC32C mismatch".into(),
-                    ));
-                }
+                self.verify_offsets_crc_once(col_idx, offs_raw, desc.offsets_crc32c, "VAR_TENSOR")?;
                 let ndim = shape.len();
                 let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
                 if data.len() % elem_w != 0 {
@@ -2569,17 +2967,14 @@ impl ChunkReaderV2 {
         }))
     }
 
-    /// Copies `row_indices` of a fast fixed-width column directly into `dst` (GIL-free).
-    /// Returns `Ok(false)` if the column requires general frame/codec/crypto decoding.
-    pub fn take_fixed_bytes_into(
+    /// Copies `row_indices` using a pre-resolved `FastFixedLayout` directly into `dst` (GIL-free),
+    /// avoiding duplicate column lookup + layout validation.
+    pub fn take_fixed_bytes_into_layout(
         &self,
-        col_name: &str,
+        layout: &FastFixedLayout,
         row_indices: &[usize],
         dst: &mut [u8],
-    ) -> Ldv2Result<bool> {
-        let Some(layout) = self.fast_fixed_layout(col_name)? else {
-            return Ok(false);
-        };
+    ) -> Ldv2Result<()> {
         let num_rows = self.header.num_rows as usize;
         let needed = row_indices
             .len()
@@ -2624,6 +3019,21 @@ impl ChunkReaderV2 {
                 dst[dst_off..dst_off + w].copy_from_slice(&src[src_off..src_off + w]);
             }
         }
+        Ok(())
+    }
+
+    /// Copies `row_indices` of a fast fixed-width column directly into `dst` (GIL-free).
+    /// Returns `Ok(false)` if the column requires general frame/codec/crypto decoding.
+    pub fn take_fixed_bytes_into(
+        &self,
+        col_name: &str,
+        row_indices: &[usize],
+        dst: &mut [u8],
+    ) -> Ldv2Result<bool> {
+        let Some(layout) = self.fast_fixed_layout(col_name)? else {
+            return Ok(false);
+        };
+        self.take_fixed_bytes_into_layout(&layout, row_indices, dst)?;
         Ok(true)
     }
 
