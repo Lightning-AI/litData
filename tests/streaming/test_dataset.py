@@ -1244,6 +1244,7 @@ def test_dataset_resume_on_future_chunks(shuffle, tmpdir, monkeypatch):
         num_uploaders=1,
         item_loader=TokensLoader(block_size=10),
         keep_data_ordered=True,
+        format="v1",
     )
     assert set(os.listdir(data_dir)) == {
         "chunk-0-0.bin",

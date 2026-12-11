@@ -853,10 +853,17 @@ try:
     import orjson as _orjson
 
     def _json_dumps(value: Any) -> bytes:
-        return _orjson.dumps(value)
+        try:
+            return _orjson.dumps(value)
+        except TypeError:
+            # orjson rejects Python ints outside 64-bit range; fall back to stdlib json.
+            return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
     def _json_loads(data: bytes | bytearray | memoryview) -> Any:
-        return _orjson.loads(data)
+        try:
+            return _orjson.loads(data)
+        except ValueError:
+            return json.loads(bytes(data) if isinstance(data, memoryview) else data)
 
 except ImportError:
 

@@ -368,6 +368,7 @@ def test_v2_compression_and_encryption_roundtrip(tmp_path: Path) -> None:
 
 
 def test_v2_key_fn_append_build_keys_and_dataset_update(tmp_path: Path) -> None:
+    pytest.importorskip("polars")
     out = str(tmp_path / "keyed")
     optimize(
         fn=_make_keyed_sample,

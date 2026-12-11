@@ -90,21 +90,28 @@ def resolve_teamspace_uri(uri: Any) -> tuple[str, str | None]:
 
     local_candidate = normalize_local_uri(uri_str)
     has_time_tpl = "{%" in local_candidate and "}" in local_candidate
+    posix_candidate = local_candidate.replace("\\", "/")
     abs_candidate = str(Path(local_candidate).absolute().resolve())
     if abs_candidate.startswith("/.project"):
         abs_candidate = os.path.abspath(local_candidate)
 
-    is_this_studio = local_candidate.startswith("/teamspace/studios/this_studio") or abs_candidate.startswith(
+    is_this_studio = posix_candidate.startswith("/teamspace/studios/this_studio") or abs_candidate.startswith(
         "/teamspace/studios/this_studio"
     )
     needs_teamspace_resolve = not is_this_studio and (
-        local_candidate.startswith("/teamspace/") or abs_candidate.startswith("/teamspace/")
+        posix_candidate.startswith("/teamspace/") or abs_candidate.startswith("/teamspace/")
     )
 
     if needs_teamspace_resolve or has_time_tpl:
         from litdata.streaming.resolver import _resolve_dir
 
-        resolved = _resolve_dir(abs_candidate if not has_time_tpl else local_candidate)
+        if has_time_tpl:
+            resolve_arg = local_candidate
+        elif posix_candidate.startswith("/teamspace/"):
+            resolve_arg = posix_candidate
+        else:
+            resolve_arg = abs_candidate
+        resolved = _resolve_dir(resolve_arg)
         if resolved.data_connection_id and not data_connection_id:
             data_connection_id = str(resolved.data_connection_id)
         if resolved.url:

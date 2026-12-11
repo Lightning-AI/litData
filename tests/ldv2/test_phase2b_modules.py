@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,7 @@ from litdata.utilities.uri import normalize_local_uri, resolve_teamspace_uri
 
 def test_uri_normalization_and_teamspace_resolution(tmp_path: Path) -> None:
     assert normalize_local_uri("local:/data/foo") == "/data/foo"
-    assert normalize_local_uri("file:///data/my%20dir/ds") == "/data/my dir/ds"
+    assert normalize_local_uri("file:///data/my%20dir/ds") == os.path.normpath("/data/my dir/ds")
     assert normalize_local_uri("s3://bucket/prefix") == "s3://bucket/prefix"
 
     resolved, dc = resolve_teamspace_uri(Dir(path=str(tmp_path), url="s3://bucket/ds", data_connection_id="dc-1"))

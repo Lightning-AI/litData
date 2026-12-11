@@ -2608,6 +2608,7 @@ mod tests {
             assert!(rd.cur_bytes <= 256);
             assert!(rd.entries.is_empty());
         }
+        drop(cache);
 
         // Rewrite file in-place with different content and verify stale mmap/frames are invalidated.
         let cache2 = ChunkCache::new(4, 8, 64 * 1024);
@@ -2623,6 +2624,10 @@ mod tests {
             })
             .collect();
         let bytes2 = build_framed_zstd_chunk_bytes(&items2, 4, 1).unwrap();
+        // Windows forbids overwriting a file while an active memory-mapped section is open
+        // (`ERROR_USER_MAPPED_FILE` / os error 1224); clear cached mappings first on Windows.
+        #[cfg(windows)]
+        cache2.clear();
         std::fs::write(&path, &bytes2).unwrap();
         let b2 = cache2
             .fetch_raw_items(p_str, &[0, 7], false, true, Some(8))
