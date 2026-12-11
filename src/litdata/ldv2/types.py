@@ -67,7 +67,8 @@ COL_SCHEMA_FLAG_NULLABLE = 1 << 0
 COL_SCHEMA_FLAG_TOMBSTONED = 1 << 1
 COL_SCHEMA_FLAG_HAS_DEFAULT = 1 << 2
 
-# Allowed zero-rewrite widening transitions (source_type -> allowed target_types)
+# Allowed zero-rewrite widening transitions (source_type -> allowed target_types).
+# FP8 formats require dedicated OCP exponent/mantissa LUT decoding (not raw uint8 -> float cast).
 SAFE_WIDENINGS: dict[int, set[int]] = {
     TYPE_I8: {TYPE_I16, TYPE_I32, TYPE_I64, TYPE_F32, TYPE_F64},
     TYPE_I16: {TYPE_I32, TYPE_I64, TYPE_F32, TYPE_F64},
@@ -78,8 +79,6 @@ SAFE_WIDENINGS: dict[int, set[int]] = {
     TYPE_F16: {TYPE_F32, TYPE_F64},
     TYPE_BF16: {TYPE_F32, TYPE_F64},
     TYPE_F32: {TYPE_F64},
-    TYPE_FP8_E4M3FN: {TYPE_F16, TYPE_F32, TYPE_F64},
-    TYPE_FP8_E5M2: {TYPE_F16, TYPE_F32, TYPE_F64},
 }
 
 TYPE_NAME_TO_ID: dict[str, int] = {

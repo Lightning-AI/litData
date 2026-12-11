@@ -1010,9 +1010,10 @@ static int parse_exif_orientation_fast(const uint8_t* data, size_t seg_start, si
     }
     if (read_u16_endian(data + tiff + 2, le) != 42) return 1;
     uint32_t ifd_off = read_u32_endian(data + tiff + 4, le);
-    if (ifd_off < 8) return 1;
+    if (ifd_off < 8 || size_t(ifd_off) > seg_end - tiff || seg_end - tiff - size_t(ifd_off) < 2) {
+        return 1;
+    }
     size_t ifd_pos = tiff + size_t(ifd_off);
-    if (ifd_pos + 2 > seg_end) return 1;
     uint16_t num_entries = read_u16_endian(data + ifd_pos, le);
     size_t entry_pos = ifd_pos + 2;
     size_t max_entries = (seg_end - entry_pos) / 12;

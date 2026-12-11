@@ -117,7 +117,8 @@ def _build_ref_json(
     message: str = "",
     author: str = "",
 ) -> bytes:
-    import zlib  # fallback checksum only for informational ref summary; LDSM has CRC32C
+    # Use true Castagnoli CRC32C via Rust (`dataset-snapshot-spec.md`), matching LDSM.
+    crc32c_val = int(rs.ldv2_crc32c(snapshot_bytes)) & 0xFFFFFFFF
 
     doc: dict[str, Any] = {
         "format_version": 1,
@@ -128,7 +129,7 @@ def _build_ref_json(
         "parent_snapshot_ids": parent_snapshot_ids,
         "tx_id": tx_id_hex,
         "snapshot_uri": f"snapshots/{snapshot_id}.ldm",
-        "snapshot_crc32c": zlib.crc32(snapshot_bytes) & 0xFFFFFFFF,
+        "snapshot_crc32c": crc32c_val,
         "committed_at_unix_ms": committed_at_unix_ms,
     }
     if message:

@@ -1206,7 +1206,7 @@ class StreamingDataset(IterableDataset):
                 pt_dec = PyTreeRowDecoder(
                     pytree_spec,
                     serializers=None,
-                    allow_pickle=bool(getattr(delegate, "allow_pickle", False)),
+                    allow_pickle=bool(getattr(delegate, "_allow_pickle", False)),
                 )
                 if pt_dec.meta is not None and pt_dec.meta.get("kind") == "dict":
                     can_project_flat = True
@@ -1222,9 +1222,8 @@ class StreamingDataset(IterableDataset):
             for k in selected_fields:
                 if k not in known_cols:
                     raise KeyError(f"Unknown field {k!r}.")
-            p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_idx]
-            row_maps = meta.get("row_maps")
-            phys_row = row_maps[chunk_idx][local_row] if row_maps is not None else local_row
+            p_idx, slot_idx, ent, surviving, _ = meta["entries"][chunk_idx]
+            phys_row = surviving[local_row] if surviving is not None else local_row
             cols_dict = meta["snap"]._read_chunk_columns(
                 p_idx,
                 slot_idx,

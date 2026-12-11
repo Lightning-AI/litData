@@ -869,6 +869,28 @@ pub fn build_base_chunk_dir_entry(written: &WrittenChunk) -> Ldv2Result<BaseChun
             });
         }
         if c.encoding_id == ENC_PACKED_GROUP_MEMBER {
+            // Nullable packed group members store their validity bitmap outside the group region;
+            // emit a validity-only DirSpanEntry (row_stride=0) so 1-RTT planners fetch it too.
+            if c.is_nullable() && c.validity_len > 0 {
+                let mut vflags = DIR_SPAN_NULLABLE;
+                if c.is_encrypted() {
+                    vflags |= DIR_SPAN_ENCRYPTED;
+                }
+                spans.push(DirSpanEntry {
+                    id: c.column_id,
+                    kind: SPAN_KIND_COLUMN,
+                    codec_id: c.codec_id,
+                    codec_param: c.codec_param,
+                    flags: vflags,
+                    physical_elem_dtype_id: c.logical_type_id,
+                    row_stride: 0,
+                    region_off: c.validity_off,
+                    region_len: c.validity_len,
+                    data_rel_off: 0,
+                    frame_table_rel_off: 0,
+                    reserved0: 0,
+                });
+            }
             continue;
         }
         let mut flags = 0u16;

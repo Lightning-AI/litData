@@ -20,7 +20,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(not(target_os = "linux"))]
 use std::sync::{Mutex, OnceLock};
@@ -88,7 +88,7 @@ fn local_stripe_mutexes() -> &'static [Mutex<()>] {
 }
 
 /// Guard holding one or more `flight.lock` stripes in strictly ascending `stripe_idx` order.
-struct StripeLockGuard {
+pub struct StripeLockGuard {
     #[cfg(target_os = "linux")]
     _fd: File,
     #[cfg(not(target_os = "linux"))]
@@ -183,6 +183,7 @@ pub struct NodeCache {
     approx_bytes: Arc<AtomicU64>,
     write_ops: AtomicU64,
     evict_in_flight: Arc<AtomicBool>,
+    evict_owner_pid: AtomicU32,
 }
 
 impl NodeCache {
@@ -245,6 +246,7 @@ impl NodeCache {
             approx_bytes: Arc::new(AtomicU64::new(0)),
             write_ops: AtomicU64::new(0),
             evict_in_flight: Arc::new(AtomicBool::new(false)),
+            evict_owner_pid: AtomicU32::new(std::process::id()),
         })
     }
 
@@ -362,32 +364,39 @@ impl NodeCache {
             // background thread so hot remote reads never stall on 256-shard readdir+stat!
             if self.max_bytes < 1024 * 1024 || approx > self.max_bytes.saturating_mul(2) {
                 let _ = self.evict_preserving(None, Some(path));
-            } else if self
-                .evict_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                let root = self.root.clone();
-                let budget = self.max_bytes;
-                let preserve_owned = path.to_path_buf();
-                let approx_ref = Arc::clone(&self.approx_bytes);
-                let stats_ref = Arc::clone(&self.stats);
-                let flag_ref = Arc::clone(&self.evict_in_flight);
-                let spawned = std::thread::Builder::new()
-                    .name("ldv2-cache-evict".into())
-                    .spawn(move || {
-                        let _ = evict_dir_preserving(
-                            &root,
-                            budget,
-                            Some(preserve_owned.as_path()),
-                            &approx_ref,
-                            &stats_ref,
-                        );
-                        flag_ref.store(false, Ordering::Release);
-                    });
-                if spawned.is_err() {
+            } else {
+                let cur_pid = std::process::id();
+                if self.evict_owner_pid.swap(cur_pid, Ordering::AcqRel) != cur_pid {
+                    // Process forked: any background eviction thread from the parent is gone.
                     self.evict_in_flight.store(false, Ordering::Release);
-                    let _ = self.evict_preserving(None, Some(path));
+                }
+                if self
+                    .evict_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    let root = self.root.clone();
+                    let budget = self.max_bytes;
+                    let preserve_owned = path.to_path_buf();
+                    let approx_ref = Arc::clone(&self.approx_bytes);
+                    let stats_ref = Arc::clone(&self.stats);
+                    let flag_ref = Arc::clone(&self.evict_in_flight);
+                    let spawned = std::thread::Builder::new()
+                        .name("ldv2-cache-evict".into())
+                        .spawn(move || {
+                            let _ = evict_dir_preserving(
+                                &root,
+                                budget,
+                                Some(preserve_owned.as_path()),
+                                &approx_ref,
+                                &stats_ref,
+                            );
+                            flag_ref.store(false, Ordering::Release);
+                        });
+                    if spawned.is_err() {
+                        self.evict_in_flight.store(false, Ordering::Release);
+                        let _ = self.evict_preserving(None, Some(path));
+                    }
                 }
             }
         }
@@ -440,10 +449,24 @@ impl NodeCache {
         }
         let payload_len = len - CACHE_FOOTER_SIZE;
         let mmap = unsafe { memmap2::MmapOptions::new().map(&f)? };
+        if mmap.len() != len {
+            drop(mmap);
+            drop(f);
+            let _ = fs::remove_file(&path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
         let footer = &mmap[payload_len..];
         let magic = &footer[0..4];
         let ver_flags = u32::from_le_bytes(footer[4..8].try_into().unwrap());
-        if magic != CACHE_FOOTER_MAGIC || ver_flags != CACHE_FOOTER_VER_FLAGS {
+        let expected_hash = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+        let actual_hash = xxh3_64(&mmap[..payload_len]);
+        if magic != CACHE_FOOTER_MAGIC
+            || ver_flags != CACHE_FOOTER_VER_FLAGS
+            || actual_hash != expected_hash
+        {
             drop(mmap);
             drop(f);
             let _ = fs::remove_file(&path);
@@ -473,6 +496,20 @@ impl NodeCache {
         _cache_key: &str,
     ) -> Ldv2Result<Option<(Arc<memmap2::Mmap>, usize)>> {
         Ok(None)
+    }
+
+    /// Acquires the per-key single-flight lock to coalesce concurrent cold fetches across
+    /// threads and processes.
+    pub fn lock_single_flight(&self, cache_key: &str) -> Ldv2Result<StripeLockGuard> {
+        let key_hash = blake3_128(cache_key.as_bytes());
+        acquire_stripes(&self.flight_lock_path, vec![stripe_index(&key_hash)])
+    }
+
+    /// Records a prevented duplicate fetch after winning a double-checked single-flight hit.
+    pub fn record_duplicate_fetch_prevented(&self) {
+        self.stats
+            .duplicate_fetches_prevented
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Lock-free verified lookup of a cached entry without fetching on miss.

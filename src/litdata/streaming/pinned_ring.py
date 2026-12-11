@@ -631,12 +631,15 @@ class PinnedBatchRing:
                             raise queue.Empty
                         self._not_empty.wait(rem)
             slot_idx = self._free.popleft()
+            gen = self._generation
             ev = self._events[slot_idx]
             self._events[slot_idx] = None
             self._in_use[slot_idx] = True
+        ev_synced = ev is None
         try:
             if ev is not None:
                 ev.synchronize()
+                ev_synced = True
             if check_aliases and _has_external_tensor_ref(self._slots[slot_idx]):
                 new_slot = _alloc_from_spec(
                     self._spec,
@@ -645,14 +648,34 @@ class PinnedBatchRing:
                     cuda_device=self._cuda_device_index,
                 )
                 with self._state_lock:
-                    self._slots[slot_idx] = new_slot
+                    if self._generation == gen:
+                        self._slots[slot_idx] = new_slot
                     self._alias_replacements += 1
-            return slot_idx, self._slots[slot_idx]
-        except BaseException:
             with self._state_lock:
-                self._in_use[slot_idx] = False
-                self._free.append(slot_idx)
-                self._not_empty.notify()
+                if self._generation != gen:
+                    return slot_idx, _alloc_from_spec(
+                        self._spec,
+                        pin_memory=self._use_pin,
+                        pin_memory_device=self._pin_memory_device,
+                        cuda_device=self._cuda_device_index,
+                    )
+                return slot_idx, self._slots[slot_idx]
+        except BaseException:
+            fresh_slot = None
+            if not ev_synced and ev is not None and self._spec is not None:
+                fresh_slot = _alloc_from_spec(
+                    self._spec,
+                    pin_memory=self._use_pin,
+                    pin_memory_device=self._pin_memory_device,
+                    cuda_device=self._cuda_device_index,
+                )
+            with self._state_lock:
+                if self._generation == gen and self._in_use[slot_idx]:
+                    if fresh_slot is not None:
+                        self._slots[slot_idx] = fresh_slot
+                    self._in_use[slot_idx] = False
+                    self._free.append(slot_idx)
+                    self._not_empty.notify()
             raise
 
     def release(self, slot_idx: int, h2d_done_event: Any | None = None) -> None:

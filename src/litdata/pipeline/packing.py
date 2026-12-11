@@ -882,6 +882,10 @@ class PackOp(Operator):
         position_ids = np.frombuffer(raw["position_ids_buf"], dtype=np.int64).reshape(n_out, sl)
         attention_mask = np.frombuffer(raw["attention_mask_buf"], dtype=np.bool_).reshape(n_out, sl)
         cu_flat = np.frombuffer(raw["cu_seqlens_buf"], dtype=np.int32)
+        input_ids.flags.writeable = False
+        position_ids.flags.writeable = False
+        attention_mask.flags.writeable = False
+        cu_flat.flags.writeable = False
         cu_lens = raw["cu_seqlens_lens"]
         num_docs_list = raw["num_docs"]
         weights_list = raw["component_weights"]

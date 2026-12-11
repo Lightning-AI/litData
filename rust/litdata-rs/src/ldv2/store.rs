@@ -1619,6 +1619,12 @@ impl Ldv2Store {
             };
             if let Some(sp) = dir_spans.iter().find(|s| s.kind == 0 && s.id == cid) {
                 selected.push(*sp);
+                // Validity-only span for a nullable packed group member (`row_stride == 0`):
+                // we still need the parent column group's payload span.
+                if sp.row_stride == 0 && (sp.flags & crate::ldv2::manifest::DIR_SPAN_NULLABLE) != 0
+                {
+                    need_groups = true;
+                }
             } else {
                 need_groups = true;
             }
@@ -1772,6 +1778,9 @@ impl Ldv2Store {
         const MAX_FOOTER_BYTES: u64 = 64 * 1024 * 1024;
         let hdr_cache_key = format!("hdr:{cache_key}");
 
+        let mut prior_bytes_fetched: u64 = 0;
+        let mut prior_http_reqs: usize = 0;
+
         // 2.5. 1-RTT DirSpanEntry Fast Path (Contract 3 §1.2):
         // Uses `LDPG` span metadata + `(footer_off, footer_len)` directly — eliminates RTT #1!
         if let Some(spans) = dir_spans {
@@ -1921,15 +1930,18 @@ impl Ldv2Store {
                             return Ok((cols, bytes_fetched, http_reqs));
                         }
                     }
-                    // If the hint was stale/incomplete (e.g. grouped column mismatch), fall through cleanly to standard discovery.
+                    // If the hint was stale/incomplete (e.g. grouped column mismatch), fall through cleanly to standard discovery,
+                    // preserving any bytes/requests spent on the attempted 1-RTT fetch.
+                    prior_bytes_fetched = prior_bytes_fetched.saturating_add(bytes_fetched);
+                    prior_http_reqs = prior_http_reqs.saturating_add(http_reqs);
                 }
             }
         }
 
         // 3. Standard discovery: fetch 64B FileHeader + <=8 KiB tail.
         let tail_start = chunk_bytes.saturating_sub(TAIL_PROBE);
-        let mut bytes_fetched: u64 = 0;
-        let mut http_reqs: usize = 0;
+        let mut bytes_fetched: u64 = prior_bytes_fetched;
+        let mut http_reqs: usize = prior_http_reqs;
 
         let cached_hdr = match &self.cache {
             Some(cache) => cache.try_get_exact(&hdr_cache_key)?,
@@ -2122,17 +2134,24 @@ impl Ldv2Store {
             {
                 return Ok(reader);
             }
+            let _sf_guard = cache.lock_single_flight(cache_key)?;
+            if let Some(reader) =
+                self.try_open_cached_full_chunk(cache, cache_key, key_ring, require_encryption)?
+            {
+                cache.record_duplicate_fetch_prevented();
+                return Ok(reader);
+            }
+            let (full, _) = self.get_bytes(rel)?;
+            let reader = ChunkReaderV2::open_bytes_shared_with_options(
+                full.clone(),
+                key_ring,
+                require_encryption,
+            )?;
+            let _ = cache.put_verified_exact(cache_key, &full);
+            return Ok(reader);
         }
         let (full, _) = self.get_bytes(rel)?;
-        let reader = ChunkReaderV2::open_bytes_shared_with_options(
-            full.clone(),
-            key_ring,
-            require_encryption,
-        )?;
-        if let Some(cache) = &self.cache {
-            let _ = cache.put_verified_exact(cache_key, &full);
-        }
-        Ok(reader)
+        ChunkReaderV2::open_bytes_shared_with_options(full, key_ring, require_encryption)
     }
 
     /// Executes Contract 3 §1.2 Range Planner coalescing + parallel HTTP/2 `object_store::get_ranges`
@@ -2480,7 +2499,11 @@ impl Ldv2AsyncUploader {
             }
         };
         if let Some(h) = oldest {
-            Self::join_one(h)?;
+            if let Err(e) = Self::join_one(h) {
+                // Drain/abort remaining queued tasks so a failed batch never poisons a reused store.
+                self.abort_remaining();
+                return Err(e);
+            }
         }
 
         let store = Arc::clone(&self.store);
@@ -2500,6 +2523,23 @@ impl Ldv2AsyncUploader {
             .unwrap_or_else(|e| e.into_inner())
             .push_back(handle);
         Ok(())
+    }
+
+    fn abort_remaining(&self) {
+        if std::process::id() != self.owner_pid {
+            return;
+        }
+        let handles: Vec<UploadHandle> = {
+            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain(..).collect()
+        };
+        for h in handles {
+            #[cfg(feature = "cloud")]
+            {
+                h.abort();
+            }
+            let _ = Self::join_one(h);
+        }
     }
 
     pub fn flush(&self) -> Ldv2Result<()> {
@@ -2522,5 +2562,11 @@ impl Ldv2AsyncUploader {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+impl Drop for Ldv2AsyncUploader {
+    fn drop(&mut self) {
+        self.abort_remaining();
     }
 }

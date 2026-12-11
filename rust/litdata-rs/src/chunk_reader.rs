@@ -38,45 +38,16 @@ fn monotonic_ms() -> u64 {
         .as_millis() as u64
 }
 
-#[cfg(unix)]
-static CACHED_PID: AtomicU32 = AtomicU32::new(0);
-#[cfg(unix)]
-static ATFORK_REGISTERED: std::sync::Once = std::sync::Once::new();
-
-#[cfg(unix)]
-extern "C" fn on_chunk_reader_fork_child() {
-    CACHED_PID.store(0, Ordering::Release);
-}
-
 #[inline]
 fn current_pid_fast() -> u32 {
-    #[cfg(unix)]
-    {
-        let p = CACHED_PID.load(Ordering::Acquire);
-        if p != 0 {
-            return p;
-        }
-        ATFORK_REGISTERED.call_once(|| {
-            // SAFETY: `on_chunk_reader_fork_child` is async-signal-safe (single atomic store).
-            unsafe {
-                let _ = libc::pthread_atfork(None, None, Some(on_chunk_reader_fork_child));
-            }
-        });
-        let actual = std::process::id();
-        CACHED_PID.store(actual, Ordering::Release);
-        actual
-    }
-    #[cfg(not(unix))]
-    {
-        std::process::id()
-    }
+    std::process::id()
 }
 
 fn default_stat_revalidate_ms() -> u64 {
     std::env::var("LITDATA_CHUNK_STAT_TTL_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(500)
+        .unwrap_or(0)
 }
 
 pub const FRAMED_MAGIC: &[u8; 8] = b"LDFZ01\0\0";

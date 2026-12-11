@@ -829,6 +829,7 @@ class FusedJPEGDecoder(Serializer):
         self._thread_state = threading.local()
         self._thread_counters: list[list[int]] = []
         self._thread_seq = 0
+        self._reset_gen = 0
         self._worker_mixed = False
         self._pid = os.getpid()
 
@@ -871,23 +872,27 @@ class FusedJPEGDecoder(Serializer):
 
     @property
     def _counter(self) -> int:
-        return sum(cell[0] for cell in self._thread_counters)
+        with self._counter_lock:
+            return sum(cell[0] for cell in self._thread_counters)
 
     @_counter.setter
     def _counter(self, value: int) -> None:
         with self._counter_lock:
             self._thread_counters.clear()
+            self._thread_seq = 0
+            self._reset_gen += 1
             if value != 0:
                 self._thread_counters.append([int(value)])
-            self._thread_state = threading.local()
 
     def _get_thread_rng_state(self) -> Any:
         """Return lock-free per-thread ``(base_seed, counter)`` state, re-seeding cleanly on fork."""
         tl = self._thread_state
         fgen = _FORK_GEN
-        if getattr(tl, "fork_gen", -1) != fgen:
+        rgen = self._reset_gen
+        if getattr(tl, "fork_gen", -1) != fgen or getattr(tl, "reset_gen", -1) != rgen:
             cur_pid = os.getpid()
             with self._counter_lock:
+                rgen = self._reset_gen
                 pid_changed = self._pid != cur_pid
                 if pid_changed:
                     self._pid = cur_pid
@@ -898,7 +903,7 @@ class FusedJPEGDecoder(Serializer):
                 self._thread_seq += 1
                 base = self._base_seed
                 worker_info = torch.utils.data.get_worker_info()
-                if worker_info is not None:
+                if not self._worker_mixed and worker_info is not None:
                     worker_id = int(worker_info.id)
                     worker_seed = int(getattr(worker_info, "seed", 0)) & _MASK64
                     worker_mix = ((worker_id + 1) * 0x9E3779B97F4A7C15 + worker_seed * 0xBF58476D1CE4E5B9) & _MASK64
@@ -915,6 +920,7 @@ class FusedJPEGDecoder(Serializer):
                 cell = [0]
                 self._thread_counters.append(cell)
             tl.fork_gen = fgen
+            tl.reset_gen = rgen
             tl.base_seed = base
             tl.cell = cell
         return tl
@@ -1164,6 +1170,7 @@ class FusedJPEGDecoder(Serializer):
         clone._thread_state = threading.local()
         clone._thread_counters = []
         clone._thread_seq = 0
+        clone._reset_gen = 0
         clone._worker_mixed = False
         clone._pid = os.getpid()
         if self._seed is not None:
@@ -1189,6 +1196,7 @@ class FusedJPEGDecoder(Serializer):
         self._thread_state = threading.local()
         self._thread_counters = []
         self._thread_seq = 0
+        self._reset_gen = 0
         self._worker_mixed = False
         self._pid = os.getpid()
         if getattr(self, "_seed", None) is None:

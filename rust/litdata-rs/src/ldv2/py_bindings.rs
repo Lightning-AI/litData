@@ -793,21 +793,78 @@ impl PyLdv2BufferSlice {
     }
 }
 
-/// Zero-copy writable buffer owning a decoded Rust `Box<[u8]>`, exposed to NumPy via PEP 3118
+/// Zero-copy writable buffer owning a decoded Rust `Vec<u8>`, exposed to NumPy via PEP 3118
 /// (`np.frombuffer(buf, dtype=...)` yields a writable array with ZERO extra copies).
+///
+/// Uses raw heap ownership (`NonNull<u8>` + `len` + `cap`) instead of `Box<[u8]>` so handing out
+/// a writable pointer (`readonly = 0`) to NumPy/PyTorch never aliases an immutable `&[u8]`
+/// reference (sound under Stacked/Tree Borrows and free-threaded Py3.14t).
 #[pyclass(frozen, name = "Ldv2OwnedBuffer")]
 pub struct PyLdv2OwnedBuffer {
-    data: Box<[u8]>,
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    cap: usize,
+    exports: std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: `PyLdv2OwnedBuffer` uniquely owns its heap allocation `(ptr, len, cap)` transferred from
+// `Vec<u8>`. Active PEP 3118 exports are counted atomically via `exports`; `Drop` runs only after
+// Python releases all buffer views (each holding a reference to `slf`), and `tobytes()` refuses
+// to materialize a Rust `&[u8]` while any writable buffer view is exported.
+#[allow(unsafe_code)]
+unsafe impl Send for PyLdv2OwnedBuffer {}
+#[allow(unsafe_code)]
+unsafe impl Sync for PyLdv2OwnedBuffer {}
+
+impl PyLdv2OwnedBuffer {
+    pub fn from_vec(v: Vec<u8>) -> Self {
+        let mut md = std::mem::ManuallyDrop::new(v);
+        let len = md.len();
+        let cap = md.capacity();
+        let ptr = if cap == 0 {
+            std::ptr::NonNull::dangling()
+        } else {
+            std::ptr::NonNull::new(md.as_mut_ptr()).expect("non-empty Vec pointer must be non-null")
+        };
+        Self {
+            ptr,
+            len,
+            cap,
+            exports: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Drop for PyLdv2OwnedBuffer {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            // SAFETY: `(ptr, len, cap)` came from `ManuallyDrop::new(Vec<u8>)` in `from_vec`,
+            // and `Drop` runs only after all PEP 3118 views referencing `slf` have been released.
+            #[allow(unsafe_code)]
+            unsafe {
+                drop(Vec::from_raw_parts(self.ptr.as_ptr(), self.len, self.cap));
+            }
+        }
+    }
 }
 
 #[pymethods]
 impl PyLdv2OwnedBuffer {
     fn __len__(&self) -> usize {
-        self.data.len()
+        self.len
     }
 
-    fn tobytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.data)
+    fn tobytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        if self.exports.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            return Err(pyo3::exceptions::PyBufferError::new_err(
+                "cannot call tobytes() while writable buffer views are exported",
+            ));
+        }
+        // SAFETY: `exports == 0` guarantees no active writable buffer views exist; `ptr..ptr+len`
+        // is valid initialized memory owned by `self` (or dangling for `len == 0`).
+        #[allow(unsafe_code)]
+        let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
+        Ok(PyBytes::new(py, slice))
     }
 
     #[allow(unsafe_code)]
@@ -817,19 +874,29 @@ impl PyLdv2OwnedBuffer {
         flags: c_int,
     ) -> PyResult<()> {
         let this = slf.borrow();
-        let ptr = this.data.as_ptr() as *mut std::ffi::c_void;
+        this.exports
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let ptr = this.ptr.as_ptr() as *mut std::ffi::c_void;
         let rc = pyo3::ffi::PyBuffer_FillInfo(
             view,
             slf.as_ptr(),
             ptr,
-            this.data.len() as isize,
-            0, // writable: uniquely owned Box<[u8]> never mutated by Rust after construction
+            this.len as isize,
+            0, // writable: uniquely owned raw allocation with active-export tracking
             flags,
         );
         if rc != 0 {
+            this.exports
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             return Err(PyErr::fetch(slf.py()));
         }
         Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn __releasebuffer__(&self, _view: *mut pyo3::ffi::Py_buffer) {
+        self.exports
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -1181,6 +1248,33 @@ impl PyChunkReaderV2 {
             targets.push((dst_slice, start, needed));
             wbufs.push(wbuf);
         }
+        // Reject pairwise overlapping destination buffers so disjoint columns never corrupt each
+        // other (and no aliased `&mut [u8]` slices can ever be formed).
+        for i in 0..targets.len() {
+            let (ds_i, st_i, len_i) = targets[i];
+            if len_i == 0 {
+                continue;
+            }
+            // SAFETY: `st_i + len_i <= ds_i.len` verified above.
+            #[allow(unsafe_code)]
+            let a_start = unsafe { ds_i.as_mut_ptr().add(st_i) } as usize;
+            let a_end = a_start.saturating_add(len_i);
+            for &(ds_j, st_j, len_j) in &targets[i + 1..] {
+                if len_j == 0 {
+                    continue;
+                }
+                // SAFETY: `st_j + len_j <= ds_j.len` verified above.
+                #[allow(unsafe_code)]
+                let b_start = unsafe { ds_j.as_mut_ptr().add(st_j) } as usize;
+                let b_end = b_start.saturating_add(len_j);
+                if a_start < b_end && b_start < a_end {
+                    drop(wbufs);
+                    return Err(PyValueError::new_err(
+                        "destination buffers overlap in take_fixed_columns_into",
+                    ));
+                }
+            }
+        }
         let inner = Arc::clone(&self.inner);
         let res: Result<bool, Ldv2Error> = py.detach(move || {
             for (layout, (dst_slice, start, needed)) in layouts.iter().zip(targets) {
@@ -1318,6 +1412,9 @@ impl PyChunkReaderV2 {
             return Ok(None);
         }
         let indices = extract_row_indices_usize(row_indices)?;
+        if indices.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let wbuf = WritablePyBuf::acquire(dst_lbl_buf)?;
         let dst_slice = wbuf.as_send_slice();
         let start = dst_row_offset
@@ -1334,7 +1431,8 @@ impl PyChunkReaderV2 {
             drop(wbuf);
             return Ok(None);
         }
-        // SAFETY: `start + needed <= dst_slice.len` checked above.
+        // SAFETY: `indices` is non-empty and `needed > 0`, so `dst_slice.len > 0` guarantees
+        // `as_mut_ptr()` is non-null, and `start + needed <= dst_slice.len` is checked above.
         #[allow(unsafe_code)]
         let dst_ptr = unsafe { dst_slice.as_mut_ptr().add(start) };
         if self.inner.backing_overlaps(dst_ptr, needed) {
@@ -1346,22 +1444,31 @@ impl PyChunkReaderV2 {
         let raw = self.inner.raw_bytes();
         let backing = self.inner.backing_clone();
         let num_rows = self.inner.header.num_rows as usize;
-        let mut slices = Vec::with_capacity(indices.len());
-        // SAFETY: `wbuf` is pinned writable for the duration of this loop and `[start..end]` is in bounds.
-        #[allow(unsafe_code)]
-        let dst_bytes = unsafe { std::slice::from_raw_parts_mut(dst_ptr, needed) };
-        for (i, r) in indices.into_iter().enumerate() {
+        // Phase 1: validate all row indices and spans BEFORE writing to `dst_lbl_buf` so any error
+        // leaves the caller's destination buffer untouched.
+        let mut staged: Vec<(usize, usize, i32)> = Vec::with_capacity(indices.len());
+        for &r in &indices {
             if r >= num_rows {
+                drop(wbuf);
                 return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
             }
             let (off, len) = self.inner.fast_varlen_span(&bl, r).map_err(to_py_err)?;
+            let lo = il.base_off + r * il.row_stride;
+            let lbl = i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap());
+            staged.push((off, len, lbl));
+        }
+        // Phase 2: commit validated slices and labels into `dst_bytes`.
+        let mut slices = Vec::with_capacity(staged.len());
+        // SAFETY: `wbuf` is pinned writable for the duration of this loop, `needed > 0` implies
+        // `dst_ptr` is non-null, and `[start..end]` is in bounds.
+        #[allow(unsafe_code)]
+        let dst_bytes = unsafe { std::slice::from_raw_parts_mut(dst_ptr, needed) };
+        for (i, (off, len, lbl)) in staged.into_iter().enumerate() {
             slices.push(PyLdv2BufferSlice {
                 backing: backing.clone(),
                 offset: off,
                 len,
             });
-            let lo = il.base_off + r * il.row_stride;
-            let lbl = i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap());
             let doff = i * label_itemsize;
             if label_itemsize == 8 {
                 dst_bytes[doff..doff + 8].copy_from_slice(&(lbl as i64).to_ne_bytes());
@@ -1537,12 +1644,7 @@ fn decoded_column_to_py(py: Python<'_>, col: DecodedColumn) -> PyResult<Py<PyAny
             d.set_item("kind", "fixed")?;
             d.set_item("row_byte_width", row_byte_width)?;
             d.set_item("shape", shape)?;
-            let buf = Bound::new(
-                py,
-                PyLdv2OwnedBuffer {
-                    data: data.into_boxed_slice(),
-                },
-            )?;
+            let buf = Bound::new(py, PyLdv2OwnedBuffer::from_vec(data))?;
             d.set_item("data", buf)?;
         }
         DecodedValues::VarLen {
@@ -1571,12 +1673,7 @@ fn decoded_column_to_py(py: Python<'_>, col: DecodedColumn) -> PyResult<Py<PyAny
             ) {
                 d.set_item("data", PyBytes::new(py, &data))?;
             } else {
-                let buf = Bound::new(
-                    py,
-                    PyLdv2OwnedBuffer {
-                        data: data.into_boxed_slice(),
-                    },
-                )?;
+                let buf = Bound::new(py, PyLdv2OwnedBuffer::from_vec(data))?;
                 d.set_item("data", buf)?;
             }
         }
@@ -1592,12 +1689,7 @@ fn decoded_column_to_py(py: Python<'_>, col: DecodedColumn) -> PyResult<Py<PyAny
             d.set_item("shape_dims", shape_dims)?;
             d.set_item("row_offsets", row_offsets)?;
             d.set_item("row_shapes", row_shapes)?;
-            let buf = Bound::new(
-                py,
-                PyLdv2OwnedBuffer {
-                    data: data.into_boxed_slice(),
-                },
-            )?;
+            let buf = Bound::new(py, PyLdv2OwnedBuffer::from_vec(data))?;
             d.set_item("data", buf)?;
         }
         DecodedValues::BlobRef(rows) => {
@@ -2560,6 +2652,11 @@ impl PyLdv2Prefetcher {
     }
 }
 
+#[pyfunction]
+pub fn ldv2_crc32c(data: &[u8]) -> u32 {
+    crc32c::crc32c(data)
+}
+
 pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "Ldv2CasConflictError",
@@ -2584,6 +2681,7 @@ pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ldv2_plan_ranges, m)?)?;
     m.add_function(wrap_pyfunction!(ldv2_compute_chunks_per_page, m)?)?;
     m.add_function(wrap_pyfunction!(ldv2_blake3_128_hex, m)?)?;
+    m.add_function(wrap_pyfunction!(ldv2_crc32c, m)?)?;
     m.add_function(wrap_pyfunction!(ldv2_zone_map_can_prune, m)?)?;
     Ok(())
 }

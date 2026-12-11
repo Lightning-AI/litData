@@ -953,18 +953,25 @@ class _Ldv2StreamingDatasetBase:
                     mode = "text_meta"
 
         col_types: dict[str, tuple[int, int | None]] = {}
+        col_shapes: dict[str, tuple[int, ...]] = {}
         for cname in col_names:
             cd = schema_by_name.get(cname)
             if cd is not None:
                 tid = int(cd["logical_type_id"])
                 ed = int(cd["elem_dtype_id"]) if tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
                 col_types[cname] = (tid, ed)
+                raw_shape = cd.get("shape")
+                if tid == TYPE_FIXED_TENSOR and raw_shape:
+                    col_shapes[cname] = tuple(int(d) for d in raw_shape)
+                else:
+                    col_shapes[cname] = ()
 
         return Ldv2SharedPlan(
             snapshot_id=self._snapshot_id,
             chunks=chunks,
             col_names=list(col_names),
             col_types=col_types,
+            col_shapes=col_shapes,
             mode=mode,
             shuffle=self._shuffle,
             seed=self._seed,
@@ -1048,7 +1055,7 @@ class _Ldv2StreamingDatasetBase:
 
             if self._shuffle and n_eff > 1:
                 perm = np.empty(n_eff, dtype=np.int64)
-                rs.feistel_permute_range(0, n_eff, n_eff, epoch_seed + s_idx + 1, out=perm)
+                rs.feistel_permute_range(0, n_eff, n_eff, (epoch_seed + s_idx + 1) & 0xFFFF_FFFF_FFFF_FFFF, out=perm)
                 sub_perm = perm[slice_start:slice_end]
                 if surviving is not None:
                     order = [int(surviving[int(i)]) for i in sub_perm]
@@ -1115,14 +1122,24 @@ _LDV2_ELEM_DTYPE_TO_NP: dict[int, Any] = {
 
 
 class _SharedReaderPool:
-    """Thread-safe bounded LRU of immutable ``ChunkReaderV2`` handles shared across thread workers."""
+    """Thread-safe, fork-safe bounded LRU of immutable ``ChunkReaderV2`` handles shared across thread workers."""
 
-    __slots__ = ("_cache", "_lock", "_max_entries")
+    __slots__ = ("_cache", "_lock", "_max_entries", "_pid")
 
     def __init__(self, max_entries: int = 16) -> None:
         self._lock = threading.Lock()
         self._cache: OrderedDict[tuple[str, bool], Any] = OrderedDict()
         self._max_entries = max(1, int(max_entries))
+        self._pid = os.getpid()
+
+    def _reset_if_forked(self) -> None:
+        cur_pid = os.getpid()
+        if self._pid != cur_pid:
+            # Child process after fork(): discard inherited parent lock & mmap handles without
+            # acquiring the potentially-locked parent mutex.
+            self._lock = threading.Lock()
+            self._cache = OrderedDict()
+            self._pid = cur_pid
 
     def get_or_open(
         self,
@@ -1132,6 +1149,7 @@ class _SharedReaderPool:
         *,
         sequential: bool = False,
     ) -> Any:
+        self._reset_if_forked()
         key = (local_path, sequential)
         with self._lock:
             rdr = self._cache.get(key)
@@ -1150,6 +1168,7 @@ class _SharedReaderPool:
         return rdr
 
     def clear(self) -> None:
+        self._reset_if_forked()
         with self._lock:
             self._cache.clear()
 
@@ -1160,6 +1179,26 @@ class _SharedReaderPool:
         self._lock = threading.Lock()
         self._cache = OrderedDict()
         self._max_entries = int(state.get("_max_entries", 16))
+        self._pid = os.getpid()
+
+
+_TORCH_NP_DTYPE_CACHE: dict[str, Any] = {}
+
+
+def _resolve_torch_dtype_for_np(np_dt: np.dtype[Any]) -> Any:
+    """Return the exact ``torch.dtype`` compatible with ``torch.from_numpy`` for ``np_dt``, or ``None``."""
+    key = np_dt.str
+    if key in _TORCH_NP_DTYPE_CACHE:
+        return _TORCH_NP_DTYPE_CACHE[key]
+    res: Any = None
+    try:
+        import torch
+
+        res = torch.from_numpy(np.empty(0, dtype=np_dt)).dtype
+    except Exception:
+        res = None
+    _TORCH_NP_DTYPE_CACHE[key] = res
+    return res
 
 
 @dataclass(frozen=True)
@@ -1192,13 +1231,14 @@ class Ldv2SharedPlan:
     serializers: dict[str, Any] | None = None
     allow_pickle: bool = False
     projected_columns: list[str] | None = None
+    col_shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
     reader_pool: _SharedReaderPool = field(default_factory=_SharedReaderPool, compare=False, repr=False)
 
 
 def _ldv2_shard_order(n_chunks: int, shuffle: bool, epoch_seed: int) -> list[int]:
     if shuffle and n_chunks > 1:
         shard_order = np.empty(n_chunks, dtype=np.int64)
-        rs.feistel_permute_range(0, n_chunks, n_chunks, epoch_seed, out=shard_order)
+        rs.feistel_permute_range(0, n_chunks, n_chunks, epoch_seed & 0xFFFF_FFFF_FFFF_FFFF, out=shard_order)
         return [int(x) for x in shard_order]
     return list(range(n_chunks))
 
@@ -1206,7 +1246,7 @@ def _ldv2_shard_order(n_chunks: int, shuffle: bool, epoch_seed: int) -> list[int
 def _ldv2_chunk_rows(nrows: int, s_idx: int, shuffle: bool, epoch_seed: int) -> list[int]:
     if shuffle and nrows > 1:
         order = np.empty(nrows, dtype=np.int64)
-        rs.feistel_permute_range(0, nrows, nrows, epoch_seed + s_idx + 1, out=order)
+        rs.feistel_permute_range(0, nrows, nrows, (epoch_seed + s_idx + 1) & 0xFFFF_FFFF_FFFF_FFFF, out=order)
         return [int(x) for x in order]
     return list(range(nrows))
 
@@ -1437,7 +1477,13 @@ def build_ldv2_canonical_visits(
             nrows = chunk_lengths[s_idx]
             if plan.shuffle and nrows > 1:
                 arr = np.empty(local_hi - local_lo, dtype=np.int64)
-                rs.feistel_permute_range(local_lo, local_hi - local_lo, nrows, epoch_seed + s_idx + 1, out=arr)
+                rs.feistel_permute_range(
+                    local_lo,
+                    local_hi - local_lo,
+                    nrows,
+                    (epoch_seed + s_idx + 1) & 0xFFFF_FFFF_FFFF_FFFF,
+                    out=arr,
+                )
                 rows_list = arr.tolist()
             else:
                 rows_list = list(range(local_lo, local_hi))
@@ -1520,7 +1566,7 @@ class Ldv2FastWorkerIter:
         self._micro_pos = 0
         self._prefetcher: Any = None
         self._prefetch_eligible: bool = False
-        if delegate is not None:
+        if delegate is not None and plan.mode != "dynamic_tokens":
             try:
                 store = delegate._repo._get_store()
                 if not store.is_local() and hasattr(rs, "Ldv2Prefetcher"):
@@ -1580,16 +1626,20 @@ class Ldv2FastWorkerIter:
             end = min(len(self._elastic_visits), self._shard_cursor + 3)
             for idx in range(self._shard_cursor, end):
                 next_s_idx = self._elastic_visits[idx][0]
-                cu, lp, nrows = chunks[next_s_idx]
+                rel, lp, nrows = chunks[next_s_idx]
                 if lp is None and nrows > 0:
-                    pf.schedule(next_s_idx, f"chunks/{cu[:2]}/{cu}.ld2", f"chunk:{cu}")
+                    cu = os.path.basename(rel).removesuffix(".ld2") if "/" in rel else rel
+                    rel_path = rel if "/" in rel else f"chunks/{cu[:2]}/{cu}.ld2"
+                    pf.schedule(next_s_idx, rel_path, f"chunk:{cu}")
         else:
             end = min(len(self._my_shards), self._shard_cursor + 3)
             for idx in range(self._shard_cursor, end):
                 next_s_idx = self._my_shards[idx][0]
-                cu, lp, nrows = chunks[next_s_idx]
+                rel, lp, nrows = chunks[next_s_idx]
                 if lp is None and nrows > 0:
-                    pf.schedule(next_s_idx, f"chunks/{cu[:2]}/{cu}.ld2", f"chunk:{cu}")
+                    cu = os.path.basename(rel).removesuffix(".ld2") if "/" in rel else rel
+                    rel_path = rel if "/" in rel else f"chunks/{cu[:2]}/{cu}.ld2"
+                    pf.schedule(next_s_idx, rel_path, f"chunk:{cu}")
 
     def _advance_shard(self) -> bool:
         row_maps = self._plan.chunk_row_maps
@@ -1662,7 +1712,13 @@ class Ldv2FastWorkerIter:
             rmap = row_maps[s_idx] if row_maps is not None else None
             if self._plan.shuffle and nrows > 1:
                 order = np.empty(slice_len, dtype=np.int64)
-                rs.feistel_permute_range(slice_start, slice_len, nrows, self._epoch_seed + s_idx + 1, out=order)
+                rs.feistel_permute_range(
+                    slice_start,
+                    slice_len,
+                    nrows,
+                    (self._epoch_seed + s_idx + 1) & 0xFFFF_FFFF_FFFF_FFFF,
+                    out=order,
+                )
                 self._logical_row_order = order
                 if rmap is not None:
                     self._row_order = np.asarray(rmap, dtype=np.int64)[order]
@@ -1933,6 +1989,22 @@ class Ldv2FastWorkerIter:
             img_slot, lbl_slot = slot[0], slot[1]
             if not (isinstance(img_slot, torch.Tensor) and isinstance(lbl_slot, torch.Tensor)):
                 return -1
+            expected_img_tail = (
+                (int(dec.out_h), int(dec.out_w), 3)
+                if getattr(dec, "layout", "HWC") == "HWC"
+                else (3, int(dec.out_h), int(dec.out_w))
+            )
+            if (
+                img_slot.device.type != "cpu"
+                or not img_slot.is_contiguous()
+                or img_slot.dtype != torch.uint8
+                or img_slot.ndim != 4
+                or img_slot.shape[0] < batch_size
+                or tuple(img_slot.shape[1:]) != expected_img_tail
+                or lbl_slot.ndim != 1
+                or lbl_slot.shape[0] < batch_size
+            ):
+                return -1
             decode_into = dec.decode_into
             decode_batch_into = getattr(dec, "decode_batch_into", None)
             lbl_direct = (
@@ -1995,15 +2067,21 @@ class Ldv2FastWorkerIter:
             import torch
 
             row_shape = plan.token_shape if plan.token_shape else (plan.token_block_size,)
-            expected_row_bytes = plan.token_block_size * int(np.dtype(plan.token_np_dtype).itemsize)
-            expected_torch_dt = getattr(torch, plan.token_torch_dtype, None) if plan.token_torch_dtype else None
+            np_dt = np.dtype(plan.token_np_dtype)
+            expected_row_bytes = plan.token_block_size * int(np_dt.itemsize)
+            if plan.token_torch_dtype:
+                expected_torch_dt = getattr(torch, plan.token_torch_dtype, None)
+            else:
+                expected_torch_dt = _resolve_torch_dtype_for_np(np_dt)
             if (
-                not isinstance(slot, torch.Tensor)
+                expected_torch_dt is None
+                or not isinstance(slot, torch.Tensor)
                 or slot.device.type != "cpu"
                 or not slot.is_contiguous()
+                or slot.ndim < 1
+                or slot.shape[0] < batch_size
                 or tuple(slot.shape[1:]) != row_shape
-                or int(slot.element_size()) != int(np.dtype(plan.token_np_dtype).itemsize)
-                or (expected_torch_dt is not None and slot.dtype != expected_torch_dt)
+                or slot.dtype != expected_torch_dt
             ):
                 return -1
             dst_u8 = slot.view(torch.uint8).numpy().reshape(-1)
@@ -2066,6 +2144,9 @@ class Ldv2FastWorkerIter:
                 expected_dt = tid_to_torch.get(eff_tid) if eff_tid is not None else None
                 if expected_dt is None or t.dtype != expected_dt:
                     return -1
+                expected_shape = plan.col_shapes.get(cn)
+                if expected_shape is not None and tuple(t.shape[1:]) != expected_shape:
+                    return -1
                 row_elems = 1
                 for dim in t.shape[1:]:
                     row_elems *= int(dim)
@@ -2100,12 +2181,9 @@ class Ldv2FastWorkerIter:
         plan = self._plan
         if not (plan.mode == "tokens" and plan.transform is None and plan.token_col is not None):
             return False
-        np_dt = np.dtype(plan.token_np_dtype)
-        # torch.from_numpy() rejects uint16/uint32/uint64 (bfloat16 is handled safely via int16 view).
-        if np_dt in (np.dtype(np.uint32), np.dtype(np.uint64)):
-            return False
-        is_bf16 = plan.token_torch_dtype == "bfloat16"  # noqa: S105
-        return not (np_dt == np.dtype(np.uint16) and not is_bf16)
+        if plan.token_torch_dtype == "bfloat16":  # noqa: S105
+            return True
+        return _resolve_torch_dtype_for_np(np.dtype(plan.token_np_dtype)) is not None
 
     def next_batch_tensor(self, batch_size: int, drop_last: bool) -> Any:
         import torch

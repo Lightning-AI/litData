@@ -227,6 +227,8 @@ pub struct ChunkReaderV2 {
     chunk_keys: Option<ChunkKeys>,
     max_frame_alloc: usize,
     verified_offsets_crc: Box<[AtomicBool]>,
+    verified_col_stripes: Box<[AtomicBool]>,
+    verified_group_stripes: Box<[AtomicBool]>,
     advise_dontneed_on_drop: bool,
 }
 
@@ -942,6 +944,14 @@ impl ChunkReaderV2 {
             .map(|_| AtomicBool::new(false))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let verified_col_stripes: Box<[AtomicBool]> = (0..columns.len())
+            .map(|_| AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let verified_group_stripes: Box<[AtomicBool]> = (0..groups.len())
+            .map(|_| AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
         Ok(Self {
             backing,
@@ -962,6 +972,8 @@ impl ChunkReaderV2 {
             chunk_keys,
             max_frame_alloc,
             verified_offsets_crc,
+            verified_col_stripes,
+            verified_group_stripes,
             advise_dontneed_on_drop: false,
         })
     }
@@ -1065,7 +1077,11 @@ impl ChunkReaderV2 {
 
                 if !g.is_framed() {
                     let raw = self.slice_range(g.data_off, g.data_len)?;
-                    let mut buf = Vec::with_capacity(row_indices.len() * width);
+                    self.verify_group_stripes_once(gi, g, raw)?;
+                    let buf_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("output buffer size overflow".into())
+                    })?;
+                    let mut buf = Vec::with_capacity(buf_cap);
                     for &r in row_indices {
                         let base = (r as usize) * stride + field_off;
                         let slice = &raw[base..base + width];
@@ -1171,6 +1187,12 @@ impl ChunkReaderV2 {
             if offs_raw.len() < off_bytes {
                 return Err(Ldv2Error::InvalidFormat(
                     "column offsets table truncated".into(),
+                ));
+            }
+            let first = u64::from_le_bytes(offs_raw[0..8].try_into().unwrap());
+            if first != 0 {
+                return Err(Ldv2Error::InvalidFormat(
+                    "column offsets table must start at 0".into(),
                 ));
             }
             let total = u64::from_le_bytes(
@@ -1385,7 +1407,11 @@ impl ChunkReaderV2 {
             let width = desc.data_len as usize;
             if !g.is_framed() {
                 let raw = self.slice_range(g.data_off, g.data_len)?;
-                let mut out = Vec::with_capacity(row_indices.len() * width);
+                self.verify_group_stripes_once(gi, g, raw)?;
+                let out_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("output buffer size overflow".into())
+                })?;
+                let mut out = Vec::with_capacity(out_cap);
                 for &r in row_indices {
                     let base = (r as usize) * stride + field_off;
                     let slice = &raw[base..base + width];
@@ -1414,7 +1440,11 @@ impl ChunkReaderV2 {
             // Framed group: decode only touched frames!
             let frames = self.read_group_frame_table(g)?;
             let mut cache: HashMap<usize, Vec<u8>> = HashMap::new();
-            let mut out = Vec::with_capacity(row_indices.len() * width);
+            let out_cap = row_indices
+                .len()
+                .checked_mul(width)
+                .ok_or_else(|| Ldv2Error::InvalidFormat("output buffer size overflow".into()))?;
+            let mut out = Vec::with_capacity(out_cap);
             for &r in row_indices {
                 let fi = find_frame_for_row(&frames, r)?;
                 let frame_data = match cache.get(&fi) {
@@ -1466,6 +1496,7 @@ impl ChunkReaderV2 {
 
         if !desc.is_framed() && desc.encoding_id == ENC_FIXED_WIDTH && desc.codec_id == CODEC_NONE {
             let raw = self.slice_range(desc.data_off, desc.data_len)?;
+            self.verify_col_stripes_once(idx, desc, raw)?;
             if desc.logical_type_id == TYPE_BOOL {
                 let mut out = Vec::with_capacity(row_indices.len());
                 for &r in row_indices {
@@ -1486,7 +1517,11 @@ impl ChunkReaderV2 {
                 });
             }
             let width = standalone_fixed_row_bytes(desc, &shape)?;
-            let mut out = Vec::with_capacity(row_indices.len() * width);
+            let out_cap = row_indices
+                .len()
+                .checked_mul(width)
+                .ok_or_else(|| Ldv2Error::InvalidFormat("output buffer size overflow".into()))?;
+            let mut out = Vec::with_capacity(out_cap);
             for &r in row_indices {
                 let base = (r as usize) * width;
                 let slice = &raw[base..base + width];
@@ -1526,6 +1561,7 @@ impl ChunkReaderV2 {
             if elems_per_row >= 8 {
                 let packed_row = bitpack_encoded_len(elems_per_row, bp.bit_width);
                 let data = self.slice_range(desc.data_off, desc.data_len)?;
+                self.verify_col_stripes_once(idx, desc, data)?;
                 let expected_packed = (self.header.num_rows as usize)
                     .checked_mul(packed_row)
                     .ok_or_else(|| Ldv2Error::InvalidFormat("BITPACK data_len overflow".into()))?;
@@ -1534,7 +1570,10 @@ impl ChunkReaderV2 {
                         "unframed BITPACK data_len mismatch".into(),
                     ));
                 }
-                let mut out = vec![0u8; row_indices.len() * row_w];
+                let out_len = row_indices.len().checked_mul(row_w).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("output buffer size overflow".into())
+                })?;
+                let mut out = vec![0u8; out_len];
                 for (i, &r) in row_indices.iter().enumerate() {
                     let ri = r as usize;
                     bitpack_decode_into(
@@ -1602,7 +1641,11 @@ impl ChunkReaderV2 {
                 });
             }
             let width = standalone_fixed_row_bytes(desc, &shape)?;
-            let mut out = Vec::with_capacity(row_indices.len() * width);
+            let out_cap = row_indices
+                .len()
+                .checked_mul(width)
+                .ok_or_else(|| Ldv2Error::InvalidFormat("output buffer size overflow".into()))?;
+            let mut out = Vec::with_capacity(out_cap);
             for &r in row_indices {
                 let fi = find_frame_for_row(&frames, r)?;
                 let frame_data = match cache.get(&fi) {
@@ -1647,6 +1690,7 @@ impl ChunkReaderV2 {
             let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
             self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "VARLEN")?;
             let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
+            self.verify_col_stripes_once(idx, desc, data_raw)?;
             let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
             out_offs.push(0u64);
             let mut out_data = Vec::new();
@@ -1694,6 +1738,7 @@ impl ChunkReaderV2 {
             let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
             self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "LIST")?;
             let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
+            self.verify_col_stripes_once(idx, desc, data_raw)?;
             let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
             let total_elems = (data_raw.len() / elem_w) as u64;
             let expected_offs_len = (self.header.num_rows as usize + 1) * 8;
@@ -1741,6 +1786,7 @@ impl ChunkReaderV2 {
             let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
             self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "VAR_TENSOR")?;
             let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
+            self.verify_col_stripes_once(idx, desc, data_raw)?;
             let ndim = shape.len();
             let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
             let num_rows = self.header.num_rows as usize;
@@ -1757,7 +1803,7 @@ impl ChunkReaderV2 {
                 out_offs.push(0u64);
                 let mut out_shapes = Vec::with_capacity(row_indices.len() * ndim);
                 let mut out_data = Vec::new();
-                for &r in row_indices {
+                for (out_i, &r) in row_indices.iter().enumerate() {
                     let ri = r as usize;
                     let s = u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap());
                     let e = u64::from_le_bytes(
@@ -1768,7 +1814,30 @@ impl ChunkReaderV2 {
                             "VAR_TENSOR offset out of bounds".into(),
                         ));
                     }
+                    let is_valid = validity.as_ref().is_none_or(|v| v[out_i] != 0);
                     let sh_base = shapes_start + ri * ndim * 4;
+                    if !is_valid {
+                        if e != s {
+                            return Err(Ldv2Error::InvalidFormat(
+                                "null VAR_TENSOR row must have empty element span".into(),
+                            ));
+                        }
+                        for d in 0..ndim {
+                            let dim = u32::from_le_bytes(
+                                offs_raw[sh_base + d * 4..sh_base + (d + 1) * 4]
+                                    .try_into()
+                                    .unwrap(),
+                            );
+                            if dim != 0 {
+                                return Err(Ldv2Error::InvalidFormat(
+                                    "null VAR_TENSOR row must have zeroed shape dims".into(),
+                                ));
+                            }
+                            out_shapes.push(0);
+                        }
+                        out_offs.push((out_data.len() / elem_w) as u64);
+                        continue;
+                    }
                     let mut prod = 1u64;
                     for d in 0..ndim {
                         let dim = u32::from_le_bytes(
@@ -1821,6 +1890,7 @@ impl ChunkReaderV2 {
             let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
             self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "LIST")?;
             let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
+            self.verify_col_stripes_once(idx, desc, data_raw)?;
             let num_rows = self.header.num_rows as usize;
             let clip_bytes = (num_rows + 1) * 8;
             if clip_bytes <= offs_raw.len() {
@@ -2238,22 +2308,7 @@ impl ChunkReaderV2 {
                     raw.len()
                 )));
             }
-            if g.has_stripe_crcs() {
-                let stripe_bytes =
-                    self.slice_range(g.frame_table_off, (g.frame_count as u64) * 4)?;
-                if crc32c::crc32c(stripe_bytes) != g.frame_table_crc32c {
-                    return Err(Ldv2Error::Corruption(format!(
-                        "group {gi} stripe table CRC32C mismatch"
-                    )));
-                }
-                let crcs: Vec<u32> = stripe_bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c))
-                    .collect();
-                verify_stripe_crcs(raw, &crcs)?;
-            }
+            self.verify_group_stripes_once(gi, g, raw)?;
             return Ok(Cow::Borrowed(raw));
         }
 
@@ -2278,6 +2333,61 @@ impl ChunkReaderV2 {
             }
         }
         Ok(Cow::Owned(out))
+    }
+
+    #[inline]
+    fn verify_group_stripes_once(
+        &self,
+        gi: usize,
+        g: &ColumnGroupDescriptor,
+        raw: &[u8],
+    ) -> Ldv2Result<()> {
+        if !g.has_stripe_crcs() || self.verified_group_stripes[gi].load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let stripe_bytes = self.slice_range(g.frame_table_off, (g.frame_count as u64) * 4)?;
+        if crc32c::crc32c(stripe_bytes) != g.frame_table_crc32c {
+            return Err(Ldv2Error::Corruption(format!(
+                "group {gi} stripe table CRC32C mismatch"
+            )));
+        }
+        let crcs: Vec<u32> = stripe_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        verify_stripe_crcs(raw, &crcs)?;
+        self.verified_group_stripes[gi].store(true, Ordering::Release);
+        Ok(())
+    }
+
+    #[inline]
+    fn verify_col_stripes_once(
+        &self,
+        col_idx: usize,
+        desc: &ColumnDescriptor,
+        data: &[u8],
+    ) -> Ldv2Result<()> {
+        if !desc.has_stripe_crcs() || self.verified_col_stripes[col_idx].load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let sb = self.slice_range(desc.frame_table_off, (desc.frame_count as u64) * 4)?;
+        if crc32c::crc32c(sb) != desc.frame_table_crc32c {
+            return Err(Ldv2Error::Corruption(format!(
+                "column {} stripe table CRC32C mismatch",
+                desc.column_id
+            )));
+        }
+        let crcs: Vec<u32> = sb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        verify_stripe_crcs(data, &crcs)?;
+        self.verified_col_stripes[col_idx].store(true, Ordering::Release);
+        Ok(())
     }
 
     #[inline]
@@ -2309,22 +2419,7 @@ impl ChunkReaderV2 {
     ) -> Ldv2Result<DecodedValues> {
         let num_rows = self.header.num_rows as usize;
         let data = self.slice_range(desc.data_off, desc.data_len)?;
-        if desc.has_stripe_crcs() {
-            let sb = self.slice_range(desc.frame_table_off, (desc.frame_count as u64) * 4)?;
-            if crc32c::crc32c(sb) != desc.frame_table_crc32c {
-                return Err(Ldv2Error::Corruption(format!(
-                    "column {} stripe table CRC32C mismatch",
-                    desc.column_id
-                )));
-            }
-            let crcs: Vec<u32> = sb
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c))
-                .collect();
-            verify_stripe_crcs(data, &crcs)?;
-        }
+        self.verify_col_stripes_once(col_idx, desc, data)?;
 
         match desc.encoding_id {
             ENC_FIXED_WIDTH => {
