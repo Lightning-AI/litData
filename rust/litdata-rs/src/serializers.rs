@@ -994,11 +994,8 @@ pub mod py_bindings {
                 let slice = &raw[*off..end];
                 *off = end;
                 let mut vals = Vec::with_capacity(n);
-                for chunk in slice.chunks_exact(8) {
-                    vals.push(i64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]));
+                for chunk in slice.as_chunks::<8>().0 {
+                    vals.push(i64::from_le_bytes(*chunk));
                 }
                 Ok(PyList::new(py, vals)?.into_any())
             }
@@ -1016,11 +1013,8 @@ pub mod py_bindings {
                 let slice = &raw[*off..end];
                 *off = end;
                 let mut vals = Vec::with_capacity(n);
-                for chunk in slice.chunks_exact(8) {
-                    vals.push(f64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]));
+                for chunk in slice.as_chunks::<8>().0 {
+                    vals.push(f64::from_le_bytes(*chunk));
                 }
                 Ok(PyList::new(py, vals)?.into_any())
             }
