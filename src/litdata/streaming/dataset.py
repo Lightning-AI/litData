@@ -19,6 +19,7 @@ import os
 import threading
 from collections import Counter, deque
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from time import time
 from typing import Any
 
@@ -183,32 +184,63 @@ class StreamingDataset(IterableDataset):
         # `format="v1"` forces legacy v1 rollback path).
         _ldv2_explicit = format == "v2" or any(x is not None for x in (branch, tag, snapshot, ref, columns, view))
         _raw_uri = (
-            input_dir
-            if isinstance(input_dir, str)
+            os.fspath(input_dir)
+            if isinstance(input_dir, (str, os.PathLike))
             else getattr(input_dir, "url", None) or getattr(input_dir, "path", None)
         )
         _use_ldv2 = False
+        _ldv2_uri: Any = _raw_uri
         if format != "v1" and isinstance(_raw_uri, str):
+            _stripped = _raw_uri[len("local:") :] if _raw_uri.startswith("local:") else _raw_uri
+            _resolved_probe = None
+            if not _stripped.startswith(
+                ("s3://", "r2://", "gs://", "azure://", "hf://", "memory://", "http://", "https://")
+            ):
+                _local_probe = _stripped[len("file://") :] if _stripped.startswith("file://") else _stripped
+                _abs_probe = str(Path(_local_probe).absolute().resolve())
+                if _abs_probe.startswith("/.project"):
+                    _abs_probe = _local_probe
+                _in_this_studio = _local_probe.startswith("/teamspace/studios/this_studio") or _abs_probe.startswith(
+                    "/teamspace/studios/this_studio"
+                )
+                if not _in_this_studio and (
+                    _local_probe.startswith("/teamspace/") or _abs_probe.startswith("/teamspace/")
+                ):
+                    _resolved_probe = _resolve_dir(_local_probe)
+                    if _resolved_probe.url:
+                        _stripped = _resolved_probe.url
             if _ldv2_explicit:
                 _use_ldv2 = True
-            elif "://" not in _raw_uri or _raw_uri.startswith("file://"):
-                _local_p = _raw_uri[len("file://") :] if _raw_uri.startswith("file://") else _raw_uri
+                _ldv2_uri = _resolved_probe if (_resolved_probe is not None and _resolved_probe.url) else _stripped
+            elif "://" not in _stripped or _stripped.startswith("file://"):
+                _local_p = _stripped[len("file://") :] if _stripped.startswith("file://") else _stripped
                 _use_ldv2 = os.path.isfile(os.path.join(_local_p, "refs", "branches", "main"))
-            elif _raw_uri.startswith("memory://"):
-                import _litdata_rs as _rs
+                if _use_ldv2:
+                    _ldv2_uri = _local_p
+            elif _stripped.startswith(("memory://", "s3://", "r2://", "gs://", "azure://")):
+                from litdata._rust import get_rust_module as _get_rs
 
-                try:
-                    _use_ldv2 = _rs.Ldv2Store(_raw_uri).head("refs/branches/main") is not None
-                except Exception:
-                    _use_ldv2 = False
+                if _get_rs() is not None:
+                    try:
+                        from litdata.ldv2.repo import DatasetRepo as _ProbeRepo
+
+                        _probe_target = (
+                            _resolved_probe if (_resolved_probe is not None and _resolved_probe.url) else _stripped
+                        )
+                        _probe_repo = _ProbeRepo(_probe_target, storage_options=storage_options)
+                        _use_ldv2 = _probe_repo._get_store().head("refs/branches/main") is not None
+                        if _use_ldv2:
+                            _ldv2_uri = _probe_target
+                    except Exception:
+                        _use_ldv2 = False
 
         if _use_ldv2:
-            assert isinstance(_raw_uri, str)
             from litdata.ldv2.repo import DatasetRepo, Ldv2StreamingDataset
 
             _cache_str = cache_dir if isinstance(cache_dir, str) else getattr(cache_dir, "path", None)
+            _repo_target = input_dir if getattr(input_dir, "data_connection_id", None) else _ldv2_uri
             _repo = DatasetRepo(
-                _raw_uri,
+                _repo_target,
                 storage_options=storage_options,
                 dek_map=dek_map,
                 cache_dir=_cache_str,
@@ -224,11 +256,51 @@ class StreamingDataset(IterableDataset):
                 shuffle=shuffle,
                 seed=seed,
                 leases=leases,
+                subsample=subsample,
             )
+            if isinstance(_ldv2_uri, str) and _ldv2_uri.startswith(("memory://", "http://", "https://")):
+                self.input_dir = Dir(url=_ldv2_uri)
+            else:
+                self.input_dir = _resolve_dir(_ldv2_uri)
+            self.cache_dir = _resolve_dir(cache_dir)
+            self.subsampled_files: list[str] = []
+            self.region_of_interest: list[tuple[int, int]] = []
+            self.distributed_env = _DistributedEnv.detect()
+            self.worker_env: _WorkerEnv | None = None
+            self._forced_worker_env: _WorkerEnv | None = None
+            self.num_canonical_nodes = num_canonical_nodes
+            self._elastic_item_lists: list[list[int]] | None = None
+            self._elastic_drop_first: int | None = None
+            self._force_override_state_dict = force_override_state_dict
+            self.max_cache_size = max_cache_size
+            self.storage_options = storage_options
+            self.session_options = session_options
+            self.max_pre_download = max_pre_download
+            self.item_shuffle_window = item_shuffle_window
+            self._item_shuffle_window = resolve_item_shuffle_window(item_shuffle_window)
+            self._encryption = encryption
+            self._on_demand_bytes = True
             self.shuffle: bool = shuffle
             self.seed = seed
             self.current_epoch = 0
-            self.transform = transform
+            self.drop_last = drop_last or False
+            self.serializers = serializers
+            self.item_loader = item_loader
+            self.batch_size: int = 1
+            self.num_workers: int = 1
+            self.window_direct_io = False
+            self.cache: Cache | None = None
+            self.posix_fast: PosixFastProfile | None = None
+            self._ldv2_shared_plan: Any = None
+            self._ldv2_worker_iter: Any = None
+            self._ldv2_worker_id: int = 0
+            self._ldv2_num_workers: int = 1
+            if transform is not None:
+                transform_list = transform if isinstance(transform, list) else [transform]
+                for t in transform_list:
+                    if not callable(t):
+                        raise ValueError(f"Transform should be a callable. Found {t}")
+                self.transform = transform_list
             self._state_dict: dict[str, Any] | None = None
             return
 
@@ -273,8 +345,8 @@ class StreamingDataset(IterableDataset):
                 os.close(fd)
         self.input_dir = input_dir
         self.cache_dir = cache_dir
-        self.subsampled_files: list[str] = []
-        self.region_of_interest: list[tuple[int, int]] = []
+        self.subsampled_files = []
+        self.region_of_interest = []
         self.subsampled_files, self.region_of_interest = subsample_streaming_dataset(
             self.input_dir,
             self.cache_dir,
@@ -327,9 +399,9 @@ class StreamingDataset(IterableDataset):
                     "Consider increasing `max_cache_size` to at least 25GB to avoid eviction thrash."
                 )
 
-        self.cache: Cache | None = None
+        self.cache = None
         self._window_pid = os.getpid()
-        self.worker_env: _WorkerEnv | None = None
+        self.worker_env = None
         self.worker_chunks: list[int] = []  # chunk indexes that the current worker will download, read & stream
         self.worker_intervals: list[list[int]] = []  # chunk index intervals for the current worker
         # Upcoming in-chunk sample indexes for this worker. ``deque`` keeps ``popleft`` O(1);
@@ -360,12 +432,12 @@ class StreamingDataset(IterableDataset):
         self._state_dict = None
         self._force_override_state_dict = force_override_state_dict
         self.num_canonical_nodes = num_canonical_nodes
-        self._elastic_item_lists: list[list[int]] | None = None
-        self._elastic_drop_first: int | None = None
+        self._elastic_item_lists = None
+        self._elastic_drop_first = None
         # Has slightly different meaning in the context of the dataset
         # We consider `num_workers = 0` from `torch.utils.DataLoader` still as 1 worker (the main process)
-        self.num_workers: int = 1
-        self.batch_size: int = 1
+        self.num_workers = 1
+        self.batch_size = 1
         self._encryption = encryption
         # Ensure data_connection_id is included in storage_options if available from input_dir
         if input_dir.data_connection_id and storage_options is not None:
@@ -374,7 +446,7 @@ class StreamingDataset(IterableDataset):
         elif input_dir.data_connection_id and storage_options is None:
             storage_options = {"data_connection_id": input_dir.data_connection_id}
         self.storage_options = storage_options
-        self.posix_fast: PosixFastProfile | None = detect_posix_fast(
+        self.posix_fast = detect_posix_fast(
             input_dir.path,
             storage_options,
             remote_url=input_dir.url,
@@ -403,6 +475,8 @@ class StreamingDataset(IterableDataset):
         if not isinstance(value, bool):
             raise ValueError(f"on_demand_bytes should be a boolean. Found {value}")
         self._on_demand_bytes = value
+        if self._ldv2_delegate is not None:
+            return
         assert self.cache is not None, "Cache must be initialized before setting on_demand_bytes."
         self.cache._reader.on_demand_bytes = value
 
@@ -419,6 +493,9 @@ class StreamingDataset(IterableDataset):
         if self.shuffle != shuffle:
             self.shuffle = shuffle
             self.shuffler = None  # Reset shuffler to pick up new shuffle setting
+            if self._ldv2_delegate is not None:
+                self._ldv2_delegate._shuffle = shuffle
+                self._ldv2_shared_plan = None
 
     def set_drop_last(self, drop_last: bool) -> None:
         """Set the drop_last parameter.
@@ -593,6 +670,13 @@ class StreamingDataset(IterableDataset):
     def get_len(self, num_workers: int, batch_size: int) -> int:
         self.set_num_workers(num_workers)
         self.set_batch_size(batch_size)
+        if self._ldv2_delegate is not None:
+            total = len(self._ldv2_delegate)
+            ws = max(1, int(self.distributed_env.world_size))
+            per_rank = total // ws
+            if self.drop_last and self.batch_size > 1:
+                per_rank = (per_rank // self.batch_size) * self.batch_size
+            return per_rank
         worker_env = _WorkerEnv.detect()
         if self.shuffler is None:
             cache = self._create_cache(worker_env=worker_env)
@@ -601,6 +685,29 @@ class StreamingDataset(IterableDataset):
 
     def _get_num_batches(self, num_workers: int, batch_size: int) -> int:
         """Count batches collated independently by each worker on this rank."""
+        if self._ldv2_delegate is not None:
+            self.set_num_workers(num_workers)
+            self.set_batch_size(batch_size)
+            plan = self._ldv2_shared_plan or self._ldv2_delegate.build_shared_plan(
+                serializers=getattr(self, "serializers", None),
+                item_loader=getattr(self, "item_loader", None),
+                transform=getattr(self, "transform", None),
+            )
+            ws = max(1, int(self.distributed_env.world_size))
+            gr = max(0, int(self.distributed_env.global_rank))
+            nw = max(1, int(self.num_workers))
+            bs = max(1, int(batch_size))
+            from litdata.ldv2.repo import _ldv2_shard_order
+
+            n_chunks = len(plan.chunks)
+            order = _ldv2_shard_order(n_chunks, plan.shuffle, plan.seed + self.current_epoch * 0x9E37_79B9)
+            total_workers = ws * nw
+            num_batches = 0
+            for w in range(nw):
+                gw = gr * nw + w
+                w_items = sum(plan.chunks[idx][2] for idx in order[gw::total_workers])
+                num_batches += (w_items // bs) if self.drop_last else -(-w_items // bs)
+            return num_batches
         self.get_len(num_workers, batch_size)
         assert self.shuffler is not None
         _, workers_intervals = self.shuffler.get_chunks_and_intervals_per_workers(
@@ -718,6 +825,14 @@ class StreamingDataset(IterableDataset):
         ``ChunksConfig`` + ``_precomputed_plan``) reuse this work in O(1), slashing
         64-worker TTFB.
         """
+        if self._ldv2_delegate is not None:
+            if self._ldv2_shared_plan is None:
+                self._ldv2_shared_plan = self._ldv2_delegate.build_shared_plan(
+                    serializers=getattr(self, "serializers", None),
+                    item_loader=getattr(self, "item_loader", None),
+                    transform=getattr(self, "transform", None),
+                )
+            return self._ldv2_shared_plan
         if self.window_direct_io:
             return None
         if os.getenv("DATA_OPTIMIZER_GLOBAL_RANK"):
@@ -793,6 +908,18 @@ class StreamingDataset(IterableDataset):
         shared_reader: Any = None,
     ) -> "StreamingDataset":
         """Create an isolated per-thread dataset view sharing read-only metadata."""
+        if self._ldv2_delegate is not None:
+            worker_ds = copy.copy(self)
+            worker_ds._ldv2_delegate = self._ldv2_delegate.clone_for_worker()
+            worker_ds._ldv2_shared_plan = shared_reader if shared_reader is not None else self._ldv2_shared_plan
+            worker_ds._ldv2_worker_id = worker_id
+            worker_ds._ldv2_num_workers = max(1, num_workers)
+            worker_ds._ldv2_worker_iter = None
+            worker_ds._forced_worker_env = _WorkerEnv(world_size=max(1, num_workers), rank=worker_id)
+            worker_ds.current_epoch = self.current_epoch
+            worker_ds._state_dict = copy.deepcopy(self._state_dict) if self._state_dict is not None else None
+            worker_ds._elastic_drop_first = self._elastic_drop_first
+            return worker_ds
         worker_ds = copy.copy(self)
         worker_ds._forced_worker_env = _WorkerEnv(world_size=num_workers, rank=worker_id)
         worker_ds._thread_shared_reader = shared_reader
@@ -808,6 +935,14 @@ class StreamingDataset(IterableDataset):
 
     def _close_reader(self) -> None:
         """Release reader mmaps, fds, and shared locks held by this dataset instance."""
+        if self._ldv2_delegate is not None:
+            if getattr(self, "_ldv2_worker_iter", None) is not None:
+                with contextlib.suppress(Exception):
+                    self._ldv2_worker_iter.close()
+                self._ldv2_worker_iter = None
+            with contextlib.suppress(Exception):
+                self._ldv2_delegate.close_readers()
+            return
         cache = getattr(self, "cache", None)
         if cache is None:
             return
@@ -838,18 +973,108 @@ class StreamingDataset(IterableDataset):
 
     def __iter__(self) -> "StreamingDataset":
         if self._ldv2_delegate is not None:
-            transforms = self.transform
-            if transforms is None:
-                return iter(self._ldv2_delegate)  # type: ignore[return-value]
-            t_list = transforms if isinstance(transforms, list) else [transforms]
+            if os.getenv("DATA_OPTIMIZER_GLOBAL_RANK"):
+                self.distributed_env = _DistributedEnv.detect()
+            plan = getattr(self, "_ldv2_shared_plan", None)
+            if plan is None:
+                plan = self._ldv2_delegate.build_shared_plan(
+                    serializers=getattr(self, "serializers", None),
+                    item_loader=getattr(self, "item_loader", None),
+                    transform=getattr(self, "transform", None),
+                )
+                self._ldv2_shared_plan = plan
 
-            def _gen() -> Any:
-                for row in self._ldv2_delegate:
-                    for fn in t_list:
-                        row = fn(row)
-                    yield row
+            from litdata.ldv2.repo import Ldv2FastWorkerIter, build_ldv2_canonical_visits
 
-            return _gen()  # type: ignore[return-value]
+            forced_env = getattr(self, "_forced_worker_env", None) or get_thread_worker_env()
+            if forced_env is not None:
+                worker_id, num_workers = forced_env.rank, forced_env.world_size
+            else:
+                worker_id = getattr(self, "_ldv2_worker_id", 0)
+                num_workers = getattr(self, "_ldv2_num_workers", 1)
+                if num_workers == 1:
+                    from torch.utils.data import get_worker_info
+
+                    wi = get_worker_info()
+                    if wi is not None:
+                        worker_id, num_workers = wi.id, wi.num_workers
+
+            ws = max(1, int(self.distributed_env.world_size))
+            gr = max(0, int(self.distributed_env.global_rank))
+            eff_epoch = self.current_epoch
+            skip_samples = 0
+            elastic_visits: list[tuple[int, list[int]]] | None = None
+
+            ldv2_state = self._state_dict
+            if ldv2_state is not None:
+                eff_epoch = int(ldv2_state.get("current_epoch", ldv2_state.get("epoch", eff_epoch)))
+                self.current_epoch = eff_epoch
+                self._ldv2_delegate.set_epoch(eff_epoch)
+                same_topology = not topology_changed(
+                    ldv2_state,
+                    world_size=ws,
+                    num_workers=num_workers,
+                    batch_size=self.batch_size,
+                )
+                use_elastic = (
+                    (not same_topology)
+                    or ldv2_state.get("resume_mode") == "elastic"
+                    or (self._elastic_drop_first is not None and self._elastic_drop_first > 0)
+                )
+                if use_elastic:
+                    elastic_visits, drop_first = build_ldv2_canonical_visits(
+                        plan,
+                        epoch=eff_epoch,
+                        state=ldv2_state,
+                        world_size=ws,
+                        global_rank=gr,
+                        num_workers=num_workers,
+                        worker_id=worker_id,
+                        batch_size=self.batch_size,
+                        drop_last=self.drop_last,
+                        elastic_drop_first=self._elastic_drop_first,
+                        replay_workers=same_topology and ldv2_state.get("resume_mode") == "elastic",
+                    )
+                    self._elastic_drop_first = drop_first
+                    if not same_topology:
+                        ldv2_state["resume_mode"] = "elastic"
+                else:
+                    local_yielded = int(ldv2_state.get("num_samples_yielded", 0))
+                    if local_yielded > 0:
+                        indexes = _replay_sampling(
+                            local_yielded, int(ldv2_state.get("batch_size", self.batch_size)), num_workers
+                        )
+                        skip_samples = int(indexes.get(worker_id, 0))
+            elif self._elastic_drop_first is not None and self._elastic_drop_first > 0:
+                elastic_visits, drop_first = build_ldv2_canonical_visits(
+                    plan,
+                    epoch=eff_epoch,
+                    state={},
+                    world_size=ws,
+                    global_rank=gr,
+                    num_workers=num_workers,
+                    worker_id=worker_id,
+                    batch_size=self.batch_size,
+                    drop_last=self.drop_last,
+                    elastic_drop_first=self._elastic_drop_first,
+                )
+                self._elastic_drop_first = drop_first
+            elif getattr(self._ldv2_delegate, "_resume_skip", 0) > 0:
+                skip_samples = int(self._ldv2_delegate._resume_skip)
+                self._ldv2_delegate._resume_skip = 0
+
+            self._ldv2_worker_iter = Ldv2FastWorkerIter(
+                plan,
+                worker_id=worker_id,
+                num_workers=num_workers,
+                world_size=ws,
+                global_rank=gr,
+                epoch=eff_epoch,
+                skip_samples=skip_samples,
+                elastic_visits=elastic_visits,
+                delegate=self._ldv2_delegate,
+            )
+            return self
         if self.window_direct_io:
             raise RuntimeError("Use read_window/aread_window when window_direct_io=True.")
         # Release any locks/threads left over from an earlier aborted epoch on this dataset
@@ -1161,6 +1386,41 @@ class StreamingDataset(IterableDataset):
         return workers_chunks
 
     def __getitem__(self, index: ChunkedIndex | int | slice | str) -> Any:
+        if self._ldv2_delegate is not None:
+            serializers = getattr(self, "serializers", None)
+            item_loader = getattr(self, "item_loader", None)
+            if isinstance(index, ChunkedIndex):
+                if index.chunk_index is not None:
+                    item = self._ldv2_delegate.read_chunk_row(
+                        int(index.chunk_index),
+                        int(index.index),
+                        serializers=serializers,
+                        item_loader=item_loader,
+                    )
+                else:
+                    item = self._ldv2_delegate.read_global_index(
+                        int(index.index),
+                        serializers=serializers,
+                        item_loader=item_loader,
+                    )
+            elif isinstance(index, int):
+                item = self._ldv2_delegate.read_global_index(
+                    index,
+                    serializers=serializers,
+                    item_loader=item_loader,
+                )
+            elif isinstance(index, slice):
+                start, stop, step = index.indices(len(self))
+                return [self[i] for i in range(start, stop, step)]
+            else:
+                raise TypeError(f"Unsupported index type for LDV2 StreamingDataset: {type(index).__name__}")
+            if hasattr(self, "transform"):
+                if isinstance(self.transform, list):
+                    for transform_fn in self.transform:
+                        item = transform_fn(item)
+                else:
+                    item = self.transform(item)
+            return item
         if self.window_direct_io:
             raise RuntimeError("Use read_window/aread_window when window_direct_io=True.")
         if self.cache is None:
@@ -1378,6 +1638,13 @@ class StreamingDataset(IterableDataset):
         return self[chunked]
 
     def __next__(self) -> Any:
+        if self._ldv2_delegate is not None and getattr(self, "_ldv2_worker_iter", None) is not None:
+            try:
+                return self._ldv2_worker_iter.__next__()
+            except StopIteration:
+                self.current_epoch += 1
+                self.reset_state_dict()
+                raise
         # check if we have reached the end of the dataset (i.e., all the chunks have been processed)
         if self.global_index >= self.stop_length:
             # global_index: total number of samples processed by the current worker across all chunks
@@ -1506,6 +1773,13 @@ class StreamingDataset(IterableDataset):
 
     def _next_batch(self, batch_size: int, drop_last: bool) -> list[Any]:
         """Fetch up to ``batch_size`` items with minimal per-sample Python overhead."""
+        if self._ldv2_delegate is not None and getattr(self, "_ldv2_worker_iter", None) is not None:
+            try:
+                return self._ldv2_worker_iter.next_batch(batch_size, drop_last)
+            except StopIteration:
+                self.current_epoch += 1
+                self.reset_state_dict()
+                raise
         if not getattr(self, "_fast_local_ready", False):
             items: list[Any] = []
             for _ in range(batch_size):
@@ -1616,6 +1890,13 @@ class StreamingDataset(IterableDataset):
         item) if direct-into-slot decoding is unsupported for this dataset/item loader.
         Raises ``StopIteration`` when the epoch is exhausted.
         """
+        if self._ldv2_delegate is not None and getattr(self, "_ldv2_worker_iter", None) is not None:
+            try:
+                return self._ldv2_worker_iter.next_batch_into(slot, batch_size, drop_last)
+            except StopIteration:
+                self.current_epoch += 1
+                self.reset_state_dict()
+                raise
         if not getattr(self, "_fast_local_ready", False) or self._has_transform:
             return -1
 
@@ -1706,7 +1987,50 @@ class StreamingDataset(IterableDataset):
 
     def state_dict(self, num_samples_yielded: int = 0, num_workers: int = 1, batch_size: int = 1) -> dict[str, Any]:
         if self._ldv2_delegate is not None:
-            return self._ldv2_delegate.state_dict()
+            if _is_in_dataloader_worker():
+                raise RuntimeError("The method `state_dict` should only be called in the main process.")
+            world_size = self.distributed_env.world_size
+            ncn = self.num_canonical_nodes
+            if ncn is None:
+                ncn = (self._state_dict or {}).get("num_canonical_nodes") or (self._state_dict or {}).get(
+                    "initial_world_size", world_size
+                )
+            base = self._ldv2_delegate.state_dict()
+            effective_yielded = num_samples_yielded if num_samples_yielded > 0 else int(base.get("rows_yielded", 0))
+            sample_in_epoch = (self._elastic_drop_first or 0) + effective_yielded * world_size
+            payload: dict[str, Any] = {
+                **base,
+                "format": "ldv2",
+                "num_samples_yielded": effective_yielded,
+                "num_workers": num_workers or 1,
+                "batch_size": batch_size,
+                "current_epoch": self.current_epoch,
+                "input_dir_path": self.input_dir.path,
+                "input_dir_url": self.input_dir.url,
+                "cache_dir_path": self.cache_dir.path,
+                "drop_last": self.drop_last,
+                "seed": self.seed,
+                "world_size": world_size,
+                "shuffle": self.shuffle,
+                "state_version": 2,
+                "sample_in_epoch": sample_in_epoch,
+                "num_canonical_nodes": int(ncn),
+                "initial_world_size": (self._state_dict or {}).get("initial_world_size", world_size),
+                "initial_num_workers": (self._state_dict or {}).get("initial_num_workers", num_workers or 1),
+                "initial_batch_size": (self._state_dict or {}).get("initial_batch_size", batch_size),
+                "initial_num_nodes": (self._state_dict or {}).get(
+                    "initial_num_nodes", max(1, int(self.distributed_env.num_nodes))
+                ),
+            }
+            if (self._elastic_drop_first is not None and self._elastic_drop_first > 0) or (self._state_dict or {}).get(
+                "resume_mode"
+            ) == "elastic":
+                payload["resume_mode"] = "elastic"
+            if self._state_dict is not None:
+                merged = dict(self._state_dict)
+                merged.update(payload)
+                return merged
+            return payload
         if _is_in_dataloader_worker():
             raise RuntimeError("The method `state_dict` should only be called in the main process.")
 
@@ -1754,7 +2078,24 @@ class StreamingDataset(IterableDataset):
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         if self._ldv2_delegate is not None:
-            self._ldv2_delegate.load_state_dict(state_dict)
+            if not state_dict:
+                return
+            if "snapshot_id" in state_dict:
+                self._ldv2_delegate.load_state_dict(state_dict)
+                self._ldv2_shared_plan = None
+            if "current_epoch" in state_dict:
+                self.current_epoch = int(state_dict["current_epoch"])
+                self._ldv2_delegate.set_epoch(self.current_epoch)
+            elif "epoch" in state_dict:
+                self.current_epoch = int(state_dict["epoch"])
+            # Distinguish DataLoader resume (num_samples_yielded/sample_in_epoch/resume_mode) from direct ds resume.
+            if (
+                int(state_dict.get("num_samples_yielded", 0)) > 0
+                or int(state_dict.get("sample_in_epoch", 0)) > 0
+                or state_dict.get("resume_mode") == "elastic"
+            ):
+                self._state_dict = dict(state_dict)
+                self._ldv2_delegate._resume_skip = 0
             return
         if state_dict:
             # the state is restored within the workers
@@ -1902,6 +2243,20 @@ class StreamingDataset(IterableDataset):
 
     def reset(self) -> None:
         self._close_reader()
+        if self._ldv2_delegate is not None:
+            self.current_epoch = 0
+            self._state_dict = None
+            self._elastic_item_lists = None
+            self._elastic_drop_first = None
+            self._forced_worker_env = None
+            self._ldv2_shared_plan = None
+            self._ldv2_worker_iter = None
+            self._ldv2_delegate._rows_yielded = 0
+            self._ldv2_delegate._resume_skip = 0
+            self._ldv2_delegate._chunk_index_cache = None
+            self.num_workers = 1
+            self.batch_size = 1
+            return
         # undo all the properties associated with original dataset
         default_properties: dict[str, Any] = {
             "cache": None,

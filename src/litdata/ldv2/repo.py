@@ -9,17 +9,20 @@ Zero Python cloud-networking dependencies required.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import json
 import os
+import threading
 import time
 import uuid
 import warnings
-from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 try:
     import _litdata_rs as rs
@@ -58,22 +61,28 @@ from litdata.ldv2.leases import ReaderLease, WriterLease
 from litdata.ldv2.types import (
     COL_SCHEMA_FLAG_TOMBSTONED,
     SAFE_WIDENINGS,
+    TYPE_BINARY,
+    TYPE_F16,
+    TYPE_F32,
+    TYPE_F64,
     TYPE_FIXED_TENSOR,
+    TYPE_I8,
+    TYPE_I16,
+    TYPE_I32,
+    TYPE_I64,
+    TYPE_LIST,
     TYPE_NAME_TO_ID,
+    TYPE_U8,
+    TYPE_U16,
+    TYPE_U32,
+    TYPE_U64,
+    TYPE_UTF8,
     ColumnExpr,
     decode_rust_column,
     infer_and_pack_columns,
     parse_ref_expr,
     validate_ref_name,
 )
-
-try:
-    from torch.utils.data import IterableDataset as _BaseIterableDataset
-except ImportError:  # pragma: no cover
-
-    class _BaseIterableDataset:  # type: ignore[no-redef]
-        pass
-
 
 _ZERO_HASH = [0] * 16
 _ZERO_HASH_HEX = "0" * 32
@@ -338,19 +347,33 @@ class Snapshot:
         out: dict[str, Any] = {}
         cu = base_entry["chunk_uuid_hex"]
 
-        # 1. Read base chunk columns in a single Rust batch call (single-pass group decode!)
+        # 1. Read base chunk columns (local mmap OR Contract 3 remote HTTP Range-Request projection!)
+        store = self._repo._get_store()
         if base_cols_to_read:
-            reader = self._open_chunk_reader(f"chunks/{cu[:2]}/{cu}.ld2", f"chunk:{cu}")
-            file_names = reader.column_names()
-            phys_names = [
-                file_names[flid] if flid < len(file_names) else logical_name
-                for logical_name, _, flid in base_cols_to_read
-            ]
-            raw_cols = (
-                reader.read_columns(phys_names)
-                if local_row_indices is None
-                else reader.take_columns_rows(phys_names, local_row_indices)
-            )
+            base_rel = f"chunks/{cu[:2]}/{cu}.ld2"
+            total_base_cols = sum(1 for r in res_map.values() if int(r["layer_id"]) == 0)
+            if store.is_local() or len(base_cols_to_read) >= total_base_cols:
+                reader = self._open_chunk_reader(base_rel, f"chunk:{cu}")
+                file_names = reader.column_names()
+                phys_names = [
+                    file_names[flid] if flid < len(file_names) else logical_name
+                    for logical_name, _, flid in base_cols_to_read
+                ]
+                raw_cols = (
+                    reader.read_columns(phys_names)
+                    if local_row_indices is None
+                    else reader.take_columns_rows(phys_names, local_row_indices)
+                )
+            else:
+                raw_cols, _, _ = store.read_chunk_columns_remote(
+                    base_rel,
+                    f"chunk:{cu}",
+                    int(base_entry.get("chunk_bytes", 0)),
+                    [flid for _, _, flid in base_cols_to_read],
+                    [logical_name for logical_name, _, _ in base_cols_to_read],
+                    row_indices=local_row_indices,
+                    dek_map=self._repo._dek_map,
+                )
             for (logical_name, c_meta, _), raw_col in zip(base_cols_to_read, raw_cols):
                 target_tid = int(c_meta["logical_type_id"])
                 target_ed = int(c_meta["elem_dtype_id"]) if target_tid == TYPE_FIXED_TENSOR else None
@@ -372,16 +395,28 @@ class Snapshot:
             if slot["base_chunk_uuid_hex"] != cu or int(slot["num_rows"]) != int(base_entry["num_rows"]):
                 raise VerificationError(f"Sidecar {slot['sidecar_uuid_hex']} binding mismatch against base chunk {cu}")
             su = slot["sidecar_uuid_hex"]
-            s_reader = self._open_chunk_reader(f"sidecars/{su[:2]}/{su}.col.ld2", f"sidecar:{su}")
-            s_names = s_reader.column_names()
-            s_phys_names = [
-                s_names[flid] if flid < len(s_names) else logical_name for logical_name, _, flid in col_specs
-            ]
-            s_raw_cols = (
-                s_reader.read_columns(s_phys_names)
-                if local_row_indices is None
-                else s_reader.take_columns_rows(s_phys_names, local_row_indices)
-            )
+            sidecar_rel = f"sidecars/{su[:2]}/{su}.col.ld2"
+            if store.is_local():
+                s_reader = self._open_chunk_reader(sidecar_rel, f"sidecar:{su}")
+                s_names = s_reader.column_names()
+                s_phys_names = [
+                    s_names[flid] if flid < len(s_names) else logical_name for logical_name, _, flid in col_specs
+                ]
+                s_raw_cols = (
+                    s_reader.read_columns(s_phys_names)
+                    if local_row_indices is None
+                    else s_reader.take_columns_rows(s_phys_names, local_row_indices)
+                )
+            else:
+                s_raw_cols, _, _ = store.read_chunk_columns_remote(
+                    sidecar_rel,
+                    f"sidecar:{su}",
+                    int(slot.get("sidecar_bytes", 0)),
+                    [flid for _, _, flid in col_specs],
+                    [logical_name for logical_name, _, _ in col_specs],
+                    row_indices=local_row_indices,
+                    dek_map=self._repo._dek_map,
+                )
             for (logical_name, c_meta, _), raw_col in zip(col_specs, s_raw_cols):
                 target_tid = int(c_meta["logical_type_id"])
                 target_ed = int(c_meta["elem_dtype_id"]) if target_tid == TYPE_FIXED_TENSOR else None
@@ -535,7 +570,8 @@ class Snapshot:
         seed: int = 42,
         leases: str | bool = "auto",
     ) -> Ldv2StreamingDataset:
-        return Ldv2StreamingDataset(
+        cls = globals().get("Ldv2StreamingDataset") or _build_ldv2_streaming_dataset_cls()
+        return cls(
             self._repo,
             snapshot_id=self.id,
             columns=columns,
@@ -953,22 +989,51 @@ class Branch:
         author: str = "",
         metadata: dict[str, str] | None = None,
         key_id: int | None = None,
+        max_workers: int = 1,
+        chunk_indices: Sequence[int] | None = None,
     ) -> Snapshot:
-        """Zero-rewrite `.col.ld2` sidecar enrichment (Contract 2 §2.3 & §4.2)."""
+        """Zero-rewrite `.col.ld2` sidecar enrichment (Contract 2 §2.3 & §4.2).
+
+        Supports parallel chunk enrichment via ``max_workers`` and subset backfills via ``chunk_indices``
+        (untouched chunks retain existing slots when ``replace=True``, or empty slots otherwise).
+        """
         self._repo._ensure_cas_verified()
         ref_doc, ref_meta = self.head_ref()
         base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
         tx_id = uuid.uuid4().hex
         layer_name = validate_ref_name(layer or f"layer-{tx_id[:12]}", kind="sidecar layer")
 
-        existing_layers = {layer["layer_name"] for layer in base_snap._root.get("sidecar_layers", [])}
-        if layer_name in existing_layers and not replace:
+        existing_layer_meta: dict[str, Any] | None = None
+        for existing_layer in base_snap._root.get("sidecar_layers", []):
+            if existing_layer["layer_name"] == layer_name:
+                existing_layer_meta = existing_layer
+                break
+        if existing_layer_meta is not None and not replace:
             raise ConcurrentCommitConflictError(f"Sidecar layer {layer_name!r} already exists (pass replace=True)")
 
         callable_fn = fn_or_cls() if isinstance(fn_or_cls, type) else fn_or_cls
         store = self._repo._get_store()
+        is_local = store.is_local()
+        local_root = self._repo._local_root() if is_local else ""
         enc_key_id = key_id if key_id is not None else self._repo._default_key_id
         dek = self._repo._dek_map[enc_key_id] if (enc_key_id and self._repo._dek_map) else None
+        target_chunks: set[int] | None = set(chunk_indices) if chunk_indices is not None else None
+        workers = max(1, int(max_workers))
+
+        def _merge_batches(acc_parts: dict[str, list[Any]]) -> dict[str, Any]:
+            merged: dict[str, Any] = {}
+            for out_k, parts in acc_parts.items():
+                if not parts:
+                    merged[out_k] = []
+                elif all(isinstance(p, np.ndarray) for p in parts):
+                    # Preserve exact NumPy dtype (e.g. float32 stays TYPE_F32 instead of widening to float64).
+                    merged[out_k] = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+                else:
+                    flat: list[Any] = []
+                    for p in parts:
+                        flat.extend(p.tolist() if isinstance(p, np.ndarray) else list(p))
+                    merged[out_k] = flat
+            return merged
 
         with WriterLease(store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
             num_pages = len(base_snap._root["base_pages"]["page_hashes"])
@@ -977,77 +1042,135 @@ class Branch:
             new_col_schemas: list[dict[str, Any]] | None = None
             sidecar_col_ids: dict[str, int] | None = None
             sidecar_col_uuids: dict[str, list[int]] = {}
+            schema_lock = threading.Lock()
+            touched_sidecar_dirs: set[str] = set()
+            touched_dirs_lock = threading.Lock()
             base_snap_hash_hex = rs.ldv2_blake3_128_hex(base_snap.id.encode("utf-8"))
 
-            for p_idx in range(num_pages):
-                entries = base_snap._load_base_page(p_idx)
-                slots_json_list: list[dict[str, Any] | None] = []
-                sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+            # Preload base pages (and existing sidecar pages if doing subset replace)
+            all_page_entries: list[list[dict[str, Any]]] = [base_snap._load_base_page(p) for p in range(num_pages)]
+            existing_slots_by_page: list[list[dict[str, Any] | None]] = []
+            if existing_layer_meta is not None and target_chunks is not None:
+                existing_slots_by_page = [
+                    base_snap._load_sidecar_page(existing_layer_meta, p_idx) for p_idx in range(num_pages)
+                ]
+            else:
+                existing_slots_by_page = [[None] * len(all_page_entries[p_idx]) for p_idx in range(num_pages)]
 
+            # Build flat task list of (p_idx, slot_idx, ent)
+            tasks: list[tuple[int, int, dict[str, Any]]] = []
+            g_idx = 0
+            for p_idx, entries in enumerate(all_page_entries):
                 for slot_idx, ent in enumerate(entries):
-                    nrows = int(ent["num_rows"])
-                    if nrows == 0:
-                        slots_json_list.append(None)
-                        continue
-                    in_cols = base_snap._read_chunk_columns(
-                        p_idx, slot_idx, ent, input_columns, sidecar_page_cache=sidecar_cache
-                    )
-                    # Batch-invoke enricher
-                    acc_out: dict[str, list[Any]] = {}
-                    for b_start in range(0, nrows, max(1, batch_size)):
-                        b_end = min(nrows, b_start + max(1, batch_size))
-                        sub_batch = {k: v[b_start:b_end] for k, v in in_cols.items()}
-                        res_batch = callable_fn(sub_batch)
-                        for out_k, out_v in res_batch.items():
-                            acc_out.setdefault(out_k, []).extend(
-                                out_v.tolist() if isinstance(out_v, np.ndarray) else list(out_v)
-                            )
+                    if int(ent["num_rows"]) > 0 and (target_chunks is None or g_idx in target_chunks):
+                        tasks.append((p_idx, slot_idx, ent))
+                    g_idx += 1
 
+            if not tasks:
+                return base_snap
+
+            results_by_page: list[list[dict[str, Any] | None]] = [list(s) for s in existing_slots_by_page]
+
+            def _enrich_one(task: tuple[int, int, dict[str, Any]]) -> tuple[int, int, dict[str, Any]]:
+                nonlocal new_col_schemas, sidecar_col_ids
+                p_idx, slot_idx, ent = task
+                nrows = int(ent["num_rows"])
+                local_sc_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+                in_cols = base_snap._read_chunk_columns(
+                    p_idx, slot_idx, ent, input_columns, sidecar_page_cache=local_sc_cache
+                )
+                acc_parts: dict[str, list[Any]] = {}
+                for b_start in range(0, nrows, max(1, batch_size)):
+                    b_end = min(nrows, b_start + max(1, batch_size))
+                    sub_batch = {k: v[b_start:b_end] for k, v in in_cols.items()}
+                    res_batch = callable_fn(sub_batch)
+                    for out_k, out_v in res_batch.items():
+                        acc_parts.setdefault(out_k, []).append(out_v)
+                acc_out = _merge_batches(acc_parts)
+
+                with schema_lock:
                     if sidecar_col_ids is None:
                         # Layer-local column_ids = 0..K-1 (enables zero-rewrite CAS rebase & 3-way merge!)
                         sidecar_col_ids = {k: idx for idx, k in enumerate(acc_out.keys())}
                         for k in acc_out:
                             sidecar_col_uuids[k] = list(uuid.uuid4().bytes)
+                    local_col_ids = sidecar_col_ids
 
-                    n_packed, rust_cols, schema_descs = infer_and_pack_columns(acc_out, sidecar_col_ids, codecs=codecs)
-                    if n_packed != nrows:
-                        raise ValueError(f"Enricher returned {n_packed} rows for chunk with {nrows} rows")
+                n_packed, rust_cols, schema_descs = infer_and_pack_columns(acc_out, local_col_ids, codecs=codecs)
+                if n_packed != nrows:
+                    raise ValueError(f"Enricher returned {n_packed} rows for chunk with {nrows} rows")
+                with schema_lock:
                     if new_col_schemas is None:
                         new_col_schemas = schema_descs
 
-                    sidecar_uuid = uuid.uuid4().hex
-                    w_opts: dict[str, Any] = {
-                        "num_rows": nrows,
-                        "chunk_uuid_hex": sidecar_uuid,
-                        "sidecar": {
-                            "base_chunk_uuid_hex": ent["chunk_uuid_hex"],
-                            "base_snapshot_hash_hex": base_snap_hash_hex,
-                            "base_schema_fp": int(ent["schema_fingerprint"]),
-                            "base_num_rows": nrows,
-                        },
-                    }
-                    if enc_key_id is not None:
-                        w_opts["key_id"] = enc_key_id
+                sidecar_uuid = uuid.uuid4().hex
+                w_opts: dict[str, Any] = {
+                    "num_rows": nrows,
+                    "chunk_uuid_hex": sidecar_uuid,
+                    "sidecar": {
+                        "base_chunk_uuid_hex": ent["chunk_uuid_hex"],
+                        "base_snapshot_hash_hex": base_snap_hash_hex,
+                        "base_schema_fp": int(ent["schema_fingerprint"]),
+                        "base_num_rows": nrows,
+                    },
+                }
+                if enc_key_id is not None:
+                    w_opts["key_id"] = enc_key_id
 
+                if is_local:
+                    # Direct local write without per-chunk fsync (eliminates O(N) ext4 journal stalls);
+                    # directories are synced once before the atomic manifest CAS commit.
+                    w_opts["sync_file"] = False
+                    sc_dir = os.path.join(local_root, "sidecars", sidecar_uuid[:2])
+                    os.makedirs(sc_dir, exist_ok=True)
+                    sc_abs = os.path.join(sc_dir, f"{sidecar_uuid}.col.ld2")
+                    dir_json = rs.ldv2_write_chunk_file(sc_abs, rust_cols, json.dumps(w_opts), dek)
+                    with touched_dirs_lock:
+                        touched_sidecar_dirs.add(sc_dir)
+                else:
                     chunk_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
-                    dir_obj = json.loads(dir_json)
                     store.put(f"sidecars/{sidecar_uuid[:2]}/{sidecar_uuid}.col.ld2", chunk_bytes, False)
-                    slots_json_list.append(
-                        {
-                            "sidecar_uuid_hex": sidecar_uuid,
-                            "base_chunk_uuid_hex": ent["chunk_uuid_hex"],
-                            "schema_fingerprint": dir_obj["schema_fingerprint"],
-                            "chunk_bytes": dir_obj["chunk_bytes"],
-                            "footer_off": dir_obj["footer_off"],
-                            "num_rows": dir_obj["num_rows"],
-                            "key_id": dir_obj["key_id"],
-                            "footer_len": dir_obj["footer_len"],
-                            "spans": dir_obj["spans"],
-                            "zone_maps": dir_obj["zone_maps"],
-                        }
-                    )
 
-                sp_bytes, sp_hash_hex = rs.ldv2_encode_sidecar_dir_page(json.dumps(slots_json_list))
+                dir_obj = json.loads(dir_json)
+                slot_doc = {
+                    "sidecar_uuid_hex": sidecar_uuid,
+                    "base_chunk_uuid_hex": ent["chunk_uuid_hex"],
+                    "schema_fingerprint": dir_obj["schema_fingerprint"],
+                    "chunk_bytes": dir_obj["chunk_bytes"],
+                    "footer_off": dir_obj["footer_off"],
+                    "num_rows": dir_obj["num_rows"],
+                    "key_id": dir_obj["key_id"],
+                    "footer_len": dir_obj["footer_len"],
+                    "spans": dir_obj["spans"],
+                    "zone_maps": dir_obj["zone_maps"],
+                }
+                return p_idx, slot_idx, slot_doc
+
+            # Seed schema/column_ids deterministically on task 0, then fan out remaining tasks.
+            p0, s0, doc0 = _enrich_one(tasks[0])
+            results_by_page[p0][s0] = doc0
+            if len(tasks) > 1:
+                if workers > 1:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for p_idx, slot_idx, slot_doc in pool.map(_enrich_one, tasks[1:]):
+                            results_by_page[p_idx][slot_idx] = slot_doc
+                else:
+                    for t in tasks[1:]:
+                        p_idx, slot_idx, slot_doc = _enrich_one(t)
+                        results_by_page[p_idx][slot_idx] = slot_doc
+
+            # Batch-sync touched local sidecar directories once before publishing manifest pages.
+            if is_local and touched_sidecar_dirs:
+                for dpath in touched_sidecar_dirs:
+                    with contextlib.suppress(OSError):
+                        dfd = os.open(dpath, os.O_RDONLY)
+                        try:
+                            os.fsync(dfd)
+                        finally:
+                            os.close(dfd)
+
+            for p_idx in range(num_pages):
+                sp_bytes, sp_hash_hex = rs.ldv2_encode_sidecar_dir_page(json.dumps(results_by_page[p_idx]))
                 sp_path = f"sidecar_pages/{layer_name}/{sp_hash_hex}.ldm"
                 store.put(sp_path, sp_bytes, False)  # Always unconditional PutObject (resurrection guard!)
                 new_ca_keys.append(sp_path)
@@ -1649,7 +1772,7 @@ def _compute_three_way_merge(
 # =============================================================================
 
 
-class Ldv2StreamingDataset(_BaseIterableDataset):
+class _Ldv2StreamingDatasetBase:
     """PyTorch-compatible streaming dataset over a pinned LDV2 snapshot & optional Roaring view."""
 
     def __init__(
@@ -1665,6 +1788,8 @@ class Ldv2StreamingDataset(_BaseIterableDataset):
         shuffle: bool = False,
         seed: int = 42,
         leases: str | bool = "auto",
+        subsample: float = 1.0,
+        chunk_row_selection: list[tuple[int, list[int] | None]] | None = None,
     ) -> None:
         super().__init__()
         self._repo = repo
@@ -1673,6 +1798,8 @@ class Ldv2StreamingDataset(_BaseIterableDataset):
         self._shuffle = shuffle
         self._seed = int(seed)
         self._leases_mode = leases
+        self._subsample = float(subsample)
+        self._chunk_row_selection = chunk_row_selection
         self._epoch = 0
         self._rows_yielded = 0
         self._resume_skip = 0
@@ -1685,6 +1812,10 @@ class Ldv2StreamingDataset(_BaseIterableDataset):
 
         self._reader_lease: ReaderLease | None = None
         self._owner_pid = os.getpid()
+        self._chunk_index_cache: tuple[str, str | None, dict[str, Any]] | None = None
+        self._row_reader_lru: OrderedDict[int, Any] = OrderedDict()
+        self._row_decoded_lru: OrderedDict[int, dict[str, Any]] = OrderedDict()
+        self._sidecar_page_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
         self._maybe_acquire_reader_lease()
 
     def _resolve_distributed_snapshot(self, *, branch: str | None, tag: str | None, ref: str | None) -> str:
@@ -1771,12 +1902,18 @@ class Ldv2StreamingDataset(_BaseIterableDataset):
     def set_epoch(self, epoch: int) -> None:
         self._epoch = int(epoch)
 
+    def close_readers(self) -> None:
+        self._row_reader_lru.clear()
+        self._row_decoded_lru.clear()
+        self._sidecar_page_cache.clear()
+
     def close(self) -> None:
+        self.close_readers()
         if self._reader_lease is not None and os.getpid() == self._owner_pid:
             self._reader_lease.release()
             self._reader_lease = None
 
-    def __enter__(self) -> Ldv2StreamingDataset:
+    def __enter__(self) -> _Ldv2StreamingDatasetBase:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -1787,21 +1924,448 @@ class Ldv2StreamingDataset(_BaseIterableDataset):
             self.close()
 
     def __getstate__(self) -> dict[str, Any]:
-        # PyTorch DataLoader spawn/fork pickling: workers NEVER own reader leases or parent stores!
+        # PyTorch DataLoader spawn/fork pickling: workers NEVER own reader leases or open mmaps!
         state = self.__dict__.copy()
         state["_reader_lease"] = None
+        state["_row_reader_lru"] = OrderedDict()
+        state["_row_decoded_lru"] = OrderedDict()
+        state["_sidecar_page_cache"] = {}
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._reader_lease = None
         self._owner_pid = os.getpid()
+        if not hasattr(self, "_chunk_index_cache"):
+            self._chunk_index_cache = None
+        if not hasattr(self, "_row_reader_lru"):
+            self._row_reader_lru = OrderedDict()
+        if not hasattr(self, "_row_decoded_lru"):
+            self._row_decoded_lru = OrderedDict()
+        if not hasattr(self, "_sidecar_page_cache"):
+            self._sidecar_page_cache = {}
+
+    def clone_for_worker(self) -> _Ldv2StreamingDatasetBase:
+        """Create a lightweight thread-private clone sharing immutable chunk metadata."""
+        self._ensure_chunk_index()
+        clone = type(self).__new__(type(self))
+        clone._repo = self._repo
+        clone._columns = list(self._columns) if self._columns is not None else None
+        clone._view = self._view
+        clone._shuffle = self._shuffle
+        clone._seed = self._seed
+        clone._leases_mode = False
+        clone._subsample = getattr(self, "_subsample", 1.0)
+        clone._chunk_row_selection = getattr(self, "_chunk_row_selection", None)
+        clone._epoch = self._epoch
+        clone._rows_yielded = self._rows_yielded
+        clone._resume_skip = self._resume_skip
+        clone._snapshot_id = self._snapshot_id
+        clone._reader_lease = None
+        clone._owner_pid = os.getpid()
+        clone._chunk_index_cache = self._chunk_index_cache
+        clone._row_reader_lru = OrderedDict()
+        clone._row_decoded_lru = OrderedDict()
+        clone._sidecar_page_cache = {}
+        return clone
+
+    def _ensure_chunk_index(self) -> dict[str, Any]:
+        cached = self._chunk_index_cache
+        if cached is not None and cached[0] == self._snapshot_id and cached[1] == self._view:
+            return cached[2]
+
+        snap = self._repo.snapshot(self._snapshot_id)
+        col_names = self._columns if self._columns is not None else snap.columns
+        num_pages = len(snap._root["base_pages"]["page_hashes"])
+        v_entry = snap._view_entry(self._view) if self._view is not None else None
+        store = self._repo._get_store()
+        is_local = store.is_local()
+        local_root = self._repo._local_root() if is_local else ""
+        has_sidecars = bool(snap._root.get("sidecar_groups"))
+        is_encrypted = bool(self._repo._dek_map)
+
+        schema_by_name: dict[str, dict[str, Any]] = {}
+        for c in snap._root.get("schema", {}).get("columns", []):
+            if not (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED):
+                schema_by_name[c["name"]] = c
+
+        intervals: list[list[int]] = []
+        begins: list[int] = []
+        raw_entries: list[tuple[int, int, dict[str, Any], list[int] | None, str | None]] = []
+        for p_idx in range(num_pages):
+            if v_entry is not None and _uuid_list_to_hex(v_entry["view_page_hashes"][p_idx]) == _ZERO_HASH_HEX:
+                continue
+            page_entries = snap._load_base_page(p_idx)
+            v_chunks: dict[str, dict[str, Any]] | None = None
+            if v_entry is not None:
+                base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in page_entries}
+                v_chunks = snap._load_view_page(v_entry, p_idx, base_rows)
+            for slot_idx, ent in enumerate(page_entries):
+                nrows = int(ent["num_rows"])
+                if nrows <= 0:
+                    continue
+                surviving: list[int] | None = None
+                if v_chunks is not None:
+                    vc = v_chunks.get(ent["chunk_uuid_hex"])
+                    if vc is None:
+                        continue
+                    surviving = list(vc["rows"])
+                    if not surviving:
+                        continue
+                cu = ent["chunk_uuid_hex"]
+                local_path = os.path.join(local_root, f"chunks/{cu[:2]}/{cu}.ld2") if is_local else None
+                raw_entries.append((p_idx, slot_idx, ent, surviving, local_path))
+
+        # Apply explicit chunk_row_selection (train_test_split / subset_dataset) or subsample < 1.0
+        selection = getattr(self, "_chunk_row_selection", None)
+        subsample = float(getattr(self, "_subsample", 1.0))
+        if selection is None and 0.0 < subsample < 1.0 and raw_entries:
+            total_avail = sum(len(s) if s is not None else int(e["num_rows"]) for _, _, e, s, _ in raw_entries)
+            target = int(total_avail * subsample)
+            order = list(range(len(raw_entries)))
+            if self._shuffle and len(order) > 1:
+                rng = np.random.RandomState([self._seed])
+                rng.shuffle(order)
+            sel: list[tuple[int, list[int] | None]] = []
+            rem = target
+            for idx in order:
+                if rem <= 0:
+                    break
+                _, _, e, s, _ = raw_entries[idx]
+                c_len = len(s) if s is not None else int(e["num_rows"])
+                if c_len <= rem:
+                    sel.append((idx, None))
+                    rem -= c_len
+                else:
+                    sel.append((idx, list(range(rem))))
+                    rem = 0
+            selection = sel
+
+        entries: list[tuple[int, int, dict[str, Any], list[int] | None, str | None]] = []
+        cursor = 0
+        if selection is not None:
+            for base_idx, sub_rows in selection:
+                p_idx, slot_idx, ent, surviving, local_path = raw_entries[base_idx]
+                if sub_rows is None:
+                    eff_surv = surviving
+                    eff_rows = len(surviving) if surviving is not None else int(ent["num_rows"])
+                else:
+                    eff_surv = [surviving[r] for r in sub_rows] if surviving is not None else list(sub_rows)
+                    eff_rows = len(eff_surv)
+                if eff_rows <= 0:
+                    continue
+                begins.append(cursor)
+                intervals.append([cursor, cursor, cursor + eff_rows, cursor + eff_rows])
+                entries.append((p_idx, slot_idx, ent, eff_surv, local_path))
+                cursor += eff_rows
+        else:
+            for p_idx, slot_idx, ent, surviving, local_path in raw_entries:
+                eff_rows = len(surviving) if surviving is not None else int(ent["num_rows"])
+                begins.append(cursor)
+                intervals.append([cursor, cursor, cursor + eff_rows, cursor + eff_rows])
+                entries.append((p_idx, slot_idx, ent, surviving, local_path))
+                cursor += eff_rows
+
+        meta = {
+            "snap": snap,
+            "col_names": list(col_names),
+            "schema_by_name": schema_by_name,
+            "is_local": is_local,
+            "has_sidecars": has_sidecars,
+            "is_encrypted": is_encrypted,
+            "intervals": intervals,
+            "begins": begins,
+            "entries": entries,
+            "total_rows": cursor,
+        }
+        self._chunk_index_cache = (self._snapshot_id, self._view, meta)
+        return meta
+
+    def get_chunk_intervals(self) -> list[list[int]]:
+        """Return ``[[begin, begin, end, end], ...]`` intervals compatible with ``LogicalLanePlan``."""
+        return [list(iv) for iv in self._ensure_chunk_index()["intervals"]]
+
+    def _get_open_reader_for_chunk(self, chunk_index: int, local_path: str) -> Any:
+        lru = self._row_reader_lru
+        reader = lru.get(chunk_index)
+        if reader is not None:
+            lru.move_to_end(chunk_index)
+            return reader
+        reader = rs.ChunkReaderV2.open_file(local_path, self._repo._dek_map)
+        lru[chunk_index] = reader
+        if len(lru) > 8:
+            lru.popitem(last=False)
+        return reader
+
+    def _get_decoded_cols_for_chunk(self, chunk_index: int, meta: dict[str, Any]) -> dict[str, Any]:
+        lru = self._row_decoded_lru
+        cols = lru.get(chunk_index)
+        if cols is not None:
+            lru.move_to_end(chunk_index)
+            return cols
+        p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_index]
+        cols = meta["snap"]._read_chunk_columns(
+            p_idx,
+            slot_idx,
+            ent,
+            meta["col_names"],
+            sidecar_page_cache=self._sidecar_page_cache,
+        )
+        lru[chunk_index] = cols
+        if len(lru) > 4:
+            lru.popitem(last=False)
+        return cols
+
+    def read_chunk_row(
+        self,
+        chunk_index: int,
+        item_index: int,
+        *,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+    ) -> Any:
+        """O(1) chunk-addressed sample read for ``Pipeline``, ``CombinedStreamingDataset``, and random indexing."""
+        meta = self._ensure_chunk_index()
+        entries = meta["entries"]
+        if chunk_index < 0 or chunk_index >= len(entries):
+            raise IndexError(f"chunk_index {chunk_index} out of range (0..{len(entries)})")
+        begin = meta["begins"][chunk_index]
+        _, _, ent, surviving, local_path = entries[chunk_index]
+        rel = item_index - begin if item_index >= begin else item_index
+        eff_len = len(surviving) if surviving is not None else int(ent["num_rows"])
+        if rel < 0 or rel >= eff_len:
+            raise IndexError(
+                f"item_index {item_index} (rel={rel}) out of range for chunk {chunk_index} (len={eff_len})"
+            )
+        local_row = surviving[rel] if surviving is not None else rel
+
+        col_names = meta["col_names"]
+        schema_by_name = meta["schema_by_name"]
+
+        # Detect specialized payload shapes matching StreamingDataset fast-path conventions
+        is_tokens = (
+            len(col_names) == 1
+            and item_loader is not None
+            and col_names[0] in schema_by_name
+            and int(schema_by_name[col_names[0]]["logical_type_id"]) == TYPE_FIXED_TENSOR
+        )
+        is_image_label = (
+            set(col_names) == {"image", "label"}
+            and bool(serializers)
+            and ("jpeg" in (serializers or {}) or "jpg" in (serializers or {}))
+            and "image" in schema_by_name
+            and "label" in schema_by_name
+            and int(schema_by_name["image"]["logical_type_id"]) == TYPE_BINARY
+            and int(schema_by_name["label"]["logical_type_id"]) in (TYPE_I32, TYPE_I64)
+        )
+        is_vlm = (
+            set(col_names) == {"id", "text", "images"}
+            and "id" in schema_by_name
+            and "text" in schema_by_name
+            and "images" in schema_by_name
+            and int(schema_by_name["id"]["logical_type_id"]) == TYPE_I64
+            and int(schema_by_name["text"]["logical_type_id"]) == TYPE_UTF8
+            and int(schema_by_name["images"]["logical_type_id"]) == TYPE_LIST
+            and int(schema_by_name["images"].get("elem_dtype_id", 0)) == TYPE_BINARY
+            and int(schema_by_name["images"].get("list_depth", 0)) == 1
+        )
+
+        # Fast zero-copy single-row mmap read when local, unencrypted, and no sidecars
+        if local_path is not None and not meta["has_sidecars"] and not meta["is_encrypted"]:
+            reader = self._get_open_reader_for_chunk(chunk_index, local_path)
+            if is_tokens:
+                c0 = schema_by_name[col_names[0]]
+                np_dt = _LDV2_ELEM_DTYPE_TO_NP.get(int(c0.get("elem_dtype_id", 0)))
+                ba = reader.take_fixed_bytes_batch(col_names[0], [local_row])
+                if ba is not None and np_dt is not None:
+                    return np.frombuffer(ba, dtype=np_dt).copy()
+            elif is_image_label:
+                pair = reader.take_bytes_slices_and_i32("image", "label", [local_row])
+                if pair is not None:
+                    slices, labels = pair
+                    assert serializers is not None
+                    dec = serializers.get("jpeg") or serializers.get("jpg")
+                    assert dec is not None
+                    return (dec.deserialize(memoryview(slices[0])), int(labels[0]))
+            elif is_vlm:
+                batch = reader.take_vlm_batch_fast("id", "text", "images", [local_row])
+                if batch is not None:
+                    return batch[0]
+
+        # General path (supports Zstd, dict, AES-256-GCM encryption, sidecars, remote stores, arbitrary schemas)
+        cols = self._get_decoded_cols_for_chunk(chunk_index, meta)
+        if is_tokens:
+            return cols[col_names[0]][local_row]
+        if is_image_label:
+            assert serializers is not None
+            dec = serializers.get("jpeg") or serializers.get("jpg")
+            assert dec is not None
+            return (dec.deserialize(memoryview(cols["image"][local_row])), int(cols["label"][local_row]))
+        return {c: _unwrap_scalar(cols[c][local_row]) for c in col_names}
+
+    def read_global_index(
+        self,
+        index: int,
+        *,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+    ) -> Any:
+        """O(log N_chunks) global integer sample lookup."""
+        meta = self._ensure_chunk_index()
+        total = int(meta["total_rows"])
+        if index < 0:
+            index += total
+        if index < 0 or index >= total:
+            raise IndexError(f"index {index} out of range (0..{total})")
+        chunk_index = bisect.bisect_right(meta["begins"], index) - 1
+        return self.read_chunk_row(chunk_index, index, serializers=serializers, item_loader=item_loader)
+
+    def __getitem__(self, index: int) -> Any:
+        return self.read_global_index(index)
 
     def __len__(self) -> int:
+        if getattr(self, "_chunk_row_selection", None) is not None or float(getattr(self, "_subsample", 1.0)) < 1.0:
+            return int(self._ensure_chunk_index()["total_rows"])
         snap = self._repo.snapshot(self._snapshot_id)
         if self._view is not None:
             return int(snap._view_entry(self._view)["total_selected_rows"])
         return snap.total_rows
+
+    def build_shared_plan(
+        self,
+        *,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+        transform: Any = None,
+    ) -> Ldv2SharedPlan:
+        """Load the immutable LDSM chunk directory ONCE for zero-TTFB multi-worker streaming."""
+        snap = self._repo.snapshot(self._snapshot_id)
+        col_names = self._columns if self._columns is not None else snap.columns
+        store = self._repo._get_store()
+        is_local = store.is_local()
+        local_root = self._repo.uri[len("file://") :] if self._repo.uri.startswith("file://") else self._repo.uri
+        if local_root.startswith("local:"):
+            local_root = local_root[len("local:") :]
+
+        has_sidecars = bool(snap._root.get("sidecar_groups"))
+
+        schema_by_name: dict[str, dict[str, Any]] = {}
+        for c in snap._root.get("schema", {}).get("columns", []):
+            if not (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED):
+                schema_by_name[c["name"]] = c
+
+        meta = self._ensure_chunk_index()
+        chunks: list[tuple[str, str | None, int]] = []
+        chunk_row_maps_list: list[list[int] | None] = []
+        any_row_map = False
+        for _, _, ent, surviving, local_path in meta["entries"]:
+            cu = ent["chunk_uuid_hex"]
+            rel = f"chunks/{cu[:2]}/{cu}.ld2"
+            eff_rows = len(surviving) if surviving is not None else int(ent["num_rows"])
+            if eff_rows <= 0:
+                continue
+            chunks.append((rel, local_path, eff_rows))
+            chunk_row_maps_list.append(surviving)
+            if surviving is not None:
+                any_row_map = True
+
+        # Auto-detect zero-copy fast-path mode for local base chunks (encrypted/compressed fall back per shard).
+        mode = "generic"
+        token_col: str | None = None
+        token_np_dtype: Any = None
+        token_block_size: int = 0
+        jpeg_decoder: Any = None
+        str_cols: list[str] = []
+        i64_cols: list[str] = []
+
+        if is_local and not has_sidecars and chunks:
+            if len(col_names) == 1 and item_loader is not None:
+                c0 = schema_by_name.get(col_names[0])
+                if c0 is not None and int(c0["logical_type_id"]) == TYPE_FIXED_TENSOR:
+                    np_dt = _LDV2_ELEM_DTYPE_TO_NP.get(int(c0.get("elem_dtype_id", 0)))
+                    shape = c0.get("shape") or []
+                    if np_dt is not None and shape:
+                        block = 1
+                        for d in shape:
+                            block *= int(d)
+                        mode = "tokens"
+                        token_col = col_names[0]
+                        token_np_dtype = np_dt
+                        token_block_size = block
+            elif (
+                set(col_names) == {"image", "label"} and serializers and ("jpeg" in serializers or "jpg" in serializers)
+            ):
+                ci = schema_by_name.get("image")
+                cl = schema_by_name.get("label")
+                if (
+                    ci is not None
+                    and cl is not None
+                    and int(ci["logical_type_id"]) == TYPE_BINARY
+                    and int(cl["logical_type_id"]) in (TYPE_I32, TYPE_I64)
+                ):
+                    mode = "image_label"
+                    jpeg_decoder = serializers.get("jpeg") or serializers.get("jpg")
+            elif set(col_names) == {"id", "text", "images"}:
+                cid = schema_by_name.get("id")
+                ct = schema_by_name.get("text")
+                cim = schema_by_name.get("images")
+                if (
+                    cid is not None
+                    and ct is not None
+                    and cim is not None
+                    and int(cid["logical_type_id"]) == TYPE_I64
+                    and int(ct["logical_type_id"]) == TYPE_UTF8
+                    and int(cim["logical_type_id"]) == TYPE_LIST
+                    and int(cim.get("elem_dtype_id", 0)) == TYPE_BINARY
+                    and int(cim.get("list_depth", 0)) == 1
+                ):
+                    mode = "vlm"
+            elif not (len(col_names) == 1 and item_loader is None):
+                all_tm = True
+                for cname in col_names:
+                    cd = schema_by_name.get(cname)
+                    if cd is None:
+                        all_tm = False
+                        break
+                    lt = int(cd["logical_type_id"])
+                    if lt == TYPE_UTF8:
+                        str_cols.append(cname)
+                    elif lt == TYPE_I64:
+                        i64_cols.append(cname)
+                    else:
+                        all_tm = False
+                        break
+                if all_tm and (str_cols or i64_cols):
+                    mode = "text_meta"
+
+        col_types: dict[str, tuple[int, int | None]] = {}
+        for cname in col_names:
+            cd = schema_by_name.get(cname)
+            if cd is not None:
+                tid = int(cd["logical_type_id"])
+                ed = int(cd["elem_dtype_id"]) if tid == TYPE_FIXED_TENSOR else None
+                col_types[cname] = (tid, ed)
+
+        return Ldv2SharedPlan(
+            snapshot_id=self._snapshot_id,
+            chunks=chunks,
+            col_names=list(col_names),
+            col_types=col_types,
+            mode=mode,
+            shuffle=self._shuffle,
+            seed=self._seed,
+            dek_map=dict(self._repo._dek_map) if self._repo._dek_map else None,
+            token_col=token_col,
+            token_np_dtype=token_np_dtype,
+            token_block_size=token_block_size,
+            jpeg_decoder=jpeg_decoder,
+            str_cols=str_cols,
+            i64_cols=i64_cols,
+            transform=transform,
+            item_loader=item_loader,
+            chunk_row_maps=chunk_row_maps_list if any_row_map else None,
+            use_delegate_cols=bool(has_sidecars or not is_local),
+        )
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         snap = self._repo.snapshot(self._snapshot_id)
@@ -1889,6 +2453,554 @@ def _unwrap_scalar(v: Any) -> Any:
     return v.item() if isinstance(v, np.generic) else v
 
 
+_LDV2_ELEM_DTYPE_TO_NP: dict[int, Any] = {
+    TYPE_I8: np.int8,
+    TYPE_I16: np.int16,
+    TYPE_I32: np.int32,
+    TYPE_I64: np.int64,
+    TYPE_U8: np.uint8,
+    TYPE_U16: np.uint16,
+    TYPE_U32: np.uint32,
+    TYPE_U64: np.uint64,
+    TYPE_F16: np.float16,
+    TYPE_F32: np.float32,
+    TYPE_F64: np.float64,
+}
+
+
+@dataclass(frozen=True)
+class Ldv2SharedPlan:
+    """Immutable parent-built LDV2 shard plan shared across all threaded/process workers."""
+
+    snapshot_id: str
+    chunks: list[tuple[str, str | None, int]]
+    col_names: list[str]
+    col_types: dict[str, tuple[int, int | None]]
+    mode: str
+    shuffle: bool
+    seed: int
+    dek_map: dict[int, bytes] | None = None
+    token_col: str | None = None
+    token_np_dtype: Any = None
+    token_block_size: int = 0
+    jpeg_decoder: Any = None
+    str_cols: list[str] = field(default_factory=list)
+    i64_cols: list[str] = field(default_factory=list)
+    transform: Any = None
+    item_loader: Any = None
+    chunk_row_maps: list[list[int] | None] | None = None
+    use_delegate_cols: bool = False
+
+
+def _ldv2_shard_order(n_chunks: int, shuffle: bool, epoch_seed: int) -> list[int]:
+    if shuffle and n_chunks > 1:
+        shard_order = np.empty(n_chunks, dtype=np.int64)
+        rs.feistel_permute_range(0, n_chunks, n_chunks, epoch_seed, out=shard_order)
+        return [int(x) for x in shard_order]
+    return list(range(n_chunks))
+
+
+def _ldv2_chunk_rows(nrows: int, s_idx: int, shuffle: bool, epoch_seed: int) -> list[int]:
+    if shuffle and nrows > 1:
+        order = np.empty(nrows, dtype=np.int64)
+        rs.feistel_permute_range(0, nrows, nrows, epoch_seed + s_idx + 1, out=order)
+        return [int(x) for x in order]
+    return list(range(nrows))
+
+
+def build_ldv2_canonical_visits(
+    plan: Ldv2SharedPlan,
+    *,
+    epoch: int,
+    state: dict[str, Any],
+    world_size: int,
+    global_rank: int,
+    num_workers: int,
+    worker_id: int,
+    batch_size: int,
+    drop_last: bool,
+    elastic_drop_first: int | None = None,
+    replay_workers: bool = False,
+) -> tuple[list[tuple[int, list[int]]], int]:
+    """Compute exact elastic-resume ``[(chunk_idx, local_rows), ...]`` for this worker.
+
+    Mirrors ``StreamingDataset._setup_elastic_resume`` so resizing ``world_size``,
+    ``num_workers``, or ``batch_size`` mid-epoch yields every remaining sample of the
+    epoch exactly once with zero duplicates and zero skips.
+    """
+    from litdata.streaming.dataset import _replay_sampling
+    from litdata.streaming.elastic import (
+        _round_down_drop_first,
+        lockstep_stream_from_worker_seqs,
+        restripe_items,
+        sample_in_epoch_from_state,
+        worker_plan_to_chunks,
+    )
+
+    ws = max(1, int(world_size))
+    nw = max(1, int(num_workers))
+    bs = max(1, int(batch_size))
+    local_yielded = int(state.get("num_samples_yielded", 0)) if state else 0
+    if replay_workers and state:
+        drop_first = max(0, sample_in_epoch_from_state(state) - local_yielded * ws)
+    elif state:
+        drop_first = sample_in_epoch_from_state(state)
+    else:
+        drop_first = int(elastic_drop_first or 0)
+    drop_first = _round_down_drop_first(drop_first, ws, bs)
+
+    init_world = max(1, int(state.get("initial_world_size", state.get("world_size", ws))))
+    init_nw = max(1, int(state.get("initial_num_workers", state.get("num_workers", nw))))
+    init_bs = max(1, int(state.get("initial_batch_size", state.get("batch_size", bs))))
+
+    epoch_seed = plan.seed + int(epoch) * 0x9E37_79B9
+    n_chunks = len(plan.chunks)
+    shard_order = _ldv2_shard_order(n_chunks, plan.shuffle, epoch_seed)
+    init_total_workers = init_world * init_nw
+    seqs: list[list[tuple[int, int]]] = []
+    for gw in range(init_total_workers):
+        seq: list[tuple[int, int]] = []
+        for s_idx in shard_order[gw::init_total_workers]:
+            _, _, nrows = plan.chunks[s_idx]
+            if nrows <= 0:
+                continue
+            rows = _ldv2_chunk_rows(nrows, s_idx, plan.shuffle, epoch_seed)
+            seq.extend((s_idx, r) for r in rows)
+        seqs.append(seq)
+
+    stream = lockstep_stream_from_worker_seqs(seqs, world_size=init_world, num_workers=init_nw, batch_size=init_bs)
+    plans = restripe_items(
+        stream,
+        world_size=ws,
+        num_workers=nw,
+        batch_size=bs,
+        drop_first=drop_first,
+        drop_last=drop_last,
+        granularity="item",
+    )
+    worker_rank = global_rank * nw + worker_id
+    chunks, _, item_lists = worker_plan_to_chunks(plans[worker_rank])
+    visits: list[tuple[int, list[int]]] = [(int(c), [int(r) for r in items]) for c, items in zip(chunks, item_lists)]
+
+    if replay_workers and state and local_yielded > 0:
+        indexes = _replay_sampling(local_yielded, int(state.get("batch_size", bs)), nw)
+        skip = int(indexes.get(worker_id, 0))
+        if skip > 0:
+            trimmed: list[tuple[int, list[int]]] = []
+            rem = skip
+            for c_idx, rows in visits:
+                if rem >= len(rows):
+                    rem -= len(rows)
+                elif rem > 0:
+                    trimmed.append((c_idx, rows[rem:]))
+                    rem = 0
+                else:
+                    trimmed.append((c_idx, rows))
+            visits = trimmed
+
+    return visits, drop_first
+
+
+class Ldv2FastWorkerIter:
+    """Per-worker zero-copy `.ld2` mmap batch reader for `StreamingDataLoader`."""
+
+    def __init__(
+        self,
+        plan: Ldv2SharedPlan,
+        *,
+        worker_id: int,
+        num_workers: int,
+        epoch: int,
+        world_size: int = 1,
+        global_rank: int = 0,
+        skip_samples: int = 0,
+        elastic_visits: list[tuple[int, list[int]]] | None = None,
+        delegate: Ldv2StreamingDataset | None = None,
+    ) -> None:
+        self._plan = plan
+        self._delegate = delegate
+        self._worker_id = worker_id
+        self._num_workers = max(1, num_workers)
+        self._world_size = max(1, world_size)
+        self._global_rank = max(0, global_rank)
+        self._epoch = epoch
+        self._epoch_seed = plan.seed + epoch * 0x9E37_79B9
+        self._elastic_visits = elastic_visits
+        self._skip_pending = max(0, int(skip_samples)) if elastic_visits is None else 0
+
+        if elastic_visits is None:
+            n_chunks = len(plan.chunks)
+            total_workers = self._world_size * self._num_workers
+            global_worker_rank = self._global_rank * self._num_workers + worker_id
+            shard_order = _ldv2_shard_order(n_chunks, plan.shuffle, self._epoch_seed)
+            self._my_shards = shard_order[global_worker_rank::total_workers]
+        else:
+            self._my_shards = []
+
+        self._shard_cursor = 0
+        self._open_s_idx: int = -1
+        self._reader: Any = None
+        self._decoded_cols: dict[str, Any] | None = None
+        self._row_order: np.ndarray | None = None
+        self._row_pos = 0
+        self._row_len = 0
+        self._micro_buf: list[Any] = []
+        self._micro_pos = 0
+        self._copy_vlm_bytes = False
+        if plan.mode == "vlm":
+            try:
+                from torch.utils.data import get_worker_info
+
+                self._copy_vlm_bytes = get_worker_info() is not None
+            except Exception:
+                self._copy_vlm_bytes = False
+
+    def close(self) -> None:
+        self._reader = None
+        self._open_s_idx = -1
+        self._decoded_cols = None
+        self._row_order = None
+        self._row_pos = 0
+        self._row_len = 0
+
+    def _advance_shard(self) -> bool:
+        row_maps = self._plan.chunk_row_maps
+        use_del = self._plan.use_delegate_cols
+        if self._elastic_visits is not None:
+            while self._shard_cursor < len(self._elastic_visits):
+                s_idx, local_rows = self._elastic_visits[self._shard_cursor]
+                self._shard_cursor += 1
+                if not local_rows:
+                    continue
+                _, local_path, _ = self._plan.chunks[s_idx]
+                if not use_del:
+                    if local_path is None:
+                        continue
+                    if self._open_s_idx != s_idx or self._reader is None:
+                        self._reader = rs.ChunkReaderV2.open_file(local_path, self._plan.dek_map)
+                        self._open_s_idx = s_idx
+                        self._decoded_cols = None
+                elif self._open_s_idx != s_idx:
+                    self._open_s_idx = s_idx
+                    self._decoded_cols = None
+                rmap = row_maps[s_idx] if row_maps is not None else None
+                if rmap is not None:
+                    self._row_order = np.asarray([rmap[r] for r in local_rows], dtype=np.int64)
+                else:
+                    self._row_order = np.asarray(local_rows, dtype=np.int64)
+                self._row_pos = 0
+                self._row_len = len(local_rows)
+                return True
+            self._reader = None
+            self._open_s_idx = -1
+            self._decoded_cols = None
+            return False
+
+        self._reader = None
+        self._open_s_idx = -1
+        self._decoded_cols = None
+        while self._shard_cursor < len(self._my_shards):
+            s_idx = self._my_shards[self._shard_cursor]
+            self._shard_cursor += 1
+            _, local_path, nrows = self._plan.chunks[s_idx]
+            if nrows <= 0 or (not use_del and local_path is None):
+                continue
+            if self._skip_pending >= nrows:
+                self._skip_pending -= nrows
+                continue
+            if not use_del:
+                assert local_path is not None
+                self._reader = rs.ChunkReaderV2.open_file(local_path, self._plan.dek_map)
+            self._open_s_idx = s_idx
+            rmap = row_maps[s_idx] if row_maps is not None else None
+            if self._plan.shuffle and nrows > 1:
+                order = np.empty(nrows, dtype=np.int64)
+                rs.feistel_permute_range(0, nrows, nrows, self._epoch_seed + s_idx + 1, out=order)
+                if rmap is not None:
+                    self._row_order = np.asarray([rmap[int(r)] for r in order], dtype=np.int64)
+                else:
+                    self._row_order = order
+            elif rmap is not None:
+                self._row_order = np.asarray(rmap, dtype=np.int64)
+            else:
+                self._row_order = None
+            self._row_pos = self._skip_pending
+            self._skip_pending = 0
+            self._row_len = nrows
+            return True
+        return False
+
+    def _get_decoded_cols(self) -> dict[str, Any]:
+        if self._decoded_cols is None:
+            plan = self._plan
+            if plan.use_delegate_cols and self._delegate is not None:
+                meta = self._delegate._ensure_chunk_index()
+                self._decoded_cols = self._delegate._get_decoded_cols_for_chunk(self._open_s_idx, meta)
+            else:
+                raw_cols = self._reader.read_columns(plan.col_names)
+                out: dict[str, Any] = {}
+                for cname, raw_col in zip(plan.col_names, raw_cols):
+                    tid, ed = plan.col_types[cname]
+                    out[cname] = decode_rust_column(raw_col, tid, ed)
+                self._decoded_cols = out
+        return self._decoded_cols
+
+    def _take_row_indices(self, take: int) -> list[int]:
+        pos = self._row_pos
+        end = pos + take
+        self._row_pos = end
+        if self._row_order is not None:
+            return self._row_order[pos:end].tolist()
+        return list(range(pos, end))
+
+    def _apply_transform(self, item: Any) -> Any:
+        t = self._plan.transform
+        if t is None:
+            return item
+        if isinstance(t, list):
+            for fn in t:
+                item = fn(item)
+            return item
+        return t(item)
+
+    def next_batch(self, batch_size: int, drop_last: bool) -> list[Any]:
+        plan = self._plan
+        mode = plan.mode
+        items: list[Any] = []
+        remaining = batch_size
+
+        while remaining > 0:
+            avail = self._row_len - self._row_pos
+            if avail <= 0:
+                if not self._advance_shard():
+                    if not items or (drop_last and len(items) < batch_size):
+                        raise StopIteration
+                    return items
+                avail = self._row_len - self._row_pos
+
+            take = remaining if avail >= remaining else avail
+            rows = self._take_row_indices(take)
+            reader = self._reader
+
+            if mode == "tokens":
+                ba = reader.take_fixed_bytes_batch(plan.token_col, rows) if reader is not None else None
+                if ba is not None:
+                    arr = np.frombuffer(ba, dtype=plan.token_np_dtype).reshape(take, plan.token_block_size)
+                    if plan.transform is None:
+                        items.extend(arr[i] for i in range(take))
+                    else:
+                        for i in range(take):
+                            items.append(self._apply_transform(arr[i]))
+                else:
+                    assert plan.token_col is not None
+                    col_arr = self._get_decoded_cols()[plan.token_col]
+                    for r in rows:
+                        items.append(self._apply_transform(col_arr[r]))
+            elif mode == "image_label":
+                pair = reader.take_bytes_slices_and_i32("image", "label", rows) if reader is not None else None
+                dec = plan.jpeg_decoder
+                if pair is not None:
+                    slices, labels = pair
+                    if dec is not None:
+                        deser = dec.deserialize
+                        if plan.transform is None:
+                            items.extend((deser(memoryview(s)), int(lbl)) for s, lbl in zip(slices, labels))
+                        else:
+                            for s, lbl in zip(slices, labels):
+                                items.append(self._apply_transform((deser(memoryview(s)), int(lbl))))
+                    else:
+                        import io
+
+                        from PIL import Image
+
+                        for s, lbl in zip(slices, labels):
+                            img = Image.open(io.BytesIO(s.tobytes()))
+                            items.append(self._apply_transform((img, int(lbl))))
+                else:
+                    cols = self._get_decoded_cols()
+                    imgs_col = cols["image"]
+                    lbls_col = cols["label"]
+                    if dec is not None:
+                        deser = dec.deserialize
+                        for r in rows:
+                            items.append(self._apply_transform((deser(memoryview(imgs_col[r])), int(lbls_col[r]))))
+                    else:
+                        import io
+
+                        from PIL import Image
+
+                        for r in rows:
+                            img = Image.open(io.BytesIO(imgs_col[r]))
+                            items.append(self._apply_transform((img, int(lbls_col[r]))))
+            elif mode == "vlm":
+                batch = (
+                    reader.take_vlm_batch_fast("id", "text", "images", rows, self._copy_vlm_bytes)
+                    if reader is not None
+                    else None
+                )
+                if batch is not None:
+                    if plan.transform is None:
+                        items.extend(batch)
+                    else:
+                        for row in batch:
+                            items.append(self._apply_transform(row))
+                else:
+                    cols = self._get_decoded_cols()
+                    for r in rows:
+                        row_d = {c: _unwrap_scalar(cols[c][r]) for c in plan.col_names}
+                        items.append(self._apply_transform(row_d))
+            elif mode == "text_meta":
+                batch = reader.take_text_meta_batch(plan.str_cols, plan.i64_cols, rows) if reader is not None else None
+                if batch is not None:
+                    if plan.transform is None:
+                        items.extend(batch)
+                    else:
+                        for row in batch:
+                            items.append(self._apply_transform(row))
+                else:
+                    cols = self._get_decoded_cols()
+                    for r in rows:
+                        row_d = {c: _unwrap_scalar(cols[c][r]) for c in plan.col_names}
+                        items.append(self._apply_transform(row_d))
+            else:
+                cols = self._get_decoded_cols()
+                for r in rows:
+                    row_d = {c: _unwrap_scalar(cols[c][r]) for c in plan.col_names}
+                    items.append(self._apply_transform(row_d))
+
+            remaining -= take
+
+        return items
+
+    def next_batch_into(self, slot: Any, batch_size: int, drop_last: bool) -> int:
+        plan = self._plan
+        if plan.transform is not None:
+            return -1
+        mode = plan.mode
+        if mode == "image_label":
+            dec = plan.jpeg_decoder
+            if dec is None or not hasattr(dec, "decode_into"):
+                return -1
+            if not (isinstance(slot, (list, tuple)) and len(slot) == 2):
+                return -1
+            import torch
+
+            img_slot, lbl_slot = slot[0], slot[1]
+            if not (isinstance(img_slot, torch.Tensor) and isinstance(lbl_slot, torch.Tensor)):
+                return -1
+            decode_into = dec.decode_into
+            written = 0
+            while written < batch_size:
+                avail = self._row_len - self._row_pos
+                if avail <= 0:
+                    if not self._advance_shard():
+                        if written == 0 or (drop_last and written < batch_size):
+                            raise StopIteration
+                        return written
+                    avail = self._row_len - self._row_pos
+                take = min(batch_size - written, avail)
+                rows = self._take_row_indices(take)
+                pair = (
+                    self._reader.take_bytes_slices_and_i32("image", "label", rows) if self._reader is not None else None
+                )
+                if pair is not None:
+                    slices, labels = pair
+                    for i in range(take):
+                        decode_into(memoryview(slices[i]), img_slot[written + i])
+                    lbl_slot[written : written + take] = torch.as_tensor(labels, dtype=lbl_slot.dtype)
+                else:
+                    cols = self._get_decoded_cols()
+                    imgs_col = cols["image"]
+                    lbls_col = cols["label"]
+                    for i, r in enumerate(rows):
+                        decode_into(memoryview(imgs_col[r]), img_slot[written + i])
+                        lbl_slot[written + i] = int(lbls_col[r])
+                written += take
+            return written
+
+        if mode == "tokens":
+            import torch
+
+            if (
+                not isinstance(slot, torch.Tensor)
+                or slot.device.type != "cpu"
+                or not slot.is_contiguous()
+                or slot.ndim != 2
+                or slot.shape[1] != plan.token_block_size
+            ):
+                return -1
+            dst_u8 = slot.view(torch.uint8).numpy().reshape(-1)
+            written = 0
+            while written < batch_size:
+                avail = self._row_len - self._row_pos
+                if avail <= 0:
+                    if not self._advance_shard():
+                        if written == 0 or (drop_last and written < batch_size):
+                            raise StopIteration
+                        return written
+                    avail = self._row_len - self._row_pos
+                take = min(batch_size - written, avail)
+                rows = self._take_row_indices(take)
+                ok = (
+                    self._reader.take_fixed_bytes_into(plan.token_col, rows, dst_u8, written)
+                    if self._reader is not None
+                    else False
+                )
+                if not ok:
+                    return -1 if written == 0 else -2 - written
+                written += take
+            return written
+
+        return -1
+
+    def can_direct_tensor(self) -> bool:
+        plan = self._plan
+        return plan.mode == "tokens" and plan.transform is None and plan.token_col is not None
+
+    def next_batch_tensor(self, batch_size: int, drop_last: bool) -> Any:
+        import torch
+
+        plan = self._plan
+        arr = np.empty((batch_size, plan.token_block_size), dtype=plan.token_np_dtype)
+        dst_u8 = arr.view(np.uint8).reshape(-1)
+        written = 0
+        while written < batch_size:
+            avail = self._row_len - self._row_pos
+            if avail <= 0:
+                if not self._advance_shard():
+                    if written == 0 or (drop_last and written < batch_size):
+                        raise StopIteration
+                    return torch.from_numpy(arr[:written])
+                avail = self._row_len - self._row_pos
+            take = min(batch_size - written, avail)
+            rows = self._take_row_indices(take)
+            ok = (
+                self._reader.take_fixed_bytes_into(plan.token_col, rows, dst_u8, written)
+                if self._reader is not None
+                else False
+            )
+            if not ok:
+                assert plan.token_col is not None
+                col_arr = self._get_decoded_cols()[plan.token_col]
+                for i, r in enumerate(rows):
+                    arr[written + i] = col_arr[r]
+            written += take
+        return torch.from_numpy(arr)
+
+    def __iter__(self) -> Ldv2FastWorkerIter:
+        return self
+
+    def __next__(self) -> Any:
+        if self._micro_pos >= len(self._micro_buf):
+            self._micro_buf = self.next_batch(64, False)
+            self._micro_pos = 0
+        item = self._micro_buf[self._micro_pos]
+        self._micro_pos += 1
+        if self._delegate is not None:
+            self._delegate._rows_yielded += 1
+        return item
+
+
 # =============================================================================
 # DatasetRepo (Root Handle — Lazy, Zero __init__ Network I/O!)
 # =============================================================================
@@ -1903,7 +3015,7 @@ class DatasetRepo:
 
     def __init__(
         self,
-        uri: str,
+        uri: str | Any,
         *,
         storage_options: dict[str, str] | None = None,
         dek_map: dict[int, bytes] | None = None,
@@ -1915,8 +3027,10 @@ class DatasetRepo:
         allow_unsafe_local_fs: bool = False,
         single_writer: bool = False,
     ) -> None:
-        self.uri = str(uri)
         self._storage_options = dict(storage_options) if storage_options else {}
+        self._data_connection_id: str | None = self._storage_options.pop("data_connection_id", None)
+        resolved_uri = self._resolve_input_uri(uri)
+        self.uri = resolved_uri
         self._dek_map = dict(dek_map) if dek_map else None
         self._default_key_id = default_key_id
         self._require_encryption = (
@@ -1931,39 +3045,178 @@ class DatasetRepo:
         # Lazily created per-PID so DatasetRepo is 100% fork-safe!
         self._store: rs.Ldv2Store | None = None
         self._store_pid: int | None = None
+        self._store_creds_refresh_at: float | None = None
         self._cas_verified = False
+
+    def _resolve_input_uri(self, uri: Any) -> str:
+        """Resolve Lightning `/teamspace/...` mounts or `Dir` objects to direct cloud URIs.
+
+        Never writes through FUSE when a remote object-store URL (`r2://`, `s3://`, `gs://`)
+        backs the mount; handles `Dir`, `PathLike`, `file://`, relative paths, symlinks, and
+        `{%strftime}` templates while keeping local NVMe paths (`/cache/...`,
+        `/teamspace/studios/this_studio/...`) free of heavy imports.
+        """
+        if not isinstance(uri, (str, os.PathLike)):
+            url = getattr(uri, "url", None)
+            dc_id = getattr(uri, "data_connection_id", None)
+            if dc_id and not self._data_connection_id:
+                self._data_connection_id = str(dc_id)
+            if url:
+                return str(url)
+            path = getattr(uri, "path", None)
+            if not path:
+                return str(uri)
+            uri_str = str(path)
+        else:
+            uri_str = os.fspath(uri)
+
+        if uri_str.startswith(
+            ("s3://", "r2://", "gs://", "azure://", "hf://", "memory://", "http://", "https://", "local:")
+        ):
+            return uri_str
+
+        local_candidate = uri_str[len("file://") :] if uri_str.startswith("file://") else uri_str
+        has_time_tpl = "{%" in local_candidate and "}" in local_candidate
+        abs_candidate = str(Path(local_candidate).absolute().resolve())
+        if abs_candidate.startswith("/.project"):
+            abs_candidate = local_candidate
+
+        is_this_studio = local_candidate.startswith("/teamspace/studios/this_studio") or abs_candidate.startswith(
+            "/teamspace/studios/this_studio"
+        )
+        needs_teamspace_resolve = not is_this_studio and (
+            local_candidate.startswith("/teamspace/") or abs_candidate.startswith("/teamspace/")
+        )
+
+        if needs_teamspace_resolve or has_time_tpl:
+            from litdata.streaming.resolver import _resolve_dir
+
+            resolved = _resolve_dir(local_candidate)
+            if resolved.data_connection_id and not self._data_connection_id:
+                self._data_connection_id = resolved.data_connection_id
+            if resolved.url:
+                return str(resolved.url)
+            if resolved.path:
+                return str(resolved.path)
+        return uri_str
+
+    def _build_store_options(self) -> tuple[dict[str, str], float | None]:
+        opts: dict[str, str] = {
+            str(k): str(v) for k, v in self._storage_options.items() if k != "data_connection_id" and v is not None
+        }
+        if self._data_connection_id:
+            from litdata.streaming.client import (
+                _DEFAULT_REFETCH_INTERVAL,
+                _credentials_expiry,
+                _login_and_get_temp_bucket_credentials,
+                _refetch_interval_for,
+            )
+
+            force_refresh = self._store_creds_refresh_at is not None and time.time() >= self._store_creds_refresh_at
+            creds = _login_and_get_temp_bucket_credentials(self._data_connection_id, force_refresh=force_refresh)
+            now = time.time()
+            expires_at = _credentials_expiry(creds)
+            refresh_at = now + _refetch_interval_for(expires_at, now, _DEFAULT_REFETCH_INTERVAL)
+
+            opts.setdefault("aws_access_key_id", str(creds["accessKeyId"]))
+            opts.setdefault("aws_secret_access_key", str(creds["secretAccessKey"]))
+            if creds.get("sessionToken"):
+                opts.setdefault("aws_session_token", str(creds["sessionToken"]))
+            if self.uri.startswith("r2://") or creds.get("accountId"):
+                ep = str(creds.get("endpoint") or f"https://{creds['accountId']}.r2.cloudflarestorage.com")
+                opts.setdefault("endpoint", ep)
+                opts.setdefault("region", str(creds.get("region") or "auto"))
+                opts.setdefault("virtual_hosted_style_request", "false")
+            else:
+                if creds.get("endpoint"):
+                    ep = str(creds["endpoint"])
+                    opts.setdefault("endpoint", ep)
+                    if "amazonaws.com" not in ep:
+                        opts.setdefault("virtual_hosted_style_request", "false")
+                    if ep.startswith("http://"):
+                        opts.setdefault("allow_http", "true")
+                if creds.get("region"):
+                    opts.setdefault("region", str(creds["region"]))
+            return opts, refresh_at
+
+        if (
+            self.uri.startswith(("s3://", "r2://"))
+            and "aws_access_key_id" not in opts
+            and "aws_skip_signature" not in opts
+            and not os.environ.get("AWS_ACCESS_KEY_ID")
+            and not os.environ.get("R2_ACCESS_KEY_ID")
+        ):
+            with contextlib.suppress(Exception):
+                import botocore.session
+
+                session = botocore.session.get_session()
+                bcreds = session.get_credentials()
+                if bcreds is not None:
+                    frozen = bcreds.get_frozen_credentials()
+                    if frozen.access_key and frozen.secret_key:
+                        opts["aws_access_key_id"] = frozen.access_key
+                        opts["aws_secret_access_key"] = frozen.secret_key
+                        if frozen.token:
+                            opts["aws_session_token"] = frozen.token
+                if "region" not in opts and "aws_region" not in opts:
+                    reg = session.get_config_variable("region")
+                    if reg:
+                        opts["region"] = str(reg)
+                if "endpoint" not in opts and "aws_endpoint" not in opts:
+                    ep = (
+                        os.environ.get("S3_ENDPOINT")
+                        or os.environ.get("AWS_ENDPOINT_URL_S3")
+                        or os.environ.get("AWS_ENDPOINT_URL")
+                        or session.get_config_variable("endpoint_url")
+                    )
+                    if ep:
+                        ep_s = str(ep)
+                        opts["endpoint"] = ep_s
+                        if "amazonaws.com" not in ep_s:
+                            opts.setdefault("virtual_hosted_style_request", "false")
+                        if ep_s.startswith("http://"):
+                            opts.setdefault("allow_http", "true")
+        return opts, None
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_store"] = None
         state["_store_pid"] = None
+        state["_store_creds_refresh_at"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._store = None
         self._store_pid = None
+        self._store_creds_refresh_at = None
 
     def _get_store(self) -> rs.Ldv2Store:
         pid = os.getpid()
-        if self._store is None or self._store_pid != pid:
+        needs_refresh = self._store_creds_refresh_at is not None and time.time() >= self._store_creds_refresh_at
+        if self._store is None or self._store_pid != pid or needs_refresh:
+            store_opts, refresh_at = self._build_store_options()
             self._store = rs.Ldv2Store(
                 self.uri,
-                storage_options=self._storage_options or None,
+                storage_options=store_opts or None,
                 allow_unsafe_local_fs=self._allow_unsafe_local_fs,
                 cache_dir=self._cache_dir,
                 cache_block_size=self._cache_block_size,
                 cache_max_bytes=self._cache_max_bytes,
             )
             self._store_pid = pid
+            self._store_creds_refresh_at = refresh_at
         return self._store
 
     def _ensure_cas_verified(self) -> None:
-        if self._cas_verified or self._single_writer:
-            return
         store = self._get_store()
         if store.is_local():
+            # Always refuse FUSE writes unconditionally and NFS writes unless allow_unsafe_local_fs=True,
+            # BEFORE any chunk, sidecar, or lease file is created (even when single_writer=True).
+            store.check_write_safety()
             self._cas_verified = True
+            return
+        if self._cas_verified or self._single_writer:
             return
         try:
             store.verify_cas_support()
@@ -2270,121 +3523,196 @@ class DatasetRepo:
                 key_id=key_id,
                 columnar_batches=columnar_batches,
             )
-            page_hashes, page_rows, page_ca_keys = self._pack_and_upload_base_pages(dir_entries)
-            new_ca_keys.extend(page_ca_keys)
-
-            prefix = [0]
-            for pr in page_rows:
-                prefix.append(prefix[-1] + pr)
-
-            logical_cols = []
-            resolutions = []
-            for sd in schema_descs:
-                lcid = int(sd["logical_column_id"])
-                logical_cols.append(
-                    {
-                        "column_uuid": list(uuid.uuid4().bytes),
-                        "logical_column_id": lcid,
-                        "name": sd["name"],
-                        "logical_type_id": sd["logical_type_id"],
-                        "elem_dtype_id": sd["elem_dtype_id"],
-                        "flags": sd["flags"],
-                        "list_depth": sd["list_depth"],
-                        "shape": sd["shape"],
-                        "default_value_bytes": [],
-                    }
-                )
-                resolutions.append(
-                    {
-                        "logical_column_id": lcid,
-                        "layer_id": 0,
-                        "file_local_column_id": lcid,
-                        "flags": 0,
-                        "fallback_layer_id": 0,
-                        "fallback_file_local_column_id": 0,
-                    }
-                )
-
-            seq = (int(existing_ref[0]["seq"]) + 1) if existing_ref is not None else 1
-            parents = [existing_ref[0]["snapshot_id"]] if existing_ref is not None else []
-            snap_id = _make_snapshot_id(seq, tx_id)
-
-            root_dict: dict[str, Any] = {
-                "tx_id": _hex_to_uuid_list(tx_id),
-                "meta": {
-                    "snapshot_id": snap_id,
-                    "seq": seq,
-                    "parent_snapshot_ids": parents,
-                    "rollback_of_snapshot_id": None,
-                    "created_at_unix_ms": _now_unix_ms(),
-                    "total_rows": total_rows,
-                    "total_chunks": len(dir_entries),
-                    "next_column_id": len(logical_cols),
-                },
-                "schema": {
-                    "columns": logical_cols,
-                    "group_layouts_json": "{}",
-                    "pytree_spec_json": "{}",
-                },
-                "resolution": resolutions,
-                "base_pages": {
-                    "page_row_prefix": prefix,
-                    "page_hashes": page_hashes,
-                },
-                "sidecar_layers": [],
-                "selection_views": [],
-                "storage_namespaces": [],
-                "commit_meta": {
-                    "message": message or "Initial ingest",
-                    "author": author,
-                    "metadata": list((metadata or {}).items()),
-                },
-            }
-
-            enc_key_id = key_id if key_id is not None else self._default_key_id
-            dek = self._dek_map[enc_key_id] if (enc_key_id and self._dek_map) else None
-            ldsm_bytes = rs.ldv2_encode_ldsm(json.dumps(root_dict), enc_key_id, dek)
-            store.put(f"snapshots/{snap_id}.ldm", ldsm_bytes, False)
-
-            lease.assert_and_renew_before_commit(new_ca_keys)
-            ref_bytes = _build_ref_json(
-                "branch",
-                bname,
-                snap_id,
-                seq,
-                parents,
-                tx_id,
-                ldsm_bytes,
-                root_dict["meta"]["created_at_unix_ms"],
-                message=message or "Initial ingest",
+            return self._finalize_initial_commit(
+                store=store,
+                lease=lease,
+                tx_id=tx_id,
+                bname=bname,
+                existing_ref=existing_ref,
+                dir_entries=dir_entries,
+                schema_descs=schema_descs,
+                total_rows=total_rows,
+                new_ca_keys=new_ca_keys,
+                message=message,
                 author=author,
+                metadata=metadata,
+                key_id=key_id,
             )
 
-            if existing_ref is None:
-                try:
-                    store.put_if_not_exists(f"refs/branches/{bname}", ref_bytes, True)
-                except rs.Ldv2CasConflictError as exc:
-                    raise BranchExistsError(f"Branch {bname!r} was created concurrently") from exc
-                # Write HEAD marker AFTER refs/branches/main (Contract 2 §1!)
-                if bname == "main":
-                    head_bytes = json.dumps({"format": "ldv2", "format_version": 1, "default_branch": "main"}).encode(
-                        "utf-8"
-                    )
-                    with contextlib.suppress(rs.Ldv2CasConflictError):
-                        store.put_if_not_exists("HEAD", head_bytes, False)
-            else:
-                try:
-                    store.put_if_match(
-                        f"refs/branches/{bname}",
-                        ref_bytes,
-                        existing_ref[1].get("e_tag"),
-                        existing_ref[1].get("version"),
-                        True,
-                    )
-                except rs.Ldv2CasConflictError as exc:
-                    raise ConcurrentCommitConflictError(f"Concurrent overwrite on branch {bname!r}") from exc
+    def commit_prewritten_chunks(
+        self,
+        dir_entries: list[dict[str, Any]],
+        schema_descs: list[dict[str, Any]],
+        *,
+        branch: str = "main",
+        mode: str = "create",
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        """Commits `.ld2` shards already written to `chunks/{uuid[:2]}/{uuid}.ld2` into a Snapshot."""
+        self._ensure_cas_verified()
+        bname = validate_ref_name(branch, kind="branch")
+        store = self._get_store()
+        existing_ref: tuple[dict[str, Any], dict[str, Any]] | None = None
+        try:
+            existing_ref = self._read_branch_ref(bname)
+            if mode == "create":
+                raise BranchExistsError(f"Branch {bname!r} already exists (use mode='overwrite')")
+        except BranchNotFoundError:
+            existing_ref = None
+        total_rows = sum(int(e["num_rows"]) for e in dir_entries)
+        tx_id = uuid.uuid4().hex
+        with WriterLease(store, tx_id=tx_id) as lease:
+            return self._finalize_initial_commit(
+                store=store,
+                lease=lease,
+                tx_id=tx_id,
+                bname=bname,
+                existing_ref=existing_ref,
+                dir_entries=dir_entries,
+                schema_descs=schema_descs,
+                total_rows=total_rows,
+                new_ca_keys=[],
+                message=message,
+                author=author,
+                metadata=metadata,
+                key_id=key_id,
+            )
 
-            return Snapshot(self, root_dict)
+    def _finalize_initial_commit(
+        self,
+        *,
+        store: Any,
+        lease: WriterLease,
+        tx_id: str,
+        bname: str,
+        existing_ref: tuple[dict[str, Any], dict[str, Any]] | None,
+        dir_entries: list[dict[str, Any]],
+        schema_descs: list[dict[str, Any]],
+        total_rows: int,
+        new_ca_keys: list[str],
+        message: str,
+        author: str,
+        metadata: dict[str, str] | None,
+        key_id: int | None,
+    ) -> Snapshot:
+        page_hashes, page_rows, page_ca_keys = self._pack_and_upload_base_pages(dir_entries)
+        new_ca_keys.extend(page_ca_keys)
+
+        prefix = [0]
+        for pr in page_rows:
+            prefix.append(prefix[-1] + pr)
+
+        logical_cols = []
+        resolutions = []
+        for sd in schema_descs:
+            lcid = int(sd["logical_column_id"])
+            logical_cols.append(
+                {
+                    "column_uuid": list(uuid.uuid4().bytes),
+                    "logical_column_id": lcid,
+                    "name": sd["name"],
+                    "logical_type_id": sd["logical_type_id"],
+                    "elem_dtype_id": sd["elem_dtype_id"],
+                    "flags": sd["flags"],
+                    "list_depth": sd["list_depth"],
+                    "shape": sd["shape"],
+                    "default_value_bytes": [],
+                }
+            )
+            resolutions.append(
+                {
+                    "logical_column_id": lcid,
+                    "layer_id": 0,
+                    "file_local_column_id": lcid,
+                    "flags": 0,
+                    "fallback_layer_id": 0,
+                    "fallback_file_local_column_id": 0,
+                }
+            )
+
+        seq = (int(existing_ref[0]["seq"]) + 1) if existing_ref is not None else 1
+        parents = [existing_ref[0]["snapshot_id"]] if existing_ref is not None else []
+        snap_id = _make_snapshot_id(seq, tx_id)
+
+        root_dict: dict[str, Any] = {
+            "tx_id": _hex_to_uuid_list(tx_id),
+            "meta": {
+                "snapshot_id": snap_id,
+                "seq": seq,
+                "parent_snapshot_ids": parents,
+                "rollback_of_snapshot_id": None,
+                "created_at_unix_ms": _now_unix_ms(),
+                "total_rows": total_rows,
+                "total_chunks": len(dir_entries),
+                "next_column_id": len(logical_cols),
+            },
+            "schema": {
+                "columns": logical_cols,
+                "group_layouts_json": "{}",
+                "pytree_spec_json": "{}",
+            },
+            "resolution": resolutions,
+            "base_pages": {
+                "page_row_prefix": prefix,
+                "page_hashes": page_hashes,
+            },
+            "sidecar_layers": [],
+            "selection_views": [],
+            "storage_namespaces": [],
+            "commit_meta": {
+                "message": message or "Initial ingest",
+                "author": author,
+                "metadata": list((metadata or {}).items()),
+            },
+        }
+
+        enc_key_id = key_id if key_id is not None else self._default_key_id
+        dek = self._dek_map[enc_key_id] if (enc_key_id and self._dek_map) else None
+        ldsm_bytes = rs.ldv2_encode_ldsm(json.dumps(root_dict), enc_key_id, dek)
+        store.put(f"snapshots/{snap_id}.ldm", ldsm_bytes, False)
+
+        lease.assert_and_renew_before_commit(new_ca_keys)
+        ref_bytes = _build_ref_json(
+            "branch",
+            bname,
+            snap_id,
+            seq,
+            parents,
+            tx_id,
+            ldsm_bytes,
+            root_dict["meta"]["created_at_unix_ms"],
+            message=message or "Initial ingest",
+            author=author,
+        )
+
+        if existing_ref is None:
+            try:
+                store.put_if_not_exists(f"refs/branches/{bname}", ref_bytes, True)
+            except rs.Ldv2CasConflictError as exc:
+                raise BranchExistsError(f"Branch {bname!r} was created concurrently") from exc
+            # Write HEAD marker AFTER refs/branches/main (Contract 2 §1!)
+            if bname == "main":
+                head_bytes = json.dumps({"format": "ldv2", "format_version": 1, "default_branch": "main"}).encode(
+                    "utf-8"
+                )
+                with contextlib.suppress(rs.Ldv2CasConflictError):
+                    store.put_if_not_exists("HEAD", head_bytes, False)
+        else:
+            try:
+                store.put_if_match(
+                    f"refs/branches/{bname}",
+                    ref_bytes,
+                    existing_ref[1].get("e_tag"),
+                    existing_ref[1].get("version"),
+                    True,
+                )
+            except rs.Ldv2CasConflictError as exc:
+                raise ConcurrentCommitConflictError(f"Concurrent overwrite on branch {bname!r}") from exc
+
+        return Snapshot(self, root_dict)
 
     # -------------------------------------------------------------------------
     # History, Diff, Verify, & GC (`log`, `diff`, `verify`, `gc`)
@@ -2819,3 +4147,39 @@ def _estimate_row_bytes(rec: dict[str, Any]) -> int:
         else:
             total += 8
     return max(total, 16)
+
+
+def _build_ldv2_streaming_dataset_cls() -> type:
+    """Lazily mix in ``torch.utils.data.IterableDataset`` only when streaming is used."""
+    existing = globals().get("Ldv2StreamingDataset")
+    if isinstance(existing, type):
+        return existing
+    try:
+        from torch.utils.data import IterableDataset as _TorchIterableDataset
+    except ImportError:  # pragma: no cover
+
+        class Ldv2StreamingDataset(_Ldv2StreamingDatasetBase):
+            pass
+
+    else:
+
+        class Ldv2StreamingDataset(_Ldv2StreamingDatasetBase, _TorchIterableDataset):  # type: ignore[no-redef]
+            pass
+
+    Ldv2StreamingDataset.__module__ = __name__
+    Ldv2StreamingDataset.__qualname__ = "Ldv2StreamingDataset"
+    globals()["Ldv2StreamingDataset"] = Ldv2StreamingDataset
+    return Ldv2StreamingDataset
+
+
+if TYPE_CHECKING:
+    from torch.utils.data import IterableDataset as _TorchIterableDataset
+
+    class Ldv2StreamingDataset(_Ldv2StreamingDatasetBase, _TorchIterableDataset):
+        pass
+
+
+def __getattr__(name: str) -> Any:
+    if name == "Ldv2StreamingDataset":
+        return _build_ldv2_streaming_dataset_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

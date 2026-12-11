@@ -22,8 +22,12 @@ from litdata.streaming.writer import BinaryWriter, _is_node_index_file, _is_work
 
 
 def is_complete_dataset(input_dir: str) -> bool:
-    """Return True when ``index.json`` exists (the dataset is ready to stream)."""
-    return os.path.isfile(os.path.join(input_dir, _INDEX_FILENAME))
+    """Return True when a v1 ``index.json`` or LDV2 repository ref exists (ready to stream)."""
+    if os.path.isfile(os.path.join(input_dir, _INDEX_FILENAME)):
+        return True
+    return os.path.isfile(os.path.join(input_dir, "refs", "branches", "main")) and os.path.isdir(
+        os.path.join(input_dir, "snapshots")
+    )
 
 
 def complete_dataset(input_dir: str) -> str:

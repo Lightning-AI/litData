@@ -1124,8 +1124,8 @@ pub fn decode_dir_page(bytes: &[u8]) -> Ldv2Result<DecodedDirPage> {
     }
 
     let mut offsets = Vec::with_capacity(cc + 1);
-    for c in bytes[offs_start..offs_end].chunks_exact(4) {
-        offsets.push(u32::from_le_bytes(c.try_into().unwrap()) as usize);
+    for c in bytes[offs_start..offs_end].as_chunks::<4>().0 {
+        offsets.push(u32::from_le_bytes(*c) as usize);
     }
     let stream = &bytes[expected_entries_off..bytes.len() - 4];
     if offsets[0] != 0 || *offsets.last().unwrap() != stream.len() {
@@ -1503,8 +1503,11 @@ pub fn decode_ldsv_page(
             }
             spans.push((e.weights_off, w_end));
             let mut ws = Vec::with_capacity(e.chunk_surviving_rows as usize);
-            for c in bytes[e.weights_off as usize..w_end as usize].chunks_exact(4) {
-                let v = f32::from_le_bytes(c.try_into().unwrap());
+            for c in bytes[e.weights_off as usize..w_end as usize]
+                .as_chunks::<4>()
+                .0
+            {
+                let v = f32::from_le_bytes(*c);
                 if !v.is_finite() || v < 0.0 {
                     return Err(Ldv2Error::InvalidFormat(
                         "LDSV weight is non-finite or negative".into(),

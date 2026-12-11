@@ -1209,6 +1209,17 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
             return
 
         if use_fast_batch:
+            ldv2_wi = getattr(worker_ds, "_ldv2_worker_iter", None)
+            if ldv2_wi is not None and not self._has_custom_collate and ldv2_wi.can_direct_tensor():
+                next_tensor = ldv2_wi.next_batch_tensor
+                while not cancel_ev.is_set() and not stop_ev.is_set():
+                    try:
+                        batch = next_tensor(batch_size, drop_last)
+                    except StopIteration:
+                        break
+                    if not self._put_item(q, batch):
+                        break
+                return
             next_batch = worker_ds._next_batch
             while not cancel_ev.is_set() and not stop_ev.is_set():
                 try:
@@ -2224,6 +2235,13 @@ class StreamingDataLoader(DataLoader):
 
     def _resolve_target_cuda_device(self) -> int | None:
         """Resolve the target CUDA device index on the main thread when entering ``__iter__``."""
+        if (
+            self._prefetch_device is None
+            and self._pinned_ring_size <= 0
+            and not self.pin_memory
+            and not self.pin_memory_device
+        ):
+            return None
         if not torch.cuda.is_available():
             return None
         if self._prefetch_device is not None and self._prefetch_device.type == "cuda":

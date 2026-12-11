@@ -2,6 +2,8 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 """LDV2 Storage & Data-Delivery Engine (`ld.DatasetRepo`, `ld.col`, & Contract 1–3 APIs)."""
 
+from typing import Any
+
 from litdata.ldv2.exceptions import (
     AmbiguousMergeBaseError,
     AmbiguousRefError,
@@ -31,7 +33,6 @@ from litdata.ldv2.repo import (
     Branch,
     DatasetRepo,
     DiffReport,
-    Ldv2StreamingDataset,
     Snapshot,
     Tag,
     Transaction,
@@ -86,3 +87,13 @@ __all__ = [
     "WriterLeaseExpiredError",
     "GcAbortedError",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "Ldv2StreamingDataset":
+        from litdata.ldv2 import repo as _repo_mod
+
+        cls = _repo_mod.Ldv2StreamingDataset
+        globals()["Ldv2StreamingDataset"] = cls
+        return cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

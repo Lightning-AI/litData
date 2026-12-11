@@ -164,6 +164,9 @@ pub struct ChunkWriteOptions {
     pub blob_ref_tables: Option<BlobRefTables>,
     /// Optional extra TLVs (e.g., for testing forward-compatibility with unknown tags).
     pub extra_tlvs: Vec<(u16, u16, Vec<u8>)>,
+    /// Whether `write_chunk_to_file` calls `fsync()` per shard before rename (default `true`;
+    /// set `false` during bulk parallel ingest where durability is committed at manifest publish).
+    pub sync_file: bool,
 }
 
 impl Default for ChunkWriteOptions {
@@ -183,6 +186,7 @@ impl Default for ChunkWriteOptions {
             user_metadata: Vec::new(),
             blob_ref_tables: None,
             extra_tlvs: Vec::new(),
+            sync_file: true,
         }
     }
 }
@@ -1417,7 +1421,9 @@ pub fn write_chunk_to_file(
     {
         let mut f = std::fs::File::create(&tmp_path)?;
         f.write_all(&written.bytes)?;
-        f.sync_all()?;
+        if opts.sync_file {
+            f.sync_all()?;
+        }
     }
     std::fs::rename(&tmp_path, path)?;
     Ok(written)

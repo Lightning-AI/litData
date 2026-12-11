@@ -482,6 +482,7 @@ def optimize(
     verbose: bool = True,
     broadcast_paths: bool = False,
     key_fn: Callable[[Any], Any] | None = None,
+    format: Literal["v1", "v2"] = "v1",
 ) -> None:
     """This function converts a dataset into chunks, possibly in a distributed way.
 
@@ -544,6 +545,8 @@ def optimize(
         key_fn: Optional callable ``sample -> key`` (str or int). When set, writes a ``keys/``
             sidecar mapping each key to its sample ``index`` (and chunk location) for
             ``dataset[key]`` / ``dataset_update``.
+        format: Output storage format: ``"v1"`` (default LitData v1 binary chunks) or ``"v2"``
+            (LDV2 versioned columnar ``.ld2`` repository).
     """
     _check_version_and_prompt_upgrade(__version__)
 
@@ -558,6 +561,42 @@ def optimize(
 
     if mode is not None and mode not in ["append", "overwrite"]:
         raise ValueError(f"The provided `mode` should be either `append` or `overwrite`. Found {mode}.")
+
+    if format == "v2":
+        if queue is not None:
+            raise ValueError("`format='v2'` does not support `queue` inputs; pass `inputs`.")
+        v2_inputs = inputs
+        assert v2_inputs is not None
+        import inspect
+
+        from litdata.ldv2.repo import DatasetRepo
+        from litdata.utilities.format import _convert_bytes_to_int
+
+        resolved_chunk_bytes = (
+            _convert_bytes_to_int(chunk_bytes) if isinstance(chunk_bytes, str) else int(chunk_bytes or 64 * 1024 * 1024)
+        )
+        is_gen = inspect.isgeneratorfunction(fn)
+
+        def _iter_v2_records() -> Any:
+            for inp in v2_inputs:
+                if is_gen:
+                    for item in fn(inp):
+                        yield item if isinstance(item, dict) else {"value": item}
+                else:
+                    item = fn(inp)
+                    yield item if isinstance(item, dict) else {"value": item}
+
+        repo = DatasetRepo(output_dir, storage_options=storage_options)
+        repo.optimize(
+            None,
+            _iter_v2_records(),
+            chunk_size=chunk_size,
+            chunk_bytes=resolved_chunk_bytes,
+            mode=mode or "overwrite",
+        )
+        return None
+    if format != "v1":
+        raise ValueError(f"Unsupported `format`: {format!r}. Expected 'v1' or 'v2'.")
 
     if isinstance(inputs, StreamingDataLoader) and batch_size is not None:
         raise ValueError("When providing a streaming dataloader, pass the batch_size to the dataloader directly.")

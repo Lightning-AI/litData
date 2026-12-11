@@ -761,39 +761,84 @@ def infer_and_pack_columns(
                     }
                 )
         elif isinstance(sample, list):
-            # Ragged 1D list of ints (e.g. token IDs)
-            offsets = [0]
-            buf = bytearray()
+            # Inspect first non-empty element across rows to distinguish list[bytes] / list[str] / list[int].
+            elem_sample: Any = None
             for v in raw_list:
-                items = [] if v is None else v
-                for x in items:
-                    buf.extend(struct.pack("<i", int(x)))
-                offsets.append(offsets[-1] + len(items))
-            rust_inputs.append(
-                {
-                    "column_id": cid,
-                    "name": name,
-                    "kind": "list_varlen",
-                    "elem_dtype_id": TYPE_I32,
-                    "list_depth": 1,
-                    "offset_levels": [offsets],
-                    "data": bytes(buf),
-                    "validity": validity_bmp,
-                    "codec_id": codec_id,
-                    "codec_param": codec_param,
-                }
-            )
-            schema_descs.append(
-                {
-                    "name": name,
-                    "logical_column_id": cid,
-                    "logical_type_id": TYPE_LIST,
-                    "elem_dtype_id": TYPE_I32,
-                    "flags": schema_flags,
-                    "list_depth": 1,
-                    "shape": [],
-                }
-            )
+                if v:
+                    elem_sample = v[0]
+                    break
+            if isinstance(elem_sample, (bytes, bytearray, memoryview, str)):
+                is_str_elem = isinstance(elem_sample, str)
+                elem_tid = TYPE_UTF8 if is_str_elem else TYPE_BINARY
+                lvl0 = [0]
+                lvl1 = [0]
+                buf = bytearray()
+                for v in raw_list:
+                    items = [] if v is None else v
+                    for x in items:
+                        b = x.encode("utf-8") if is_str_elem else bytes(x)
+                        buf.extend(b)
+                        lvl1.append(len(buf))
+                    lvl0.append(lvl0[-1] + len(items))
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "list_varlen",
+                        "elem_dtype_id": elem_tid,
+                        "list_depth": 1,
+                        "offset_levels": [lvl0, lvl1],
+                        "data": bytes(buf),
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_LIST,
+                        "elem_dtype_id": elem_tid,
+                        "flags": schema_flags,
+                        "list_depth": 1,
+                        "shape": [],
+                    }
+                )
+            else:
+                # Ragged 1D list of ints (e.g. token IDs)
+                offsets = [0]
+                buf = bytearray()
+                for v in raw_list:
+                    items = [] if v is None else v
+                    for x in items:
+                        buf.extend(struct.pack("<i", int(x)))
+                    offsets.append(offsets[-1] + len(items))
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "list_varlen",
+                        "elem_dtype_id": TYPE_I32,
+                        "list_depth": 1,
+                        "offset_levels": [offsets],
+                        "data": bytes(buf),
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_LIST,
+                        "elem_dtype_id": TYPE_I32,
+                        "flags": schema_flags,
+                        "list_depth": 1,
+                        "shape": [],
+                    }
+                )
         else:
             # Fallback: JSON-encoded UTF-8
             offsets = [0]
@@ -881,8 +926,23 @@ def decode_rust_column(
 
     if kind == "list_varlen":
         edtype = raw_col["elem_dtype_id"]
-        offsets = raw_col["offset_levels"][0]
+        levels = raw_col["offset_levels"]
+        offsets = levels[0]
         data = raw_col["data"]
+        if edtype in (TYPE_BINARY, TYPE_UTF8) and len(levels) >= 2:
+            byte_offs = levels[1]
+            is_utf8 = edtype == TYPE_UTF8
+            out = []
+            for i in range(num_rows):
+                if validity is not None and not validity[i]:
+                    out.append(None)
+                else:
+                    row_items = []
+                    for j in range(offsets[i], offsets[i + 1]):
+                        raw_item = data[byte_offs[j] : byte_offs[j + 1]]
+                        row_items.append(raw_item.decode("utf-8") if is_utf8 else raw_item)
+                    out.append(row_items)
+            return out
         np_dt = TYPE_ID_TO_NP_DTYPE[edtype]
         flat = np.frombuffer(data, dtype=np_dt)
         out = []

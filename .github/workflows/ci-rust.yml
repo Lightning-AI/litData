@@ -8,7 +8,9 @@ on:
       - "src/litdata/_rust.py"
       - "src/litdata/ldv2/**"
       - "src/litdata/streaming/rust_ingest.py"
+      - "src/litdata/streaming/serializers.py"
       - "tests/streaming/test_rust_accel.py"
+      - "tests/streaming/test_rust_serializers.py"
       - "tests/ldv2/**"
       - "tests/conformance/ldv2/**"
       - ".github/workflows/ci-rust.yml"
@@ -19,7 +21,9 @@ on:
       - "src/litdata/_rust.py"
       - "src/litdata/ldv2/**"
       - "src/litdata/streaming/rust_ingest.py"
+      - "src/litdata/streaming/serializers.py"
       - "tests/streaming/test_rust_accel.py"
+      - "tests/streaming/test_rust_serializers.py"
       - "tests/ldv2/**"
       - "tests/conformance/ldv2/**"
       - ".github/workflows/ci-rust.yml"
@@ -153,7 +157,7 @@ jobs:
           EXPECT_FREE_THREADED: ${{ endsWith(matrix.python-version, 't') && '1' || '0' }}
           PYTHON_GIL: ${{ endsWith(matrix.python-version, 't') && '0' || '1' }}
         run: |
-          uv pip install --no-index --find-links dist-wheels litdata-rs
+          uv pip install --no-cache --force-reinstall --no-deps dist-wheels/litdata_rs-*.whl
           uv pip install numpy
           python - <<'PY'
           import os, sys, tempfile
@@ -197,8 +201,8 @@ jobs:
           if python -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
             uv pip install zstd
           fi
-          LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py tests/conformance/ldv2/ tests/ldv2/
-          LITDATA_USE_RUST=0 pytest -q tests/streaming/test_rust_accel.py
+          LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py tests/streaming/test_rust_serializers.py tests/conformance/ldv2/ tests/ldv2/
+          LITDATA_USE_RUST=0 pytest -q tests/streaming/test_rust_accel.py tests/streaming/test_rust_serializers.py
 
   build-and-test-native:
     name: Build & test ${{ matrix.label }} wheel (Python ${{ matrix.python-version }})
@@ -265,8 +269,8 @@ jobs:
           PYTHON_GIL: ${{ endsWith(matrix.python-version, 't') && '0' || '1' }}
         run: |
           ls -lh rust/litdata-rs/dist/
-          uv pip install --no-index --find-links rust/litdata-rs/dist litdata-rs
-          uv pip install numpy
+          uv pip install --python "${{ steps.py.outputs.exe }}" --no-cache --force-reinstall --no-deps rust/litdata-rs/dist/litdata_rs-*.whl
+          uv pip install --python "${{ steps.py.outputs.exe }}" numpy
           "${{ steps.py.outputs.exe }}" - <<'PY'
           import os, sys, tempfile
           from pathlib import Path
@@ -309,8 +313,8 @@ jobs:
           if "${{ steps.py.outputs.exe }}" -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
             uv pip install zstd
           fi
-          LITDATA_USE_RUST=1 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py tests/conformance/ldv2/ tests/ldv2/
-          LITDATA_USE_RUST=0 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py
+          LITDATA_USE_RUST=1 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py tests/streaming/test_rust_serializers.py tests/conformance/ldv2/ tests/ldv2/
+          LITDATA_USE_RUST=0 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py tests/streaming/test_rust_serializers.py
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

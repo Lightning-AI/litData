@@ -25,8 +25,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ldv2::cache::NodeCache;
-use crate::ldv2::format::{generate_uuid_v4, uuid_to_hex, Ldv2Error, Ldv2Result};
+use crate::ldv2::crypto::KeyRing;
+use crate::ldv2::format::{
+    generate_uuid_v4, uuid_to_hex, FileTrailer, Ldv2Error, Ldv2Result, FILE_HEADER_SIZE,
+    FILE_TRAILER_SIZE, FOOTER_AUTH_TAG_SIZE,
+};
 use crate::ldv2::planner::{plan_ranges, ByteRange, RangePlannerConfig};
+use crate::ldv2::reader::{ChunkReaderV2, DecodedColumn};
 
 #[cfg(feature = "cloud")]
 use std::sync::Mutex;
@@ -92,19 +97,15 @@ fn fork_safe_runtime() -> Ldv2Result<&'static tokio::runtime::Runtime> {
 }
 
 // =============================================================================
-// Local POSIX Filesystem Safety Guard (NFS / FUSE / SMB statfs detection)
+// Local POSIX Filesystem Safety Guard (Unconditional FUSE Block + NFS/SMB Guard)
 // =============================================================================
 
 #[cfg(unix)]
-fn check_local_fs_safety(dir: &Path, allow_unsafe_local_fs: bool) -> Ldv2Result<()> {
-    if allow_unsafe_local_fs {
-        return Ok(());
-    }
-    // Walk up to the nearest existing ancestor so statfs works even before the directory is created.
+fn statfs_nearest_ancestor(dir: &Path) -> Ldv2Result<Option<(PathBuf, libc::statfs)>> {
     let mut probe = dir.to_path_buf();
     while !probe.exists() {
         if !probe.pop() {
-            return Ok(());
+            return Ok(None);
         }
     }
     let c_path = std::ffi::CString::new(probe.as_os_str().as_encoded_bytes())
@@ -112,28 +113,33 @@ fn check_local_fs_safety(dir: &Path, allow_unsafe_local_fs: bool) -> Ldv2Result<
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut st) };
     if rc != 0 {
-        return Ok(()); // best-effort when statfs unavailable
+        return Ok(None); // best-effort when statfs unavailable
     }
+    Ok(Some((probe, st)))
+}
+
+/// Unconditionally refuses writes on FUSE/autofs mounts (never bypassable by `allow_unsafe_local_fs`).
+#[cfg(unix)]
+pub(crate) fn check_not_fuse(dir: &Path) -> Ldv2Result<()> {
+    let Some((probe, st)) = statfs_nearest_ancestor(dir)? else {
+        return Ok(());
+    };
 
     #[cfg(target_os = "linux")]
     {
-        const NFS_SUPER_MAGIC: i64 = 0x6969;
         const FUSE_SUPER_MAGIC: i64 = 0x65735546;
-        const SMB_SUPER_MAGIC: i64 = 0x517B;
-        const CIFS_SUPER_MAGIC: i64 = 0xFF534D42;
-        const SMB2_SUPER_MAGIC: i64 = 0xFE534D42;
+        const FUSE_CTL_SUPER_MAGIC: i64 = 0x65735543;
+        const AUTOFS_SUPER_MAGIC: i64 = 0x0187;
         let ftype = st.f_type as i64;
         if matches!(
             ftype,
-            NFS_SUPER_MAGIC
-                | FUSE_SUPER_MAGIC
-                | SMB_SUPER_MAGIC
-                | CIFS_SUPER_MAGIC
-                | SMB2_SUPER_MAGIC
+            FUSE_SUPER_MAGIC | FUSE_CTL_SUPER_MAGIC | AUTOFS_SUPER_MAGIC
         ) {
             return Err(Ldv2Error::Io(format!(
-                "refusing local POSIX flock CAS on network/FUSE filesystem (f_type={ftype:#x}) at '{}'; \
-                 use an object-store URI or pass allow_unsafe_local_fs=True",
+                "refusing to write to FUSE/autofs filesystem (f_type={ftype:#x}) at '{}'; \
+                 LDV2 never writes through FUSE — use a direct object-store URI \
+                 (s3://, r2://, gs://, azure://), local NVMe, or a Lightning /teamspace/... \
+                 path resolved via _resolve_dir",
                 probe.display()
             )));
         }
@@ -144,13 +150,10 @@ fn check_local_fs_safety(dir: &Path, allow_unsafe_local_fs: bool) -> Ldv2Result<
         let fstype = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }
             .to_string_lossy()
             .to_ascii_lowercase();
-        if matches!(
-            fstype.as_str(),
-            "nfs" | "smbfs" | "afpfs" | "osxfuse" | "macfuse" | "fusefs"
-        ) {
+        if fstype.contains("fuse") || fstype == "autofs" {
             return Err(Ldv2Error::Io(format!(
-                "refusing local POSIX flock CAS on '{fstype}' filesystem at '{}'; \
-                 pass allow_unsafe_local_fs=True if single-writer",
+                "refusing to write to FUSE/autofs filesystem ('{fstype}') at '{}'; \
+                 LDV2 never writes through FUSE — use a direct object-store URI or local NVMe",
                 probe.display()
             )));
         }
@@ -160,7 +163,59 @@ fn check_local_fs_safety(dir: &Path, allow_unsafe_local_fs: bool) -> Ldv2Result<
 }
 
 #[cfg(not(unix))]
-fn check_local_fs_safety(_dir: &Path, _allow_unsafe_local_fs: bool) -> Ldv2Result<()> {
+pub(crate) fn check_not_fuse(_dir: &Path) -> Ldv2Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn check_local_fs_safety(dir: &Path, allow_unsafe_local_fs: bool) -> Ldv2Result<()> {
+    // Always refuse FUSE writes unconditionally — even when allow_unsafe_local_fs=True.
+    check_not_fuse(dir)?;
+    if allow_unsafe_local_fs {
+        return Ok(());
+    }
+    let Some((probe, st)) = statfs_nearest_ancestor(dir)? else {
+        return Ok(());
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        const NFS_SUPER_MAGIC: i64 = 0x6969;
+        const SMB_SUPER_MAGIC: i64 = 0x517B;
+        const CIFS_SUPER_MAGIC: i64 = 0xFF534D42;
+        const SMB2_SUPER_MAGIC: i64 = 0xFE534D42;
+        let ftype = st.f_type as i64;
+        if matches!(
+            ftype,
+            NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC
+        ) {
+            return Err(Ldv2Error::Io(format!(
+                "refusing local POSIX flock CAS on network filesystem (f_type={ftype:#x}) at '{}'; \
+                 use an object-store URI, or pass allow_unsafe_local_fs=True on fast single-writer NFS",
+                probe.display()
+            )));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let fstype = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if matches!(fstype.as_str(), "nfs" | "smbfs" | "afpfs") {
+            return Err(Ldv2Error::Io(format!(
+                "refusing local POSIX flock CAS on '{fstype}' filesystem at '{}'; \
+                 pass allow_unsafe_local_fs=True on fast single-writer NFS",
+                probe.display()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn check_local_fs_safety(_dir: &Path, _allow_unsafe_local_fs: bool) -> Ldv2Result<()> {
     Ok(())
 }
 
@@ -170,12 +225,19 @@ fn check_local_fs_safety(_dir: &Path, _allow_unsafe_local_fs: bool) -> Ldv2Resul
 
 struct LocalPosixStore {
     root: PathBuf,
+    allow_unsafe_local_fs: bool,
 }
 
 impl LocalPosixStore {
     fn open(root: PathBuf, allow_unsafe_local_fs: bool) -> Ldv2Result<Self> {
-        check_local_fs_safety(&root, allow_unsafe_local_fs)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            allow_unsafe_local_fs,
+        })
+    }
+
+    fn require_safe_write_fs(&self) -> Ldv2Result<()> {
+        check_local_fs_safety(&self.root, self.allow_unsafe_local_fs)
     }
 
     fn resolve(&self, rel: &str) -> Ldv2Result<PathBuf> {
@@ -189,6 +251,7 @@ impl LocalPosixStore {
     }
 
     fn lock_commit(&self) -> Ldv2Result<File> {
+        self.require_safe_write_fs()?;
         fs::create_dir_all(&self.root)?;
         let lock_path = self.root.join(".commit.lock");
         let f = OpenOptions::new()
@@ -263,6 +326,7 @@ impl LocalPosixStore {
     }
 
     fn atomic_write(&self, rel: &str, data: &[u8]) -> Ldv2Result<PutResultMeta> {
+        self.require_safe_write_fs()?;
         let dest = self.resolve(rel)?;
         let parent = dest.parent().unwrap_or(&self.root);
         fs::create_dir_all(parent)?;
@@ -361,6 +425,7 @@ impl LocalPosixStore {
     }
 
     fn delete(&self, rel: &str) -> Ldv2Result<()> {
+        self.require_safe_write_fs()?;
         let path = self.resolve(rel)?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -369,10 +434,48 @@ impl LocalPosixStore {
         }
     }
 
+    fn file_summary_stat_only(rel: &str, path: &Path) -> Ldv2Result<ObjectSummary> {
+        let md = fs::metadata(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Ldv2Error::NotFound(rel.to_string())
+            } else {
+                Ldv2Error::Io(e.to_string())
+            }
+        })?;
+        let mtime_dur = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        let mtime_ms = mtime_dur.as_millis() as i64;
+        #[cfg(unix)]
+        let stat_etag = {
+            use std::os::unix::fs::MetadataExt;
+            format!("\"{}:{}:{}\"", md.ino(), md.len(), mtime_dur.as_nanos())
+        };
+        #[cfg(not(unix))]
+        let stat_etag = format!("\"{}:{}\"", md.len(), mtime_dur.as_nanos());
+        Ok(ObjectSummary {
+            path: rel.to_string(),
+            size: md.len(),
+            last_modified_unix_ms: mtime_ms,
+            e_tag: Some(stat_etag),
+            version: None,
+        })
+    }
+
     fn list_prefix(&self, prefix: &str) -> Ldv2Result<Vec<ObjectSummary>> {
         let clean_prefix = prefix.trim_start_matches('/');
         let search_root = if clean_prefix.is_empty() {
             self.root.clone()
+        } else if clean_prefix.ends_with('/') {
+            // Trailing slash names a directory prefix strictly: if the directory does not
+            // exist, return immediately in O(1) instead of falling back to parent / repo root.
+            let p = self.root.join(clean_prefix);
+            if !p.is_dir() {
+                return Ok(Vec::new());
+            }
+            p
         } else {
             let p = self.root.join(clean_prefix);
             if p.is_dir() {
@@ -381,7 +484,7 @@ impl LocalPosixStore {
                 p.parent().unwrap_or(&self.root).to_path_buf()
             }
         };
-        if !search_root.exists() {
+        if !search_root.is_dir() {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -399,16 +502,21 @@ impl LocalPosixStore {
                 if name_s == ".commit.lock" || name_s == ".tmp" || name_s.starts_with(".tmp.") {
                     continue;
                 }
+                let Ok(rel_p) = path.strip_prefix(&self.root) else {
+                    continue;
+                };
+                let rel_s = rel_p.to_string_lossy().replace('\\', "/");
                 if path.is_dir() {
-                    stack.push(path);
-                } else if path.is_file() {
-                    if let Ok(rel_p) = path.strip_prefix(&self.root) {
-                        let rel_s = rel_p.to_string_lossy().replace('\\', "/");
-                        if rel_s.starts_with(clean_prefix) {
-                            if let Ok(sum) = Self::file_summary(&rel_s, &path, None) {
-                                out.push(sum);
-                            }
-                        }
+                    let rel_dir = format!("{rel_s}/");
+                    if clean_prefix.is_empty()
+                        || rel_dir.starts_with(clean_prefix)
+                        || clean_prefix.starts_with(&rel_dir)
+                    {
+                        stack.push(path);
+                    }
+                } else if path.is_file() && rel_s.starts_with(clean_prefix) {
+                    if let Ok(sum) = Self::file_summary_stat_only(&rel_s, &path) {
+                        out.push(sum);
                     }
                 }
             }
@@ -469,6 +577,40 @@ impl CloudObjectStore {
             opts.entry("aws_conditional_put".into())
                 .or_insert_with(|| "etag".into());
         } else if normalized_uri.starts_with("s3://") {
+            // Forward standard & Lightning Studio S3/R2 endpoint env vars when not explicitly passed.
+            if !opts.contains_key("endpoint") && !opts.contains_key("aws_endpoint") {
+                if let Ok(ep) = std::env::var("S3_ENDPOINT")
+                    .or_else(|_| std::env::var("AWS_ENDPOINT_URL_S3"))
+                    .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
+                {
+                    if !ep.is_empty() {
+                        if ep.starts_with("http://") {
+                            opts.entry("allow_http".into())
+                                .or_insert_with(|| "true".into());
+                        }
+                        if !ep.contains("amazonaws.com") {
+                            opts.entry("virtual_hosted_style_request".into())
+                                .or_insert_with(|| "false".into());
+                        }
+                        opts.insert("endpoint".into(), ep);
+                    }
+                }
+            }
+            if !opts.contains_key("region") && !opts.contains_key("aws_region") {
+                if let Ok(reg) =
+                    std::env::var("AWS_REGION").or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                {
+                    if !reg.is_empty() {
+                        opts.insert("region".into(), reg);
+                    }
+                } else if opts
+                    .get("endpoint")
+                    .or_else(|| opts.get("aws_endpoint"))
+                    .is_some_and(|e| e.contains("r2.cloudflarestorage.com"))
+                {
+                    opts.insert("region".into(), "auto".into());
+                }
+            }
             // Enable standard S3 native conditional PutObject (`If-None-Match` / `If-Match`)
             opts.entry("aws_conditional_put".into())
                 .or_insert_with(|| "etag".into());
@@ -798,6 +940,14 @@ impl Ldv2Store {
         matches!(self.backend, StoreBackend::Local(_))
     }
 
+    pub fn check_write_safety(&self) -> Ldv2Result<()> {
+        match &self.backend {
+            StoreBackend::Local(l) => l.require_safe_write_fs(),
+            #[cfg(feature = "cloud")]
+            StoreBackend::Cloud(_) => Ok(()),
+        }
+    }
+
     pub fn cache(&self) -> Option<&Arc<NodeCache>> {
         self.cache.as_ref()
     }
@@ -825,6 +975,249 @@ impl Ldv2Store {
             #[cfg(feature = "cloud")]
             StoreBackend::Cloud(c) => c.get_range(rel, start, end),
         }
+    }
+
+    fn get_ranges_raw(&self, rel: &str, ranges: &[ByteRange]) -> Ldv2Result<Vec<Vec<u8>>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.backend {
+            StoreBackend::Local(l) => {
+                let mut v = Vec::with_capacity(ranges.len());
+                for r in ranges {
+                    v.push(l.get_range(rel, r.start, r.end)?);
+                }
+                Ok(v)
+            }
+            #[cfg(feature = "cloud")]
+            StoreBackend::Cloud(c) => c.get_ranges(rel, ranges),
+        }
+    }
+
+    /// Contract 3 §1.2 Range-Planned Remote Column Projection:
+    /// - Hits NVMe `NodeCache` with 0 HTTP requests if the full chunk is already cached.
+    /// - For chunks > 128 KiB, fetches only the 64B header + tail footer (1 coalesced HTTP/2 call),
+    ///   plans exact column byte ranges via `plan_ranges`, and:
+    ///   - if requested columns cover `< 70%` of the chunk, fetches ONLY the needed column byte
+    ///     ranges over parallel HTTP/2 `Range:` GETs (skipping unused columns completely!);
+    ///   - if `>= 70%`, collapses to 1 full-chunk GET (populating `NodeCache` if configured).
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_chunk_columns_remote(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        chunk_bytes_hint: u64,
+        col_flids: &[usize],
+        fallback_names: &[String],
+        row_indices: Option<&[u32]>,
+        key_ring: Option<&KeyRing>,
+    ) -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
+        let decode_from_reader = |reader: &ChunkReaderV2| -> Ldv2Result<Vec<DecodedColumn>> {
+            let names: Vec<&str> = col_flids
+                .iter()
+                .enumerate()
+                .map(|(i, &flid)| {
+                    if flid < reader.column_names.len() {
+                        reader.column_names[flid].as_str()
+                    } else {
+                        fallback_names.get(i).map(|s| s.as_str()).unwrap_or("")
+                    }
+                })
+                .collect();
+            match row_indices {
+                Some(rows) => reader.take_columns_rows(&names, rows),
+                None => reader.read_columns(&names),
+            }
+        };
+
+        // 1. Fast NVMe NodeCache full-chunk hit -> ZERO HTTP requests!
+        if let Some(cache) = &self.cache {
+            if let Some(full) = cache.try_get_exact(cache_key)? {
+                let reader = ChunkReaderV2::open_bytes(full, key_ring)?;
+                let cols = decode_from_reader(&reader)?;
+                return Ok((cols, 0, 0));
+            }
+        }
+
+        let chunk_bytes = if chunk_bytes_hint > 0 {
+            chunk_bytes_hint
+        } else {
+            self.head(rel)?.size
+        };
+
+        // 2. Small chunks (<= 128 KiB) or caller requesting all columns: single full-chunk GET.
+        if chunk_bytes <= 128 * 1024 || col_flids.is_empty() {
+            let full = self.get_immutable_cached(rel, cache_key)?;
+            let fetched = full.len() as u64;
+            let reader = ChunkReaderV2::open_bytes(full, key_ring)?;
+            let cols = decode_from_reader(&reader)?;
+            return Ok((cols, fetched, 1));
+        }
+
+        // 3. Fetch 64B FileHeader + <=8 KiB tail (typical LDV2 footer is ~1-2 KiB; larger footers fetch remainder).
+        const TAIL_PROBE: u64 = 8 * 1024;
+        let tail_start = chunk_bytes.saturating_sub(TAIL_PROBE);
+        let hdr_cache_key = format!("hdr:{cache_key}");
+        let mut bytes_fetched: u64 = 0;
+        let mut http_reqs: usize = 0;
+
+        let (hdr_bytes, mut tail_off, mut tail_bytes) = if let Some(cache) = &self.cache {
+            if let Some(packed) = cache.try_get_exact(&hdr_cache_key)? {
+                if packed.len() >= FILE_HEADER_SIZE + 8 {
+                    let h = packed[..FILE_HEADER_SIZE].to_vec();
+                    let t_off = u64::from_le_bytes(
+                        packed[FILE_HEADER_SIZE..FILE_HEADER_SIZE + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let t_buf = packed[FILE_HEADER_SIZE + 8..].to_vec();
+                    (h, t_off, t_buf)
+                } else {
+                    let bufs = self.get_ranges_raw(
+                        rel,
+                        &[
+                            ByteRange::new(0, FILE_HEADER_SIZE as u64),
+                            ByteRange::new(tail_start, chunk_bytes),
+                        ],
+                    )?;
+                    bytes_fetched += (bufs[0].len() + bufs[1].len()) as u64;
+                    http_reqs += 2;
+                    (bufs[0].clone(), tail_start, bufs[1].clone())
+                }
+            } else {
+                let bufs = self.get_ranges_raw(
+                    rel,
+                    &[
+                        ByteRange::new(0, FILE_HEADER_SIZE as u64),
+                        ByteRange::new(tail_start, chunk_bytes),
+                    ],
+                )?;
+                bytes_fetched += (bufs[0].len() + bufs[1].len()) as u64;
+                http_reqs += 2;
+                (bufs[0].clone(), tail_start, bufs[1].clone())
+            }
+        } else {
+            let bufs = self.get_ranges_raw(
+                rel,
+                &[
+                    ByteRange::new(0, FILE_HEADER_SIZE as u64),
+                    ByteRange::new(tail_start, chunk_bytes),
+                ],
+            )?;
+            bytes_fetched += (bufs[0].len() + bufs[1].len()) as u64;
+            http_reqs += 2;
+            (bufs[0].clone(), tail_start, bufs[1].clone())
+        };
+
+        // Ensure complete footer is inside `tail_bytes` (only triggers when footer > 64 KiB).
+        if tail_bytes.len() >= FILE_TRAILER_SIZE {
+            let trailer =
+                FileTrailer::from_le_bytes(&tail_bytes[tail_bytes.len() - FILE_TRAILER_SIZE..])?;
+            let tail_overhead = if trailer.has_auth_tag() {
+                (FILE_TRAILER_SIZE + FOOTER_AUTH_TAG_SIZE) as u64
+            } else {
+                FILE_TRAILER_SIZE as u64
+            };
+            let needed_footer_off = chunk_bytes
+                .saturating_sub(tail_overhead)
+                .saturating_sub(trailer.footer_len as u64);
+            if needed_footer_off < tail_off {
+                let extra = self.get_range(rel, needed_footer_off, tail_off)?;
+                bytes_fetched += extra.len() as u64;
+                http_reqs += 1;
+                let mut combined = Vec::with_capacity(extra.len() + tail_bytes.len());
+                combined.extend_from_slice(&extra);
+                combined.extend_from_slice(&tail_bytes);
+                tail_off = needed_footer_off;
+                tail_bytes = combined;
+            }
+        }
+
+        // Persist tiny header+footer in NodeCache if configured and we just fetched it.
+        if bytes_fetched > 0 {
+            if let Some(cache) = &self.cache {
+                let mut packed = Vec::with_capacity(FILE_HEADER_SIZE + 8 + tail_bytes.len());
+                packed.extend_from_slice(&hdr_bytes);
+                packed.extend_from_slice(&tail_off.to_le_bytes());
+                packed.extend_from_slice(&tail_bytes);
+                let _ = cache.get_or_fetch_exact(&hdr_cache_key, || Ok(packed));
+            }
+        }
+
+        let header_reader = ChunkReaderV2::open_sparse(
+            chunk_bytes,
+            vec![(0, hdr_bytes.clone()), (tail_off, tail_bytes.clone())],
+            key_ring,
+        )?;
+
+        // Resolve requested column indices against the parsed footer schema.
+        let mut resolved_indices = Vec::with_capacity(col_flids.len());
+        for (i, &flid) in col_flids.iter().enumerate() {
+            if flid < header_reader.columns.len() {
+                resolved_indices.push(flid);
+            } else if let Some(name) = fallback_names.get(i) {
+                if let Some(&idx) = header_reader.name_to_index.get(name) {
+                    resolved_indices.push(idx);
+                }
+            }
+        }
+
+        let needed_ranges = header_reader.column_byte_ranges(&resolved_indices)?;
+        if needed_ranges.is_empty() {
+            let cols = decode_from_reader(&header_reader)?;
+            return Ok((cols, bytes_fetched, http_reqs));
+        }
+
+        let plan = plan_ranges(&needed_ranges, chunk_bytes, RangePlannerConfig::default());
+        if plan.collapsed_to_full_object {
+            // Requested columns cover >= 70% of chunk -> single full-chunk GET (warms NodeCache!).
+            let full = self.get_immutable_cached(rel, cache_key)?;
+            bytes_fetched += full.len() as u64;
+            http_reqs += 1;
+            let reader = ChunkReaderV2::open_bytes(full, key_ring)?;
+            let cols = decode_from_reader(&reader)?;
+            return Ok((cols, bytes_fetched, http_reqs));
+        }
+
+        // Sparse column projection -> fetch ONLY coalesced needed byte ranges!
+        let mut segments = Vec::with_capacity(2 + plan.ranges.len());
+        segments.push((0u64, hdr_bytes));
+        segments.push((tail_off, tail_bytes));
+
+        if let Some(cache) = &self.cache {
+            let mut misses: Vec<ByteRange> = Vec::new();
+            let mut hit_segs: Vec<(u64, Vec<u8>)> = Vec::new();
+            for r in &plan.ranges {
+                let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
+                if let Some(hit) = cache.try_get_exact(&sk)? {
+                    hit_segs.push((r.start, hit));
+                } else {
+                    misses.push(*r);
+                }
+            }
+            segments.extend(hit_segs);
+            if !misses.is_empty() {
+                let fetched_bufs = self.get_ranges_raw(rel, &misses)?;
+                http_reqs += misses.len();
+                for (r, buf) in misses.into_iter().zip(fetched_bufs) {
+                    bytes_fetched += buf.len() as u64;
+                    let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
+                    let _ = cache.get_or_fetch_exact(&sk, || Ok(buf.clone()));
+                    segments.push((r.start, buf));
+                }
+            }
+        } else {
+            let fetched_bufs = self.get_ranges_raw(rel, &plan.ranges)?;
+            http_reqs += plan.ranges.len();
+            for (r, buf) in plan.ranges.into_iter().zip(fetched_bufs) {
+                bytes_fetched += buf.len() as u64;
+                segments.push((r.start, buf));
+            }
+        }
+
+        let sparse_reader = ChunkReaderV2::open_sparse(chunk_bytes, segments, key_ring)?;
+        let cols = decode_from_reader(&sparse_reader)?;
+        Ok((cols, bytes_fetched, http_reqs))
     }
 
     /// Executes Contract 3 §1.2 Range Planner coalescing + parallel HTTP/2 `object_store::get_ranges`

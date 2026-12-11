@@ -15,6 +15,7 @@ pub mod ldv2;
 pub mod packer;
 #[cfg(feature = "python")]
 mod pybuf;
+pub mod serializers;
 
 #[cfg(feature = "python")]
 mod py_module {
@@ -94,6 +95,9 @@ mod py_module {
 
         // LDV2 Storage Engine (Contracts 1, 2, 3)
         ldv2::py_bindings::register_ldv2_module(m)?;
+
+        // High-ROI Rust Serializer Accelerations
+        serializers::py_bindings::register_serializers_module(m)?;
 
         Ok(())
     }

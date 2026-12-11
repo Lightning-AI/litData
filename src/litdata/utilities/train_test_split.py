@@ -47,6 +47,9 @@ def train_test_split(
     if sum(splits) > 1:
         raise ValueError("Splits' sum must be less than 1.")
 
+    if getattr(streaming_dataset, "_ldv2_delegate", None) is not None:
+        return _ldv2_train_test_split(streaming_dataset, splits, seed=seed, shuffle=shuffle)
+
     # we need subsampled chunk filenames, original chunk file, and subsampled_roi
 
     dummy_streaming_dataset = deepcopy_dataset(streaming_dataset)
@@ -104,6 +107,8 @@ def train_test_split(
 
 def subset_dataset(streaming_dataset: StreamingDataset, indices: Sequence[int] | slice) -> StreamingDataset:
     """Return a copy of ``streaming_dataset`` restricted to ``indices`` (global item order)."""
+    if getattr(streaming_dataset, "_ldv2_delegate", None) is not None:
+        return _ldv2_subset_dataset(streaming_dataset, indices)
     new_dataset = deepcopy_dataset(streaming_dataset)
 
     if len(new_dataset.subsampled_files) != len(new_dataset.region_of_interest):
@@ -154,7 +159,104 @@ def subset_dataset(streaming_dataset: StreamingDataset, indices: Sequence[int] |
     return new_dataset
 
 
+def _clone_ldv2_streaming_dataset(
+    streaming_dataset: StreamingDataset,
+    selection: list[tuple[int, list[int] | None]],
+) -> StreamingDataset:
+    import copy
+
+    assert streaming_dataset._ldv2_delegate is not None
+    clone = copy.copy(streaming_dataset)
+    del_clone = streaming_dataset._ldv2_delegate.clone_for_worker()
+    del_clone._subsample = 1.0
+    del_clone._chunk_row_selection = selection
+    del_clone._chunk_index_cache = None
+    clone._ldv2_delegate = del_clone
+    clone._ldv2_shared_plan = None
+    clone._ldv2_worker_iter = None
+    clone.reset()
+    return clone
+
+
+def _ldv2_train_test_split(
+    streaming_dataset: StreamingDataset,
+    splits: list[float],
+    *,
+    seed: int = 42,
+    shuffle: bool = True,
+) -> list[StreamingDataset]:
+    assert streaming_dataset._ldv2_delegate is not None
+    meta = streaming_dataset._ldv2_delegate._ensure_chunk_index()
+    entries = meta["entries"]
+    chunk_items: list[tuple[int, int, int]] = []  # (base_idx, start_offset, end_offset)
+    total_len = 0
+    for idx, (_, _, ent, surviving, _) in enumerate(entries):
+        n = len(surviving) if surviving is not None else int(ent["num_rows"])
+        if n > 0:
+            chunk_items.append((idx, 0, n))
+            total_len += n
+
+    if shuffle and len(chunk_items) > 1:
+        rng = np.random.RandomState([seed])
+        perm = rng.permutation(len(chunk_items))
+        chunk_items = [chunk_items[int(i)] for i in perm]
+
+    item_counts = [int(total_len * s) for s in splits]
+    if any(c == 0 for c in item_counts):
+        logging.warning("Warning: some splits are having item count 0, this will lead to empty datasets")
+
+    out: list[StreamingDataset] = []
+    remaining = list(chunk_items)
+    for target in item_counts:
+        sel: list[tuple[int, list[int] | None]] = []
+        need = target
+        next_remaining: list[tuple[int, int, int]] = []
+        for idx, start, end in remaining:
+            avail = end - start
+            if need <= 0:
+                next_remaining.append((idx, start, end))
+            elif avail <= need:
+                sel.append((idx, None if start == 0 else list(range(start, end))))
+                need -= avail
+            else:
+                sel.append((idx, list(range(start, start + need))))
+                next_remaining.append((idx, start + need, end))
+                need = 0
+        remaining = next_remaining
+        out.append(_clone_ldv2_streaming_dataset(streaming_dataset, sel))
+    return out
+
+
+def _ldv2_subset_dataset(streaming_dataset: StreamingDataset, indices: Sequence[int] | slice) -> StreamingDataset:
+    assert streaming_dataset._ldv2_delegate is not None
+    meta = streaming_dataset._ldv2_delegate._ensure_chunk_index()
+    begins: list[int] = meta["begins"]
+    total_len = int(meta["total_rows"])
+    if isinstance(indices, slice):
+        indices = range(*indices.indices(total_len))
+    if any(idx < 0 or idx >= total_len for idx in indices):
+        raise ValueError(f"Subset indices must be in [0, {total_len - 1}] for the provided dataset.")
+
+    sel: list[tuple[int, list[int] | None]] = []
+    for idx in indices:
+        chunk_idx = bisect_right(begins, idx) - 1
+        rel = idx - begins[chunk_idx]
+        if sel and sel[-1][0] == chunk_idx and sel[-1][1] is not None:
+            sel[-1][1].append(rel)
+        else:
+            sel.append((chunk_idx, [rel]))
+    return _clone_ldv2_streaming_dataset(streaming_dataset, sel)
+
+
 def deepcopy_dataset(dataset: Any) -> Any:
+    if getattr(dataset, "_ldv2_delegate", None) is not None:
+        import copy
+
+        copied = copy.copy(dataset)
+        copied._ldv2_delegate = dataset._ldv2_delegate.clone_for_worker()
+        copied._ldv2_shared_plan = None
+        copied._ldv2_worker_iter = None
+        return copied
     has_cache = dataset.cache is not None
     if has_cache:
         original_prepare_thread = dataset.cache._reader._prepare_thread

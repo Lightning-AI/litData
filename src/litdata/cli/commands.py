@@ -64,8 +64,38 @@ def register_optimize_subcommand(subparser: _SubParsersAction) -> None:
     optimize_parser.set_defaults(func=optimize_dataset)
 
 
+def register_repo_subcommand(subparser: _SubParsersAction) -> None:
+    """Add the LDV2 ``repo`` subcommand group to the main ``litdata`` CLI."""
+    import argparse
+
+    from litdata.ldv2 import cli as ldv2_cli
+
+    repo_parser = subparser.add_parser(
+        "repo",
+        help="LDV2 dataset repository commands (info, log, diff, branch, tag, rollback, verify, gc, inspect).",
+        formatter_class=LitFormatter,
+    )
+    repo_parser.add_argument(
+        "repo_args",
+        nargs=argparse.REMAINDER,
+        help="Subcommand and arguments passed to the LDV2 CLI (e.g. `litdata repo log <uri>`).",
+    )
+
+    def _run_repo(args: argparse.Namespace) -> None:
+        raw = list(getattr(args, "repo_args", []) or [])
+        if not raw or raw[0] in ("-h", "--help"):
+            ldv2_cli.build_parser().print_help()
+            return
+        rc = ldv2_cli.main(raw)
+        if rc != 0:
+            raise SystemExit(rc)
+
+    repo_parser.set_defaults(func=_run_repo)
+
+
 # List containing references to all functions that register subcommands
 COMMAND_REGISTRY = [
     register_cache_subcommand,
     register_optimize_subcommand,
+    register_repo_subcommand,
 ]

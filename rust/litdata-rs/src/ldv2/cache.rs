@@ -21,6 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_os = "linux"))]
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -29,6 +30,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::ldv2::format::{generate_uuid_v4, uuid_to_hex, Ldv2Error, Ldv2Result};
 use crate::ldv2::manifest::blake3_128;
+use crate::ldv2::store::check_not_fuse;
 
 pub const CACHE_FOOTER_MAGIC: [u8; 4] = *b"LDCB";
 pub const CACHE_FOOTER_VER_FLAGS: u32 = 1;
@@ -210,6 +212,7 @@ impl NodeCache {
         block_size: u64,
         max_bytes: u64,
     ) -> Ldv2Result<Self> {
+        check_not_fuse(base_dir)?;
         #[cfg(unix)]
         let user_tag = format!("u{}", unsafe { libc::geteuid() });
         #[cfg(not(unix))]
@@ -309,6 +312,19 @@ impl NodeCache {
         }
         fs::rename(&tmp_path, path)?;
         Ok(())
+    }
+
+    /// Lock-free verified lookup of a cached entry without fetching on miss.
+    pub fn try_get_exact(&self, cache_key: &str) -> Ldv2Result<Option<Vec<u8>>> {
+        let key_hash = blake3_128(cache_key.as_bytes());
+        let path = self.entry_path(&key_hash);
+        if let Some(hit) = self.read_verified_entry(&path)? {
+            self.stats
+                .cache_hit_bytes
+                .fetch_add(hit.len() as u64, Ordering::Relaxed);
+            return Ok(Some(hit));
+        }
+        Ok(None)
     }
 
     /// Fetches a whole immutable object (e.g. `LDSM`, `LDPG`, `LDSV`) or exact small span with
