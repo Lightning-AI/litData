@@ -72,6 +72,7 @@ def register_repo_subcommand(subparser: _SubParsersAction) -> None:
 
     repo_parser = subparser.add_parser(
         "repo",
+        add_help=False,
         help="LDV2 dataset repository commands (info, log, diff, branch, tag, rollback, verify, gc, inspect).",
         formatter_class=LitFormatter,
     )

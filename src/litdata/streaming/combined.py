@@ -273,43 +273,7 @@ def _avg_bytes_from_chunks_config(dataset: Any) -> float | None:
     """Read average bytes per sample from a ``StreamingDataset``'s metadata (zero data I/O)."""
     if not isinstance(dataset, StreamingDataset):
         return None
-    if getattr(dataset, "_ldv2_delegate", None) is not None:
-        try:
-            delegate = dataset._ldv2_delegate
-            snap = delegate._repo.snapshot(delegate._snapshot_id)
-            total_rows = int(snap.total_rows)
-            total_bytes = int(snap.total_bytes)
-            if total_rows > 0 and total_bytes > 0:
-                return total_bytes / total_rows
-        except Exception:
-            return None
-        return None
-    config = None
-    if dataset.cache is not None and getattr(dataset.cache, "_reader", None) is not None:
-        config = getattr(dataset.cache._reader, "config", None)
-    if config is None:
-        try:
-            cache = dataset._create_cache(worker_env=_WorkerEnv.detect())
-            if getattr(cache, "_reader", None) is not None:
-                config = getattr(cache._reader, "config", None)
-        except Exception:
-            config = None
-    if config is None:
-        return None
-    try:
-        chunks = getattr(config, "_chunks", None)
-        intervals = config.intervals
-        total_items = int(intervals[-1][-1]) if intervals else 0
-        catalog_total = getattr(chunks, "total_bytes", None)
-        if isinstance(catalog_total, int):
-            total_bytes = catalog_total
-        else:
-            total_bytes = sum(int(c.get("chunk_bytes", 0)) for c in (chunks or []))
-        if total_items > 0 and total_bytes > 0:
-            return total_bytes / total_items
-    except Exception:
-        return None
-    return None
+    return dataset.avg_bytes_per_sample()
 
 
 def estimate_tokens_per_byte(
@@ -788,19 +752,7 @@ def _build_dataset_lane_plan(
 ) -> tuple[LogicalLanePlan, Callable[[int, int, list[int] | None, bool], Any]]:
     """Build a :class:`LogicalLanePlan` + O(1) item reader for a StreamingDataset or indexable sequence."""
     if isinstance(dataset, StreamingDataset):
-        if getattr(dataset, "_ldv2_delegate", None) is not None:
-            intervals = dataset._ldv2_delegate.get_chunk_intervals()
-        else:
-            if dataset.cache is None:
-                forced_env = getattr(dataset, "_forced_worker_env", None)
-                dataset.worker_env = forced_env if forced_env is not None else _WorkerEnv.detect()
-                dataset.cache = dataset._create_cache(worker_env=dataset.worker_env)
-                dataset.shuffler = dataset._create_shuffler(dataset.cache)
-            # Sequential lane reads should prefetch full chunks via PrepareChunksThread, not per-item range GETs.
-            dataset.on_demand_bytes = False
-            if getattr(dataset.cache, "_reader", None) is not None:
-                dataset.cache._reader.on_demand_bytes = False
-            intervals = dataset.cache.get_chunk_intervals()
+        intervals = dataset.chunk_intervals()
         plan = LogicalLanePlan(
             intervals,
             num_lanes=num_lanes,

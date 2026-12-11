@@ -13,7 +13,7 @@ from litdata.ldv2.repo import DatasetRepo
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="litdata", description="LitData LDV2 dataset CLI")
+    p = argparse.ArgumentParser(prog="litdata repo", description="LitData LDV2 dataset CLI")
     sub = p.add_subparsers(dest="command", required=True)
 
     # info

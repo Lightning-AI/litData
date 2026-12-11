@@ -1,0 +1,1239 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+"""Mutable ``Branch`` and atomic metadata ``Transaction`` handles for LDV2 repositories."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import threading
+import uuid
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from litdata._rust import require_ldv2_rs
+from litdata.ldv2._helpers import (
+    _ZERO_HASH,
+    _ZERO_HASH_HEX,
+    _hex_to_uuid_list,
+    _merge_schema_descs,
+    _uuid_list_to_hex,
+)
+from litdata.ldv2.exceptions import (
+    ConcurrentCommitConflictError,
+    SchemaEvolutionError,
+    ViewExistsError,
+)
+from litdata.ldv2.leases import ReaderLease, WriterLease
+from litdata.ldv2.merge import _compute_three_way_merge
+from litdata.ldv2.snapshot import Snapshot, Tag
+from litdata.ldv2.types import (
+    COL_SCHEMA_FLAG_NULLABLE,
+    COL_SCHEMA_FLAG_TOMBSTONED,
+    SAFE_WIDENINGS,
+    TYPE_FIXED_TENSOR,
+    TYPE_NAME_TO_ID,
+    TYPE_VAR_TENSOR,
+    ColumnExpr,
+    infer_and_pack_columns,
+    validate_ref_name,
+)
+
+if TYPE_CHECKING:
+    from litdata.ldv2.repo import DatasetRepo
+    from litdata.ldv2.stream import Ldv2StreamingDataset
+
+rs = require_ldv2_rs()
+
+
+class Transaction:
+    """Batches multiple metadata mutations (`rename_columns`, `drop_columns`, `cast_columns`)
+    into ONE atomic `LDSM` snapshot commit on `__exit__`.
+    """
+
+    def __init__(
+        self, branch: Branch, message: str = "", author: str = "", metadata: dict[str, str] | None = None
+    ) -> None:
+        self._branch = branch
+        self._message = message
+        self._author = author
+        self._metadata = metadata or {}
+        self._ops: list[tuple[str, Any]] = []
+        self.committed_snapshot: Snapshot | None = None
+
+    def rename_columns(self, mapping: dict[str, str]) -> Transaction:
+        self._ops.append(("rename", dict(mapping)))
+        return self
+
+    def drop_columns(self, names: list[str] | Iterable[str]) -> Transaction:
+        self._ops.append(("drop", list(names)))
+        return self
+
+    def cast_columns(self, mapping: dict[str, str | int]) -> Transaction:
+        self._ops.append(("cast", dict(mapping)))
+        return self
+
+    def __enter__(self) -> Transaction:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None or not self._ops:
+            return
+        self.committed_snapshot = self._branch._apply_metadata_ops(
+            self._ops, message=self._message, author=self._author, metadata=self._metadata
+        )
+
+
+# =============================================================================
+# Branch (Mutable Ref Cursor)
+# =============================================================================
+
+
+class Branch:
+    """Mutable branch cursor supporting atomic CAS commits, auto-rebase, sidecars, views, merge, & rollback."""
+
+    def __init__(self, repo: DatasetRepo, name: str) -> None:
+        self._repo = repo
+        self.name = validate_ref_name(name, kind="branch")
+
+    def head_ref(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        return self._repo._read_branch_ref_or_deleted(self.name)
+
+    def snapshot(self) -> Snapshot:
+        ref_doc, _ = self.head_ref()
+        return self._repo.snapshot(ref_doc["snapshot_id"])
+
+    def take(
+        self,
+        indices: list[int] | Iterable[int],
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+    ) -> dict[str, list[Any]]:
+        return self.snapshot().take(indices, columns=columns, view=view)
+
+    def head(
+        self,
+        n: int = 5,
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+    ) -> dict[str, list[Any]]:
+        return self.snapshot().head(n, columns=columns, view=view)
+
+    def stream(
+        self,
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        shuffle: bool = False,
+        seed: int = 42,
+        leases: str | bool = "auto",
+    ) -> Ldv2StreamingDataset:
+        return self.snapshot().stream(columns=columns, view=view, shuffle=shuffle, seed=seed, leases=leases)
+
+    def transaction(
+        self,
+        message: str = "",
+        *,
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+    ) -> Transaction:
+        return Transaction(self, message=message, author=author, metadata=metadata)
+
+    def rename_columns(
+        self,
+        mapping: dict[str, str],
+        *,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+    ) -> Snapshot:
+        return self._apply_metadata_ops(
+            [("rename", dict(mapping))],
+            message=message or f"Rename columns {mapping}",
+            author=author,
+            metadata=metadata,
+        )
+
+    def drop_columns(
+        self,
+        names: list[str] | Iterable[str],
+        *,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+    ) -> Snapshot:
+        name_list = list(names)
+        return self._apply_metadata_ops(
+            [("drop", name_list)],
+            message=message or f"Drop columns {name_list}",
+            author=author,
+            metadata=metadata,
+        )
+
+    def cast_columns(
+        self,
+        mapping: dict[str, str | int],
+        *,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+    ) -> Snapshot:
+        return self._apply_metadata_ops(
+            [("cast", dict(mapping))],
+            message=message or f"Cast columns {mapping}",
+            author=author,
+            metadata=metadata,
+        )
+
+    def _apply_metadata_ops(
+        self,
+        ops: list[tuple[str, Any]],
+        *,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+    ) -> Snapshot:
+        self._repo._ensure_cas_verified()
+        ref_doc, ref_meta = self.head_ref()
+        base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
+        tx_id = uuid.uuid4().hex
+
+        with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+            new_root = json.loads(json.dumps(base_snap._root))
+            cols = new_root["schema"]["columns"]
+
+            for op_kind, arg in ops:
+                if op_kind == "rename":
+                    active_names = {c["name"] for c in cols if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0}
+                    if len(set(arg.values())) != len(arg):
+                        raise SchemaEvolutionError(f"Duplicate rename target column names in {arg!r}")
+                    remaining_active = active_names - set(arg.keys())
+                    for old_n, new_n in arg.items():
+                        if old_n not in active_names:
+                            raise SchemaEvolutionError(f"Cannot rename missing column {old_n!r}")
+                        if new_n in remaining_active:
+                            raise SchemaEvolutionError(f"Rename target {new_n!r} already exists")
+                    for c in cols:
+                        if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] in arg:
+                            c["name"] = arg[c["name"]]
+                elif op_kind == "drop":
+                    for target in arg:
+                        found = False
+                        for c in cols:
+                            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == target:
+                                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
+                                found = True
+                                break
+                        if not found:
+                            raise SchemaEvolutionError(f"Cannot drop missing column {target!r}")
+                elif op_kind == "cast":
+                    for col_name, target_spec in arg.items():
+                        if isinstance(target_spec, str):
+                            key = target_spec.lower()
+                            if key not in TYPE_NAME_TO_ID:
+                                raise SchemaEvolutionError(
+                                    f"Unknown target type {target_spec!r} for column {col_name!r}"
+                                )
+                            target_tid = TYPE_NAME_TO_ID[key]
+                        else:
+                            target_tid = int(target_spec)
+                        found = False
+                        for c in cols:
+                            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == col_name:
+                                found = True
+                                cur_tid = int(c["logical_type_id"])
+                                if cur_tid == TYPE_FIXED_TENSOR:
+                                    cur_ed = int(c["elem_dtype_id"])
+                                    if target_tid != cur_ed and target_tid not in SAFE_WIDENINGS.get(cur_ed, set()):
+                                        raise SchemaEvolutionError(
+                                            f"Unsafe/narrowing cast on tensor column {col_name!r}: "
+                                            f"{cur_ed} -> {target_tid}"
+                                        )
+                                    c["elem_dtype_id"] = target_tid
+                                else:
+                                    if target_tid != cur_tid and target_tid not in SAFE_WIDENINGS.get(cur_tid, set()):
+                                        raise SchemaEvolutionError(
+                                            f"Unsafe/narrowing cast on column {col_name!r}: {cur_tid} -> {target_tid}"
+                                        )
+                                    c["logical_type_id"] = target_tid
+                                break
+                        if not found:
+                            raise SchemaEvolutionError(f"Cannot cast missing column {col_name!r}")
+
+            return self._repo._commit_new_snapshot(
+                branch_name=self.name,
+                parent_ref_doc=ref_doc,
+                parent_ref_meta=ref_meta,
+                new_root=new_root,
+                tx_id=tx_id,
+                lease=lease,
+                newly_written_ca_keys=[],
+                message=message,
+                author=author,
+                metadata=metadata,
+            )
+
+    def append(
+        self,
+        records: Iterable[dict[str, Any]],
+        *,
+        chunk_size: int | None = None,
+        chunk_bytes: int = 64 * 1024 * 1024,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        """Appends new base chunks onto this branch as fresh position-independent `LDPG` page(s).
+
+        Supports automatic zero-rewrite CAS rebase if another writer concurrently appended or added
+        disjoint sidecars/views!
+        """
+        self._repo._ensure_cas_verified()
+        ref_doc, ref_meta = self.head_ref()
+        base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
+        tx_id = uuid.uuid4().hex
+
+        active_cols = base_snap._active_columns_by_name()
+        res_map = base_snap._resolution_by_logical_id()
+        base_schema_by_name = {
+            name: c for name, c in active_cols.items() if int(res_map[int(c["logical_column_id"])]["layer_id"]) == 0
+        }
+        col_ids = {
+            name: int(res_map[int(c["logical_column_id"])]["file_local_column_id"])
+            for name, c in base_schema_by_name.items()
+        }
+
+        with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+            dir_entries, appended_schemas, added_rows, new_ca_keys = self._repo._write_chunks_and_pages(
+                records=records,
+                col_ids=col_ids,
+                chunk_size=chunk_size,
+                chunk_bytes=chunk_bytes,
+                codecs=codecs,
+                key_id=key_id,
+            )
+            if not dir_entries:
+                return base_snap
+
+            return self._commit_appended_dir_entries(
+                ref_doc=ref_doc,
+                ref_meta=ref_meta,
+                base_snap=base_snap,
+                base_schema_by_name=base_schema_by_name,
+                col_ids=col_ids,
+                dir_entries=dir_entries,
+                appended_schemas=appended_schemas,
+                added_rows=added_rows,
+                new_ca_keys=new_ca_keys,
+                tx_id=tx_id,
+                lease=lease,
+                message=message,
+                author=author,
+                metadata=metadata,
+                key_id=key_id,
+            )
+
+    def append_prewritten_chunks(
+        self,
+        dir_entries: list[dict[str, Any]],
+        schema_descs: list[dict[str, Any]],
+        *,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+        pytree_spec_json: str = "{}",
+    ) -> Snapshot:
+        """Atomically append pre-written `.ld2` shards onto this branch with schema validation & CAS rebase."""
+        self._repo._ensure_cas_verified()
+        ref_doc, ref_meta = self.head_ref()
+        base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
+        if not dir_entries:
+            return base_snap
+        tx_id = uuid.uuid4().hex
+
+        active_cols = base_snap._active_columns_by_name()
+        res_map = base_snap._resolution_by_logical_id()
+        base_schema_by_name = {
+            name: c for name, c in active_cols.items() if int(res_map[int(c["logical_column_id"])]["layer_id"]) == 0
+        }
+        col_ids = {
+            name: int(res_map[int(c["logical_column_id"])]["file_local_column_id"])
+            for name, c in base_schema_by_name.items()
+        }
+        added_rows = sum(int(e["num_rows"]) for e in dir_entries)
+        with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+            return self._commit_appended_dir_entries(
+                ref_doc=ref_doc,
+                ref_meta=ref_meta,
+                base_snap=base_snap,
+                base_schema_by_name=base_schema_by_name,
+                col_ids=col_ids,
+                dir_entries=dir_entries,
+                appended_schemas=schema_descs,
+                added_rows=added_rows,
+                new_ca_keys=[],
+                tx_id=tx_id,
+                lease=lease,
+                message=message,
+                author=author,
+                metadata=metadata,
+                key_id=key_id,
+                pytree_spec_json=pytree_spec_json,
+            )
+
+    def _commit_appended_dir_entries(
+        self,
+        *,
+        ref_doc: dict[str, Any],
+        ref_meta: dict[str, Any],
+        base_snap: Snapshot,
+        base_schema_by_name: dict[str, dict[str, Any]],
+        col_ids: dict[str, int],
+        dir_entries: list[dict[str, Any]],
+        appended_schemas: list[dict[str, Any]],
+        added_rows: int,
+        new_ca_keys: list[str],
+        tx_id: str,
+        lease: WriterLease,
+        message: str,
+        author: str,
+        metadata: dict[str, str] | None,
+        key_id: int | None,
+        pytree_spec_json: str = "{}",
+    ) -> Snapshot:
+        from litdata.ldv2.pytree_codec import merge_pytree_specs
+
+        # Validate appended schema against active base columns of base_snap
+        app_by_name = {sd["name"]: sd for sd in appended_schemas}
+        missing_cols = set(base_schema_by_name.keys()) - set(app_by_name.keys())
+        if missing_cols:
+            raise SchemaEvolutionError(f"Appended records are missing required base column(s): {sorted(missing_cols)}")
+        extra_cols = set(app_by_name.keys()) - set(base_schema_by_name.keys())
+        if extra_cols:
+            raise SchemaEvolutionError(f"Appended records contain unknown column(s): {sorted(extra_cols)}")
+        promote_to_var_tensor: set[str] = set()
+        for cname, base_c in base_schema_by_name.items():
+            inc = app_by_name[cname]
+            if inc.get("_all_null"):
+                continue
+            b_tid = int(base_c["logical_type_id"])
+            i_tid = int(inc["logical_type_id"])
+            if b_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) and i_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR):
+                b_ed = int(base_c.get("elem_dtype_id", 0))
+                i_ed = int(inc.get("elem_dtype_id", 0))
+                if b_ed != i_ed and b_ed not in SAFE_WIDENINGS.get(i_ed, set()):
+                    raise SchemaEvolutionError(
+                        f"Incompatible tensor element dtype for appended column {cname!r}: {i_ed} vs {b_ed}"
+                    )
+                b_shape = list(base_c.get("shape", []))
+                i_shape = list(inc.get("shape", []))
+                if b_tid == TYPE_FIXED_TENSOR and i_tid == TYPE_FIXED_TENSOR and b_shape != i_shape:
+                    if len(b_shape) == len(i_shape) and len(b_shape) > 0:
+                        promote_to_var_tensor.add(cname)
+                    else:
+                        raise SchemaEvolutionError(
+                            f"Incompatible tensor shape for appended column {cname!r}: {i_shape} vs {b_shape}"
+                        )
+                elif len(b_shape) != len(i_shape):
+                    raise SchemaEvolutionError(
+                        f"Incompatible tensor rank for appended column {cname!r}: {i_shape} vs {b_shape}"
+                    )
+                elif b_tid == TYPE_FIXED_TENSOR and i_tid == TYPE_VAR_TENSOR:
+                    promote_to_var_tensor.add(cname)
+            elif b_tid != i_tid and b_tid not in SAFE_WIDENINGS.get(i_tid, set()):
+                raise SchemaEvolutionError(
+                    f"Incompatible dtype for appended column {cname!r}: got type_id={i_tid}, expected {b_tid}"
+                )
+
+        # Pack fresh LDPG page(s) (NEVER mutating prior pages -> zero-copy 3-way merge!)
+        new_page_hashes, new_page_rows, page_ca_keys = self._repo._pack_and_upload_base_pages(dir_entries)
+        new_ca_keys = list(new_ca_keys) + page_ca_keys
+        added_chunks = len(dir_entries)
+
+        # CAS commit loop with safe auto-rebase (Contract 2 §2.3 step 5)
+        cur_ref_doc, cur_ref_meta = ref_doc, ref_meta
+        cur_snap = base_snap
+        for _attempt in range(8):
+            new_root = json.loads(json.dumps(cur_snap._root))
+            # Reconcile pytree_spec_json across existing + appended chunks
+            if pytree_spec_json and pytree_spec_json != "{}":
+                new_root["schema"]["pytree_spec_json"] = merge_pytree_specs(
+                    new_root["schema"].get("pytree_spec_json", "{}"), pytree_spec_json
+                )
+            # Promote FIXED_TENSOR -> VAR_TENSOR if appended chunks had different shapes of same rank+dtype
+            if promote_to_var_tensor:
+                for c in new_root["schema"]["columns"]:
+                    if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] in promote_to_var_tensor:
+                        c["logical_type_id"] = TYPE_VAR_TENSOR
+                        c["shape"] = [0] * len(c.get("shape", []))
+            # Append new pages to BASE_PAGE_TABLE
+            prefix = [int(x) for x in new_root["base_pages"]["page_row_prefix"]]
+            acc = prefix[-1]
+            for pr in new_page_rows:
+                acc += pr
+                prefix.append(acc)
+            new_root["base_pages"]["page_row_prefix"] = prefix
+            new_root["base_pages"]["page_hashes"].extend(new_page_hashes)
+
+            # Pad [0;16] sentinel in existing sidecar_layers and selection_views
+            for layer in new_root.get("sidecar_layers", []):
+                layer["sidecar_page_hashes"].extend([_ZERO_HASH] * len(new_page_hashes))
+            for view in new_root.get("selection_views", []):
+                view["view_page_hashes"].extend([_ZERO_HASH] * len(new_page_hashes))
+
+            # Propagate COL_SCHEMA_FLAG_NULLABLE if appended rows introduced nulls on any base column
+            for c in new_root["schema"]["columns"]:
+                if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
+                    inc_c = app_by_name.get(c["name"])
+                    if inc_c is not None and (int(inc_c["flags"]) & COL_SCHEMA_FLAG_NULLABLE) != 0:
+                        c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+
+            new_root["meta"]["total_rows"] = int(new_root["meta"]["total_rows"]) + added_rows
+            new_root["meta"]["total_chunks"] = int(new_root["meta"]["total_chunks"]) + added_chunks
+
+            try:
+                return self._repo._commit_new_snapshot(
+                    branch_name=self.name,
+                    parent_ref_doc=cur_ref_doc,
+                    parent_ref_meta=cur_ref_meta,
+                    new_root=new_root,
+                    tx_id=tx_id,
+                    lease=lease,
+                    newly_written_ca_keys=new_ca_keys,
+                    message=message or f"Append {added_rows} rows ({added_chunks} chunks)",
+                    author=author,
+                    metadata=metadata,
+                    key_id=key_id,
+                )
+            except ConcurrentCommitConflictError:
+                # Re-read branch head & check safe rebase eligibility
+                cur_ref_doc, cur_ref_meta = self._repo._read_branch_ref_or_deleted(self.name)
+                cur_snap = self._repo.snapshot(cur_ref_doc["snapshot_id"])
+                if not self._repo._is_ancestor(base_snap.id, cur_snap.id):
+                    raise ConcurrentCommitConflictError(
+                        f"Branch {self.name!r} was force-reset or recreated; cannot auto-rebase"
+                    )
+                # Verify base schema column_ids did not conflict
+                new_active = cur_snap._active_columns_by_name()
+                if set(col_ids.keys()) != {
+                    n
+                    for n, c in new_active.items()
+                    if int(cur_snap._resolution_by_logical_id()[int(c["logical_column_id"])]["layer_id"]) == 0
+                }:
+                    raise ConcurrentCommitConflictError(
+                        "Concurrent base schema change prevents safe auto-rebase of append"
+                    )
+                # Mint fresh tx_id for the rebased LDSM filename
+                tx_id = uuid.uuid4().hex
+        raise ConcurrentCommitConflictError(f"Exceeded CAS rebase retries on branch {self.name!r}")
+
+    def add_columns(
+        self,
+        fn_or_cls: Callable[[dict[str, Any]], dict[str, Any]] | type,
+        *,
+        input_columns: list[str],
+        layer: str | None = None,
+        batch_size: int = 256,
+        replace: bool = False,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+        max_workers: int = 1,
+        chunk_indices: Sequence[int] | None = None,
+    ) -> Snapshot:
+        """Zero-rewrite `.col.ld2` sidecar enrichment (Contract 2 §2.3 & §4.2).
+
+        Supports parallel chunk enrichment via ``max_workers`` and subset backfills via ``chunk_indices``
+        (untouched chunks retain existing slots when ``replace=True``, or empty slots otherwise).
+        """
+        self._repo._ensure_cas_verified()
+        ref_doc, ref_meta = self.head_ref()
+        base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
+        tx_id = uuid.uuid4().hex
+        layer_name = validate_ref_name(layer or f"layer-{tx_id[:12]}", kind="sidecar layer")
+
+        existing_layer_meta: dict[str, Any] | None = None
+        for existing_layer in base_snap._root.get("sidecar_layers", []):
+            if existing_layer["layer_name"] == layer_name:
+                existing_layer_meta = existing_layer
+                break
+        if existing_layer_meta is not None and not replace:
+            raise ConcurrentCommitConflictError(f"Sidecar layer {layer_name!r} already exists (pass replace=True)")
+
+        is_cls_enricher = isinstance(fn_or_cls, type)
+        tls_enricher = threading.local()
+
+        def _get_callable() -> Callable[[dict[str, Any]], dict[str, Any]]:
+            if not is_cls_enricher:
+                return fn_or_cls
+            inst: Any = getattr(tls_enricher, "fn", None)
+            if inst is None:
+                cls_ctor: Any = fn_or_cls
+                inst = cls_ctor()
+                tls_enricher.fn = inst
+            return inst
+
+        store = self._repo._get_store()
+        is_local = store.is_local()
+        local_root = self._repo._local_root() if is_local else ""
+        enc_key_id = key_id if key_id is not None else self._repo._default_key_id
+        dek = self._repo._dek_map[enc_key_id] if (enc_key_id and self._repo._dek_map) else None
+        target_chunks: set[int] | None = set(chunk_indices) if chunk_indices is not None else None
+        workers = max(1, int(max_workers))
+
+        # Capture existing layer's active column schemas when doing subset replace=True
+        existing_layer_cols_by_name: dict[str, dict[str, Any]] = {}
+        existing_layer_orig_hashes: list[list[int]] | None = None
+        if existing_layer_meta is not None:
+            existing_layer_orig_hashes = [list(h) for h in existing_layer_meta["sidecar_page_hashes"]]
+            old_lid = int(existing_layer_meta["layer_id"])
+            res_map = base_snap._resolution_by_logical_id()
+            for c in base_snap._root["schema"]["columns"]:
+                if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
+                    r_ent = res_map.get(int(c["logical_column_id"]))
+                    if r_ent is not None and int(r_ent["layer_id"]) == old_lid:
+                        existing_layer_cols_by_name[c["name"]] = c
+
+        def _merge_batches(acc_parts: dict[str, list[Any]]) -> dict[str, Any]:
+            merged: dict[str, Any] = {}
+            for out_k, parts in acc_parts.items():
+                if not parts:
+                    merged[out_k] = []
+                elif all(isinstance(p, np.ndarray) for p in parts):
+                    # Preserve exact NumPy dtype (e.g. float32 stays TYPE_F32 instead of widening to float64).
+                    merged[out_k] = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+                else:
+                    flat: list[Any] = []
+                    for p in parts:
+                        flat.extend(p.tolist() if isinstance(p, np.ndarray) else list(p))
+                    merged[out_k] = flat
+            return merged
+
+        with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+            num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+            sidecar_page_hashes: list[list[int]] = []
+            new_ca_keys: list[str] = []
+            new_col_schemas: list[dict[str, Any]] | None = None
+            sidecar_col_ids: dict[str, int] | None = None
+            sidecar_col_uuids: dict[str, list[int]] = {}
+            schema_lock = threading.Lock()
+            touched_sidecar_dirs: set[str] = set()
+            touched_dirs_lock = threading.Lock()
+            base_snap_hash_hex = rs.ldv2_blake3_128_hex(base_snap.id.encode("utf-8"))
+
+            # Preload base pages (and existing sidecar pages if doing subset replace; pad zero-hash pages!)
+            all_page_entries: list[list[dict[str, Any]]] = [base_snap._load_base_page(p) for p in range(num_pages)]
+            existing_slots_by_page: list[list[dict[str, Any] | None]] = []
+            if existing_layer_meta is not None and target_chunks is not None:
+                for p_idx in range(num_pages):
+                    loaded = base_snap._load_sidecar_page(existing_layer_meta, p_idx)
+                    n_base = len(all_page_entries[p_idx])
+                    if not loaded:
+                        existing_slots_by_page.append([None] * n_base)
+                    elif len(loaded) < n_base:
+                        existing_slots_by_page.append(list(loaded) + [None] * (n_base - len(loaded)))
+                    else:
+                        existing_slots_by_page.append(list(loaded))
+            else:
+                existing_slots_by_page = [[None] * len(all_page_entries[p_idx]) for p_idx in range(num_pages)]
+
+            # Build flat task list of (p_idx, slot_idx, ent)
+            tasks: list[tuple[int, int, dict[str, Any]]] = []
+            g_idx = 0
+            for p_idx, entries in enumerate(all_page_entries):
+                for slot_idx, ent in enumerate(entries):
+                    if int(ent["num_rows"]) > 0 and (target_chunks is None or g_idx in target_chunks):
+                        tasks.append((p_idx, slot_idx, ent))
+                    g_idx += 1
+
+            if not tasks:
+                return base_snap
+
+            results_by_page: list[list[dict[str, Any] | None]] = [list(s) for s in existing_slots_by_page]
+
+            def _enrich_one(task: tuple[int, int, dict[str, Any]]) -> tuple[int, int, dict[str, Any]]:
+                nonlocal new_col_schemas, sidecar_col_ids
+                p_idx, slot_idx, ent = task
+                nrows = int(ent["num_rows"])
+                local_sc_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+                in_cols = base_snap._read_chunk_columns(
+                    p_idx, slot_idx, ent, input_columns, sidecar_page_cache=local_sc_cache
+                )
+                fn = _get_callable()
+                acc_parts: dict[str, list[Any]] = {}
+                for b_start in range(0, nrows, max(1, batch_size)):
+                    b_end = min(nrows, b_start + max(1, batch_size))
+                    sub_batch = {k: v[b_start:b_end] for k, v in in_cols.items()}
+                    res_batch = fn(sub_batch)
+                    for out_k, out_v in res_batch.items():
+                        acc_parts.setdefault(out_k, []).append(out_v)
+                acc_out = _merge_batches(acc_parts)
+
+                with schema_lock:
+                    if sidecar_col_ids is None:
+                        # Layer-local column_ids = 0..K-1 (enables zero-rewrite CAS rebase & 3-way merge!)
+                        if existing_layer_meta is not None and target_chunks is not None:
+                            # Preserve original file_local_column_id order for untouched existing sidecars!
+                            res_map = base_snap._resolution_by_logical_id()
+                            preserved_ids = {
+                                cname: int(res_map[int(c["logical_column_id"])]["file_local_column_id"])
+                                for cname, c in existing_layer_cols_by_name.items()
+                            }
+                            if set(acc_out.keys()) != set(preserved_ids.keys()):
+                                raise SchemaEvolutionError(
+                                    f"Subset replace=True on layer {layer_name!r} must emit identical columns "
+                                    f"{sorted(preserved_ids.keys())}, got {sorted(acc_out.keys())}"
+                                )
+                            sidecar_col_ids = preserved_ids
+                        else:
+                            sidecar_col_ids = {k: idx for idx, k in enumerate(acc_out.keys())}
+                        for k in sidecar_col_ids:
+                            prev_col = existing_layer_cols_by_name.get(k) if replace else None
+                            sidecar_col_uuids[k] = (
+                                list(prev_col["column_uuid"]) if prev_col is not None else list(uuid.uuid4().bytes)
+                            )
+                    local_col_ids = sidecar_col_ids
+
+                n_packed, rust_cols, schema_descs = infer_and_pack_columns(acc_out, local_col_ids, codecs=codecs)
+                if n_packed != nrows:
+                    raise ValueError(f"Enricher returned {n_packed} rows for chunk with {nrows} rows")
+                if existing_layer_meta is not None and target_chunks is not None:
+                    for sd in schema_descs:
+                        prev_c = existing_layer_cols_by_name[sd["name"]]
+                        if (
+                            int(sd["logical_type_id"]) != int(prev_c["logical_type_id"])
+                            or int(sd["elem_dtype_id"]) != int(prev_c["elem_dtype_id"])
+                            or list(sd.get("shape", [])) != list(prev_c.get("shape", []))
+                        ):
+                            raise SchemaEvolutionError(
+                                f"Subset replace=True on layer {layer_name!r} changed schema of column {sd['name']!r}"
+                            )
+                with schema_lock:
+                    new_col_schemas = _merge_schema_descs(new_col_schemas, schema_descs)
+
+                sidecar_uuid = uuid.uuid4().hex
+                w_opts: dict[str, Any] = {
+                    "num_rows": nrows,
+                    "chunk_uuid_hex": sidecar_uuid,
+                    "sidecar": {
+                        "base_chunk_uuid_hex": ent["chunk_uuid_hex"],
+                        "base_snapshot_hash_hex": base_snap_hash_hex,
+                        "base_schema_fp": int(ent["schema_fingerprint"]),
+                        "base_num_rows": nrows,
+                    },
+                }
+                if enc_key_id is not None:
+                    w_opts["key_id"] = enc_key_id
+
+                if is_local:
+                    # Direct local write without per-chunk fsync (eliminates O(N) ext4 journal stalls);
+                    # directories are synced once before the atomic manifest CAS commit.
+                    w_opts["sync_file"] = False
+                    sc_dir = os.path.join(local_root, "sidecars", sidecar_uuid[:2])
+                    os.makedirs(sc_dir, exist_ok=True)
+                    sc_abs = os.path.join(sc_dir, f"{sidecar_uuid}.col.ld2")
+                    dir_json = rs.ldv2_write_chunk_file(sc_abs, rust_cols, json.dumps(w_opts), dek)
+                    with touched_dirs_lock:
+                        touched_sidecar_dirs.add(sc_dir)
+                else:
+                    chunk_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
+                    self._repo._get_store().put(
+                        f"sidecars/{sidecar_uuid[:2]}/{sidecar_uuid}.col.ld2", chunk_bytes, False
+                    )
+
+                dir_obj = json.loads(dir_json)
+                slot_doc = {
+                    "sidecar_uuid_hex": sidecar_uuid,
+                    "base_chunk_uuid_hex": ent["chunk_uuid_hex"],
+                    "schema_fingerprint": dir_obj["schema_fingerprint"],
+                    "chunk_bytes": dir_obj["chunk_bytes"],
+                    "footer_off": dir_obj["footer_off"],
+                    "num_rows": dir_obj["num_rows"],
+                    "key_id": dir_obj["key_id"],
+                    "footer_len": dir_obj["footer_len"],
+                    "spans": dir_obj["spans"],
+                    "zone_maps": dir_obj["zone_maps"],
+                }
+                return p_idx, slot_idx, slot_doc
+
+            # Seed schema/column_ids deterministically on task 0, then fan out remaining tasks.
+            p0, s0, doc0 = _enrich_one(tasks[0])
+            results_by_page[p0][s0] = doc0
+            if len(tasks) > 1:
+                if workers > 1:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for p_idx, slot_idx, slot_doc in pool.map(_enrich_one, tasks[1:]):
+                            results_by_page[p_idx][slot_idx] = slot_doc
+                else:
+                    for t in tasks[1:]:
+                        p_idx, slot_idx, slot_doc = _enrich_one(t)
+                        results_by_page[p_idx][slot_idx] = slot_doc
+
+            # Batch-sync touched local sidecar directories once before publishing manifest pages.
+            if is_local and touched_sidecar_dirs:
+                for dpath in touched_sidecar_dirs:
+                    with contextlib.suppress(OSError):
+                        dfd = os.open(dpath, os.O_RDONLY)
+                        try:
+                            os.fsync(dfd)
+                        finally:
+                            os.close(dfd)
+
+            cur_store = self._repo._get_store()
+            for p_idx in range(num_pages):
+                sp_bytes, sp_hash_hex = rs.ldv2_encode_sidecar_dir_page(json.dumps(results_by_page[p_idx]))
+                sp_path = f"sidecar_pages/{layer_name}/{sp_hash_hex}.ldm"
+                cur_store.put(sp_path, sp_bytes, False)  # Always unconditional PutObject (resurrection guard!)
+                new_ca_keys.append(sp_path)
+                sidecar_page_hashes.append(_hex_to_uuid_list(sp_hash_hex))
+
+            if new_col_schemas is None or sidecar_col_ids is None:
+                return base_snap
+
+            # CAS commit with safe auto-rebase for disjoint sidecar layers!
+            cur_ref_doc, cur_ref_meta = ref_doc, ref_meta
+            cur_snap = base_snap
+            for _attempt in range(8):
+                new_root = json.loads(json.dumps(cur_snap._root))
+                cur_layers = new_root.get("sidecar_layers", [])
+                cur_same_layer = next((layer for layer in cur_layers if layer["layer_name"] == layer_name), None)
+                if not replace and cur_same_layer is not None:
+                    raise ConcurrentCommitConflictError(f"Sidecar layer {layer_name!r} added concurrently")
+                if (
+                    replace
+                    and cur_same_layer is not None
+                    and existing_layer_orig_hashes is not None
+                    and cur_same_layer["sidecar_page_hashes"][: len(existing_layer_orig_hashes)]
+                    != existing_layer_orig_hashes
+                ):
+                    raise ConcurrentCommitConflictError(
+                        f"Sidecar layer {layer_name!r} was modified concurrently during replace=True"
+                    )
+
+                cur_active_names = {
+                    c["name"]
+                    for c in new_root["schema"]["columns"]
+                    if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+                }
+                if not replace:
+                    overlap = cur_active_names & set(sidecar_col_ids.keys())
+                    if overlap:
+                        raise ConcurrentCommitConflictError(f"Column name collision during add_columns: {overlap}")
+
+                next_cid = int(new_root["meta"]["next_column_id"])
+                next_layer_id = max((int(layer["layer_id"]) for layer in cur_layers), default=0) + 1
+
+                # Pad if concurrent append added pages beyond num_pages
+                cur_num_pages = len(new_root["base_pages"]["page_hashes"])
+                padded_hashes = list(sidecar_page_hashes)
+                if cur_num_pages > len(padded_hashes):
+                    padded_hashes.extend([_ZERO_HASH] * (cur_num_pages - len(padded_hashes)))
+
+                # Remove old layer and tombstone ALL columns that resolved to the replaced layer
+                if replace:
+                    removed_layer_ids = {
+                        int(layer["layer_id"]) for layer in cur_layers if layer["layer_name"] == layer_name
+                    }
+                    if removed_layer_ids:
+                        removed_lcids = {
+                            int(r["logical_column_id"])
+                            for r in new_root.get("resolution", [])
+                            if int(r["layer_id"]) in removed_layer_ids
+                        }
+                        for c in new_root["schema"]["columns"]:
+                            if int(c["logical_column_id"]) in removed_lcids:
+                                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
+                    new_root["sidecar_layers"] = [layer for layer in cur_layers if layer["layer_name"] != layer_name]
+
+                new_root["sidecar_layers"].append(
+                    {
+                        "layer_id": next_layer_id,
+                        "layer_name": layer_name,
+                        "base_snapshot_id": base_snap.id,
+                        "sidecar_page_hashes": padded_hashes,
+                    }
+                )
+
+                for sd in new_col_schemas:
+                    cname = sd["name"]
+                    target_uuid = sidecar_col_uuids[cname]
+                    if replace:
+                        # Remove superseded entries sharing this column_uuid (keeps column_uuid unique + stable!)
+                        # and tombstone any other remaining active column of the same name.
+                        kept_cols = []
+                        for c in new_root["schema"]["columns"]:
+                            if list(c["column_uuid"]) == target_uuid:
+                                continue
+                            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == cname:
+                                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
+                            kept_cols.append(c)
+                        new_root["schema"]["columns"] = kept_cols
+                    lcid = next_cid
+                    next_cid += 1
+                    new_root["schema"]["columns"].append(
+                        {
+                            "column_uuid": target_uuid,
+                            "logical_column_id": lcid,
+                            "name": cname,
+                            "logical_type_id": sd["logical_type_id"],
+                            "elem_dtype_id": sd["elem_dtype_id"],
+                            "flags": sd["flags"],
+                            "list_depth": sd["list_depth"],
+                            "shape": sd["shape"],
+                            "default_value_bytes": [],
+                        }
+                    )
+                    new_root["resolution"].append(
+                        {
+                            "logical_column_id": lcid,
+                            "layer_id": next_layer_id,
+                            "file_local_column_id": sidecar_col_ids[cname],
+                            "flags": 0,
+                            "fallback_layer_id": 0,
+                            "fallback_file_local_column_id": 0,
+                        }
+                    )
+                new_root["meta"]["next_column_id"] = next_cid
+
+                try:
+                    return self._repo._commit_new_snapshot(
+                        branch_name=self.name,
+                        parent_ref_doc=cur_ref_doc,
+                        parent_ref_meta=cur_ref_meta,
+                        new_root=new_root,
+                        tx_id=tx_id,
+                        lease=lease,
+                        newly_written_ca_keys=new_ca_keys,
+                        message=message or f"Add sidecar layer {layer_name!r} ({list(sidecar_col_ids.keys())})",
+                        author=author,
+                        metadata=metadata,
+                        key_id=key_id,
+                    )
+                except ConcurrentCommitConflictError:
+                    cur_ref_doc, cur_ref_meta = self._repo._read_branch_ref_or_deleted(self.name)
+                    cur_snap = self._repo.snapshot(cur_ref_doc["snapshot_id"])
+                    if not self._repo._is_ancestor(base_snap.id, cur_snap.id):
+                        raise ConcurrentCommitConflictError("Branch rewritten; cannot rebase add_columns")
+                    tx_id = uuid.uuid4().hex
+            raise ConcurrentCommitConflictError(f"Exceeded CAS rebase retries on branch {self.name!r}")
+
+    def create_view(
+        self,
+        name: str,
+        *,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any],
+        weights: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        input_columns: list[str] | None = None,
+        parent_view: str = "",
+        overwrite: bool = False,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+    ) -> Snapshot:
+        """Creates a zero-copy pre-materialized Roaring `LDSV` selection view with ZoneMap pruning."""
+        self._repo._ensure_cas_verified()
+        view_name = validate_ref_name(name, kind="view")
+        ref_doc, ref_meta = self.head_ref()
+        base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
+
+        if not overwrite and view_name in base_snap.views:
+            raise ViewExistsError(f"Selection view {view_name!r} already exists (pass overwrite=True)")
+
+        parent_v_entry = base_snap._view_entry(parent_view) if parent_view else None
+
+        if isinstance(where, ColumnExpr):
+            req_cols = set(where.referenced_columns())
+            pred_desc = where.describe()
+        else:
+            if not input_columns:
+                raise ValueError("Custom callable `where=` requires explicit `input_columns=[...]`")
+            req_cols = set(input_columns)
+            pred_desc = getattr(where, "__name__", "custom_predicate")
+
+        if isinstance(weights, ColumnExpr):
+            req_cols |= weights.referenced_columns()
+        req_col_list = sorted(req_cols)
+
+        # Map file-local column_id -> logical column name for base ZoneMap pruning
+        active = base_snap._active_columns_by_name()
+        res_map = base_snap._resolution_by_logical_id()
+        flid_to_base_name: dict[int, str] = {}
+        for cname, cmeta in active.items():
+            res = res_map[int(cmeta["logical_column_id"])]
+            if int(res["layer_id"]) == 0:
+                flid_to_base_name[int(res["file_local_column_id"])] = cname
+
+        store = self._repo._get_store()
+        tx_id = uuid.uuid4().hex
+        has_weights = weights is not None
+
+        with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+            num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+            view_page_hashes: list[list[int]] = []
+            total_selected = 0
+            new_ca_keys: list[str] = []
+
+            for p_idx in range(num_pages):
+                if (
+                    parent_v_entry is not None
+                    and _uuid_list_to_hex(parent_v_entry["view_page_hashes"][p_idx]) == _ZERO_HASH_HEX
+                ):
+                    view_page_hashes.append(_ZERO_HASH)
+                    continue
+                entries = base_snap._load_base_page(p_idx)
+                parent_v_chunks: dict[str, dict[str, Any]] | None = None
+                if parent_v_entry is not None:
+                    base_rows_map = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
+                    parent_v_chunks = base_snap._load_view_page(parent_v_entry, p_idx, base_rows_map)
+                sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+                surviving_chunks: list[dict[str, Any]] = []
+
+                for slot_idx, ent in enumerate(entries):
+                    nrows = int(ent["num_rows"])
+                    if nrows == 0:
+                        continue
+                    parent_rows_set: set[int] | None = None
+                    if parent_v_chunks is not None:
+                        pvc = parent_v_chunks.get(ent["chunk_uuid_hex"])
+                        if pvc is None or not pvc.get("rows"):
+                            continue
+                        parent_rows_set = {int(r) for r in pvc["rows"]}
+                    # ZoneMap pruning fast path (skips reading chunk bytes completely!)
+                    if isinstance(where, ColumnExpr):
+                        zm_by_name: dict[str, dict[str, Any]] = {}
+                        for zm in ent.get("zone_maps", []):
+                            bname = flid_to_base_name.get(int(zm["column_id"]))
+                            if bname is not None:
+                                zm_by_name[bname] = zm
+                        if zm_by_name and where.zone_map_can_prune(zm_by_name, rs.ldv2_zone_map_can_prune):
+                            continue
+
+                    batch = base_snap._read_chunk_columns(
+                        p_idx, slot_idx, ent, req_col_list, sidecar_page_cache=sidecar_cache
+                    )
+                    mask = (
+                        where.evaluate(batch)
+                        if isinstance(where, ColumnExpr)
+                        else np.asarray(where(batch), dtype=np.bool_)
+                    )
+                    surv_idx = np.flatnonzero(mask).astype(np.uint32).tolist()
+                    if parent_rows_set is not None:
+                        surv_idx = [r for r in surv_idx if r in parent_rows_set]
+                    if not surv_idx:
+                        continue
+
+                    chunk_w: list[float] | None = None
+                    if weights is not None:
+                        w_arr = (
+                            weights.evaluate(batch)
+                            if isinstance(weights, ColumnExpr)
+                            else np.asarray(weights(batch), dtype=np.float32)
+                        )
+                        w_sel = np.asarray(w_arr, dtype=np.float32)[surv_idx]
+                        if np.any(~np.isfinite(w_sel)) or np.any(w_sel < 0.0):
+                            raise ValueError("LDSV weights must be finite and >= 0.0")
+                        chunk_w = [float(x) for x in w_sel.tolist()]
+
+                    total_selected += len(surv_idx)
+                    surviving_chunks.append(
+                        {
+                            "chunk_uuid_hex": ent["chunk_uuid_hex"],
+                            "rows": surv_idx,
+                            "weights": chunk_w,
+                        }
+                    )
+
+                if not surviving_chunks:
+                    # 0 surviving rows across entire page -> [0u8; 16] sentinel!
+                    view_page_hashes.append(_ZERO_HASH)
+                else:
+                    ldsv_bytes, ldsv_hash_hex = rs.ldv2_encode_ldsv_page(json.dumps(surviving_chunks), has_weights)
+                    vp_path = f"selections/{view_name}/{ldsv_hash_hex}.lds"
+                    store.put(vp_path, ldsv_bytes, False)
+                    new_ca_keys.append(vp_path)
+                    view_page_hashes.append(_hex_to_uuid_list(ldsv_hash_hex))
+
+            # CAS commit with safe auto-rebase for disjoint view names!
+            cur_ref_doc, cur_ref_meta = ref_doc, ref_meta
+            cur_snap = base_snap
+            for _attempt in range(8):
+                new_root = json.loads(json.dumps(cur_snap._root))
+                views_list = new_root.get("selection_views", [])
+                if not overwrite and any(v["view_name"] == view_name for v in views_list):
+                    raise ViewExistsError(f"Selection view {view_name!r} added concurrently")
+                if overwrite:
+                    views_list = [v for v in views_list if v["view_name"] != view_name]
+
+                cur_num_pages = len(new_root["base_pages"]["page_hashes"])
+                padded = list(view_page_hashes)
+                if cur_num_pages > len(padded):
+                    padded.extend([_ZERO_HASH] * (cur_num_pages - len(padded)))
+
+                views_list.append(
+                    {
+                        "view_name": view_name,
+                        "parent_view": parent_view,
+                        "total_selected_rows": total_selected,
+                        "predicate_desc": pred_desc,
+                        "view_page_hashes": padded,
+                    }
+                )
+                new_root["selection_views"] = views_list
+
+                try:
+                    return self._repo._commit_new_snapshot(
+                        branch_name=self.name,
+                        parent_ref_doc=cur_ref_doc,
+                        parent_ref_meta=cur_ref_meta,
+                        new_root=new_root,
+                        tx_id=tx_id,
+                        lease=lease,
+                        newly_written_ca_keys=new_ca_keys,
+                        message=message or f"Create selection view {view_name!r} ({total_selected} rows)",
+                        author=author,
+                        metadata=metadata,
+                    )
+                except ConcurrentCommitConflictError:
+                    cur_ref_doc, cur_ref_meta = self._repo._read_branch_ref_or_deleted(self.name)
+                    cur_snap = self._repo.snapshot(cur_ref_doc["snapshot_id"])
+                    if not self._repo._is_ancestor(base_snap.id, cur_snap.id):
+                        raise ConcurrentCommitConflictError("Branch rewritten; cannot rebase create_view")
+                    tx_id = uuid.uuid4().hex
+            raise ConcurrentCommitConflictError(f"Exceeded CAS rebase retries on branch {self.name!r}")
+
+    def rollback(
+        self,
+        target_ref: str | Snapshot | Tag,
+        *,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+    ) -> Snapshot:
+        """Auditable non-destructive forward rollback commit (Contract 2 §2.4).
+
+        Preserves `next_column_id = max(head.next_column_id, target.next_column_id)` and tombstones
+        for any column IDs allocated after `target` so dropped IDs are NEVER reused!
+        """
+        self._repo._ensure_cas_verified()
+        target_snap = (
+            target_ref
+            if isinstance(target_ref, Snapshot)
+            else target_ref.snapshot()
+            if isinstance(target_ref, Tag)
+            else self._repo.ref(target_ref)
+        )
+        ref_doc, ref_meta = self.head_ref()
+        head_snap = self._repo.snapshot(ref_doc["snapshot_id"])
+        tx_id = uuid.uuid4().hex
+
+        # Peterson-checked temporary ReaderLease on target snapshot!
+        with (
+            ReaderLease(self._repo._get_store, target_snap.id) as target_lease,
+            WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=head_snap.id) as w_lease,
+        ):
+            target_lease.assert_valid_before_mutation()
+            new_root = json.loads(json.dumps(target_snap._root))
+            new_root["meta"]["rollback_of_snapshot_id"] = target_snap.id
+            next_cid = max(
+                int(head_snap._root["meta"]["next_column_id"]),
+                int(target_snap._root["meta"]["next_column_id"]),
+            )
+            # Preserve tombstones for any columns created after `target` (remapping colliding logical_column_ids!)
+            target_uuids = {_uuid_list_to_hex(c["column_uuid"]) for c in new_root["schema"]["columns"]}
+            used_lcids = {int(c["logical_column_id"]) for c in new_root["schema"]["columns"]}
+            for c in head_snap._root["schema"]["columns"]:
+                cu = _uuid_list_to_hex(c["column_uuid"])
+                if cu not in target_uuids:
+                    tomb = json.loads(json.dumps(c))
+                    tomb["flags"] = int(tomb["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
+                    if int(tomb["logical_column_id"]) in used_lcids:
+                        tomb["logical_column_id"] = next_cid
+                        next_cid += 1
+                    used_lcids.add(int(tomb["logical_column_id"]))
+                    new_root["schema"]["columns"].append(tomb)
+            new_root["meta"]["next_column_id"] = next_cid
+
+            return self._repo._commit_new_snapshot(
+                branch_name=self.name,
+                parent_ref_doc=ref_doc,
+                parent_ref_meta=ref_meta,
+                new_root=new_root,
+                tx_id=tx_id,
+                lease=w_lease,
+                newly_written_ca_keys=[],
+                message=message or f"Rollback {self.name!r} to {target_snap.id}",
+                author=author,
+                metadata=metadata,
+            )
+
+    def merge(
+        self,
+        other: Branch | str,
+        *,
+        base: str | Snapshot | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+    ) -> Snapshot:
+        """Zero-copy 3-way merge of `other` into `self` (Contract 2 §2.4).
+
+        Matches columns strictly by `column_uuid` and sidecar layers by `layer_name`.
+        Always places `self`'s previous head at `parent_snapshot_ids[0]` for first-parent `~N`.
+        """
+        self._repo._ensure_cas_verified()
+        if isinstance(other, Branch):
+            src_label = other.name
+            src_snap = other.snapshot()
+        elif isinstance(other, Snapshot):
+            src_label = other.id
+            src_snap = other
+        else:
+            src_label = str(other)
+            src_snap = self._repo.ref(src_label)
+        dst_ref_doc, dst_ref_meta = self.head_ref()
+        dst_snap = self._repo.snapshot(dst_ref_doc["snapshot_id"])
+
+        if dst_snap.id == src_snap.id or self._repo._is_ancestor(src_snap.id, dst_snap.id):
+            return dst_snap
+
+        lca_snap = (
+            (base if isinstance(base, Snapshot) else self._repo.ref(base))
+            if base is not None
+            else self._repo._find_unique_lca(dst_snap, src_snap)
+        )
+
+        tx_id = uuid.uuid4().hex
+
+        with (
+            ReaderLease(self._repo._get_store, src_snap.id) as src_lease,
+            WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=dst_snap.id) as w_lease,
+        ):
+            src_lease.assert_valid_before_mutation()
+            merged_root = _compute_three_way_merge(lca_snap._root, dst_snap._root, src_snap._root)
+            return self._repo._commit_new_snapshot(
+                branch_name=self.name,
+                parent_ref_doc=dst_ref_doc,
+                parent_ref_meta=dst_ref_meta,
+                new_root=merged_root,
+                tx_id=tx_id,
+                lease=w_lease,
+                newly_written_ca_keys=[],
+                extra_parent_ids=[src_snap.id],
+                message=message or f"Merge {src_label!r} into {self.name!r}",
+                author=author,
+                metadata=metadata,
+            )
+
+    def __repr__(self) -> str:
+        return f"Branch(name={self.name!r})"

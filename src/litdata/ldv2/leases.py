@@ -29,9 +29,11 @@ DEFAULT_READER_ZOMBIE_MARGIN_SECS = 30 * 60
 
 def _list_tombstoned_snapshots(store: Any) -> set[str]:
     """Lists all active `gc/tombstone-*` files and returns the union of tombstoned snapshot IDs."""
-    entries = json.loads(store.list_prefix("gc/tombstone-"))
+    entries = json.loads(store.list_prefix("gc/"))
     tombstoned: set[str] = set()
     for ent in entries:
+        if not ent["path"].startswith("gc/tombstone-"):
+            continue
         try:
             raw, _ = store.get(ent["path"])
             doc = json.loads(raw.decode("utf-8"))
@@ -43,9 +45,11 @@ def _list_tombstoned_snapshots(store: Any) -> set[str]:
 
 def _list_tombstoned_keys(store: Any) -> set[str]:
     """Lists all active `gc/tombstone-*` files and returns the union of tombstoned object keys."""
-    entries = json.loads(store.list_prefix("gc/tombstone-"))
+    entries = json.loads(store.list_prefix("gc/"))
     keys: set[str] = set()
     for ent in entries:
+        if not ent["path"].startswith("gc/tombstone-"):
+            continue
         try:
             raw, _ = store.get(ent["path"])
             doc = json.loads(raw.decode("utf-8"))
@@ -72,7 +76,8 @@ class ReaderLease:
         zombie_margin_secs: float = DEFAULT_READER_ZOMBIE_MARGIN_SECS,
         background_heartbeat: bool = False,
     ) -> None:
-        self._store = store
+        self._store_factory = store if callable(store) else (lambda: store)
+        self._store = self._store_factory()
         self.snapshot_id = snapshot_id
         self.job_id = job_id or f"job-{uuid.uuid4().hex}"
         self.ttl_secs = ttl_secs
@@ -81,6 +86,7 @@ class ReaderLease:
         self._background_heartbeat = background_heartbeat
         self.path = f"leases/readers/{snapshot_id}/{self.job_id}.json"
         self._owner_pid = os.getpid()
+        self._state_lock = threading.Lock()
         self._last_ack_mono = 0.0
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -98,19 +104,21 @@ class ReaderLease:
 
     def acquire(self) -> ReaderLease:
         """Executes the Peterson barrier: write lease -> check tombstones + HEAD snapshot."""
-        self._store.put(self.path, self._payload(), True)
-        self._last_ack_mono = time.monotonic()
-        self._acquired = True
+        st = self._store_factory()
+        st.put(self.path, self._payload(), True)
+        with self._state_lock:
+            self._last_ack_mono = time.monotonic()
+            self._acquired = True
 
         # Peterson barrier check #1: list gc/tombstone-*
-        if self.snapshot_id in _list_tombstoned_snapshots(self._store):
+        if self.snapshot_id in _list_tombstoned_snapshots(st):
             self.release()
             raise SnapshotBeingGarbageCollectedError(f"Snapshot {self.snapshot_id!r} is in an active GC tombstone")
 
         # Peterson barrier check #2: HEAD snapshots/<S>.ldm
         snap_path = f"snapshots/{self.snapshot_id}.ldm"
         try:
-            self._store.head(snap_path)
+            st.head(snap_path)
         except FileNotFoundError as exc:
             self.release()
             raise SnapshotNotFoundError(f"Snapshot {self.snapshot_id!r} not found") from exc
@@ -121,26 +129,36 @@ class ReaderLease:
 
     def assert_valid_before_mutation(self) -> None:
         """Enforces the monotonic zombie fence before signing a ref CAS PutObject."""
-        if not self._acquired:
-            raise WriterLeaseExpiredError("ReaderLease not acquired")
-        elapsed = time.monotonic() - self._last_ack_mono
+        with self._state_lock:
+            if not self._acquired:
+                raise WriterLeaseExpiredError("ReaderLease not acquired")
+            elapsed = time.monotonic() - self._last_ack_mono
         limit = max(0.0, self.ttl_secs - self.zombie_margin_secs)
         if elapsed > limit:
             raise WriterLeaseExpiredError(f"ReaderLease monotonic fence tripped ({elapsed:.1f}s > {limit:.1f}s)")
         # Renew immediately before ref CAS write
-        self._store.put(self.path, self._payload(), True)
-        self._last_ack_mono = time.monotonic()
+        self._store_factory().put(self.path, self._payload(), True)
+        with self._state_lock:
+            self._last_ack_mono = time.monotonic()
 
     def _start_heartbeat(self) -> None:
         def _loop() -> None:
-            while not self._stop_evt.wait(self.heartbeat_interval_secs):
+            backoff = 1.0
+            while True:
+                wait_s = self.heartbeat_interval_secs if backoff <= 1.0 else min(backoff, self.heartbeat_interval_secs)
+                if self._stop_evt.wait(wait_s):
+                    return
                 if os.getpid() != self._owner_pid:
                     return
                 try:
-                    self._store.put(self.path, self._payload(), True)
-                    self._last_ack_mono = time.monotonic()
+                    self._store_factory().put(self.path, self._payload(), True)
+                    with self._state_lock:
+                        self._last_ack_mono = time.monotonic()
+                    backoff = 1.0
                 except Exception:
-                    return
+                    # Retry transient network/credential errors with bounded backoff rather than
+                    # silently letting the lease expire on a single 503 blip.
+                    backoff = min(backoff * 2.0, 60.0)
 
         self._thread = threading.Thread(target=_loop, name=f"ldv2-rlease-{self.job_id[:8]}", daemon=True)
         self._thread.start()
@@ -149,10 +167,13 @@ class ReaderLease:
         self._stop_evt.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
-        if self._acquired and os.getpid() == self._owner_pid:
+        with self._state_lock:
+            should_delete = self._acquired and os.getpid() == self._owner_pid
+            if should_delete:
+                self._acquired = False
+        if should_delete:
             with contextlib.suppress(Exception):
-                self._store.delete(self.path)
-            self._acquired = False
+                self._store_factory().delete(self.path)
 
     def __enter__(self) -> ReaderLease:
         return self.acquire()
@@ -180,7 +201,8 @@ class WriterLease:
         zombie_margin_secs: float = DEFAULT_WRITER_ZOMBIE_MARGIN_SECS,
         background_heartbeat: bool = True,
     ) -> None:
-        self._store = store
+        self._store_factory = store if callable(store) else (lambda: store)
+        self._store = self._store_factory()
         self.tx_id = tx_id or uuid.uuid4().hex
         self.base_snapshot_id = base_snapshot_id
         self.hb_ttl_secs = hb_ttl_secs
@@ -190,6 +212,7 @@ class WriterLease:
         self.born_path = f"leases/writers/{self.tx_id}.born"
         self.hb_path = f"leases/writers/{self.tx_id}.hb"
         self._owner_pid = os.getpid()
+        self._state_lock = threading.Lock()
         self._last_hb_ack_mono = 0.0
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -208,20 +231,30 @@ class WriterLease:
 
     def acquire(self) -> WriterLease:
         payload = self._meta_bytes()
+        st = self._store_factory()
         # 1. Write immutable .born FIRST (conditional create -> immutable server LastModified!)
-        self._store.put_if_not_exists(self.born_path, payload, True)
-        # 2. Write initial .hb
-        self._store.put(self.hb_path, payload, True)
-        self._last_hb_ack_mono = time.monotonic()
-        self._acquired = True
+        st.put_if_not_exists(self.born_path, payload, True)
+        # 2. Write initial .hb (clean up .born on failure so GC watermark isn't wedged)
+        try:
+            st.put(self.hb_path, payload, True)
+        except Exception:
+            with contextlib.suppress(Exception):
+                st.delete(self.born_path)
+            raise
+        with self._state_lock:
+            self._last_hb_ack_mono = time.monotonic()
+            self._acquired = True
 
-        # 3. Protect base snapshot if incremental
+        # 3. Protect base snapshot if incremental (align heartbeat interval & TTL with writer lease)
         if self.base_snapshot_id is not None:
             try:
                 self._base_reader_lease = ReaderLease(
-                    self._store,
+                    self._store_factory,
                     self.base_snapshot_id,
                     job_id=f"writer-{self.tx_id}",
+                    ttl_secs=max(DEFAULT_READER_LEASE_TTL_SECS, self.hb_ttl_secs * 2.0),
+                    heartbeat_interval_secs=self.hb_interval_secs,
+                    zombie_margin_secs=self.zombie_margin_secs,
                     background_heartbeat=self._background_heartbeat,
                 ).acquire()
             except Exception:
@@ -236,40 +269,52 @@ class WriterLease:
         """Enforces the monotonic zombie-writer fence, renews `.hb`, and runs the
         Contract 2 §2.3 content-addressed resurrection guard before flipping refs!
         """
-        if not self._acquired:
-            raise WriterLeaseExpiredError("WriterLease not acquired")
-        elapsed = time.monotonic() - self._last_hb_ack_mono
+        with self._state_lock:
+            if not self._acquired:
+                raise WriterLeaseExpiredError("WriterLease not acquired")
+            elapsed = time.monotonic() - self._last_hb_ack_mono
         limit = max(0.0, self.hb_ttl_secs - self.zombie_margin_secs)
         if elapsed > limit:
             raise WriterLeaseExpiredError(
                 f"WriterLease monotonic fence tripped ({elapsed:.1f}s > {limit:.1f}s); aborting commit"
             )
 
+        if self._base_reader_lease is not None:
+            self._base_reader_lease.assert_valid_before_mutation()
+
+        st = self._store_factory()
         # Renew .hb right before signing the final CAS PutObject
-        self._store.put(self.hb_path, self._meta_bytes(), True)
-        self._last_hb_ack_mono = time.monotonic()
+        st.put(self.hb_path, self._meta_bytes(), True)
+        with self._state_lock:
+            self._last_hb_ack_mono = time.monotonic()
 
         # Content-addressed resurrection guard (Contract 2 §2.3 step 2):
         # Check gc/tombstone-* AND HEAD-verify every newly written content-addressed key!
         if newly_written_ca_keys:
-            tombstoned = _list_tombstoned_keys(self._store)
+            tombstoned = _list_tombstoned_keys(st)
             for key in newly_written_ca_keys:
                 if key in tombstoned:
                     raise SnapshotBeingGarbageCollectedError(
                         f"Newly written content-addressed key {key!r} overlaps active GC tombstone"
                     )
-                self._store.head(key)
+                st.head(key)
 
     def _start_heartbeat(self) -> None:
         def _loop() -> None:
-            while not self._stop_evt.wait(self.hb_interval_secs):
+            backoff = 1.0
+            while True:
+                wait_s = self.hb_interval_secs if backoff <= 1.0 else min(backoff, self.hb_interval_secs)
+                if self._stop_evt.wait(wait_s):
+                    return
                 if os.getpid() != self._owner_pid:
                     return
                 try:
-                    self._store.put(self.hb_path, self._meta_bytes(), True)
-                    self._last_hb_ack_mono = time.monotonic()
+                    self._store_factory().put(self.hb_path, self._meta_bytes(), True)
+                    with self._state_lock:
+                        self._last_hb_ack_mono = time.monotonic()
+                    backoff = 1.0
                 except Exception:
-                    return
+                    backoff = min(backoff * 2.0, 60.0)
 
         self._thread = threading.Thread(target=_loop, name=f"ldv2-wlease-{self.tx_id[:8]}", daemon=True)
         self._thread.start()
@@ -279,13 +324,20 @@ class WriterLease:
         self._stop_evt.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
-        if self._acquired and os.getpid() == self._owner_pid:
-            # Always delete .hb BEFORE .born so GC never sees .hb without .born!
+        with self._state_lock:
+            should_delete = self._acquired and os.getpid() == self._owner_pid
+            if should_delete:
+                self._acquired = False
+        if should_delete:
+            # Always delete .hb BEFORE .born, and ONLY delete .born if .hb deletion succeeded
+            # so GC never observes an unexpired .hb without .born (which aborts fail-closed)!
+            hb_deleted = False
             with contextlib.suppress(Exception):
-                self._store.delete(self.hb_path)
-            with contextlib.suppress(Exception):
-                self._store.delete(self.born_path)
-            self._acquired = False
+                self._store_factory().delete(self.hb_path)
+                hb_deleted = True
+            if hb_deleted:
+                with contextlib.suppress(Exception):
+                    self._store_factory().delete(self.born_path)
         if self._base_reader_lease is not None:
             self._base_reader_lease.release()
             self._base_reader_lease = None

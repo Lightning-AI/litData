@@ -41,6 +41,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
+pytest.importorskip("_litdata_rs")
+
 import litdata as ld
 from litdata.ldv2 import DatasetRepo, col
 from litdata.pipeline import Pipeline
@@ -361,30 +363,67 @@ def test_parallel_streaming_dataset_ldv2(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _opt_v2_gen_fn(idx: int):
+    yield {"id": np.int64(idx * 2), "val": np.int32(idx * 10)}
+    yield {"id": np.int64(idx * 2 + 1), "val": np.int32(idx * 10 + 1)}
+
+
 def test_random_access_subsample_splits_complete_optimize_v2_and_cli(tmp_path: Path) -> None:
-    # 1. litdata.optimize(..., format="v2") with generator fn!
+    # 1. litdata.optimize(..., format="v2") with multi-worker DataProcessor + generator fn!
     out_dir = tmp_path / "opt_v2"
 
-    def gen_fn(idx: int):
-        yield {"id": np.int64(idx * 2), "val": np.int32(idx * 10)}
-        yield {"id": np.int64(idx * 2 + 1), "val": np.int32(idx * 10 + 1)}
-
-    ld.optimize(fn=gen_fn, inputs=list(range(50)), output_dir=str(out_dir), chunk_size=10, format="v2")
+    ld.optimize(
+        fn=_opt_v2_gen_fn,
+        inputs=list(range(50)),
+        output_dir=str(out_dir),
+        chunk_size=10,
+        num_workers=2,
+        compression="zstd",
+        format="v2",
+    )
     assert is_complete_dataset(str(out_dir))
+
+    # 1b. Verify mode=None rejects re-optimizing an existing v2 dataset, and mode="append" appends cleanly.
+    with pytest.raises(RuntimeError, match="already contains an LDV2 dataset"):
+        ld.optimize(fn=_opt_v2_gen_fn, inputs=[50], output_dir=str(out_dir), chunk_size=10, num_workers=1, format="v2")
+
+    out_append = tmp_path / "opt_v2_append"
+    ld.optimize(
+        fn=_opt_v2_gen_fn,
+        inputs=list(range(5)),
+        output_dir=str(out_append),
+        chunk_size=4,
+        num_workers=2,
+        format="v2",
+    )
+    ld.optimize(
+        fn=_opt_v2_gen_fn,
+        inputs=list(range(5, 8)),
+        output_dir=str(out_append),
+        chunk_size=4,
+        num_workers=2,
+        mode="append",
+        format="v2",
+    )
+    ds_appended = StreamingDataset(str(out_append), shuffle=False)
+    assert len(ds_appended) == 16
+    assert sorted(r["id"] for r in ds_appended) == list(range(16))
 
     # 2. Random access: int, negative int, slice, ChunkedIndex
     ds = StreamingDataset(str(out_dir), shuffle=False)
     assert len(ds) == 100
-    assert ds[0]["id"] == 0
-    assert ds[99]["id"] == 99
-    assert ds[-1]["id"] == 99
-    assert [r["id"] for r in ds[10:15]] == [10, 11, 12, 13, 14]
-    assert ds[ChunkedIndex(index=23, chunk_index=2)]["id"] == 23
+    all_ids = [r["id"] for r in ds]
+    assert sorted(all_ids) == list(range(100))
+    assert ds[0]["id"] == all_ids[0]
+    assert ds[99]["id"] == all_ids[99]
+    assert ds[-1]["id"] == all_ids[-1]
+    assert [r["id"] for r in ds[10:15]] == all_ids[10:15]
+    assert ds[ChunkedIndex(index=0, chunk_index=0)]["id"] == all_ids[0]
 
     # 3. subsample
     ds_half = StreamingDataset(str(out_dir), subsample=0.5, shuffle=False)
     assert len(ds_half) == 50
-    assert sorted(r["id"] for r in ds_half) == list(range(50))
+    assert len({r["id"] for r in ds_half}) == 50
 
     # 4. train_test_split (disjoint, full coverage, works in DataLoader + Pipeline!)
     tr, va, te = train_test_split(ds, splits=[0.7, 0.2, 0.1], seed=42, shuffle=True)
@@ -399,7 +438,7 @@ def test_random_access_subsample_splits_complete_optimize_v2_and_cli(tmp_path: P
     # 5. subset_dataset
     sub = subset_dataset(ds, [3, 17, 42, 88])
     assert len(sub) == 4
-    assert [sub[i]["id"] for i in range(4)] == [3, 17, 42, 88]
+    assert [sub[i]["id"] for i in range(4)] == [all_ids[3], all_ids[17], all_ids[42], all_ids[88]]
 
     # 6. Main `litdata repo` CLI integration
     from litdata.cli.parser import parse_args

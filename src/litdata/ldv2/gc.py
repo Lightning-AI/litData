@@ -9,22 +9,11 @@ import json
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-try:
-    import _litdata_rs as rs
-except ImportError:  # pragma: no cover - optional native extension
-
-    class _MissingLitdataRs:
-        def __getattr__(self, name: str) -> Any:
-            raise ImportError(
-                f"LDV2 requires the optional `litdata-rs` native extension (missing `_litdata_rs.{name}`). "
-                "Install it with `pip install litdata-rs`."
-            )
-
-    rs = _MissingLitdataRs()
-
+from litdata._rust import require_ldv2_rs
 from litdata.ldv2.exceptions import GcAbortedError
 
 WRITER_HB_TTL_MS = (2 * 3600 + 15 * 60) * 1000  # 2h + 15m grace
@@ -165,6 +154,7 @@ def _read_snapshot_root(
     require_encryption: bool,
 ) -> tuple[dict[str, Any], int]:
     """Reads & decodes `snapshots/<snapshot_id>.ldm`, returning `(snapshot_dict, last_modified_unix_ms)`."""
+    rs = require_ldv2_rs()
     raw, meta_json = store.get(f"snapshots/{snapshot_id}.ldm")
     meta = json.loads(meta_json)
     snap_json = rs.ldv2_decode_ldsm(raw, dek_map, require_encryption)
@@ -179,6 +169,7 @@ def _compute_live_snapshots_and_keys(
     dek_map: dict[int, bytes] | None,
     require_encryption: bool,
     writer_ttl_ms: int = WRITER_HB_TTL_MS,
+    heartbeat_cb: Callable[[], None] | None = None,
 ) -> tuple[
     set[str],  # live_snapshots
     set[str],  # live_object_keys
@@ -242,11 +233,14 @@ def _compute_live_snapshots_and_keys(
         except Exception as exc:
             raise GcAbortedError(f"Fail-closed GC abort: corrupted snapshot {sid!r}: {exc}") from exc
 
-    # 1. Permanent roots: tags & active reader leases
+    # 1. Permanent roots: tags & active reader leases (fail-closed if any pinned snapshot is missing)
     for sid in tag_roots | pinned_by_readers:
         res = _load(sid)
-        if res is not None:
-            live_snapshots.add(sid)
+        if res is None:
+            raise GcAbortedError(
+                f"Fail-closed GC abort: tag or active reader lease references missing snapshot {sid!r}"
+            )
+        live_snapshots.add(sid)
 
     # 2. Branch heads + ancestors within retention_hours OR shortest-path min_retained_snapshots hops
     for head_sid in branch_roots:
@@ -283,11 +277,14 @@ def _compute_live_snapshots_and_keys(
                         queue.append((parent_sid, depth + 1))
 
     # --- STEP D: Collect all reachable object keys across every live snapshot ---
+    rs = require_ldv2_rs()
     live_keys: set[str] = set()
     seen_base_pages: set[str] = set()
     seen_sidecar_pages: set[str] = set()
 
     for sid in live_snapshots:
+        if heartbeat_cb is not None:
+            heartbeat_cb()
         live_keys.add(f"snapshots/{sid}.ldm")
         snap = decoded_cache[sid]
 
@@ -302,12 +299,16 @@ def _compute_live_snapshots_and_keys(
                 seen_base_pages.add(page_path)
                 try:
                     p_raw, _ = store.get(page_path)
+                    if rs.ldv2_blake3_128_hex(p_raw) != h_hex:
+                        raise GcAbortedError(f"BLAKE3-128 hash mismatch for {page_path!r}")
                     kind, entries_json = rs.ldv2_decode_dir_page(p_raw)
                     if kind != "base":
                         raise GcAbortedError(f"Expected base dir page at {page_path!r}")
                     for ent in json.loads(entries_json):
                         cu = ent["chunk_uuid_hex"]
                         live_keys.add(f"chunks/{cu[:2]}/{cu}.ld2")
+                except GcAbortedError:
+                    raise
                 except Exception as exc:
                     raise GcAbortedError(f"Fail-closed GC abort: unreadable base page {page_path!r}: {exc}") from exc
 
@@ -324,6 +325,8 @@ def _compute_live_snapshots_and_keys(
                     seen_sidecar_pages.add(sp_path)
                     try:
                         p_raw, _ = store.get(sp_path)
+                        if rs.ldv2_blake3_128_hex(p_raw) != h_hex:
+                            raise GcAbortedError(f"BLAKE3-128 hash mismatch for {sp_path!r}")
                         kind, slots_json = rs.ldv2_decode_dir_page(p_raw)
                         if kind != "sidecar":
                             raise GcAbortedError(f"Expected sidecar dir page at {sp_path!r}")
@@ -331,6 +334,8 @@ def _compute_live_snapshots_and_keys(
                             if slot is not None:
                                 su = slot["sidecar_uuid_hex"]
                                 live_keys.add(f"sidecars/{su[:2]}/{su}.col.ld2")
+                    except GcAbortedError:
+                        raise
                     except Exception as exc:
                         raise GcAbortedError(
                             f"Fail-closed GC abort: unreadable sidecar page {sp_path!r}: {exc}"
@@ -356,26 +361,35 @@ def _compute_live_snapshots_and_keys(
 
 def _acquire_or_takeover_gc_lock(store: Any, gc_tx: str, server_now_ms: int) -> tuple[str | None, str | None, float]:
     """Acquires CAS-fenced `gc/lock`, taking over an expired lock ONLY after 30 min (`GC_LOCK_TAKEOVER_MS`)."""
+    rs = require_ldv2_rs()
     payload = json.dumps({"gc_tx": gc_tx, "acquired_at_unix_ms": server_now_ms}).encode("utf-8")
-    try:
-        res = json.loads(store.put_if_not_exists("gc/lock", payload, True))
-        return res.get("e_tag"), res.get("version"), time.monotonic()
-    except rs.Ldv2CasConflictError:
-        # Check if existing lock is expired past gc_lock_ttl + max_request_auth_lifetime (30m)
-        meta = json.loads(store.head("gc/lock"))
-        age_ms = server_now_ms - int(meta["last_modified_unix_ms"])
-        if age_ms <= GC_LOCK_TAKEOVER_MS:
-            raise GcAbortedError(
-                f"Another GC coordinator holds gc/lock (age={age_ms / 1000:.1f}s <= {GC_LOCK_TAKEOVER_MS / 1000:.0f}s)"
-            )
+    for _attempt in range(2):
         try:
-            res = json.loads(store.put_if_match("gc/lock", payload, meta.get("e_tag"), meta.get("version"), True))
-            # Clean up stale tombstones from the abandoned GC after takeover
-            for ent in _list_prefix(store, "gc/tombstone-"):
-                store.delete(ent["path"])
+            res = json.loads(store.put_if_not_exists("gc/lock", payload, True))
             return res.get("e_tag"), res.get("version"), time.monotonic()
-        except rs.Ldv2CasConflictError as exc:
-            raise GcAbortedError("Lost CAS race attempting gc/lock takeover") from exc
+        except rs.Ldv2CasConflictError:
+            # Check if existing lock is expired past gc_lock_ttl + max_request_auth_lifetime (30m)
+            try:
+                meta = json.loads(store.head("gc/lock"))
+            except FileNotFoundError:
+                # Previous coordinator released gc/lock right between our PUT and HEAD -> retry acquire once.
+                continue
+            age_ms = server_now_ms - int(meta["last_modified_unix_ms"])
+            if age_ms <= GC_LOCK_TAKEOVER_MS:
+                raise GcAbortedError(
+                    f"Another GC coordinator holds gc/lock "
+                    f"(age={age_ms / 1000:.1f}s <= {GC_LOCK_TAKEOVER_MS / 1000:.0f}s)"
+                )
+            try:
+                res = json.loads(store.put_if_match("gc/lock", payload, meta.get("e_tag"), meta.get("version"), True))
+                # Clean up stale tombstones from the abandoned GC after takeover
+                for ent in _list_prefix(store, "gc/"):
+                    if ent["path"].startswith("gc/tombstone-"):
+                        store.delete(ent["path"])
+                return res.get("e_tag"), res.get("version"), time.monotonic()
+            except rs.Ldv2CasConflictError as exc:
+                raise GcAbortedError("Lost CAS race attempting gc/lock takeover") from exc
+    raise GcAbortedError("Lost CAS race acquiring gc/lock")
 
 
 def _renew_gc_lock(
@@ -386,6 +400,7 @@ def _renew_gc_lock(
     last_ack_mono: float,
 ) -> tuple[str | None, str | None, float]:
     """Renews `gc/lock` via CAS and enforces the monotonic zombie-GC fence (`<= 10 min`)."""
+    rs = require_ldv2_rs()
     elapsed = time.monotonic() - last_ack_mono
     if elapsed > GC_LOCK_ZOMBIE_LIMIT_SECS:
         raise GcAbortedError(
@@ -413,15 +428,17 @@ def run_gc(
     delete_batch_size: int = 256,
 ) -> GcReport:
     """Executes Contract 2 §3 two-phase server-timestamp GC with Peterson barrier."""
+    store_factory = store if callable(store) else (lambda: store)
+    cur_store = store_factory()
     gc_tx = uuid.uuid4().hex
     report = GcReport(gc_tx=gc_tx, dry_run=dry_run)
     orphan_grace_ms = int(orphan_grace_hours * 3600 * 1000)
 
-    server_now_ms = store.server_time_unix_ms()
+    server_now_ms = cur_store.server_time_unix_ms()
 
     if dry_run:
         live_snaps, live_keys, min_born_ms, exp_writers, exp_readers = _compute_live_snapshots_and_keys(
-            store,
+            cur_store,
             server_now_ms,
             retention_hours,
             min_retained_snapshots,
@@ -434,7 +451,7 @@ def run_gc(
             watermark_ms = min(watermark_ms, min_born_ms - BIRTH_WATERMARK_MARGIN_MS)
         report.live_snapshots = live_snaps
         for prefix in LDV2_SCOPED_PREFIXES:
-            for ent in _list_prefix(store, prefix):
+            for ent in _list_prefix(cur_store, prefix):
                 p = ent["path"]
                 if p not in live_keys and int(ent["last_modified_unix_ms"]) < watermark_ms:
                     if p.startswith("snapshots/") and p.endswith(".ldm"):
@@ -454,19 +471,37 @@ def run_gc(
         return report
 
     # === Full Two-Phase Execution ===
-    lock_etag, lock_ver, last_ack_mono = _acquire_or_takeover_gc_lock(store, gc_tx, server_now_ms)
+    lock_etag, lock_ver, last_ack_mono = _acquire_or_takeover_gc_lock(cur_store, gc_tx, server_now_ms)
+    owns_lock = True
+    tombstone_written = False
     tombstone_path = f"gc/tombstone-{gc_tx}.json"
+
+    def _renew() -> None:
+        nonlocal lock_etag, lock_ver, last_ack_mono, owns_lock
+        try:
+            lock_etag, lock_ver, last_ack_mono = _renew_gc_lock(
+                store_factory(), gc_tx, lock_etag, lock_ver, last_ack_mono
+            )
+        except GcAbortedError:
+            owns_lock = False
+            raise
+
+    def _renew_if_needed() -> None:
+        if (time.monotonic() - last_ack_mono) >= 180.0:
+            _renew()
 
     try:
         # --- Phase 1: Strict leases -> refs scan + write tombstone ---
+        cur_store = store_factory()
         live_snaps_1, live_keys_1, min_born_1, _, _ = _compute_live_snapshots_and_keys(
-            store,
+            cur_store,
             server_now_ms,
             retention_hours,
             min_retained_snapshots,
             dek_map,
             require_encryption,
             writer_ttl_ms=writer_ttl_ms,
+            heartbeat_cb=_renew_if_needed,
         )
         watermark_1 = server_now_ms - orphan_grace_ms
         if min_born_1 is not None:
@@ -475,7 +510,8 @@ def run_gc(
         candidates_meta: dict[str, tuple[int, str | None, int]] = {}  # path -> (mtime_ms, etag, size)
         candidate_snapshots: list[str] = []
         for prefix in LDV2_SCOPED_PREFIXES:
-            for ent in _list_prefix(store, prefix):
+            _renew_if_needed()
+            for ent in _list_prefix(cur_store, prefix):
                 p = ent["path"]
                 mtime = int(ent["last_modified_unix_ms"])
                 if p not in live_keys_1 and mtime < watermark_1:
@@ -489,28 +525,31 @@ def run_gc(
             "candidate_snapshots": candidate_snapshots,
             "candidate_keys": sorted(candidates_meta.keys()),
         }
-        store.put(tombstone_path, json.dumps(tombstone_doc).encode("utf-8"), True)
+        cur_store.put(tombstone_path, json.dumps(tombstone_doc).encode("utf-8"), True)
+        tombstone_written = True
 
-        # --- Phase 2: Cooldown sleep (renewing gc/lock every 5 min) ---
+        # --- Phase 2: Cooldown sleep (renewing gc/lock every <= 180s) ---
         remaining = max(0.0, cooldown_secs)
         while remaining > 0.0:
-            step = min(remaining, 300.0)
+            step = min(remaining, 180.0)
             time.sleep(step)
             remaining -= step
             if remaining > 0.0:
-                lock_etag, lock_ver, last_ack_mono = _renew_gc_lock(store, gc_tx, lock_etag, lock_ver, last_ack_mono)
+                _renew()
 
         # --- Phase 3: Renew gc/lock + re-run STRICT sequential scan (leases -> refs -> pages) ---
-        lock_etag, lock_ver, last_ack_mono = _renew_gc_lock(store, gc_tx, lock_etag, lock_ver, last_ack_mono)
-        server_now_3 = store.server_time_unix_ms()
+        _renew()
+        cur_store = store_factory()
+        server_now_3 = cur_store.server_time_unix_ms()
         live_snaps_3, live_keys_3, min_born_3, exp_writers_3, exp_readers_3 = _compute_live_snapshots_and_keys(
-            store,
+            cur_store,
             server_now_3,
             retention_hours,
             min_retained_snapshots,
             dek_map,
             require_encryption,
             writer_ttl_ms=writer_ttl_ms,
+            heartbeat_cb=_renew_if_needed,
         )
         report.live_snapshots = live_snaps_3
         watermark_3 = server_now_3 - orphan_grace_ms
@@ -520,7 +559,7 @@ def run_gc(
         # Re-inspect candidate metadata to detect resurrected/re-uploaded content-addressed keys!
         current_meta_by_path: dict[str, dict[str, Any]] = {}
         for prefix in LDV2_SCOPED_PREFIXES:
-            for ent in _list_prefix(store, prefix):
+            for ent in _list_prefix(cur_store, prefix):
                 current_meta_by_path[ent["path"]] = ent
 
         snaps_to_del: list[tuple[str, int]] = []
@@ -553,9 +592,10 @@ def run_gc(
         ]
         for bucket_kind, items in ordered_batches:
             for i in range(0, len(items), delete_batch_size):
-                lock_etag, lock_ver, last_ack_mono = _renew_gc_lock(store, gc_tx, lock_etag, lock_ver, last_ack_mono)
+                _renew()
+                cur_store = store_factory()
                 for path, sz in items[i : i + delete_batch_size]:
-                    store.delete(path)
+                    cur_store.delete(path)
                     report.bytes_reclaimed += sz
                     if bucket_kind == "snapshots":
                         report.deleted_snapshots.append(path)
@@ -567,29 +607,35 @@ def run_gc(
                         report.deleted_chunks.append(path)
 
         # Sweep expired paired writer leases (ALWAYS deleting .hb BEFORE .born!)
+        cur_store = store_factory()
         for _, hb_p, born_p in exp_writers_3:
             if hb_p:
-                store.delete(hb_p)
+                cur_store.delete(hb_p)
                 report.deleted_leases.append(hb_p)
             if born_p:
-                store.delete(born_p)
+                cur_store.delete(born_p)
                 report.deleted_leases.append(born_p)
 
         # Sweep expired reader leases
         for rp in exp_readers_3:
-            store.delete(rp)
+            cur_store.delete(rp)
             report.deleted_leases.append(rp)
 
         # Sweep stale .cas_probe/* and refs/.tmp/* older than orphan_grace_hours
         for tmp_prefix in (".cas_probe/", "refs/.tmp/"):
-            for ent in _list_prefix(store, tmp_prefix):
+            for ent in _list_prefix(cur_store, tmp_prefix):
                 if (server_now_3 - int(ent["last_modified_unix_ms"])) > orphan_grace_ms:
-                    store.delete(ent["path"])
+                    cur_store.delete(ent["path"])
                     report.deleted_temp_files.append(ent["path"])
 
         return report
     finally:
-        with contextlib.suppress(Exception):
-            store.delete(tombstone_path)
-        with contextlib.suppress(Exception):
-            store.delete("gc/lock")
+        if tombstone_written:
+            with contextlib.suppress(Exception):
+                store_factory().delete(tombstone_path)
+        if owns_lock:
+            with contextlib.suppress(Exception):
+                s = store_factory()
+                raw_lock, _ = s.get("gc/lock")
+                if json.loads(raw_lock.decode("utf-8")).get("gc_tx") == gc_tx:
+                    s.delete("gc/lock")

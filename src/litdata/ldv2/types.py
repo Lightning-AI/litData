@@ -4,13 +4,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-import struct
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+
+def extract_v2_dek_map(encryption: Any) -> tuple[dict[int, bytes] | None, int | None]:
+    """Derive a deterministic 32-byte AES-256-GCM DEK from a v1 ``Encryption`` object if supplied."""
+    if encryption is None:
+        return None, None
+    key_material = getattr(encryption, "password", None) or getattr(encryption, "key", None)
+    if key_material is None:
+        raise ValueError(
+            "format='v2' encryption requires an Encryption object with a symmetric password/key "
+            "(or pass dek_map directly to DatasetRepo)."
+        )
+    raw = key_material.encode("utf-8") if isinstance(key_material, str) else bytes(key_material)
+    dek = raw if len(raw) == 32 else hashlib.sha256(raw).digest()
+    return {1: dek}, 1
+
 
 # Contract 1 logical_type_id constants (exact 1:1 match with format.rs)
 TYPE_BOOL = 1
@@ -275,6 +291,50 @@ class LiteralExpr(ColumnExpr):
         return repr(self.value)
 
 
+def _null_safe_compare(op: str, lv: np.ndarray, rv: np.ndarray) -> np.ndarray:
+    a, b = np.broadcast_arrays(lv, rv)
+    out = np.zeros(a.shape, dtype=np.bool_)
+    flat_a, flat_b, flat_out = a.ravel(), b.ravel(), out.ravel()
+    for i in range(flat_a.size):
+        x, y = flat_a[i], flat_b[i]
+        if x is None or y is None:
+            continue
+        if op == "==":
+            flat_out[i] = bool(x == y)
+        elif op == "!=":
+            flat_out[i] = bool(x != y)
+        elif op == "<":
+            flat_out[i] = bool(x < y)
+        elif op == "<=":
+            flat_out[i] = bool(x <= y)
+        elif op == ">":
+            flat_out[i] = bool(x > y)
+        elif op == ">=":
+            flat_out[i] = bool(x >= y)
+    return out
+
+
+def _null_safe_arith(op: str, lv: np.ndarray, rv: np.ndarray) -> np.ndarray:
+    a, b = np.broadcast_arrays(lv, rv)
+    out = np.empty(a.shape, dtype=object)
+    flat_a, flat_b, flat_out = a.ravel(), b.ravel(), out.ravel()
+    for i in range(flat_a.size):
+        x, y = flat_a[i], flat_b[i]
+        if x is None or y is None:
+            flat_out[i] = None
+        elif op == "+":
+            flat_out[i] = x + y
+        elif op == "-":
+            flat_out[i] = x - y
+        elif op == "*":
+            flat_out[i] = x * y
+        elif op == "/":
+            flat_out[i] = x / y
+        elif op == "%":
+            flat_out[i] = x % y
+    return out
+
+
 @dataclass(frozen=True, eq=False)
 class UnaryExpr(ColumnExpr):
     op: str
@@ -286,6 +346,10 @@ class UnaryExpr(ColumnExpr):
     def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
         val = self.inner.evaluate(batch)
         if self.op == "~":
+            if val.dtype == object:
+                return np.asarray([False if v is None else not bool(v) for v in val.ravel()], dtype=np.bool_).reshape(
+                    val.shape
+                )
             return np.logical_not(val)
         raise ValueError(f"Unsupported unary op {self.op!r}")
 
@@ -315,31 +379,44 @@ class BinaryExpr(ColumnExpr):
     def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
         lv = self.left.evaluate(batch)
         rv = self.right.evaluate(batch)
+        has_obj = lv.dtype == object or rv.dtype == object
         if self.op == "&":
+            if has_obj:
+                lb = np.asarray([False if v is None else bool(v) for v in lv.ravel()], dtype=np.bool_).reshape(lv.shape)
+                rb = np.asarray([False if v is None else bool(v) for v in rv.ravel()], dtype=np.bool_).reshape(rv.shape)
+                return np.logical_and(lb, rb)
             return np.logical_and(lv, rv)
         if self.op == "|":
+            if has_obj:
+                lb = np.asarray([False if v is None else bool(v) for v in lv.ravel()], dtype=np.bool_).reshape(lv.shape)
+                rb = np.asarray([False if v is None else bool(v) for v in rv.ravel()], dtype=np.bool_).reshape(rv.shape)
+                return np.logical_or(lb, rb)
             return np.logical_or(lv, rv)
-        if self.op == "==":
-            return np.equal(lv, rv)
-        if self.op == "!=":
-            return np.not_equal(lv, rv)
-        if self.op == "<":
-            return np.less(lv, rv)
-        if self.op == "<=":
-            return np.less_equal(lv, rv)
-        if self.op == ">":
-            return np.greater(lv, rv)
-        if self.op == ">=":
+        if self.op in ("==", "!=", "<", "<=", ">", ">="):
+            if has_obj:
+                return _null_safe_compare(self.op, lv, rv)
+            if self.op == "==":
+                return np.equal(lv, rv)
+            if self.op == "!=":
+                return np.not_equal(lv, rv)
+            if self.op == "<":
+                return np.less(lv, rv)
+            if self.op == "<=":
+                return np.less_equal(lv, rv)
+            if self.op == ">":
+                return np.greater(lv, rv)
             return np.greater_equal(lv, rv)
-        if self.op == "+":
-            return np.add(lv, rv)
-        if self.op == "-":
-            return np.subtract(lv, rv)
-        if self.op == "*":
-            return np.multiply(lv, rv)
-        if self.op == "/":
-            return np.divide(lv, rv)
-        if self.op == "%":
+        if self.op in ("+", "-", "*", "/", "%"):
+            if has_obj:
+                return _null_safe_arith(self.op, lv, rv)
+            if self.op == "+":
+                return np.add(lv, rv)
+            if self.op == "-":
+                return np.subtract(lv, rv)
+            if self.op == "*":
+                return np.multiply(lv, rv)
+            if self.op == "/":
+                return np.divide(lv, rv)
             return np.mod(lv, rv)
         raise ValueError(f"Unsupported binary op {self.op!r}")
 
@@ -365,7 +442,15 @@ class BinaryExpr(ColumnExpr):
             and isinstance(self.left, ColRef)
             and isinstance(self.right, LiteralExpr)
         ):
-            if not isinstance(self.right.value, (int, float)):
+            raw_v = self.right.value
+            if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                return False
+            # Avoid IEEE-754 f64 rounding above 2^53 causing false ZoneMap pruning on int64/uint64!
+            if isinstance(raw_v, int) and abs(raw_v) > (1 << 53):
+                return False
+            try:
+                fval = float(raw_v)
+            except OverflowError:
                 return False
             zm = zone_maps_by_col_name.get(self.left.name)
             if zm is None:
@@ -377,7 +462,7 @@ class BinaryExpr(ColumnExpr):
                     bytes(zm["min"]),
                     bytes(zm["max"]),
                     self.op,
-                    float(self.right.value),
+                    fval,
                     negated,
                 )
             )
@@ -424,7 +509,8 @@ def infer_and_pack_columns(
         num_rows = len(rows_or_cols)
         if num_rows == 0:
             return 0, [], []
-        col_names = list(rows_or_cols[0].keys())
+        # Union keys across ALL rows in first-seen order so optional keys absent in row 0 are preserved.
+        col_names = list(dict.fromkeys(k for r in rows_or_cols for k in r))
         col_data = {k: [r.get(k) for r in rows_or_cols] for k in col_names}
 
     rust_inputs: list[dict[str, Any]] = []
@@ -435,89 +521,79 @@ def infer_and_pack_columns(
         cid = column_ids[name]
         codec_id, codec_param = codecs.get(name, (CODEC_NONE, 0))
 
-        # Check for nulls
-        if isinstance(raw, np.ndarray):
-            validity_flags = None
-            has_nulls = False
-        else:
-            raw_list = list(raw)
-            has_nulls = any(v is None for v in raw_list)
-            validity_flags = [v is not None for v in raw_list] if has_nulls else None
-            [v for v in raw_list if v is not None]
+        # 1. NumPy ndarray (numeric scalar or fixed tensor; string/object arrays fall through to list inference)
+        if isinstance(raw, np.ndarray) and raw.dtype.kind not in ("U", "S", "O"):
+            if raw.ndim == 0:
+                raise ValueError(f"Column {name!r} ndarray must be at least 1-D (got 0-D scalar)")
+            tid = NP_DTYPE_TO_TYPE_ID.get(raw.dtype.newbyteorder("="))
+            if tid is None:
+                raise ValueError(f"Unsupported NumPy dtype {raw.dtype} for column {name!r}")
+            le_dtype = TYPE_ID_TO_NP_DTYPE[tid]
+            arr = np.ascontiguousarray(raw, dtype=le_dtype)
+            if arr.ndim == 1:
+                data_bytes = arr.view(np.uint8).tobytes() if tid == TYPE_BOOL else arr.tobytes()
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "scalar",
+                        "logical_type_id": tid,
+                        "data": data_bytes,
+                        "validity": None,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": tid,
+                        "elem_dtype_id": 0,
+                        "flags": 0,
+                        "list_depth": 0,
+                        "shape": [],
+                    }
+                )
+            else:
+                shape = [int(d) for d in arr.shape[1:]]
+                data_bytes = arr.view(np.uint8).tobytes() if tid == TYPE_BOOL else arr.tobytes()
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "fixed_tensor",
+                        "elem_dtype_id": tid,
+                        "shape": shape,
+                        "data": data_bytes,
+                        "validity": None,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_FIXED_TENSOR,
+                        "elem_dtype_id": tid,
+                        "flags": 0,
+                        "list_depth": 0,
+                        "shape": shape,
+                    }
+                )
+            continue
 
+        # 2. Python list / object-ndarray inference (recomputes nullability cleanly for object arrays)
+        raw_list = raw.tolist() if isinstance(raw, np.ndarray) else (raw if isinstance(raw, list) else list(raw))
+        has_nulls = any(v is None for v in raw_list)
+        validity_flags = [v is not None for v in raw_list] if has_nulls else None
         validity_bmp = _pack_validity_bitmap(validity_flags) if validity_flags is not None else None
         schema_flags = COL_SCHEMA_FLAG_NULLABLE if has_nulls else 0
-
-        # 1. NumPy ndarray (scalar or fixed tensor)
-        if isinstance(raw, np.ndarray):
-            if raw.dtype.kind in ("U", "S", "O"):
-                raw_list = raw.tolist()
-            else:
-                tid = NP_DTYPE_TO_TYPE_ID.get(raw.dtype.newbyteorder("="))
-                if tid is None:
-                    raise ValueError(f"Unsupported NumPy dtype {raw.dtype} for column {name!r}")
-                le_dtype = TYPE_ID_TO_NP_DTYPE[tid]
-                arr = np.ascontiguousarray(raw, dtype=le_dtype)
-                if arr.ndim == 1:
-                    data_bytes = arr.view(np.uint8).tobytes() if tid == TYPE_BOOL else arr.tobytes()
-                    rust_inputs.append(
-                        {
-                            "column_id": cid,
-                            "name": name,
-                            "kind": "scalar",
-                            "logical_type_id": tid,
-                            "data": data_bytes,
-                            "validity": validity_bmp,
-                            "codec_id": codec_id,
-                            "codec_param": codec_param,
-                        }
-                    )
-                    schema_descs.append(
-                        {
-                            "name": name,
-                            "logical_column_id": cid,
-                            "logical_type_id": tid,
-                            "elem_dtype_id": 0,
-                            "flags": schema_flags,
-                            "list_depth": 0,
-                            "shape": [],
-                        }
-                    )
-                else:
-                    shape = [int(d) for d in arr.shape[1:]]
-                    data_bytes = arr.view(np.uint8).tobytes() if tid == TYPE_BOOL else arr.tobytes()
-                    rust_inputs.append(
-                        {
-                            "column_id": cid,
-                            "name": name,
-                            "kind": "fixed_tensor",
-                            "elem_dtype_id": tid,
-                            "shape": shape,
-                            "data": data_bytes,
-                            "validity": validity_bmp,
-                            "codec_id": codec_id,
-                            "codec_param": codec_param,
-                        }
-                    )
-                    schema_descs.append(
-                        {
-                            "name": name,
-                            "logical_column_id": cid,
-                            "logical_type_id": TYPE_FIXED_TENSOR,
-                            "elem_dtype_id": tid,
-                            "flags": schema_flags,
-                            "list_depth": 0,
-                            "shape": shape,
-                        }
-                    )
-                continue
-
-        # 2. Python list inference
-        raw_list = list(raw) if not isinstance(raw, list) else raw
         sample = next((v for v in raw_list if v is not None), None)
 
         if sample is None:
-            # All-null column -> default to nullable UTF8
+            # All-null column -> placeholder marked `_all_null` so cross-chunk schema merge upgrades safely.
             rust_inputs.append(
                 {
                     "column_id": cid,
@@ -540,6 +616,7 @@ def infer_and_pack_columns(
                     "flags": COL_SCHEMA_FLAG_NULLABLE,
                     "list_depth": 0,
                     "shape": [],
+                    "_all_null": True,
                 }
             )
         elif isinstance(sample, (bool, np.bool_)):
@@ -568,13 +645,28 @@ def infer_and_pack_columns(
                 }
             )
         elif isinstance(sample, (int, np.integer)):
-            arr = np.asarray([0 if v is None else int(v) for v in raw_list], dtype="<i8")
+            int_type_map = {
+                np.int8: (TYPE_I8, "<i1"),
+                np.int16: (TYPE_I16, "<i2"),
+                np.int32: (TYPE_I32, "<i4"),
+                np.int64: (TYPE_I64, "<i8"),
+                np.uint8: (TYPE_U8, "<u1"),
+                np.uint16: (TYPE_U16, "<u2"),
+                np.uint32: (TYPE_U32, "<u4"),
+                np.uint64: (TYPE_U64, "<u8"),
+            }
+            sample_cls = type(sample)
+            if sample_cls in int_type_map and all(v is None or type(v) is sample_cls for v in raw_list):
+                tid, np_dt = int_type_map[sample_cls]
+            else:
+                tid, np_dt = TYPE_I64, "<i8"
+            arr = np.asarray([0 if v is None else int(v) for v in raw_list], dtype=np_dt)
             rust_inputs.append(
                 {
                     "column_id": cid,
                     "name": name,
                     "kind": "scalar",
-                    "logical_type_id": TYPE_I64,
+                    "logical_type_id": tid,
                     "data": arr.tobytes(),
                     "validity": validity_bmp,
                     "codec_id": codec_id,
@@ -585,7 +677,7 @@ def infer_and_pack_columns(
                 {
                     "name": name,
                     "logical_column_id": cid,
-                    "logical_type_id": TYPE_I64,
+                    "logical_type_id": tid,
                     "elem_dtype_id": 0,
                     "flags": schema_flags,
                     "list_depth": 0,
@@ -682,19 +774,47 @@ def infer_and_pack_columns(
                 }
             )
         elif isinstance(sample, np.ndarray):
-            # Check if fixed shape across all non-null rows or variable shape
+            # Check if 0-D scalar ndarrays, fixed shape across all non-null rows, or variable shape
             shapes = [v.shape for v in raw_list if v is not None]
             first_dtype = sample.dtype.newbyteorder("=")
             tid = NP_DTYPE_TO_TYPE_ID.get(first_dtype)
             if tid is None:
                 raise ValueError(f"Unsupported tensor dtype {first_dtype} for column {name!r}")
             le_dtype = TYPE_ID_TO_NP_DTYPE[tid]
-            if len(set(shapes)) == 1 and all(d > 0 for d in shapes[0]):
+            if len(set(shapes)) == 1 and shapes[0] == ():
+                zero_val = np.zeros((), dtype=le_dtype).item()
+                arr = np.asarray([zero_val if v is None else v.item() for v in raw_list], dtype=le_dtype)
+                data_bytes = arr.view(np.uint8).tobytes() if tid == TYPE_BOOL else arr.tobytes()
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "scalar",
+                        "logical_type_id": tid,
+                        "data": data_bytes,
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": tid,
+                        "elem_dtype_id": 0,
+                        "flags": schema_flags,
+                        "list_depth": 0,
+                        "shape": [],
+                    }
+                )
+            elif len(set(shapes)) == 1 and all(d > 0 for d in shapes[0]):
                 fixed_shape = [int(d) for d in shapes[0]]
                 zero_elem = np.zeros(fixed_shape, dtype=le_dtype)
                 stacked = np.stack(
                     [zero_elem if v is None else np.ascontiguousarray(v, dtype=le_dtype) for v in raw_list]
                 )
+                data_bytes = stacked.view(np.uint8).tobytes() if tid == TYPE_BOOL else stacked.tobytes()
                 rust_inputs.append(
                     {
                         "column_id": cid,
@@ -702,7 +822,7 @@ def infer_and_pack_columns(
                         "kind": "fixed_tensor",
                         "elem_dtype_id": tid,
                         "shape": fixed_shape,
-                        "data": stacked.tobytes(),
+                        "data": data_bytes,
                         "validity": validity_bmp,
                         "codec_id": codec_id,
                         "codec_param": codec_param,
@@ -721,6 +841,8 @@ def infer_and_pack_columns(
                 )
             else:
                 ndim = len(shapes[0])
+                if any(len(s) != ndim for s in shapes):
+                    raise ValueError(f"Mixed tensor ranks in column {name!r}: {sorted(set(shapes))}")
                 shape_dims = [0] * ndim
                 row_offsets = [0]
                 row_shapes: list[int] = []
@@ -732,7 +854,7 @@ def infer_and_pack_columns(
                     else:
                         a = np.ascontiguousarray(v, dtype=le_dtype)
                         row_shapes.extend(int(d) for d in a.shape)
-                        buf.extend(a.tobytes())
+                        buf.extend(a.view(np.uint8).tobytes() if tid == TYPE_BOOL else a.tobytes())
                         row_offsets.append(row_offsets[-1] + int(a.size))
                 rust_inputs.append(
                     {
@@ -761,23 +883,50 @@ def infer_and_pack_columns(
                     }
                 )
         elif isinstance(sample, list):
-            # Inspect first non-empty element across rows to distinguish list[bytes] / list[str] / list[int].
-            elem_sample: Any = None
-            for v in raw_list:
-                if v:
-                    elem_sample = v[0]
-                    break
-            if isinstance(elem_sample, (bytes, bytearray, memoryview, str)):
-                is_str_elem = isinstance(elem_sample, str)
-                elem_tid = TYPE_UTF8 if is_str_elem else TYPE_BINARY
+            # Inspect all elements across rows to pick the exact safe element type (never truncating floats or int64!).
+            all_elems = [x for v in raw_list if v is not None for x in v]
+            has_none_elem = any(x is None for x in all_elems)
+            non_none_elems = [x for x in all_elems if x is not None]
+            if has_none_elem or any(isinstance(x, (dict, list, tuple)) for x in non_none_elems):
+                # Nullable or nested list elements -> lossless JSON UTF-8 fallback
+                offsets = [0]
+                buf = bytearray()
+                for v in raw_list:
+                    b = b"" if v is None else json.dumps(v).encode("utf-8")
+                    buf.extend(b)
+                    offsets.append(len(buf))
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "varlen",
+                        "is_utf8": True,
+                        "offsets": offsets,
+                        "data": bytes(buf),
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_UTF8,
+                        "elem_dtype_id": 0,
+                        "flags": schema_flags,
+                        "list_depth": 0,
+                        "shape": [],
+                    }
+                )
+            elif non_none_elems and all(isinstance(x, str) for x in non_none_elems):
                 lvl0 = [0]
                 lvl1 = [0]
                 buf = bytearray()
                 for v in raw_list:
                     items = [] if v is None else v
                     for x in items:
-                        b = x.encode("utf-8") if is_str_elem else bytes(x)
-                        buf.extend(b)
+                        buf.extend(x.encode("utf-8"))
                         lvl1.append(len(buf))
                     lvl0.append(lvl0[-1] + len(items))
                 rust_inputs.append(
@@ -785,10 +934,113 @@ def infer_and_pack_columns(
                         "column_id": cid,
                         "name": name,
                         "kind": "list_varlen",
-                        "elem_dtype_id": elem_tid,
+                        "elem_dtype_id": TYPE_UTF8,
                         "list_depth": 1,
                         "offset_levels": [lvl0, lvl1],
                         "data": bytes(buf),
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_LIST,
+                        "elem_dtype_id": TYPE_UTF8,
+                        "flags": schema_flags,
+                        "list_depth": 1,
+                        "shape": [],
+                    }
+                )
+            elif non_none_elems and all(isinstance(x, (bytes, bytearray, memoryview)) for x in non_none_elems):
+                lvl0 = [0]
+                lvl1 = [0]
+                buf = bytearray()
+                for v in raw_list:
+                    items = [] if v is None else v
+                    for x in items:
+                        buf.extend(bytes(x))
+                        lvl1.append(len(buf))
+                    lvl0.append(lvl0[-1] + len(items))
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "list_varlen",
+                        "elem_dtype_id": TYPE_BINARY,
+                        "list_depth": 1,
+                        "offset_levels": [lvl0, lvl1],
+                        "data": bytes(buf),
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_LIST,
+                        "elem_dtype_id": TYPE_BINARY,
+                        "flags": schema_flags,
+                        "list_depth": 1,
+                        "shape": [],
+                    }
+                )
+            elif non_none_elems and all(isinstance(x, (bool, np.bool_)) for x in non_none_elems):
+                offsets = [0]
+                flat_bools: list[int] = []
+                for v in raw_list:
+                    items = [] if v is None else v
+                    flat_bools.extend(1 if x else 0 for x in items)
+                    offsets.append(offsets[-1] + len(items))
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "list_varlen",
+                        "elem_dtype_id": TYPE_BOOL,
+                        "list_depth": 1,
+                        "offset_levels": [offsets],
+                        "data": bytes(flat_bools),
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_LIST,
+                        "elem_dtype_id": TYPE_BOOL,
+                        "flags": schema_flags,
+                        "list_depth": 1,
+                        "shape": [],
+                    }
+                )
+            elif non_none_elems and any(isinstance(x, (float, np.floating)) for x in non_none_elems):
+                all_f32 = all(isinstance(x, np.float32) for x in non_none_elems)
+                elem_tid = TYPE_F32 if all_f32 else TYPE_F64
+                np_dt = "<f4" if all_f32 else "<f8"
+                offsets = [0]
+                flat_floats: list[float] = []
+                for v in raw_list:
+                    items = [] if v is None else v
+                    flat_floats.extend(float(x) for x in items)
+                    offsets.append(offsets[-1] + len(items))
+                data_bytes = np.asarray(flat_floats, dtype=np_dt).tobytes()
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "list_varlen",
+                        "elem_dtype_id": elem_tid,
+                        "list_depth": 1,
+                        "offset_levels": [offsets],
+                        "data": data_bytes,
                         "validity": validity_bmp,
                         "codec_id": codec_id,
                         "codec_param": codec_param,
@@ -806,23 +1058,28 @@ def infer_and_pack_columns(
                     }
                 )
             else:
-                # Ragged 1D list of ints (e.g. token IDs)
+                # Ragged 1D list of ints (use TYPE_I32 when all values fit signed 32-bit, else TYPE_I64!)
+                fits_i32 = all(
+                    isinstance(x, (int, np.integer)) and -2147483648 <= int(x) <= 2147483647 for x in non_none_elems
+                ) and not any(isinstance(x, (np.int64, np.uint64, np.uint32)) for x in non_none_elems)
+                elem_tid = TYPE_I32 if fits_i32 else TYPE_I64
+                np_dt = "<i4" if fits_i32 else "<i8"
                 offsets = [0]
-                buf = bytearray()
+                flat_ints: list[int] = []
                 for v in raw_list:
                     items = [] if v is None else v
-                    for x in items:
-                        buf.extend(struct.pack("<i", int(x)))
+                    flat_ints.extend(int(x) for x in items)
                     offsets.append(offsets[-1] + len(items))
+                data_bytes = np.asarray(flat_ints, dtype=np_dt).tobytes()
                 rust_inputs.append(
                     {
                         "column_id": cid,
                         "name": name,
                         "kind": "list_varlen",
-                        "elem_dtype_id": TYPE_I32,
+                        "elem_dtype_id": elem_tid,
                         "list_depth": 1,
                         "offset_levels": [offsets],
-                        "data": bytes(buf),
+                        "data": data_bytes,
                         "validity": validity_bmp,
                         "codec_id": codec_id,
                         "codec_param": codec_param,
@@ -833,7 +1090,7 @@ def infer_and_pack_columns(
                         "name": name,
                         "logical_column_id": cid,
                         "logical_type_id": TYPE_LIST,
-                        "elem_dtype_id": TYPE_I32,
+                        "elem_dtype_id": elem_tid,
                         "flags": schema_flags,
                         "list_depth": 1,
                         "shape": [],
@@ -875,6 +1132,19 @@ def infer_and_pack_columns(
     return num_rows, rust_inputs, schema_descs
 
 
+def _decode_fixed_array(type_id: int, data: bytes) -> np.ndarray:
+    """Decode raw bytes for any Contract 1 primitive type (including BF16 & FP8 views)."""
+    if type_id == TYPE_BOOL:
+        return np.frombuffer(data, dtype=np.uint8).astype(np.bool_).copy()
+    if type_id == TYPE_BF16:
+        u16 = np.frombuffer(data, dtype="<u2")
+        return (u16.astype(np.uint32) << 16).view(np.float32).copy()
+    if type_id in (TYPE_FP8_E4M3FN, TYPE_FP8_E5M2):
+        return np.frombuffer(data, dtype=np.uint8).copy()
+    np_dt = TYPE_ID_TO_NP_DTYPE[type_id]
+    return np.frombuffer(data, dtype=np_dt).copy()
+
+
 def decode_rust_column(
     raw_col: dict[str, Any],
     target_logical_type_id: int | None = None,
@@ -893,20 +1163,15 @@ def decode_rust_column(
         shape = raw_col["shape"]
         if ltype == TYPE_FIXED_TENSOR:
             edtype = raw_col["elem_dtype_id"]
-            np_dt = TYPE_ID_TO_NP_DTYPE[edtype]
-            arr = np.frombuffer(data, dtype=np_dt).reshape((num_rows, *shape)).copy()
-            if target_elem_dtype_id and target_elem_dtype_id != edtype:
+            arr = _decode_fixed_array(edtype, data).reshape((num_rows, *shape))
+            if target_elem_dtype_id and target_elem_dtype_id != edtype and target_elem_dtype_id in TYPE_ID_TO_NP_DTYPE:
                 arr = arr.astype(TYPE_ID_TO_NP_DTYPE[target_elem_dtype_id])
             if validity is not None:
                 return [arr[i] if validity[i] else None for i in range(num_rows)]
             return arr
-        if ltype == TYPE_BOOL:
-            arr = np.frombuffer(data, dtype=np.uint8).astype(np.bool_).copy()
-        else:
-            np_dt = TYPE_ID_TO_NP_DTYPE[ltype]
-            arr = np.frombuffer(data, dtype=np_dt).copy()
-            if target_logical_type_id and target_logical_type_id != ltype:
-                arr = arr.astype(TYPE_ID_TO_NP_DTYPE[target_logical_type_id])
+        arr = _decode_fixed_array(ltype, data)
+        if target_logical_type_id and target_logical_type_id != ltype and target_logical_type_id in TYPE_ID_TO_NP_DTYPE:
+            arr = arr.astype(TYPE_ID_TO_NP_DTYPE[target_logical_type_id])
         if validity is not None:
             return [arr[i].item() if validity[i] else None for i in range(num_rows)]
         return arr
@@ -943,8 +1208,7 @@ def decode_rust_column(
                         row_items.append(raw_item.decode("utf-8") if is_utf8 else raw_item)
                     out.append(row_items)
             return out
-        np_dt = TYPE_ID_TO_NP_DTYPE[edtype]
-        flat = np.frombuffer(data, dtype=np_dt)
+        flat = _decode_fixed_array(edtype, data)
         out = []
         for i in range(num_rows):
             if validity is not None and not validity[i]:
@@ -958,8 +1222,7 @@ def decode_rust_column(
         ndim = len(raw_col["shape_dims"])
         row_offsets = raw_col["row_offsets"]
         row_shapes = raw_col["row_shapes"]
-        np_dt = TYPE_ID_TO_NP_DTYPE[edtype]
-        flat = np.frombuffer(raw_col["data"], dtype=np_dt)
+        flat = _decode_fixed_array(edtype, raw_col["data"])
         out = []
         for i in range(num_rows):
             if validity is not None and not validity[i]:

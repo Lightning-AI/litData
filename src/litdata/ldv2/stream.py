@@ -1,0 +1,1751 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+"""High-throughput streaming dataset, shared worker plan, and zero-copy fast iterator for LDV2."""
+
+from __future__ import annotations
+
+import bisect
+import contextlib
+import json
+import os
+import threading
+import uuid
+import warnings
+from collections import OrderedDict
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from litdata._rust import require_ldv2_rs
+from litdata.ldv2._helpers import _ZERO_HASH_HEX, _uuid_list_to_hex
+from litdata.ldv2.leases import ReaderLease
+from litdata.ldv2.pytree_codec import PyTreeRowDecoder, parse_pytree_spec
+from litdata.ldv2.types import (
+    COL_SCHEMA_FLAG_TOMBSTONED,
+    TYPE_BINARY,
+    TYPE_F16,
+    TYPE_F32,
+    TYPE_F64,
+    TYPE_FIXED_TENSOR,
+    TYPE_I8,
+    TYPE_I16,
+    TYPE_I32,
+    TYPE_I64,
+    TYPE_LIST,
+    TYPE_U8,
+    TYPE_U16,
+    TYPE_U32,
+    TYPE_U64,
+    TYPE_UTF8,
+    TYPE_VAR_TENSOR,
+    decode_rust_column,
+)
+
+if TYPE_CHECKING:
+    from litdata.ldv2.repo import DatasetRepo
+
+rs = require_ldv2_rs()
+_BUILD_DATASET_CLS_LOCK = threading.Lock()
+
+
+class _Ldv2StreamingDatasetBase:
+    """PyTorch-compatible streaming dataset over a pinned LDV2 snapshot & optional Roaring view."""
+
+    def __init__(
+        self,
+        repo: DatasetRepo,
+        *,
+        snapshot_id: str | None = None,
+        branch: str | None = None,
+        tag: str | None = None,
+        ref: str | None = None,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        shuffle: bool = False,
+        seed: int = 42,
+        leases: str | bool = "auto",
+        subsample: float = 1.0,
+        chunk_row_selection: list[tuple[int, list[int] | None]] | None = None,
+        item_loader: Any = None,
+        allow_pickle: bool = False,
+    ) -> None:
+        super().__init__()
+        self._repo = repo
+        self._columns = list(columns) if columns is not None else None
+        self._view = view
+        self._shuffle = shuffle
+        self._seed = int(seed)
+        self._leases_mode = leases
+        self._subsample = float(subsample)
+        self._chunk_row_selection = chunk_row_selection
+        self._item_loader = item_loader
+        self._allow_pickle = bool(allow_pickle)
+        self._epoch = 0
+        self._rows_yielded = 0
+        self._resume_skip = 0
+
+        # Resolve & pin concrete snapshot_id (rank-0 broadcast under torch.distributed!)
+        if snapshot_id is not None:
+            self._snapshot_id = snapshot_id
+        else:
+            self._snapshot_id = self._resolve_distributed_snapshot(branch=branch, tag=tag, ref=ref)
+
+        self._reader_lease: ReaderLease | None = None
+        self._owner_pid = os.getpid()
+        self._chunk_index_cache: tuple[str, str | None, dict[str, Any]] | None = None
+        self._row_reader_lru: OrderedDict[int, Any] = OrderedDict()
+        self._row_decoded_lru: OrderedDict[int, dict[str, Any]] = OrderedDict()
+        self._flat_tokens_lru: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._sidecar_page_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+        self._pytree_decoders: dict[int, PyTreeRowDecoder] = {}
+        self._maybe_acquire_reader_lease()
+
+    def _resolve_distributed_snapshot(self, *, branch: str | None, tag: str | None, ref: str | None) -> str:
+        rank = 0
+        dist_init = False
+        try:
+            import torch.distributed as dist
+
+            if dist.is_available() and dist.is_initialized():
+                dist_init = True
+                rank = dist.get_rank()
+        except ImportError:
+            pass
+
+        resolved: list[str | None] = [None]
+        if rank == 0:
+            if tag is not None:
+                resolved[0] = self._repo.tag(tag).snapshot_id
+            elif ref is not None:
+                resolved[0] = self._repo.ref(ref).id
+            else:
+                resolved[0] = self._repo.branch(branch or "main").snapshot().id
+
+        if dist_init:
+            import torch.distributed as dist
+
+            dist.broadcast_object_list(resolved, src=0)
+        assert resolved[0] is not None
+        return resolved[0]
+
+    def _maybe_acquire_reader_lease(self) -> None:
+        if self._leases_mode is False:
+            return
+        # Only rank 0 main process acquires reader leases (Contract 2 §3!)
+        try:
+            import torch.distributed as dist
+
+            if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+                return
+        except ImportError:
+            pass
+
+        store = self._repo._get_store()
+        if self._leases_mode == "auto" and store.is_local():
+            return  # Disabled automatically on local POSIX mounts per Contract 2 §3
+
+        env_job = os.environ.get("TORCHELASTIC_RUN_ID") or os.environ.get("SLURM_JOB_ID")
+        job_id = f"{env_job}-{uuid.uuid4().hex[:8]}" if env_job else f"ds-{uuid.uuid4().hex[:12]}"
+        try:
+            self._reader_lease = ReaderLease(
+                self._repo._get_store, self._snapshot_id, job_id=job_id, background_heartbeat=True
+            ).acquire()
+        except Exception as exc:
+            if self._leases_mode is True:
+                raise
+            warnings.warn(
+                f"LDV2 reader lease unavailable ({exc}); downgrading to read-only pinned-snapshot mode",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    @property
+    def snapshot_id(self) -> str:
+        return self._snapshot_id
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "snapshot_id": self._snapshot_id,
+            "view": self._view,
+            "epoch": self._epoch,
+            "rows_yielded": self._rows_yielded,
+            "seed": self._seed,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self._snapshot_id = str(state["snapshot_id"])
+        self._view = state.get("view")
+        self._epoch = int(state.get("epoch", 0))
+        self._rows_yielded = int(state.get("rows_yielded", 0))
+        self._resume_skip = self._rows_yielded
+        self._seed = int(state.get("seed", self._seed))
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = int(epoch)
+
+    def close_readers(self) -> None:
+        self._row_reader_lru.clear()
+        self._row_decoded_lru.clear()
+        if hasattr(self, "_flat_tokens_lru"):
+            self._flat_tokens_lru.clear()
+        self._sidecar_page_cache.clear()
+
+    def close(self) -> None:
+        self.close_readers()
+        if self._reader_lease is not None and os.getpid() == self._owner_pid:
+            self._reader_lease.release()
+            self._reader_lease = None
+
+    def __enter__(self) -> _Ldv2StreamingDatasetBase:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
+
+    def __getstate__(self) -> dict[str, Any]:
+        # PyTorch DataLoader spawn/fork pickling: workers NEVER own reader leases or open mmaps!
+        state = self.__dict__.copy()
+        state["_reader_lease"] = None
+        state["_row_reader_lru"] = OrderedDict()
+        state["_row_decoded_lru"] = OrderedDict()
+        state["_flat_tokens_lru"] = OrderedDict()
+        state["_sidecar_page_cache"] = {}
+        state["_pytree_decoders"] = {}
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._reader_lease = None
+        self._owner_pid = os.getpid()
+        if not hasattr(self, "_chunk_index_cache"):
+            self._chunk_index_cache = None
+        if not hasattr(self, "_row_reader_lru"):
+            self._row_reader_lru = OrderedDict()
+        if not hasattr(self, "_row_decoded_lru"):
+            self._row_decoded_lru = OrderedDict()
+        if not hasattr(self, "_flat_tokens_lru"):
+            self._flat_tokens_lru = OrderedDict()
+        if not hasattr(self, "_sidecar_page_cache"):
+            self._sidecar_page_cache = {}
+        if not hasattr(self, "_pytree_decoders"):
+            self._pytree_decoders = {}
+        if not hasattr(self, "_item_loader"):
+            self._item_loader = None
+        if not hasattr(self, "_allow_pickle"):
+            self._allow_pickle = False
+
+    def clone_for_worker(self) -> _Ldv2StreamingDatasetBase:
+        """Create a lightweight thread-private clone sharing immutable chunk metadata."""
+        self._ensure_chunk_index()
+        clone = type(self).__new__(type(self))
+        clone._repo = self._repo
+        clone._columns = list(self._columns) if self._columns is not None else None
+        clone._view = self._view
+        clone._shuffle = self._shuffle
+        clone._seed = self._seed
+        clone._leases_mode = False
+        clone._subsample = getattr(self, "_subsample", 1.0)
+        clone._chunk_row_selection = getattr(self, "_chunk_row_selection", None)
+        clone._item_loader = getattr(self, "_item_loader", None)
+        clone._allow_pickle = getattr(self, "_allow_pickle", False)
+        clone._epoch = self._epoch
+        clone._rows_yielded = self._rows_yielded
+        clone._resume_skip = self._resume_skip
+        clone._snapshot_id = self._snapshot_id
+        clone._reader_lease = None
+        clone._owner_pid = os.getpid()
+        clone._chunk_index_cache = self._chunk_index_cache
+        clone._row_reader_lru = OrderedDict()
+        clone._row_decoded_lru = OrderedDict()
+        clone._flat_tokens_lru = OrderedDict()
+        clone._sidecar_page_cache = {}
+        clone._pytree_decoders = {}
+        return clone
+
+    def _ensure_chunk_index(self) -> dict[str, Any]:
+        cached = self._chunk_index_cache
+        if cached is not None and cached[0] == self._snapshot_id and cached[1] == self._view:
+            return cached[2]
+
+        snap = self._repo.snapshot(self._snapshot_id)
+        col_names = self._columns if self._columns is not None else snap.columns
+        num_pages = len(snap._root["base_pages"]["page_hashes"])
+        v_entry = snap._view_entry(self._view) if self._view is not None else None
+        store = self._repo._get_store()
+        is_local = store.is_local()
+        local_root = self._repo._local_root() if is_local else ""
+        has_sidecars = bool(snap._root.get("sidecar_layers"))
+        is_encrypted = bool(self._repo._dek_map)
+
+        schema_by_name: dict[str, dict[str, Any]] = {}
+        for c in snap._root.get("schema", {}).get("columns", []):
+            if not (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED):
+                schema_by_name[c["name"]] = c
+
+        pytree_spec_json = snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}"
+        pytree_meta = parse_pytree_spec(pytree_spec_json)
+        has_pytree = pytree_meta is not None
+
+        # Detect dynamic TokensLoader(block_size=B) over variable-length or non-matching fixed token tensors.
+        dyn_tokens_cfg: dict[str, Any] | None = None
+        tok_torch_dtype: str | None = None
+        il = getattr(self, "_item_loader", None)
+        il_block = (
+            getattr(il, "_block_size", None) if (il is not None and type(il).__name__ == "TokensLoader") else None
+        )
+        if len(col_names) == 1 and col_names[0] in schema_by_name:
+            c0 = schema_by_name[col_names[0]]
+            tid0 = int(c0["logical_type_id"])
+            if pytree_meta is not None:
+                c0_codec = pytree_meta.get("col_codecs", {}).get(col_names[0])
+                if c0_codec and c0_codec.get("kind") == "torch":
+                    tok_torch_dtype = str(c0_codec["dtype"])
+            if il_block is not None and int(il_block) > 0 and tid0 in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR):
+                shape0 = tuple(int(d) for d in (c0.get("shape") or []))
+                fixed_elems = 1
+                for d in shape0:
+                    fixed_elems *= d
+                if tid0 == TYPE_VAR_TENSOR or not shape0 or fixed_elems != int(il_block):
+                    dyn_tokens_cfg = {
+                        "col": col_names[0],
+                        "block_size": int(il_block),
+                        "tid": tid0,
+                        "fixed_elems": fixed_elems if (tid0 == TYPE_FIXED_TENSOR and shape0) else 0,
+                        "elem_dtype_id": int(c0.get("elem_dtype_id", 0)),
+                        "torch_dtype": tok_torch_dtype,
+                    }
+
+        intervals: list[list[int]] = []
+        begins: list[int] = []
+        raw_entries: list[tuple[int, int, dict[str, Any], list[int] | None, str | None]] = []
+        raw_eff_lens: list[int] = []
+        for p_idx in range(num_pages):
+            if v_entry is not None and _uuid_list_to_hex(v_entry["view_page_hashes"][p_idx]) == _ZERO_HASH_HEX:
+                continue
+            page_entries = snap._load_base_page(p_idx)
+            v_chunks: dict[str, dict[str, Any]] | None = None
+            if v_entry is not None:
+                base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in page_entries}
+                v_chunks = snap._load_view_page(v_entry, p_idx, base_rows)
+            for slot_idx, ent in enumerate(page_entries):
+                nrows = int(ent["num_rows"])
+                if nrows <= 0:
+                    continue
+                surviving: list[int] | None = None
+                if v_chunks is not None:
+                    vc = v_chunks.get(ent["chunk_uuid_hex"])
+                    if vc is None:
+                        continue
+                    surviving = list(vc["rows"])
+                    if not surviving:
+                        continue
+                cu = ent["chunk_uuid_hex"]
+                local_path = os.path.join(local_root, "chunks", cu[:2], f"{cu}.ld2") if is_local else None
+                if dyn_tokens_cfg is not None:
+                    bs_tok = dyn_tokens_cfg["block_size"]
+                    if dyn_tokens_cfg["fixed_elems"] > 0 and surviving is None:
+                        total_toks = nrows * dyn_tokens_cfg["fixed_elems"]
+                    else:
+                        cvals = snap._read_chunk_columns(
+                            p_idx,
+                            slot_idx,
+                            ent,
+                            [dyn_tokens_cfg["col"]],
+                            local_row_indices=surviving,
+                            sidecar_page_cache=self._sidecar_page_cache,
+                        )[dyn_tokens_cfg["col"]]
+                        if isinstance(cvals, np.ndarray):
+                            total_toks = int(cvals.size)
+                        else:
+                            total_toks = sum(int(np.asarray(x).size) for x in cvals if x is not None)
+                    n_blocks = total_toks // bs_tok
+                    if n_blocks <= 0:
+                        continue
+                    raw_entries.append((p_idx, slot_idx, ent, surviving, local_path))
+                    raw_eff_lens.append(n_blocks)
+                else:
+                    raw_entries.append((p_idx, slot_idx, ent, surviving, local_path))
+                    raw_eff_lens.append(len(surviving) if surviving is not None else nrows)
+
+        # Apply explicit chunk_row_selection (train_test_split / subset_dataset) or subsample < 1.0
+        selection = getattr(self, "_chunk_row_selection", None)
+        subsample = float(getattr(self, "_subsample", 1.0))
+        if selection is None and 0.0 < subsample < 1.0 and raw_entries:
+            total_avail = sum(raw_eff_lens)
+            target = int(total_avail * subsample)
+            order = list(range(len(raw_entries)))
+            if self._shuffle and len(order) > 1:
+                rng = np.random.RandomState([self._seed])
+                rng.shuffle(order)
+            sel: list[tuple[int, list[int] | None]] = []
+            rem = target
+            for idx in order:
+                if rem <= 0:
+                    break
+                c_len = raw_eff_lens[idx]
+                if c_len <= rem:
+                    sel.append((idx, None))
+                    rem -= c_len
+                else:
+                    sel.append((idx, list(range(rem))))
+                    rem = 0
+            selection = sel
+
+        entries: list[tuple[int, int, dict[str, Any], list[int] | None, str | None]] = []
+        entry_eff_lens: list[int] = []
+        # Track canonical (raw_entry_idx, raw_local_rows_into_raw_entry_surviving) for every entry
+        # so nested train_test_split / subset_dataset on subsampled/split datasets never mis-indexes!
+        canonical_sources: list[tuple[int, list[int] | None]] = []
+        cursor = 0
+        if selection is not None:
+            for base_idx, sub_rows in selection:
+                p_idx, slot_idx, ent, surviving, local_path = raw_entries[base_idx]
+                if dyn_tokens_cfg is not None:
+                    eff_surv = list(sub_rows) if sub_rows is not None else None
+                    eff_rows = len(eff_surv) if eff_surv is not None else raw_eff_lens[base_idx]
+                elif sub_rows is None:
+                    eff_surv = surviving
+                    eff_rows = raw_eff_lens[base_idx]
+                else:
+                    eff_surv = [surviving[r] for r in sub_rows] if surviving is not None else list(sub_rows)
+                    eff_rows = len(eff_surv)
+                if eff_rows <= 0:
+                    continue
+                begins.append(cursor)
+                intervals.append([cursor, cursor, cursor + eff_rows, cursor + eff_rows])
+                entries.append((p_idx, slot_idx, ent, eff_surv, local_path))
+                entry_eff_lens.append(eff_rows)
+                canonical_sources.append((base_idx, list(sub_rows) if sub_rows is not None else None))
+                cursor += eff_rows
+        else:
+            for raw_idx, (p_idx, slot_idx, ent, surviving, local_path) in enumerate(raw_entries):
+                eff_rows = raw_eff_lens[raw_idx]
+                if eff_rows <= 0:
+                    continue
+                begins.append(cursor)
+                intervals.append([cursor, cursor, cursor + eff_rows, cursor + eff_rows])
+                entries.append((p_idx, slot_idx, ent, surviving, local_path))
+                entry_eff_lens.append(eff_rows)
+                canonical_sources.append((raw_idx, None))
+                cursor += eff_rows
+
+        meta = {
+            "snap": snap,
+            "col_names": list(col_names),
+            "schema_by_name": schema_by_name,
+            "is_local": is_local,
+            "has_sidecars": has_sidecars,
+            "is_encrypted": is_encrypted,
+            "pytree_spec_json": pytree_spec_json,
+            "has_pytree": has_pytree,
+            "dynamic_tokens": dyn_tokens_cfg,
+            "tok_torch_dtype": tok_torch_dtype,
+            "intervals": intervals,
+            "begins": begins,
+            "entries": entries,
+            "entry_eff_lens": entry_eff_lens,
+            "canonical_sources": canonical_sources,
+            "total_rows": cursor,
+        }
+        self._chunk_index_cache = (self._snapshot_id, self._view, meta)
+        return meta
+
+    def get_chunk_intervals(self) -> list[list[int]]:
+        """Return ``[[begin, begin, end, end], ...]`` intervals compatible with ``LogicalLanePlan``."""
+        return [list(iv) for iv in self._ensure_chunk_index()["intervals"]]
+
+    def _get_open_reader_for_chunk(self, chunk_index: int, local_path: str) -> Any:
+        lru = self._row_reader_lru
+        reader = lru.get(chunk_index)
+        if reader is not None:
+            lru.move_to_end(chunk_index)
+            return reader
+        reader = rs.ChunkReaderV2.open_file(local_path, self._repo._dek_map, self._repo._require_encryption)
+        lru[chunk_index] = reader
+        if len(lru) > 8:
+            lru.popitem(last=False)
+        return reader
+
+    def _get_decoded_cols_for_chunk(self, chunk_index: int, meta: dict[str, Any]) -> dict[str, Any]:
+        lru = self._row_decoded_lru
+        cols = lru.get(chunk_index)
+        if cols is not None:
+            lru.move_to_end(chunk_index)
+            return cols
+        p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_index]
+        cols = meta["snap"]._read_chunk_columns(
+            p_idx,
+            slot_idx,
+            ent,
+            meta["col_names"],
+            sidecar_page_cache=self._sidecar_page_cache,
+        )
+        lru[chunk_index] = cols
+        if len(lru) > 4:
+            lru.popitem(last=False)
+        return cols
+
+    def _get_flat_tokens_for_chunk(self, chunk_index: int, meta: dict[str, Any]) -> np.ndarray:
+        lru = self._flat_tokens_lru
+        flat = lru.get(chunk_index)
+        if flat is not None:
+            lru.move_to_end(chunk_index)
+            return flat
+        dyn = meta["dynamic_tokens"]
+        assert dyn is not None
+        p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_index]
+        cvals = meta["snap"]._read_chunk_columns(
+            p_idx,
+            slot_idx,
+            ent,
+            [dyn["col"]],
+            sidecar_page_cache=self._sidecar_page_cache,
+        )[dyn["col"]]
+        if isinstance(cvals, np.ndarray):
+            flat = np.ascontiguousarray(cvals.reshape(-1))
+        else:
+            parts = [np.asarray(x).reshape(-1) for x in cvals if x is not None]
+            flat = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+        lru[chunk_index] = flat
+        if len(lru) > 4:
+            lru.popitem(last=False)
+        return flat
+
+    def _get_pytree_decoder(self, meta: dict[str, Any], serializers: dict[str, Any] | None = None) -> PyTreeRowDecoder:
+        key = id(serializers) if serializers is not None else 0
+        dec = self._pytree_decoders.get(key)
+        if dec is None:
+            dec = PyTreeRowDecoder(
+                meta.get("pytree_spec_json"),
+                serializers=serializers,
+                allow_pickle=bool(getattr(self, "_allow_pickle", False)),
+            )
+            self._pytree_decoders[key] = dec
+        return dec
+
+    @staticmethod
+    def _wrap_token_block(arr: np.ndarray, torch_dtype: str | None) -> Any:
+        if torch_dtype is None:
+            return arr
+        import torch
+
+        t = torch.from_numpy(arr if arr.flags.writeable else arr.copy())
+        if torch_dtype == "bfloat16":
+            return t.view(torch.bfloat16)
+        return t
+
+    def read_chunk_row(
+        self,
+        chunk_index: int,
+        item_index: int,
+        *,
+        is_global: bool | None = None,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+    ) -> Any:
+        """O(1) chunk-addressed sample read for ``Pipeline``, ``CombinedStreamingDataset``, and random indexing."""
+        meta = self._ensure_chunk_index()
+        entries = meta["entries"]
+        if chunk_index < 0 or chunk_index >= len(entries):
+            raise IndexError(f"chunk_index {chunk_index} out of range (0..{len(entries)})")
+        begin = meta["begins"][chunk_index]
+        _, _, ent, surviving, local_path = entries[chunk_index]
+        if is_global is True:
+            rel = item_index - begin
+        elif is_global is False:
+            rel = item_index
+        else:
+            rel = item_index - begin if item_index >= begin else item_index
+        eff_len = int(meta["entry_eff_lens"][chunk_index])
+        if rel < 0 or rel >= eff_len:
+            raise IndexError(
+                f"item_index {item_index} (rel={rel}) out of range for chunk {chunk_index} (len={eff_len})"
+            )
+
+        # Dynamic TokensLoader(block_size=B) slicing over variable-length or non-matching fixed chunks
+        dyn = meta.get("dynamic_tokens")
+        if dyn is not None:
+            block_idx = surviving[rel] if surviving is not None else rel
+            bs_tok = int(dyn["block_size"])
+            flat = self._get_flat_tokens_for_chunk(chunk_index, meta)
+            block = flat[block_idx * bs_tok : (block_idx + 1) * bs_tok].copy()
+            return self._wrap_token_block(block, dyn.get("torch_dtype"))
+
+        local_row = surviving[rel] if surviving is not None else rel
+
+        col_names = meta["col_names"]
+        schema_by_name = meta["schema_by_name"]
+        has_pytree = bool(meta.get("has_pytree"))
+        tok_torch_dtype = meta.get("tok_torch_dtype")
+
+        # Detect specialized payload shapes matching StreamingDataset fast-path conventions
+        is_tokens = (
+            len(col_names) == 1
+            and item_loader is not None
+            and col_names[0] in schema_by_name
+            and int(schema_by_name[col_names[0]]["logical_type_id"]) == TYPE_FIXED_TENSOR
+        )
+        is_image_label = (
+            not has_pytree
+            and set(col_names) == {"image", "label"}
+            and bool(serializers)
+            and ("jpeg" in (serializers or {}) or "jpg" in (serializers or {}))
+            and "image" in schema_by_name
+            and "label" in schema_by_name
+            and int(schema_by_name["image"]["logical_type_id"]) == TYPE_BINARY
+            and int(schema_by_name["label"]["logical_type_id"]) in (TYPE_I32, TYPE_I64)
+        )
+        is_vlm = (
+            not has_pytree
+            and set(col_names) == {"id", "text", "images"}
+            and "id" in schema_by_name
+            and "text" in schema_by_name
+            and "images" in schema_by_name
+            and int(schema_by_name["id"]["logical_type_id"]) == TYPE_I64
+            and int(schema_by_name["text"]["logical_type_id"]) == TYPE_UTF8
+            and int(schema_by_name["images"]["logical_type_id"]) == TYPE_LIST
+            and int(schema_by_name["images"].get("elem_dtype_id", 0)) == TYPE_BINARY
+            and int(schema_by_name["images"].get("list_depth", 0)) == 1
+        )
+
+        # Fast zero-copy single-row mmap read ONLY when local, unencrypted, no sidecars,
+        # and the physical chunk schema matches the requested logical names & dtypes (no rename/cast)!
+        if local_path is not None and not meta["has_sidecars"] and not meta["is_encrypted"]:
+            reader = self._get_open_reader_for_chunk(chunk_index, local_path)
+            if is_tokens:
+                c0 = schema_by_name[col_names[0]]
+                np_dt = _LDV2_ELEM_DTYPE_TO_NP.get(int(c0.get("elem_dtype_id", 0)))
+                shape = tuple(int(d) for d in (c0.get("shape") or []))
+                if np_dt is not None and shape and col_names[0] in reader.column_names():
+                    expected_row_bytes = int(np.dtype(np_dt).itemsize)
+                    for d in shape:
+                        expected_row_bytes *= d
+                    ba = reader.take_fixed_bytes_batch(col_names[0], [local_row])
+                    if ba is not None and len(ba) == expected_row_bytes:
+                        return self._wrap_token_block(
+                            np.frombuffer(ba, dtype=np_dt).reshape(shape).copy(), tok_torch_dtype
+                        )
+            elif is_image_label:
+                r_names = set(reader.column_names())
+                if "image" in r_names and "label" in r_names:
+                    pair = reader.take_bytes_slices_and_i32("image", "label", [local_row])
+                    if pair is not None:
+                        slices, labels = pair
+                        assert serializers is not None
+                        dec = serializers.get("jpeg") or serializers.get("jpg")
+                        assert dec is not None
+                        return (dec.deserialize(memoryview(slices[0])), int(labels[0]))
+            elif is_vlm:
+                r_names = set(reader.column_names())
+                if {"id", "text", "images"}.issubset(r_names):
+                    batch = reader.take_vlm_batch_fast("id", "text", "images", [local_row])
+                    if batch is not None:
+                        return batch[0]
+
+        # General path (supports Zstd, dict, AES-256-GCM encryption, sidecars, remote stores, arbitrary schemas)
+        cols = self._get_decoded_cols_for_chunk(chunk_index, meta)
+        if is_tokens:
+            return self._wrap_token_block(np.asarray(cols[col_names[0]][local_row]), tok_torch_dtype)
+        if is_image_label:
+            assert serializers is not None
+            dec = serializers.get("jpeg") or serializers.get("jpg")
+            assert dec is not None
+            return (dec.deserialize(memoryview(cols["image"][local_row])), int(cols["label"][local_row]))
+        row_d = {c: _unwrap_scalar(cols[c][local_row]) for c in col_names}
+        if has_pytree:
+            return self._get_pytree_decoder(meta, serializers).decode_row(row_d, projected_columns=self._columns)
+        return row_d
+
+    def read_global_index(
+        self,
+        index: int,
+        *,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+    ) -> Any:
+        """O(log N_chunks) global integer sample lookup."""
+        meta = self._ensure_chunk_index()
+        total = int(meta["total_rows"])
+        if index < 0:
+            index += total
+        if index < 0 or index >= total:
+            raise IndexError(f"index {index} out of range (0..{total})")
+        chunk_index = bisect.bisect_right(meta["begins"], index) - 1
+        return self.read_chunk_row(chunk_index, index, is_global=True, serializers=serializers, item_loader=item_loader)
+
+    def __getitem__(self, index: int) -> Any:
+        return self.read_global_index(index)
+
+    def __len__(self) -> int:
+        il = getattr(self, "_item_loader", None)
+        if (
+            getattr(self, "_chunk_row_selection", None) is not None
+            or float(getattr(self, "_subsample", 1.0)) < 1.0
+            or (il is not None and type(il).__name__ == "TokensLoader")
+        ):
+            return int(self._ensure_chunk_index()["total_rows"])
+        snap = self._repo.snapshot(self._snapshot_id)
+        if self._view is not None:
+            return int(snap._view_entry(self._view)["total_selected_rows"])
+        return snap.total_rows
+
+    def build_shared_plan(
+        self,
+        *,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+        transform: Any = None,
+    ) -> Ldv2SharedPlan:
+        """Load the immutable LDSM chunk directory ONCE for zero-TTFB multi-worker streaming."""
+        if item_loader is not None and self._item_loader is None:
+            self._item_loader = item_loader
+            self._chunk_index_cache = None
+        snap = self._repo.snapshot(self._snapshot_id)
+        col_names = self._columns if self._columns is not None else snap.columns
+        store = self._repo._get_store()
+        is_local = store.is_local()
+
+        has_sidecars = bool(snap._root.get("sidecar_layers"))
+
+        schema_by_name: dict[str, dict[str, Any]] = {}
+        for c in snap._root.get("schema", {}).get("columns", []):
+            if not (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED):
+                schema_by_name[c["name"]] = c
+
+        meta = self._ensure_chunk_index()
+        has_pytree = bool(meta.get("has_pytree"))
+        pytree_spec_json = str(meta.get("pytree_spec_json") or "{}")
+        dyn_tokens = meta.get("dynamic_tokens")
+        tok_torch_dtype = meta.get("tok_torch_dtype")
+
+        chunks: list[tuple[str, str | None, int]] = []
+        chunk_row_maps_list: list[list[int] | None] = []
+        meta_indices: list[int] = []
+        any_row_map = False
+        for m_idx, (_, _, ent, surviving, local_path) in enumerate(meta["entries"]):
+            cu = ent["chunk_uuid_hex"]
+            rel = f"chunks/{cu[:2]}/{cu}.ld2"
+            eff_rows = int(meta["entry_eff_lens"][m_idx])
+            if eff_rows <= 0:
+                continue
+            chunks.append((rel, local_path, eff_rows))
+            chunk_row_maps_list.append(surviving)
+            meta_indices.append(m_idx)
+            if surviving is not None:
+                any_row_map = True
+
+        # Detect whether any requested column was renamed or widened via cast_columns relative to
+        # the physical chunk schema across ALL distinct schema_fingerprints (if so, route through
+        # the delegate decoder which resolves file_local_column_id and applies logical widening safely).
+        has_schema_evolution = False
+        if is_local and not has_sidecars and chunks:
+            probed_fps: set[int] = set()
+            for m_idx in meta_indices:
+                _, _, ent, _, lp = meta["entries"][m_idx]
+                if lp is None:
+                    continue
+                fp = int(ent.get("schema_fingerprint", 0))
+                if fp in probed_fps:
+                    continue
+                probed_fps.add(fp)
+                try:
+                    probe_reader = rs.ChunkReaderV2.open_file(lp, self._repo._dek_map, self._repo._require_encryption)
+                    phys_names = set(probe_reader.column_names())
+                    if any(cn not in phys_names for cn in col_names):
+                        has_schema_evolution = True
+                        break
+                    schema_json_fn = getattr(probe_reader, "schema_json", None)
+                    if callable(schema_json_fn):
+                        phys_cols = {c["name"]: c for c in json.loads(schema_json_fn())}
+                        for cn in col_names:
+                            lc = schema_by_name.get(cn)
+                            pc = phys_cols.get(cn)
+                            if lc is not None and pc is not None:
+                                if int(lc["logical_type_id"]) != int(pc.get("logical_type_id", pc.get("type_id", -1))):
+                                    has_schema_evolution = True
+                                    break
+                                if int(lc["logical_type_id"]) == TYPE_FIXED_TENSOR and int(
+                                    lc.get("elem_dtype_id", 0)
+                                ) != int(pc.get("elem_dtype_id", 0)):
+                                    has_schema_evolution = True
+                                    break
+                        if has_schema_evolution:
+                            break
+                except Exception:
+                    has_schema_evolution = True
+                    break
+
+        # Auto-detect zero-copy fast-path mode for local base chunks (encrypted/compressed fall back per shard).
+        mode = "generic"
+        token_col: str | None = None
+        token_np_dtype: Any = None
+        token_block_size: int = 0
+        token_shape: tuple[int, ...] = ()
+        token_torch_dtype: str | None = tok_torch_dtype
+        jpeg_decoder: Any = None
+        str_cols: list[str] = []
+        i64_cols: list[str] = []
+
+        if dyn_tokens is not None and chunks:
+            mode = "dynamic_tokens"
+            token_col = str(dyn_tokens["col"])
+            token_block_size = int(dyn_tokens["block_size"])
+            token_shape = (token_block_size,)
+            token_torch_dtype = dyn_tokens.get("torch_dtype")
+        elif len(col_names) == 1 and item_loader is not None and chunks:
+            c0 = schema_by_name.get(col_names[0])
+            if c0 is not None and int(c0["logical_type_id"]) == TYPE_FIXED_TENSOR:
+                np_dt = _LDV2_ELEM_DTYPE_TO_NP.get(int(c0.get("elem_dtype_id", 0)))
+                shape = tuple(int(d) for d in (c0.get("shape") or []))
+                if np_dt is not None and shape:
+                    block = 1
+                    for d in shape:
+                        block *= d
+                    mode = "tokens"
+                    token_col = col_names[0]
+                    token_np_dtype = np_dt
+                    token_block_size = block
+                    token_shape = shape
+        elif is_local and not has_sidecars and not has_schema_evolution and not has_pytree and chunks:
+            if set(col_names) == {"image", "label"} and serializers and ("jpeg" in serializers or "jpg" in serializers):
+                ci = schema_by_name.get("image")
+                cl = schema_by_name.get("label")
+                if (
+                    ci is not None
+                    and cl is not None
+                    and int(ci["logical_type_id"]) == TYPE_BINARY
+                    and int(cl["logical_type_id"]) in (TYPE_I32, TYPE_I64)
+                ):
+                    mode = "image_label"
+                    jpeg_decoder = serializers.get("jpeg") or serializers.get("jpg")
+            elif set(col_names) == {"id", "text", "images"}:
+                cid = schema_by_name.get("id")
+                ct = schema_by_name.get("text")
+                cim = schema_by_name.get("images")
+                if (
+                    cid is not None
+                    and ct is not None
+                    and cim is not None
+                    and int(cid["logical_type_id"]) == TYPE_I64
+                    and int(ct["logical_type_id"]) == TYPE_UTF8
+                    and int(cim["logical_type_id"]) == TYPE_LIST
+                    and int(cim.get("elem_dtype_id", 0)) == TYPE_BINARY
+                    and int(cim.get("list_depth", 0)) == 1
+                ):
+                    mode = "vlm"
+            elif not (len(col_names) == 1 and item_loader is None):
+                all_tm = True
+                for cname in col_names:
+                    cd = schema_by_name.get(cname)
+                    if cd is None:
+                        all_tm = False
+                        break
+                    lt = int(cd["logical_type_id"])
+                    if lt == TYPE_UTF8:
+                        str_cols.append(cname)
+                    elif lt == TYPE_I64:
+                        i64_cols.append(cname)
+                    else:
+                        all_tm = False
+                        break
+                if all_tm and (str_cols or i64_cols):
+                    mode = "text_meta"
+
+        col_types: dict[str, tuple[int, int | None]] = {}
+        for cname in col_names:
+            cd = schema_by_name.get(cname)
+            if cd is not None:
+                tid = int(cd["logical_type_id"])
+                ed = int(cd["elem_dtype_id"]) if tid == TYPE_FIXED_TENSOR else None
+                col_types[cname] = (tid, ed)
+
+        return Ldv2SharedPlan(
+            snapshot_id=self._snapshot_id,
+            chunks=chunks,
+            col_names=list(col_names),
+            col_types=col_types,
+            mode=mode,
+            shuffle=self._shuffle,
+            seed=self._seed,
+            dek_map=dict(self._repo._dek_map) if self._repo._dek_map else None,
+            require_encryption=self._repo._require_encryption,
+            token_col=token_col,
+            token_np_dtype=token_np_dtype,
+            token_block_size=token_block_size,
+            token_shape=token_shape,
+            token_torch_dtype=token_torch_dtype,
+            jpeg_decoder=jpeg_decoder,
+            str_cols=str_cols,
+            i64_cols=i64_cols,
+            transform=transform,
+            item_loader=item_loader,
+            chunk_row_maps=chunk_row_maps_list if any_row_map else None,
+            meta_indices=meta_indices,
+            use_delegate_cols=bool(has_sidecars or has_schema_evolution or not is_local or mode == "dynamic_tokens"),
+            pytree_spec_json=pytree_spec_json if has_pytree else "{}",
+            serializers=serializers,
+            allow_pickle=bool(getattr(self, "_allow_pickle", False)),
+            projected_columns=list(self._columns) if self._columns is not None else None,
+        )
+
+    def __iter__(self) -> Iterator[Any]:
+        meta = self._ensure_chunk_index()
+        snap = meta["snap"]
+        col_names = meta["col_names"]
+        entries = meta["entries"]
+        has_pytree = bool(meta.get("has_pytree"))
+        dyn_tokens = meta.get("dynamic_tokens")
+        pytree_dec = self._get_pytree_decoder(meta) if has_pytree else None
+
+        # Multi-rank + multi-worker PyTorch DataLoader sharding (balanced across DDP ranks)
+        world_size, global_rank = 1, 0
+        with contextlib.suppress(Exception):
+            from litdata.streaming.dataset import _DistributedEnv
+
+            dist_env = _DistributedEnv.detect()
+            world_size = max(1, int(dist_env.world_size))
+            global_rank = max(0, int(dist_env.global_rank))
+
+        worker_id, num_workers = 0, 1
+        try:
+            import torch.utils.data
+
+            wi = torch.utils.data.get_worker_info()
+            if wi is not None:
+                worker_id, num_workers = wi.id, wi.num_workers
+        except ImportError:
+            pass
+
+        skip_remaining = self._resume_skip
+        self._resume_skip = 0
+        self._rows_yielded = skip_remaining
+        epoch_seed = self._seed + self._epoch * 0x9E37_79B9
+
+        chunk_lengths = list(meta["entry_eff_lens"])
+        slices = _ldv2_compute_worker_slices(
+            chunk_lengths,
+            shuffle=self._shuffle,
+            epoch_seed=epoch_seed,
+            world_size=world_size,
+            global_rank=global_rank,
+            num_workers=num_workers,
+            worker_id=worker_id,
+        )
+        sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+
+        for s_idx, slice_start, slice_end in slices:
+            p_idx, slot_idx, ent, surviving, _ = entries[s_idx]
+            n_eff = chunk_lengths[s_idx]
+            slice_len = slice_end - slice_start
+            if slice_len <= 0:
+                continue
+
+            # Skip entire slice immediately if mid-epoch resume already consumed it
+            if skip_remaining >= slice_len:
+                skip_remaining -= slice_len
+                continue
+
+            if self._shuffle and n_eff > 1:
+                perm = np.empty(n_eff, dtype=np.int64)
+                rs.feistel_permute_range(0, n_eff, n_eff, epoch_seed + s_idx + 1, out=perm)
+                sub_perm = perm[slice_start:slice_end]
+                if surviving is not None:
+                    order = [int(surviving[int(i)]) for i in sub_perm]
+                else:
+                    order = [int(i) for i in sub_perm]
+            elif surviving is not None:
+                order = [int(r) for r in surviving[slice_start:slice_end]]
+            else:
+                order = list(range(slice_start, slice_end))
+
+            if skip_remaining > 0:
+                order = order[skip_remaining:]
+                skip_remaining = 0
+
+            if dyn_tokens is not None:
+                bs_tok = int(dyn_tokens["block_size"])
+                tok_dt = dyn_tokens.get("torch_dtype")
+                flat = self._get_flat_tokens_for_chunk(s_idx, meta)
+                for b_idx in order:
+                    self._rows_yielded += 1
+                    block = flat[b_idx * bs_tok : (b_idx + 1) * bs_tok].copy()
+                    yield self._wrap_token_block(block, tok_dt)
+            elif len(order) < int(ent["num_rows"]):
+                cols = snap._read_chunk_columns(
+                    p_idx, slot_idx, ent, col_names, local_row_indices=order, sidecar_page_cache=sidecar_cache
+                )
+                for i in range(len(order)):
+                    self._rows_yielded += 1
+                    row_d = {c: _unwrap_scalar(cols[c][i]) for c in col_names}
+                    yield (
+                        pytree_dec.decode_row(row_d, projected_columns=self._columns)
+                        if pytree_dec is not None
+                        else row_d
+                    )
+            else:
+                cols = snap._read_chunk_columns(p_idx, slot_idx, ent, col_names, sidecar_page_cache=sidecar_cache)
+                for r in order:
+                    self._rows_yielded += 1
+                    row_d = {c: _unwrap_scalar(cols[c][r]) for c in col_names}
+                    yield (
+                        pytree_dec.decode_row(row_d, projected_columns=self._columns)
+                        if pytree_dec is not None
+                        else row_d
+                    )
+
+
+def _unwrap_scalar(v: Any) -> Any:
+    return v.item() if isinstance(v, np.generic) else v
+
+
+_LDV2_ELEM_DTYPE_TO_NP: dict[int, Any] = {
+    TYPE_I8: np.int8,
+    TYPE_I16: np.int16,
+    TYPE_I32: np.int32,
+    TYPE_I64: np.int64,
+    TYPE_U8: np.uint8,
+    TYPE_U16: np.uint16,
+    TYPE_U32: np.uint32,
+    TYPE_U64: np.uint64,
+    TYPE_F16: np.float16,
+    TYPE_F32: np.float32,
+    TYPE_F64: np.float64,
+}
+
+
+@dataclass(frozen=True)
+class Ldv2SharedPlan:
+    """Immutable parent-built LDV2 shard plan shared across all threaded/process workers."""
+
+    snapshot_id: str
+    chunks: list[tuple[str, str | None, int]]
+    col_names: list[str]
+    col_types: dict[str, tuple[int, int | None]]
+    mode: str
+    shuffle: bool
+    seed: int
+    dek_map: dict[int, bytes] | None = None
+    require_encryption: bool = False
+    token_col: str | None = None
+    token_np_dtype: Any = None
+    token_block_size: int = 0
+    token_shape: tuple[int, ...] = ()
+    token_torch_dtype: str | None = None
+    jpeg_decoder: Any = None
+    str_cols: list[str] = field(default_factory=list)
+    i64_cols: list[str] = field(default_factory=list)
+    transform: Any = None
+    item_loader: Any = None
+    chunk_row_maps: list[list[int] | None] | None = None
+    meta_indices: list[int] | None = None
+    use_delegate_cols: bool = False
+    pytree_spec_json: str = "{}"
+    serializers: dict[str, Any] | None = None
+    allow_pickle: bool = False
+    projected_columns: list[str] | None = None
+
+
+def _ldv2_shard_order(n_chunks: int, shuffle: bool, epoch_seed: int) -> list[int]:
+    if shuffle and n_chunks > 1:
+        shard_order = np.empty(n_chunks, dtype=np.int64)
+        rs.feistel_permute_range(0, n_chunks, n_chunks, epoch_seed, out=shard_order)
+        return [int(x) for x in shard_order]
+    return list(range(n_chunks))
+
+
+def _ldv2_chunk_rows(nrows: int, s_idx: int, shuffle: bool, epoch_seed: int) -> list[int]:
+    if shuffle and nrows > 1:
+        order = np.empty(nrows, dtype=np.int64)
+        rs.feistel_permute_range(0, nrows, nrows, epoch_seed + s_idx + 1, out=order)
+        return [int(x) for x in order]
+    return list(range(nrows))
+
+
+def _ldv2_compute_worker_slices(
+    chunk_lengths: list[int],
+    *,
+    shuffle: bool,
+    epoch_seed: int,
+    world_size: int,
+    global_rank: int,
+    num_workers: int,
+    worker_id: int,
+) -> list[tuple[int, int, int]]:
+    """Assign ``[(chunk_idx, start_in_chunk, end_in_chunk), ...]`` to a worker.
+
+    Single-rank with ``n_chunks >= num_workers`` uses zero-overlap chunk-granularity sharding
+    for maximum locality. Multi-rank DDP (``world_size > 1``) or ``n_chunks < total_workers``
+    uses balanced row-interval slicing so every DDP rank receives identical row and batch
+    counts (preventing DDP ``all_reduce`` hangs even on skewed or single-chunk datasets).
+    """
+    n_chunks = len(chunk_lengths)
+    if n_chunks == 0:
+        return []
+    ws = max(1, int(world_size))
+    nw = max(1, int(num_workers))
+    gr = max(0, int(global_rank))
+    wid = max(0, int(worker_id))
+    total_workers = ws * nw
+    shard_order = _ldv2_shard_order(n_chunks, shuffle, epoch_seed)
+
+    if ws == 1 and n_chunks >= total_workers:
+        return [(s_idx, 0, chunk_lengths[s_idx]) for s_idx in shard_order[wid::nw] if chunk_lengths[s_idx] > 0]
+
+    total_rows = sum(chunk_lengths[s_idx] for s_idx in shard_order)
+    if total_rows == 0:
+        return []
+    per_rank = total_rows // ws if ws > 1 else total_rows
+    rank_start = gr * per_rank
+    base_w = per_rank // nw
+    rem_w = per_rank % nw
+    w_offset = wid * base_w + min(wid, rem_w)
+    w_count = base_w + (1 if wid < rem_w else 0)
+    w_start = rank_start + w_offset
+    w_end = w_start + w_count
+    if w_count <= 0:
+        return []
+
+    out: list[tuple[int, int, int]] = []
+    pos = 0
+    for s_idx in shard_order:
+        nrows = chunk_lengths[s_idx]
+        if nrows <= 0:
+            continue
+        c_end = pos + nrows
+        if c_end > w_start and pos < w_end:
+            s0 = max(0, w_start - pos)
+            s1 = min(nrows, w_end - pos)
+            if s1 > s0:
+                out.append((s_idx, s0, s1))
+        pos = c_end
+        if pos >= w_end:
+            break
+    return out
+
+
+def build_ldv2_canonical_visits(
+    plan: Ldv2SharedPlan,
+    *,
+    epoch: int,
+    state: dict[str, Any],
+    world_size: int,
+    global_rank: int,
+    num_workers: int,
+    worker_id: int,
+    batch_size: int,
+    drop_last: bool,
+    elastic_drop_first: int | None = None,
+    replay_workers: bool = False,
+) -> tuple[list[tuple[int, list[int]]], int]:
+    """Compute exact elastic-resume ``[(chunk_idx, local_rows), ...]`` for this worker.
+
+    Mirrors ``StreamingDataset._setup_elastic_resume`` so resizing ``world_size``,
+    ``num_workers``, or ``batch_size`` mid-epoch yields every remaining sample of the
+    epoch exactly once with zero duplicates and zero skips.
+    """
+    from litdata.streaming.dataset import _replay_sampling
+    from litdata.streaming.elastic import (
+        _round_down_drop_first,
+        lockstep_stream_from_worker_seqs,
+        restripe_items,
+        sample_in_epoch_from_state,
+        worker_plan_to_chunks,
+    )
+
+    ws = max(1, int(world_size))
+    nw = max(1, int(num_workers))
+    bs = max(1, int(batch_size))
+    local_yielded = int(state.get("num_samples_yielded", 0)) if state else 0
+    if replay_workers and state:
+        drop_first = max(0, sample_in_epoch_from_state(state) - local_yielded * ws)
+    elif state:
+        drop_first = sample_in_epoch_from_state(state)
+    else:
+        drop_first = int(elastic_drop_first or 0)
+    drop_first = _round_down_drop_first(drop_first, ws, bs)
+
+    init_world = max(1, int(state.get("initial_world_size", state.get("world_size", ws))))
+    init_nw = max(1, int(state.get("initial_num_workers", state.get("num_workers", nw))))
+    init_bs = max(1, int(state.get("initial_batch_size", state.get("batch_size", bs))))
+
+    epoch_seed = plan.seed + int(epoch) * 0x9E37_79B9
+    chunk_lengths = [int(c[2]) for c in plan.chunks]
+    seqs: list[list[tuple[int, int]]] = []
+    for r in range(init_world):
+        for w in range(init_nw):
+            seq: list[tuple[int, int]] = []
+            w_slices = _ldv2_compute_worker_slices(
+                chunk_lengths,
+                shuffle=plan.shuffle,
+                epoch_seed=epoch_seed,
+                world_size=init_world,
+                global_rank=r,
+                num_workers=init_nw,
+                worker_id=w,
+            )
+            for s_idx, slice_start, slice_end in w_slices:
+                nrows = chunk_lengths[s_idx]
+                rows = _ldv2_chunk_rows(nrows, s_idx, plan.shuffle, epoch_seed)
+                seq.extend((s_idx, rr) for rr in rows[slice_start:slice_end])
+            seqs.append(seq)
+
+    stream = lockstep_stream_from_worker_seqs(seqs, world_size=init_world, num_workers=init_nw, batch_size=init_bs)
+    plans = restripe_items(
+        stream,
+        world_size=ws,
+        num_workers=nw,
+        batch_size=bs,
+        drop_first=drop_first,
+        drop_last=drop_last,
+        granularity="item",
+    )
+    worker_rank = global_rank * nw + worker_id
+    chunks, _, item_lists = worker_plan_to_chunks(plans[worker_rank])
+    visits: list[tuple[int, list[int]]] = [(int(c), [int(r) for r in items]) for c, items in zip(chunks, item_lists)]
+
+    if replay_workers and state and local_yielded > 0:
+        indexes = _replay_sampling(local_yielded, int(state.get("batch_size", bs)), nw)
+        skip = int(indexes.get(worker_id, 0))
+        if skip > 0:
+            trimmed: list[tuple[int, list[int]]] = []
+            rem = skip
+            for c_idx, rows in visits:
+                if rem >= len(rows):
+                    rem -= len(rows)
+                elif rem > 0:
+                    trimmed.append((c_idx, rows[rem:]))
+                    rem = 0
+                else:
+                    trimmed.append((c_idx, rows))
+            visits = trimmed
+
+    return visits, drop_first
+
+
+class Ldv2FastWorkerIter:
+    """Per-worker zero-copy `.ld2` mmap batch reader for `StreamingDataLoader`."""
+
+    def __init__(
+        self,
+        plan: Ldv2SharedPlan,
+        *,
+        worker_id: int,
+        num_workers: int,
+        epoch: int,
+        world_size: int = 1,
+        global_rank: int = 0,
+        skip_samples: int = 0,
+        elastic_visits: list[tuple[int, list[int]]] | None = None,
+        delegate: Ldv2StreamingDataset | None = None,
+    ) -> None:
+        self._plan = plan
+        self._delegate = delegate
+        self._worker_id = worker_id
+        self._num_workers = max(1, num_workers)
+        self._world_size = max(1, world_size)
+        self._global_rank = max(0, global_rank)
+        self._epoch = epoch
+        self._epoch_seed = plan.seed + epoch * 0x9E37_79B9
+        self._elastic_visits = elastic_visits
+        self._skip_pending = max(0, int(skip_samples)) if elastic_visits is None else 0
+
+        if elastic_visits is None:
+            chunk_lengths = [int(c[2]) for c in plan.chunks]
+            self._my_shards: list[tuple[int, int, int]] = _ldv2_compute_worker_slices(
+                chunk_lengths,
+                shuffle=plan.shuffle,
+                epoch_seed=self._epoch_seed,
+                world_size=self._world_size,
+                global_rank=self._global_rank,
+                num_workers=self._num_workers,
+                worker_id=worker_id,
+            )
+        else:
+            self._my_shards = []
+
+        self._shard_cursor = 0
+        self._open_s_idx: int = -1
+        self._reader: Any = None
+        self._decoded_cols: dict[str, Any] | None = None
+        self._flat_tokens: np.ndarray | None = None
+        self._row_order: np.ndarray | None = None
+        self._row_pos = 0
+        self._row_len = 0
+        self._micro_buf: list[Any] = []
+        self._micro_pos = 0
+        self._pytree_decoder: PyTreeRowDecoder | None = (
+            PyTreeRowDecoder(
+                plan.pytree_spec_json,
+                serializers=plan.serializers,
+                allow_pickle=plan.allow_pickle,
+            )
+            if plan.pytree_spec_json and plan.pytree_spec_json != "{}"
+            else None
+        )
+        self._copy_vlm_bytes = False
+        if plan.mode == "vlm":
+            try:
+                from torch.utils.data import get_worker_info
+
+                self._copy_vlm_bytes = get_worker_info() is not None
+            except Exception:
+                self._copy_vlm_bytes = False
+
+    def close(self) -> None:
+        self._reader = None
+        self._open_s_idx = -1
+        self._decoded_cols = None
+        self._flat_tokens = None
+        self._row_order = None
+        self._row_pos = 0
+        self._row_len = 0
+
+    def _advance_shard(self) -> bool:
+        row_maps = self._plan.chunk_row_maps
+        use_del = self._plan.use_delegate_cols
+        if self._elastic_visits is not None:
+            while self._shard_cursor < len(self._elastic_visits):
+                s_idx, local_rows = self._elastic_visits[self._shard_cursor]
+                self._shard_cursor += 1
+                if not local_rows:
+                    continue
+                _, local_path, _ = self._plan.chunks[s_idx]
+                if not use_del:
+                    if local_path is None:
+                        continue
+                    if self._open_s_idx != s_idx or self._reader is None:
+                        self._reader = rs.ChunkReaderV2.open_file(
+                            local_path, self._plan.dek_map, self._plan.require_encryption
+                        )
+                        self._open_s_idx = s_idx
+                        self._decoded_cols = None
+                elif self._open_s_idx != s_idx:
+                    self._open_s_idx = s_idx
+                    self._decoded_cols = None
+                    self._flat_tokens = None
+                rmap = row_maps[s_idx] if row_maps is not None else None
+                if rmap is not None:
+                    self._row_order = np.asarray([rmap[r] for r in local_rows], dtype=np.int64)
+                else:
+                    self._row_order = np.asarray(local_rows, dtype=np.int64)
+                self._row_pos = 0
+                self._row_len = len(local_rows)
+                return True
+            self._reader = None
+            self._open_s_idx = -1
+            self._decoded_cols = None
+            self._flat_tokens = None
+            return False
+
+        self._reader = None
+        self._open_s_idx = -1
+        self._decoded_cols = None
+        self._flat_tokens = None
+        while self._shard_cursor < len(self._my_shards):
+            s_idx, slice_start, slice_end = self._my_shards[self._shard_cursor]
+            self._shard_cursor += 1
+            _, local_path, nrows = self._plan.chunks[s_idx]
+            slice_len = slice_end - slice_start
+            if nrows <= 0 or slice_len <= 0 or (not use_del and local_path is None):
+                continue
+            if self._skip_pending >= slice_len:
+                self._skip_pending -= slice_len
+                continue
+            if not use_del:
+                assert local_path is not None
+                self._reader = rs.ChunkReaderV2.open_file(local_path, self._plan.dek_map, self._plan.require_encryption)
+            self._open_s_idx = s_idx
+            rmap = row_maps[s_idx] if row_maps is not None else None
+            if self._plan.shuffle and nrows > 1:
+                order = np.empty(nrows, dtype=np.int64)
+                rs.feistel_permute_range(0, nrows, nrows, self._epoch_seed + s_idx + 1, out=order)
+                if slice_start > 0 or slice_end < nrows:
+                    order = order[slice_start:slice_end]
+                if rmap is not None:
+                    self._row_order = np.asarray([rmap[int(r)] for r in order], dtype=np.int64)
+                else:
+                    self._row_order = order
+            elif rmap is not None:
+                self._row_order = np.asarray(rmap[slice_start:slice_end], dtype=np.int64)
+            elif slice_start > 0 or slice_end < nrows:
+                self._row_order = np.arange(slice_start, slice_end, dtype=np.int64)
+            else:
+                self._row_order = None
+            self._row_pos = self._skip_pending
+            self._skip_pending = 0
+            self._row_len = slice_len
+            return True
+        return False
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_reader"] = None
+        state["_decoded_cols"] = None
+        state["_flat_tokens"] = None
+        state["_open_s_idx"] = -1
+        state["_pytree_decoder"] = None
+        return state
+
+    def _get_pytree_decoder(self) -> PyTreeRowDecoder | None:
+        if self._pytree_decoder is None and self._plan.pytree_spec_json and self._plan.pytree_spec_json != "{}":
+            self._pytree_decoder = PyTreeRowDecoder(
+                self._plan.pytree_spec_json,
+                serializers=self._plan.serializers,
+                allow_pickle=self._plan.allow_pickle,
+            )
+        return self._pytree_decoder
+
+    def _get_flat_tokens(self) -> np.ndarray:
+        if self._flat_tokens is None:
+            assert self._delegate is not None
+            plan = self._plan
+            meta = self._delegate._ensure_chunk_index()
+            meta_idx = plan.meta_indices[self._open_s_idx] if plan.meta_indices is not None else self._open_s_idx
+            self._flat_tokens = self._delegate._get_flat_tokens_for_chunk(meta_idx, meta)
+        return self._flat_tokens
+
+    def _get_decoded_cols(self) -> dict[str, Any]:
+        if self._decoded_cols is None:
+            plan = self._plan
+            if plan.use_delegate_cols and self._delegate is not None:
+                meta = self._delegate._ensure_chunk_index()
+                meta_idx = plan.meta_indices[self._open_s_idx] if plan.meta_indices is not None else self._open_s_idx
+                self._decoded_cols = self._delegate._get_decoded_cols_for_chunk(meta_idx, meta)
+            else:
+                raw_cols = self._reader.read_columns(plan.col_names)
+                out: dict[str, Any] = {}
+                for cname, raw_col in zip(plan.col_names, raw_cols):
+                    tid, ed = plan.col_types[cname]
+                    out[cname] = decode_rust_column(raw_col, tid, ed)
+                self._decoded_cols = out
+        return self._decoded_cols
+
+    def _take_row_indices(self, take: int) -> list[int]:
+        pos = self._row_pos
+        end = pos + take
+        self._row_pos = end
+        if self._row_order is not None:
+            return self._row_order[pos:end].tolist()
+        return list(range(pos, end))
+
+    def _apply_transform(self, item: Any) -> Any:
+        t = self._plan.transform
+        if t is None:
+            return item
+        if isinstance(t, list):
+            for fn in t:
+                item = fn(item)
+            return item
+        return t(item)
+
+    def next_batch(self, batch_size: int, drop_last: bool) -> list[Any]:
+        plan = self._plan
+        mode = plan.mode
+        items: list[Any] = []
+        remaining = batch_size
+
+        while remaining > 0:
+            avail = self._row_len - self._row_pos
+            if avail <= 0:
+                if not self._advance_shard():
+                    if not items or (drop_last and len(items) < batch_size):
+                        raise StopIteration
+                    return items
+                avail = self._row_len - self._row_pos
+
+            take = remaining if avail >= remaining else avail
+            rows = self._take_row_indices(take)
+            reader = self._reader
+
+            if mode == "dynamic_tokens":
+                bs_tok = plan.token_block_size
+                tok_dt = plan.token_torch_dtype
+                flat = self._get_flat_tokens()
+                for r in rows:
+                    block = flat[r * bs_tok : (r + 1) * bs_tok].copy()
+                    val = _Ldv2StreamingDatasetBase._wrap_token_block(block, tok_dt)
+                    items.append(self._apply_transform(val))
+            elif mode == "tokens":
+                row_shape = plan.token_shape if plan.token_shape else (plan.token_block_size,)
+                expected_bytes = take * plan.token_block_size * int(np.dtype(plan.token_np_dtype).itemsize)
+                ba = reader.take_fixed_bytes_batch(plan.token_col, rows) if reader is not None else None
+                tok_dt = plan.token_torch_dtype
+                if ba is not None and len(ba) == expected_bytes:
+                    arr = np.frombuffer(ba, dtype=plan.token_np_dtype).reshape((take, *row_shape))
+                    if plan.transform is None and tok_dt is None:
+                        items.extend(arr[i] for i in range(take))
+                    else:
+                        for i in range(take):
+                            val = _Ldv2StreamingDatasetBase._wrap_token_block(arr[i], tok_dt)
+                            items.append(self._apply_transform(val))
+                else:
+                    assert plan.token_col is not None
+                    col_arr = self._get_decoded_cols()[plan.token_col]
+                    for r in rows:
+                        val = _Ldv2StreamingDatasetBase._wrap_token_block(np.asarray(col_arr[r]), tok_dt)
+                        items.append(self._apply_transform(val))
+            elif mode == "image_label":
+                pair = reader.take_bytes_slices_and_i32("image", "label", rows) if reader is not None else None
+                dec = plan.jpeg_decoder
+                if pair is not None:
+                    slices, labels = pair
+                    if dec is not None:
+                        deser = dec.deserialize
+                        if plan.transform is None:
+                            items.extend((deser(memoryview(s)), int(lbl)) for s, lbl in zip(slices, labels))
+                        else:
+                            for s, lbl in zip(slices, labels):
+                                items.append(self._apply_transform((deser(memoryview(s)), int(lbl))))
+                    else:
+                        import io
+
+                        from PIL import Image
+
+                        for s, lbl in zip(slices, labels):
+                            img = Image.open(io.BytesIO(s.tobytes()))
+                            items.append(self._apply_transform((img, int(lbl))))
+                else:
+                    cols = self._get_decoded_cols()
+                    imgs_col = cols["image"]
+                    lbls_col = cols["label"]
+                    if dec is not None:
+                        deser = dec.deserialize
+                        for r in rows:
+                            items.append(self._apply_transform((deser(memoryview(imgs_col[r])), int(lbls_col[r]))))
+                    else:
+                        import io
+
+                        from PIL import Image
+
+                        for r in rows:
+                            img = Image.open(io.BytesIO(imgs_col[r]))
+                            items.append(self._apply_transform((img, int(lbls_col[r]))))
+            elif mode == "vlm":
+                batch = (
+                    reader.take_vlm_batch_fast("id", "text", "images", rows, self._copy_vlm_bytes)
+                    if reader is not None
+                    else None
+                )
+                if batch is not None:
+                    if plan.transform is None:
+                        items.extend(batch)
+                    else:
+                        for row in batch:
+                            items.append(self._apply_transform(row))
+                else:
+                    cols = self._get_decoded_cols()
+                    for r in rows:
+                        row_d = {c: _unwrap_scalar(cols[c][r]) for c in plan.col_names}
+                        items.append(self._apply_transform(row_d))
+            elif mode == "text_meta":
+                batch = reader.take_text_meta_batch(plan.str_cols, plan.i64_cols, rows) if reader is not None else None
+                if batch is not None:
+                    if plan.transform is None:
+                        items.extend(batch)
+                    else:
+                        for row in batch:
+                            items.append(self._apply_transform(row))
+                else:
+                    cols = self._get_decoded_cols()
+                    for r in rows:
+                        row_d = {c: _unwrap_scalar(cols[c][r]) for c in plan.col_names}
+                        items.append(self._apply_transform(row_d))
+            else:
+                cols = self._get_decoded_cols()
+                pt_dec = self._get_pytree_decoder()
+                if pt_dec is not None and pt_dec.active:
+                    proj = plan.projected_columns
+                    for r in rows:
+                        row_d = {c: _unwrap_scalar(cols[c][r]) for c in plan.col_names}
+                        items.append(self._apply_transform(pt_dec.decode_row(row_d, projected_columns=proj)))
+                else:
+                    for r in rows:
+                        row_d = {c: _unwrap_scalar(cols[c][r]) for c in plan.col_names}
+                        items.append(self._apply_transform(row_d))
+
+            remaining -= take
+
+        return items
+
+    def next_batch_into(self, slot: Any, batch_size: int, drop_last: bool) -> int:
+        plan = self._plan
+        if plan.transform is not None:
+            return -1
+        mode = plan.mode
+        if mode == "image_label":
+            dec = plan.jpeg_decoder
+            if dec is None or not hasattr(dec, "decode_into"):
+                return -1
+            if not (isinstance(slot, (list, tuple)) and len(slot) == 2):
+                return -1
+            import torch
+
+            img_slot, lbl_slot = slot[0], slot[1]
+            if not (isinstance(img_slot, torch.Tensor) and isinstance(lbl_slot, torch.Tensor)):
+                return -1
+            decode_into = dec.decode_into
+            written = 0
+            while written < batch_size:
+                avail = self._row_len - self._row_pos
+                if avail <= 0:
+                    if not self._advance_shard():
+                        if written == 0 or (drop_last and written < batch_size):
+                            raise StopIteration
+                        return written
+                    avail = self._row_len - self._row_pos
+                take = min(batch_size - written, avail)
+                rows = self._take_row_indices(take)
+                pair = (
+                    self._reader.take_bytes_slices_and_i32("image", "label", rows) if self._reader is not None else None
+                )
+                if pair is not None:
+                    slices, labels = pair
+                    for i in range(take):
+                        decode_into(memoryview(slices[i]), img_slot[written + i])
+                    lbl_slot[written : written + take] = torch.as_tensor(labels, dtype=lbl_slot.dtype)
+                else:
+                    cols = self._get_decoded_cols()
+                    imgs_col = cols["image"]
+                    lbls_col = cols["label"]
+                    for i, r in enumerate(rows):
+                        decode_into(memoryview(imgs_col[r]), img_slot[written + i])
+                        lbl_slot[written + i] = int(lbls_col[r])
+                written += take
+            return written
+
+        if mode == "tokens":
+            import torch
+
+            row_shape = plan.token_shape if plan.token_shape else (plan.token_block_size,)
+            expected_row_bytes = plan.token_block_size * int(np.dtype(plan.token_np_dtype).itemsize)
+            if (
+                not isinstance(slot, torch.Tensor)
+                or slot.device.type != "cpu"
+                or not slot.is_contiguous()
+                or tuple(slot.shape[1:]) != row_shape
+                or int(slot.element_size()) != int(np.dtype(plan.token_np_dtype).itemsize)
+            ):
+                return -1
+            dst_u8 = slot.view(torch.uint8).numpy().reshape(-1)
+            written = 0
+            while written < batch_size:
+                avail = self._row_len - self._row_pos
+                if avail <= 0:
+                    if not self._advance_shard():
+                        if written == 0 or (drop_last and written < batch_size):
+                            raise StopIteration
+                        return written
+                    avail = self._row_len - self._row_pos
+                take = min(batch_size - written, avail)
+                prev_pos = self._row_pos
+                rows = self._take_row_indices(take)
+                ok = (
+                    self._reader.take_fixed_bytes_into(plan.token_col, rows, dst_u8, written, expected_row_bytes)
+                    if self._reader is not None
+                    else False
+                )
+                if not ok:
+                    # Roll back row cursor so caller fallback does not drop these `take` rows!
+                    self._row_pos = prev_pos
+                    return -1 if written == 0 else -2 - written
+                written += take
+            return written
+
+        return -1
+
+    def can_direct_tensor(self) -> bool:
+        plan = self._plan
+        return plan.mode == "tokens" and plan.transform is None and plan.token_col is not None
+
+    def next_batch_tensor(self, batch_size: int, drop_last: bool) -> Any:
+        import torch
+
+        plan = self._plan
+        row_shape = plan.token_shape if plan.token_shape else (plan.token_block_size,)
+        expected_row_bytes = plan.token_block_size * int(np.dtype(plan.token_np_dtype).itemsize)
+        arr = np.empty((batch_size, *row_shape), dtype=plan.token_np_dtype)
+        dst_u8 = arr.view(np.uint8).reshape(-1)
+        written = 0
+        while written < batch_size:
+            avail = self._row_len - self._row_pos
+            if avail <= 0:
+                if not self._advance_shard():
+                    if written == 0 or (drop_last and written < batch_size):
+                        raise StopIteration
+                    out_t = torch.from_numpy(arr[:written])
+                    return out_t.view(torch.bfloat16) if plan.token_torch_dtype == "bfloat16" else out_t  # noqa: S105
+                avail = self._row_len - self._row_pos
+            take = min(batch_size - written, avail)
+            rows = self._take_row_indices(take)
+            ok = (
+                self._reader.take_fixed_bytes_into(plan.token_col, rows, dst_u8, written, expected_row_bytes)
+                if self._reader is not None
+                else False
+            )
+            if not ok:
+                assert plan.token_col is not None
+                col_arr = self._get_decoded_cols()[plan.token_col]
+                for i, r in enumerate(rows):
+                    arr[written + i] = col_arr[r]
+            written += take
+        out_t = torch.from_numpy(arr)
+        return out_t.view(torch.bfloat16) if plan.token_torch_dtype == "bfloat16" else out_t  # noqa: S105
+
+    def __iter__(self) -> Ldv2FastWorkerIter:
+        return self
+
+    def __next__(self) -> Any:
+        if self._micro_pos >= len(self._micro_buf):
+            self._micro_buf = self.next_batch(64, False)
+            self._micro_pos = 0
+        item = self._micro_buf[self._micro_pos]
+        self._micro_pos += 1
+        if self._delegate is not None:
+            self._delegate._rows_yielded += 1
+        return item
+
+
+def _build_ldv2_streaming_dataset_cls() -> type:
+    """Lazily mix in ``torch.utils.data.IterableDataset`` only when streaming is used."""
+    existing = globals().get("Ldv2StreamingDataset")
+    if isinstance(existing, type):
+        return existing
+    with _BUILD_DATASET_CLS_LOCK:
+        existing = globals().get("Ldv2StreamingDataset")
+        if isinstance(existing, type):
+            return existing
+        try:
+            from torch.utils.data import IterableDataset as _TorchIterableDataset
+        except ImportError:  # pragma: no cover
+
+            class Ldv2StreamingDataset(_Ldv2StreamingDatasetBase):
+                pass
+
+        else:
+
+            class Ldv2StreamingDataset(_Ldv2StreamingDatasetBase, _TorchIterableDataset):  # type: ignore[no-redef]
+                pass
+
+        Ldv2StreamingDataset.__module__ = __name__
+        Ldv2StreamingDataset.__qualname__ = "Ldv2StreamingDataset"
+        globals()["Ldv2StreamingDataset"] = Ldv2StreamingDataset
+        return Ldv2StreamingDataset
+
+
+if TYPE_CHECKING:
+    from torch.utils.data import IterableDataset as _TorchIterableDataset
+
+    class Ldv2StreamingDataset(_Ldv2StreamingDatasetBase, _TorchIterableDataset):
+        pass
+
+
+def __getattr__(name: str) -> Any:
+    if name == "Ldv2StreamingDataset":
+        return _build_ldv2_streaming_dataset_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

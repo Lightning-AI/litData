@@ -1209,9 +1209,8 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
             return
 
         if use_fast_batch:
-            ldv2_wi = getattr(worker_ds, "_ldv2_worker_iter", None)
-            if ldv2_wi is not None and not self._has_custom_collate and ldv2_wi.can_direct_tensor():
-                next_tensor = ldv2_wi.next_batch_tensor
+            if not self._has_custom_collate and worker_ds._can_direct_tensor():
+                next_tensor = worker_ds._next_batch_tensor
                 while not cancel_ev.is_set() and not stop_ev.is_set():
                     try:
                         batch = next_tensor(batch_size, drop_last)

@@ -62,12 +62,33 @@ def _resolve_dir(dir_path: str | Path | Dir | None) -> Dir:
         raise ValueError(f"`dir_path` must be either a string, Path, or Dir, got: {type(dir_path)}")
 
     if isinstance(dir_path, str):
-        cloud_prefixes = ("s3://", "gs://", "r2://", "azure://", "hf://")
+        cloud_prefixes = (
+            "s3://",
+            "gs://",
+            "gcs://",
+            "r2://",
+            "az://",
+            "azure://",
+            "abfs://",
+            "abfss://",
+            "hf://",
+        )
         if dir_path.startswith(cloud_prefixes):
             return Dir(path=None, url=dir_path)
 
         if dir_path.startswith("local:"):
             return Dir(path=None, url=dir_path)
+
+        if dir_path.startswith("file://"):
+            import urllib.parse
+            import urllib.request
+
+            parsed = urllib.parse.urlparse(dir_path)
+            path_part = urllib.request.url2pathname(parsed.path)
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                dir_path = f"//{parsed.netloc}{path_part}"
+            else:
+                dir_path = path_part
 
         dir_path = _resolve_time_template(dir_path)
 
@@ -79,7 +100,7 @@ def _resolve_dir(dir_path: str | Path | Dir | None) -> Dir:
         return Dir(path=dir_path_absolute, url=None)
 
     if dir_path_absolute.startswith("/.project"):
-        dir_path_absolute = dir_path
+        dir_path_absolute = os.path.abspath(dir_path)
 
     if dir_path_absolute.startswith("/teamspace/studios") and len(dir_path_absolute.split("/")) > 3:
         return _resolve_studio(dir_path_absolute, dir_path_absolute.split("/")[3], None)

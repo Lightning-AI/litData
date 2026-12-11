@@ -1,0 +1,240 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+"""Three-way snapshot merge engine for LDV2 (keyed by column_uuid and layer_name)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from litdata.ldv2._helpers import _ZERO_HASH, _uuid_list_to_hex
+from litdata.ldv2.exceptions import MergeConflictError
+from litdata.ldv2.types import COL_SCHEMA_FLAG_TOMBSTONED
+
+
+def _compute_three_way_merge(
+    lca: dict[str, Any],
+    dst: dict[str, Any],
+    src: dict[str, Any],
+) -> dict[str, Any]:
+    merged = json.loads(json.dumps(dst))
+
+    # 1. Base page appends: check whether both sides only appended pages after LCA
+    lca_pages = [bytes(h).hex() for h in lca["base_pages"]["page_hashes"]]
+    dst_pages = [bytes(h).hex() for h in dst["base_pages"]["page_hashes"]]
+    src_pages = [bytes(h).hex() for h in src["base_pages"]["page_hashes"]]
+
+    if dst_pages[: len(lca_pages)] != lca_pages or src_pages[: len(lca_pages)] != lca_pages:
+        if dst_pages != src_pages:
+            raise MergeConflictError("Conflicting CoW page modifications across branches")
+        src_added_pages: list[list[int]] = []
+        src_added_page_rows: list[int] = []
+    else:
+        src_added_pages = src["base_pages"]["page_hashes"][len(lca_pages) :]
+        src_prefix = [int(x) for x in src["base_pages"]["page_row_prefix"]]
+        src_added_page_rows = [src_prefix[i + 1] - src_prefix[i] for i in range(len(lca_pages), len(src_pages))]
+
+    if src_added_pages:
+        dst_prefix = [int(x) for x in merged["base_pages"]["page_row_prefix"]]
+        acc = dst_prefix[-1]
+        for r in src_added_page_rows:
+            acc += r
+            dst_prefix.append(acc)
+        merged["base_pages"]["page_row_prefix"] = dst_prefix
+        merged["base_pages"]["page_hashes"].extend(src_added_pages)
+        merged["meta"]["total_rows"] = int(merged["meta"]["total_rows"]) + sum(src_added_page_rows)
+        merged["meta"]["total_chunks"] = int(merged["meta"]["total_chunks"]) + (
+            int(src["meta"]["total_chunks"]) - int(lca["meta"]["total_chunks"])
+        )
+
+    total_pages = len(merged["base_pages"]["page_hashes"])
+
+    # 2. Merge sidecar layers strictly by `layer_name`
+    lca_layers = {layer["layer_name"]: layer for layer in lca.get("sidecar_layers", [])}
+    dst_layers_orig = {
+        layer["layer_name"]: list(layer["sidecar_page_hashes"]) for layer in dst.get("sidecar_layers", [])
+    }
+    dst_layers = {layer["layer_name"]: layer for layer in merged.get("sidecar_layers", [])}
+    src_layers = {layer["layer_name"]: layer for layer in src.get("sidecar_layers", [])}
+
+    n_lca = len(lca_pages)
+    n_dst_added = len(dst_pages) - n_lca
+
+    def _align_src_page_hashes(hashes: list[list[int]]) -> list[list[int]]:
+        aligned = list(hashes[:n_lca])
+        aligned.extend([_ZERO_HASH] * n_dst_added)
+        aligned.extend(hashes[n_lca:])
+        while len(aligned) < total_pages:
+            aligned.append(_ZERO_HASH)
+        return aligned
+
+    next_layer_id = max((int(layer["layer_id"]) for layer in merged.get("sidecar_layers", [])), default=0) + 1
+    src_layer_id_remap: dict[int, int] = {0: 0}
+    for lname, sl in src_layers.items():
+        if lname in dst_layers:
+            orig_dst_h = dst_layers_orig[lname]
+            src_h = sl["sidecar_page_hashes"]
+            if src_h != orig_dst_h:
+                if (
+                    lname in lca_layers
+                    and orig_dst_h[:n_lca] == lca_layers[lname]["sidecar_page_hashes"]
+                    and all(h == _ZERO_HASH for h in orig_dst_h[n_lca:])
+                ):
+                    # Only src modified this layer -> fast-forward with dst-added pages aligned!
+                    dst_layers[lname]["sidecar_page_hashes"] = _align_src_page_hashes(src_h)
+                elif lname not in lca_layers:
+                    raise MergeConflictError(f"Both branches created sidecar layer {lname!r}")
+                elif src_h[:n_lca] != lca_layers[lname]["sidecar_page_hashes"] or any(
+                    h != _ZERO_HASH for h in src_h[n_lca:]
+                ):
+                    raise MergeConflictError(f"Both branches modified sidecar layer {lname!r}")
+            src_layer_id_remap[int(sl["layer_id"])] = int(dst_layers[lname]["layer_id"])
+        else:
+            new_l = json.loads(json.dumps(sl))
+            new_l["layer_id"] = next_layer_id
+            new_l["sidecar_page_hashes"] = _align_src_page_hashes(sl["sidecar_page_hashes"])
+            merged["sidecar_layers"].append(new_l)
+            src_layer_id_remap[int(sl["layer_id"])] = next_layer_id
+            next_layer_id += 1
+
+    # Pad any dst-only or unchanged dst layers to cover src's appended pages
+    for dl in merged.get("sidecar_layers", []):
+        while len(dl["sidecar_page_hashes"]) < total_pages:
+            dl["sidecar_page_hashes"].append(_ZERO_HASH)
+
+    # 3. Merge selection views strictly by `view_name`
+    lca_views = {v["view_name"]: v for v in lca.get("selection_views", [])}
+    dst_views_orig = {v["view_name"]: list(v["view_page_hashes"]) for v in dst.get("selection_views", [])}
+    dst_views = {v["view_name"]: v for v in merged.get("selection_views", [])}
+    src_views = {v["view_name"]: v for v in src.get("selection_views", [])}
+
+    for vname, sv in src_views.items():
+        if vname in dst_views:
+            orig_dst_vh = dst_views_orig[vname]
+            src_vh = sv["view_page_hashes"]
+            if src_vh != orig_dst_vh:
+                if (
+                    vname in lca_views
+                    and orig_dst_vh[:n_lca] == lca_views[vname]["view_page_hashes"]
+                    and all(h == _ZERO_HASH for h in orig_dst_vh[n_lca:])
+                ):
+                    dst_views[vname]["view_page_hashes"] = _align_src_page_hashes(src_vh)
+                    dst_views[vname]["total_selected_rows"] = sv["total_selected_rows"]
+                elif vname not in lca_views or (
+                    src_vh[:n_lca] != lca_views[vname]["view_page_hashes"]
+                    or any(h != _ZERO_HASH for h in src_vh[n_lca:])
+                ):
+                    raise MergeConflictError(f"Both branches modified selection view {vname!r}")
+        else:
+            new_v = json.loads(json.dumps(sv))
+            new_v["view_page_hashes"] = _align_src_page_hashes(sv["view_page_hashes"])
+            merged["selection_views"].append(new_v)
+
+    for dv in merged.get("selection_views", []):
+        while len(dv["view_page_hashes"]) < total_pages:
+            dv["view_page_hashes"].append(_ZERO_HASH)
+
+    # 4. Merge logical columns strictly by immutable `column_uuid`!
+    lca_cols = {_uuid_list_to_hex(c["column_uuid"]): c for c in lca["schema"]["columns"]}
+    dst_cols = {_uuid_list_to_hex(c["column_uuid"]): c for c in merged["schema"]["columns"]}
+    src_cols = {_uuid_list_to_hex(c["column_uuid"]): c for c in src["schema"]["columns"]}
+    src_res_by_id = {int(r["logical_column_id"]): r for r in src["resolution"]}
+
+    next_cid = max(int(dst["meta"]["next_column_id"]), int(src["meta"]["next_column_id"]))
+
+    for cu, sc in src_cols.items():
+        if cu not in dst_cols:
+            # New column added on src! Remap logical_column_id cleanly if sidecar, check conflict if base.
+            sres = src_res_by_id[int(sc["logical_column_id"])]
+            if int(sres["layer_id"]) == 0:
+                # Base column added on src -> conflict if dst also added base columns
+                dst_new_base = [
+                    u
+                    for u in dst_cols
+                    if u not in lca_cols
+                    and any(
+                        int(r["logical_column_id"]) == int(dst_cols[u]["logical_column_id"]) and int(r["layer_id"]) == 0
+                        for r in dst["resolution"]
+                    )
+                ]
+                if dst_new_base:
+                    raise MergeConflictError("Both branches added new base-chunk columns")
+            new_c = json.loads(json.dumps(sc))
+            new_lcid = next_cid
+            next_cid += 1
+            new_c["logical_column_id"] = new_lcid
+            merged["schema"]["columns"].append(new_c)
+            new_res = json.loads(json.dumps(sres))
+            new_res["logical_column_id"] = new_lcid
+            new_res["layer_id"] = src_layer_id_remap[int(sres["layer_id"])]
+            merged["resolution"].append(new_res)
+        else:
+            dc = dst_cols[cu]
+            lc = lca_cols.get(cu)
+            if lc is not None:
+                # Check concurrent rename / drop / cast conflicts
+                src_tomb = (int(sc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0
+                dst_tomb = (int(dc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0
+                lca_tomb = (int(lc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0
+
+                src_type = (int(sc["logical_type_id"]), int(sc.get("elem_dtype_id", 0)))
+                dst_type = (int(dc["logical_type_id"]), int(dc.get("elem_dtype_id", 0)))
+                lca_type = (int(lc["logical_type_id"]), int(lc.get("elem_dtype_id", 0)))
+
+                if src_tomb != dst_tomb:
+                    if dst_tomb == lca_tomb:
+                        # Only src changed tombstone state
+                        if dc["name"] != lc["name"] or dst_type != lca_type:
+                            raise MergeConflictError(f"Concurrent drop vs modify on column {dc['name']!r}")
+                        dc["flags"] = sc["flags"]
+                    elif src_tomb == lca_tomb:
+                        # Only dst changed tombstone state
+                        if sc["name"] != lc["name"] or src_type != lca_type:
+                            raise MergeConflictError(f"Concurrent drop vs modify on column {dc['name']!r}")
+                    else:
+                        raise MergeConflictError(f"Concurrent drop conflict on column {dc['name']!r}")
+                # Rename merge
+                if sc["name"] != lc["name"] and dc["name"] == lc["name"]:
+                    dc["name"] = sc["name"]
+                elif sc["name"] != lc["name"] and dc["name"] != lc["name"] and sc["name"] != dc["name"]:
+                    raise MergeConflictError(
+                        f"Conflicting renames on column_uuid {cu}: {dc['name']!r} vs {sc['name']!r}"
+                    )
+                # Widening cast merge (including TYPE_FIXED_TENSOR elem_dtype_id!)
+                if src_type != lca_type and dst_type == lca_type:
+                    dc["logical_type_id"] = sc["logical_type_id"]
+                    dc["elem_dtype_id"] = sc.get("elem_dtype_id", 0)
+                elif src_type != lca_type and dst_type != lca_type and src_type != dst_type:
+                    raise MergeConflictError(f"Conflicting dtype casts on column {dc['name']!r}")
+
+    # Verify post-merge active column name uniqueness (catches rename vs add collisions!)
+    seen_active_names: set[str] = set()
+    for c in merged["schema"]["columns"]:
+        if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
+            if c["name"] in seen_active_names:
+                raise MergeConflictError(f"Post-merge duplicate active column name: {c['name']!r}")
+            seen_active_names.add(c["name"])
+
+    # Reconcile schema-level JSON specs (pytree_spec_json, group_layouts_json)
+    for spec_key in ("pytree_spec_json", "group_layouts_json"):
+        lca_val = lca["schema"].get(spec_key, "")
+        dst_val = merged["schema"].get(spec_key, "")
+        src_val = src["schema"].get(spec_key, "")
+        if src_val != lca_val:
+            if dst_val == lca_val:
+                merged["schema"][spec_key] = src_val
+            elif dst_val != src_val:
+                raise MergeConflictError(f"Both branches modified schema.{spec_key} incompatibly")
+
+    # Storage namespaces conflict check
+    dst_ns = {int(n["ns_id"]): (n["uri_prefix"], n["credential_scope"]) for n in merged.get("storage_namespaces", [])}
+    for sn in src.get("storage_namespaces", []):
+        nid = int(sn["ns_id"])
+        val = (sn["uri_prefix"], sn["credential_scope"])
+        if nid in dst_ns and dst_ns[nid] != val:
+            raise MergeConflictError(f"Conflicting STORAGE_NAMESPACES ns_id={nid}")
+        if nid not in dst_ns:
+            merged.setdefault("storage_namespaces", []).append(sn)
+
+    merged["meta"]["next_column_id"] = next_cid
+    return merged
