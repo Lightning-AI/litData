@@ -33,6 +33,28 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+_TORCH_MOD: Any = None
+_TREE_UNFLATTEN_FN: Any = None
+
+
+def _get_torch() -> Any:
+    global _TORCH_MOD
+    if _TORCH_MOD is None:
+        import torch
+
+        _TORCH_MOD = torch
+    return _TORCH_MOD
+
+
+def _get_tree_unflatten() -> Any:
+    global _TREE_UNFLATTEN_FN
+    if _TREE_UNFLATTEN_FN is None:
+        from litdata.utilities._pytree import tree_unflatten
+
+        _TREE_UNFLATTEN_FN = tree_unflatten
+    return _TREE_UNFLATTEN_FN
+
+
 if TYPE_CHECKING:
     from litdata.streaming.serializers import Serializer
     from litdata.utilities._pytree import TreeSpec
@@ -68,11 +90,25 @@ _TORCH_TO_NP_NATIVE: dict[str, Any] = {
 }
 
 
+_SENTENCE_END_CHARS = frozenset(".!?,;:\t ")
+
+
 def _looks_like_existing_file(s: str) -> bool:
     if not s or len(s) >= 4096 or "\x00" in s or "\n" in s or "\r" in s:
         return False
-    if "/" not in s and "\\" not in s and "." not in s:
+    # Fast-reject prose sentences, URLs, and whitespace-padded text before issuing a stat() syscall.
+    if s[0] == " " or s[-1] in _SENTENCE_END_CHARS:
         return False
+    if "://" in s[:16]:
+        return False
+    has_sep = "/" in s or "\\" in s
+    if not has_sep:
+        dot = s.rfind(".")
+        if dot <= 0 or dot == len(s) - 1:
+            return False
+        ext = s[dot + 1 :]
+        if len(ext) > 12 or not ext.isascii() or not ext.isalnum():
+            return False
     return os.path.isfile(s)
 
 
@@ -568,8 +604,8 @@ class PyTreeRowDecoder:
         self._configured[data_format] = serializer
         return serializer
 
-    def _decode_hetero(self, payload: bytes) -> Any:
-        mv = memoryview(payload)
+    def _decode_hetero(self, payload: bytes | memoryview) -> Any:
+        mv = payload if isinstance(payload, memoryview) else memoryview(payload)
         if len(mv) < 5:
             raise ValueError("Corrupt heterogeneous tagged container")
         kind = chr(mv[0])
@@ -607,32 +643,43 @@ class PyTreeRowDecoder:
     def _decode_tagged(self, raw: bytes | bytearray | memoryview | None) -> Any:
         if raw is None:
             return None
-        mv = memoryview(raw)
+        if isinstance(raw, bytes):
+            if len(raw) < 2:
+                raise ValueError("Corrupt tagged serialized cell (truncated length prefix)")
+            tag_len = struct.unpack_from("<H", raw, 0)[0]
+            if len(raw) < 2 + tag_len:
+                raise ValueError("Corrupt tagged serialized cell (truncated tag)")
+            fmt = raw[2 : 2 + tag_len].decode("utf-8")
+            if fmt == "__ldv2_none":
+                return None
+            if fmt == "__ldv2_hetero":
+                return self._decode_hetero(memoryview(raw)[2 + tag_len :])
+            return self._get_ser(fmt).deserialize(raw[2 + tag_len :])
+        mv = raw if isinstance(raw, memoryview) else memoryview(raw)
         if len(mv) < 2:
             raise ValueError("Corrupt tagged serialized cell (truncated length prefix)")
         tag_len = struct.unpack_from("<H", mv, 0)[0]
         if len(mv) < 2 + tag_len:
             raise ValueError("Corrupt tagged serialized cell (truncated tag)")
         fmt = bytes(mv[2 : 2 + tag_len]).decode("utf-8")
-        payload = bytes(mv[2 + tag_len :])
         if fmt == "__ldv2_none":
             return None
         if fmt == "__ldv2_hetero":
-            return self._decode_hetero(payload)
-        return self._get_ser(fmt).deserialize(payload)
+            return self._decode_hetero(mv[2 + tag_len :])
+        return self._get_ser(fmt).deserialize(bytes(mv[2 + tag_len :]))
 
     @staticmethod
     def _decode_torch(val: Any, dtype_str: str) -> Any:
         if val is None:
             return None
-        import torch
+        torch_mod = _TORCH_MOD if _TORCH_MOD is not None else _get_torch()
 
         arr = np.asarray(val)
         if not arr.flags.writeable:
             arr = arr.copy()
-        t = torch.from_numpy(arr)
+        t = torch_mod.from_numpy(arr)
         if dtype_str == "bfloat16":
-            return t.view(torch.bfloat16)
+            return t.view(torch_mod.bfloat16)
         return t
 
     def _decode_cell(self, cname: str, val: Any, col_codecs: dict[str, dict[str, Any]]) -> Any:
@@ -668,8 +715,7 @@ class PyTreeRowDecoder:
                 return {k: self._decode_cell(k, v, col_codecs) for k, v in row.items()}
             leaves = [self._decode_cell(c, row.get(c), col_codecs) for c in leaf_cols]
             assert self._tree_spec is not None
-            from litdata.utilities._pytree import tree_unflatten
-
-            return tree_unflatten(leaves, self._tree_spec)
+            unflatten = _TREE_UNFLATTEN_FN if _TREE_UNFLATTEN_FN is not None else _get_tree_unflatten()
+            return unflatten(leaves, self._tree_spec)
 
         return row

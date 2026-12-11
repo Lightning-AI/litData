@@ -10,6 +10,52 @@ use crate::ldv2::format::{
     TYPE_U64, TYPE_U8,
 };
 
+use std::cell::RefCell;
+
+thread_local! {
+    static ZSTD_CCTX: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+        const { RefCell::new(None) };
+    static ZSTD_DCTX: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// Compresses `raw` using a thread-local reusable `ZSTD_CCtx` (avoids 1-3 MiB alloc/free per frame).
+pub(crate) fn zstd_compress_tls(raw: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
+    ZSTD_CCTX.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_new = !matches!(slot.as_ref(), Some((lvl, _)) if *lvl == level);
+        if needs_new {
+            *slot = Some((level, zstd::bulk::Compressor::new(level)?));
+        }
+        slot.as_mut().unwrap().1.compress(raw)
+    })
+}
+
+/// Decompresses a single zstd frame using a thread-local reusable `ZSTD_DCtx`.
+pub(crate) fn zstd_decompress_tls(stored: &[u8], capacity: usize) -> std::io::Result<Vec<u8>> {
+    ZSTD_DCTX.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(zstd::bulk::Decompressor::new()?);
+        }
+        slot.as_mut().unwrap().decompress(stored, capacity)
+    })
+}
+
+/// Decompresses a single zstd frame directly into `dst` using a thread-local reusable `ZSTD_DCtx`.
+pub(crate) fn zstd_decompress_to_slice_tls(
+    stored: &[u8],
+    dst: &mut [u8],
+) -> std::io::Result<usize> {
+    ZSTD_DCTX.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(zstd::bulk::Decompressor::new()?);
+        }
+        slot.as_mut().unwrap().decompress_to_buffer(stored, dst)
+    })
+}
+
 // =============================================================================
 // BITPACK Codec (Contract 1 §3.4)
 // =============================================================================
@@ -452,7 +498,7 @@ pub fn compress_frame(
             } else {
                 codec_param as i32
             };
-            let comp = zstd::bulk::compress(raw, level)
+            let comp = zstd_compress_tls(raw, level)
                 .map_err(|e| Ldv2Error::InvalidArgument(format!("zstd compress failed: {e}")))?;
             if comp.len() < raw.len() {
                 Ok((CODEC_ZSTD, codec_param, comp))
@@ -527,7 +573,7 @@ pub fn decompress_frame(
             Ok(out)
         }
         CODEC_ZSTD => {
-            let out = zstd::bulk::decompress(stored, expected_uncomp_len)
+            let out = zstd_decompress_tls(stored, expected_uncomp_len)
                 .map_err(|e| Ldv2Error::Corruption(format!("ZSTD decompress failed: {e}")))?;
             if out.len() != expected_uncomp_len {
                 return Err(Ldv2Error::Corruption(format!(

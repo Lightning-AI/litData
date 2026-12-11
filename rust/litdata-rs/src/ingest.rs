@@ -239,7 +239,7 @@ pub fn build_framed_zstd_chunk_bytes(
             for it in &items[first..end] {
                 raw.extend_from_slice(it);
             }
-            let comp = zstd::bulk::compress(&raw, zstd_level)
+            let comp = crate::ldv2::codecs::zstd_compress_tls(&raw, zstd_level)
                 .map_err(|e| format!("zstd compress frame {fi} failed: {e}"))?;
             Ok((first as u32, n_items as u32, uncomp_len as u32, comp))
         })

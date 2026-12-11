@@ -526,20 +526,21 @@ class NumpySerializer(Serializer):
         if rs is not None and hasattr(rs, "parse_numpy_header"):
             dtype_indice, shape, data_start = rs.parse_numpy_header(data)
             dtype = _NUMPY_DTYPES_MAPPING[dtype_indice]
-            tensor = np.frombuffer(data[data_start:], dtype=dtype).copy()
+            tensor = np.frombuffer(memoryview(data)[data_start:], dtype=dtype).copy()
             shape_tuple = tuple(shape)
             return tensor if tensor.shape == shape_tuple else np.reshape(tensor, shape_tuple)
-        dtype_indice = np.frombuffer(data[0:4], np.uint32).item()
+        mv = memoryview(data)
+        dtype_indice = np.frombuffer(mv[0:4], np.uint32).item()
         dtype = _NUMPY_DTYPES_MAPPING[dtype_indice]
-        shape_size = np.frombuffer(data[4:8], np.uint32).item()
+        shape_size = np.frombuffer(mv[4:8], np.uint32).item()
         shape = []
         # deserialize the shape header
         # Note: The start position of the shape value: 8 (dtype + shape length) + 4 * shape_idx
         for shape_idx in range(shape_size):
-            shape.append(np.frombuffer(data[8 + 4 * shape_idx : 8 + 4 * (shape_idx + 1)], np.uint32).item())
+            shape.append(np.frombuffer(mv[8 + 4 * shape_idx : 8 + 4 * (shape_idx + 1)], np.uint32).item())
 
         # deserialize the numpy array bytes
-        tensor = np.frombuffer(data[8 + 4 * shape_size : len(data)], dtype=dtype).copy()
+        tensor = np.frombuffer(mv[8 + 4 * shape_size :], dtype=dtype).copy()
         if tensor.shape == shape:
             return tensor
         return np.reshape(tensor, shape)
@@ -1522,6 +1523,23 @@ def _jpeg_has_exif_app1(data: bytes) -> bool:
     return False
 
 
+_TV_IO_FUNCS: tuple[Any, Any, Any] | None = None
+_TV_IO_CHECKED: bool = False
+
+
+def _get_torchvision_io() -> tuple[Any, Any, Any] | None:
+    global _TV_IO_FUNCS, _TV_IO_CHECKED
+    if not _TV_IO_CHECKED:
+        try:
+            from torchvision.io import ImageReadMode, decode_image, decode_jpeg
+
+            _TV_IO_FUNCS = (ImageReadMode, decode_image, decode_jpeg)
+        except ImportError:
+            _TV_IO_FUNCS = None
+        _TV_IO_CHECKED = True
+    return _TV_IO_FUNCS
+
+
 def _decode_image_tensor(data: bytes) -> torch.Tensor:
     """Decode image bytes to an RGB CHW tensor. Apply EXIF orientation when a JPEG APP1 Exif marker is present."""
     has_exif = _jpeg_has_exif_app1(data)
@@ -1540,9 +1558,8 @@ def _decode_image_tensor(data: bytes) -> torch.Tensor:
             image = ImageOps.exif_transpose(image)
             return torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
 
-    try:
-        from torchvision.io import ImageReadMode, decode_image, decode_jpeg
-    except ImportError:
+    tv_io = _get_torchvision_io()
+    if tv_io is None:
         if rs is not None and hasattr(rs, "decode_jpeg_chw"):
             with suppress(ValueError, TypeError):
                 buf, h, w = rs.decode_jpeg_chw(data)
@@ -1553,8 +1570,9 @@ def _decode_image_tensor(data: bytes) -> torch.Tensor:
             image = PILImage.open(io.BytesIO(data))
             image.load()
             return torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
-        raise
+        raise ImportError("torchvision.io is required to decode image bytes without Rust or PIL")
 
+    ImageReadMode, decode_image, decode_jpeg = tv_io
     array = torch.frombuffer(data, dtype=torch.uint8)
     with suppress(RuntimeError):
         return decode_jpeg(array, mode=ImageReadMode.RGB)

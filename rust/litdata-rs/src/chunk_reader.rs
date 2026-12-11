@@ -371,6 +371,19 @@ pub fn decompress_zstd_exact(
             "requested decompressed size {expected_len} exceeds cap {MAX_DECOMPRESSED_BYTES}"
         )));
     }
+    if expected_len <= MAX_ZSTD_PREALLOC_BYTES {
+        let mut out = vec![0u8; expected_len];
+        if let Ok(written) = crate::ldv2::codecs::zstd_decompress_to_slice_tls(compressed, &mut out)
+        {
+            if written == expected_len {
+                return Ok(out);
+            }
+            return Err(ChunkError::Decompress(format!(
+                "zstd frame inflated to {written} bytes, expected {expected_len}"
+            )));
+        }
+        // Fall through to streaming decoder for multi-frame / non-single-frame inputs.
+    }
     let mut decoder = zstd::stream::read::Decoder::new(compressed)
         .map_err(|e| ChunkError::Decompress(format!("failed to create zstd decoder: {e}")))?;
     let mut out = Vec::with_capacity(expected_len.min(MAX_ZSTD_PREALLOC_BYTES));
@@ -389,6 +402,24 @@ pub fn decompress_zstd_exact(
 
 /// Inflate a sample-level zstd payload with a strict upper bound on output bytes.
 pub fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, ChunkError> {
+    if let Ok(Some(sz)) = zstd::zstd_safe::get_frame_content_size(compressed) {
+        let sz = sz as usize;
+        if sz > max_bytes {
+            return Err(ChunkError::Decompress(format!(
+                "zstd sample exceeded max decompressed cap ({max_bytes} bytes)"
+            )));
+        }
+        if sz <= MAX_ZSTD_PREALLOC_BYTES {
+            let mut out = vec![0u8; sz];
+            if let Ok(written) =
+                crate::ldv2::codecs::zstd_decompress_to_slice_tls(compressed, &mut out)
+            {
+                if written == sz {
+                    return Ok(out);
+                }
+            }
+        }
+    }
     let mut decoder = zstd::stream::read::Decoder::new(compressed)
         .map_err(|e| ChunkError::Decompress(format!("failed to create zstd decoder: {e}")))?;
     let mut out = Vec::new();

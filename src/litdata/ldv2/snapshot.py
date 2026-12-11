@@ -26,6 +26,18 @@ class Snapshot:
     def __init__(self, repo: DatasetRepo, root: dict[str, Any]) -> None:
         self._repo = repo
         self._root = root
+        self._active_cols_cache: dict[str, dict[str, Any]] = {
+            c["name"]: c for c in root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+        }
+        self._resolution_by_lcid_cache: dict[int, dict[str, Any]] = {
+            int(r["logical_column_id"]): r for r in root["resolution"]
+        }
+        self._sidecar_layer_by_id_cache: dict[int, dict[str, Any]] = {
+            int(layer["layer_id"]): layer for layer in root.get("sidecar_layers", [])
+        }
+        self._base_page_cache: dict[int, list[dict[str, Any]]] = {}
+        self._sidecar_page_cache: dict[tuple[str, int], list[dict[str, Any] | None]] = {}
+        self._view_page_cache: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
 
     @property
     def id(self) -> str:
@@ -104,15 +116,13 @@ class Snapshot:
         return [layer["layer_name"] for layer in self._root.get("sidecar_layers", [])]
 
     def _active_columns_by_name(self) -> dict[str, dict[str, Any]]:
-        return {
-            c["name"]: c for c in self._root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
-        }
+        return self._active_cols_cache
 
     def _resolution_by_logical_id(self) -> dict[int, dict[str, Any]]:
-        return {int(r["logical_column_id"]): r for r in self._root["resolution"]}
+        return self._resolution_by_lcid_cache
 
     def _sidecar_layer_by_id(self) -> dict[int, dict[str, Any]]:
-        return {int(layer["layer_id"]): layer for layer in self._root.get("sidecar_layers", [])}
+        return self._sidecar_layer_by_id_cache
 
     def _view_entry(self, view_name: str) -> dict[str, Any]:
         for v in self._root.get("selection_views", []):
@@ -121,6 +131,9 @@ class Snapshot:
         raise KeyError(f"Selection view {view_name!r} not found in snapshot {self.id!r}")
 
     def _load_base_page(self, page_idx: int) -> list[dict[str, Any]]:
+        cached = self._base_page_cache.get(page_idx)
+        if cached is not None:
+            return cached
         h_hex = _uuid_list_to_hex(self._root["base_pages"]["page_hashes"][page_idx])
         raw = self._repo._get_immutable(f"pages/{h_hex}.ldm", f"page:{h_hex}")
         actual = rs.ldv2_blake3_128_hex(raw)
@@ -129,11 +142,18 @@ class Snapshot:
         kind, entries_json = rs.ldv2_decode_dir_page(raw)
         if kind != "base":
             raise VerificationError(f"Expected base LDPG at pages/{h_hex}.ldm")
-        return json.loads(entries_json)
+        entries = json.loads(entries_json)
+        self._base_page_cache[page_idx] = entries
+        return entries
 
     def _load_sidecar_page(self, layer: dict[str, Any], page_idx: int) -> list[dict[str, Any] | None]:
+        cache_key = (str(layer["layer_name"]), page_idx)
+        cached = self._sidecar_page_cache.get(cache_key)
+        if cached is not None:
+            return cached
         h_hex = _uuid_list_to_hex(layer["sidecar_page_hashes"][page_idx])
         if h_hex == _ZERO_HASH_HEX:
+            self._sidecar_page_cache[cache_key] = []
             return []
         raw = self._repo._get_immutable(
             f"sidecar_pages/{layer['layer_name']}/{h_hex}.ldm",
@@ -147,13 +167,20 @@ class Snapshot:
         kind, slots_json = rs.ldv2_decode_dir_page(raw)
         if kind != "sidecar":
             raise VerificationError(f"Expected sidecar LDPG at sidecar_pages/{layer['layer_name']}/{h_hex}.ldm")
-        return json.loads(slots_json)
+        slots = json.loads(slots_json)
+        self._sidecar_page_cache[cache_key] = slots
+        return slots
 
     def _load_view_page(
         self, view: dict[str, Any], page_idx: int, base_rows: dict[str, int]
     ) -> dict[str, dict[str, Any]]:
+        cache_key = (str(view["view_name"]), page_idx)
+        cached = self._view_page_cache.get(cache_key)
+        if cached is not None:
+            return cached
         h_hex = _uuid_list_to_hex(view["view_page_hashes"][page_idx])
         if h_hex == _ZERO_HASH_HEX:
+            self._view_page_cache[cache_key] = {}
             return {}
         raw = self._repo._get_immutable(
             f"selections/{view['view_name']}/{h_hex}.lds",
@@ -165,7 +192,9 @@ class Snapshot:
                 f"BLAKE3-128 mismatch for selections/{view['view_name']}/{h_hex}.lds (got {actual})"
             )
         chunks = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
-        return {c["chunk_uuid_hex"]: c for c in chunks}
+        by_uuid = {c["chunk_uuid_hex"]: c for c in chunks}
+        self._view_page_cache[cache_key] = by_uuid
+        return by_uuid
 
     def _open_chunk_reader(self, rel_path: str, cache_key: str) -> Any:
         store = self._repo._get_store()

@@ -109,9 +109,14 @@ impl Backing {
             Self::Owned(v) => Ok(&v[off as usize..end as usize]),
             Self::Mmap(m) => Ok(&m[off as usize..end as usize]),
             Self::Sparse(s) => {
-                for (seg_start, seg_bytes) in &s.segments {
+                // `s.segments` is sorted and non-overlapping; find the last segment with start <= off.
+                let idx = s
+                    .segments
+                    .partition_point(|(seg_start, _)| *seg_start <= off);
+                if idx > 0 {
+                    let (seg_start, seg_bytes) = &s.segments[idx - 1];
                     let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
-                    if off >= *seg_start && end <= seg_end {
+                    if end <= seg_end {
                         let lo = (off - *seg_start) as usize;
                         let hi = (end - *seg_start) as usize;
                         return Ok(&seg_bytes[lo..hi]);
@@ -1572,8 +1577,8 @@ impl ChunkReaderV2 {
         }
         let fc = fd.frame_codec_id();
         let fp = fd.frame_codec_param();
-        let after_decrypt = if g.is_encrypted() {
-            self.chunk_keys.as_ref().unwrap().decrypt_stream(
+        let after_decrypt: Cow<'_, [u8]> = if g.is_encrypted() {
+            Cow::Owned(self.chunk_keys.as_ref().unwrap().decrypt_stream(
                 self.header.format_major,
                 STREAM_KIND_GROUP_DATA,
                 g.group_id,
@@ -1584,9 +1589,9 @@ impl ChunkReaderV2 {
                 fp,
                 fd.uncomp_len,
                 raw,
-            )?
+            )?)
         } else {
-            raw.to_vec()
+            Cow::Borrowed(raw)
         };
         let out = decompress_frame(
             fc,
@@ -1622,8 +1627,8 @@ impl ChunkReaderV2 {
         }
         let fc = fd.frame_codec_id();
         let fp = fd.frame_codec_param();
-        let after_decrypt = if desc.is_encrypted() {
-            self.chunk_keys.as_ref().unwrap().decrypt_stream(
+        let after_decrypt: Cow<'_, [u8]> = if desc.is_encrypted() {
+            Cow::Owned(self.chunk_keys.as_ref().unwrap().decrypt_stream(
                 self.header.format_major,
                 STREAM_KIND_COLUMN_DATA,
                 desc.column_id,
@@ -1634,9 +1639,9 @@ impl ChunkReaderV2 {
                 fp,
                 fd.uncomp_len,
                 raw,
-            )?
+            )?)
         } else {
-            raw.to_vec()
+            Cow::Borrowed(raw)
         };
         let bp_dtype = if fc == CODEC_BITPACK {
             Some(if desc.logical_type_id == TYPE_FIXED_TENSOR {
@@ -1699,7 +1704,8 @@ impl ChunkReaderV2 {
         let total_bytes = num_rows
             .checked_mul(g.row_stride as usize)
             .ok_or_else(|| Ldv2Error::InvalidFormat("group decoded size overflow".into()))?;
-        let mut out = Vec::with_capacity(total_bytes.min(64 * 1024));
+        let max_safe_alloc = frames.len().saturating_mul(self.max_frame_alloc);
+        let mut out = Vec::with_capacity(total_bytes.min(max_safe_alloc));
         for (fi, fd) in frames.iter().enumerate() {
             out.extend_from_slice(&self.decode_group_frame(g, fi, fd)?);
         }
@@ -2035,11 +2041,13 @@ impl ChunkReaderV2 {
     ) -> Ldv2Result<DecodedValues> {
         let frames = self.read_column_frame_table(desc)?;
         let num_rows = self.header.num_rows as usize;
+        let max_safe_alloc = frames.len().saturating_mul(self.max_frame_alloc);
 
         match desc.encoding_id {
             ENC_FIXED_WIDTH => {
                 if desc.logical_type_id == TYPE_BOOL {
-                    let mut out = Vec::with_capacity(num_rows.min(64 * 1024));
+                    let mut out =
+                        Vec::with_capacity(num_rows.min(max_safe_alloc.saturating_mul(8)));
                     for (fi, fd) in frames.iter().enumerate() {
                         let fbytes = self.decode_column_frame(desc, fi, fd)?;
                         let expected = bitmap_bytes(fd.row_count);
@@ -2061,7 +2069,7 @@ impl ChunkReaderV2 {
                 let total_bytes = num_rows.checked_mul(row_w).ok_or_else(|| {
                     Ldv2Error::InvalidFormat("framed FIXED_WIDTH size overflow".into())
                 })?;
-                let mut out = Vec::with_capacity(total_bytes.min(64 * 1024));
+                let mut out = Vec::with_capacity(total_bytes.min(max_safe_alloc));
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
                     let expected = (fd.row_count as usize).checked_mul(row_w).ok_or_else(|| {
@@ -2087,9 +2095,18 @@ impl ChunkReaderV2 {
             }
             ENC_VARLEN => {
                 let is_utf8 = desc.logical_type_id == TYPE_UTF8;
-                let mut out_offs = Vec::with_capacity(num_rows.saturating_add(1).min(64 * 1024));
+                let est_payload: usize = frames
+                    .iter()
+                    .map(|fd| {
+                        (fd.uncomp_len as usize)
+                            .saturating_sub((fd.row_count as usize + 1).saturating_mul(4))
+                    })
+                    .fold(0usize, |a, b| a.saturating_add(b))
+                    .min(max_safe_alloc);
+                let mut out_offs =
+                    Vec::with_capacity(num_rows.saturating_add(1).min(max_safe_alloc / 4 + 1));
                 out_offs.push(0u64);
-                let mut out_data = Vec::new();
+                let mut out_data = Vec::with_capacity(est_payload);
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
                     let rc = fd.row_count as usize;
@@ -2223,11 +2240,22 @@ impl ChunkReaderV2 {
             ENC_VAR_TENSOR => {
                 let ndim = shape.len();
                 let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
-                let mut row_offsets = Vec::with_capacity(num_rows.saturating_add(1).min(64 * 1024));
+                let est_payload: usize = frames
+                    .iter()
+                    .map(|fd| {
+                        let rc = fd.row_count as usize;
+                        (fd.uncomp_len as usize)
+                            .saturating_sub((rc + 1).saturating_mul(4))
+                            .saturating_sub(rc.saturating_mul(ndim).saturating_mul(4))
+                    })
+                    .fold(0usize, |a, b| a.saturating_add(b))
+                    .min(max_safe_alloc);
+                let mut row_offsets =
+                    Vec::with_capacity(num_rows.saturating_add(1).min(max_safe_alloc / 4 + 1));
                 row_offsets.push(0u64);
                 let mut row_shapes =
-                    Vec::with_capacity(num_rows.saturating_mul(ndim).min(64 * 1024));
-                let mut out_data = Vec::new();
+                    Vec::with_capacity(num_rows.saturating_mul(ndim).min(max_safe_alloc / 4 + 1));
+                let mut out_data = Vec::with_capacity(est_payload);
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
                     let rc = fd.row_count as usize;

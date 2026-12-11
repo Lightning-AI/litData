@@ -98,6 +98,7 @@ class _Ldv2StreamingDatasetBase:
         self._flat_tokens_lru: OrderedDict[int, np.ndarray] = OrderedDict()
         self._sidecar_page_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
         self._pytree_decoders: dict[int, PyTreeRowDecoder] = {}
+        self._phys_matches_cache: dict[tuple[int, tuple[str, ...]], bool] = {}
         self._maybe_acquire_reader_lease()
 
     def _resolve_distributed_snapshot(self, *, branch: str | None, tag: str | None, ref: str | None) -> str:
@@ -189,6 +190,8 @@ class _Ldv2StreamingDatasetBase:
         if hasattr(self, "_flat_tokens_lru"):
             self._flat_tokens_lru.clear()
         self._sidecar_page_cache.clear()
+        if hasattr(self, "_phys_matches_cache"):
+            self._phys_matches_cache.clear()
 
     def close(self) -> None:
         self.close_readers()
@@ -215,6 +218,7 @@ class _Ldv2StreamingDatasetBase:
         state["_flat_tokens_lru"] = OrderedDict()
         state["_sidecar_page_cache"] = {}
         state["_pytree_decoders"] = {}
+        state["_phys_matches_cache"] = {}
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -233,6 +237,8 @@ class _Ldv2StreamingDatasetBase:
             self._sidecar_page_cache = {}
         if not hasattr(self, "_pytree_decoders"):
             self._pytree_decoders = {}
+        if not hasattr(self, "_phys_matches_cache"):
+            self._phys_matches_cache = {}
         if not hasattr(self, "_item_loader"):
             self._item_loader = None
         if not hasattr(self, "_allow_pickle"):
@@ -264,6 +270,7 @@ class _Ldv2StreamingDatasetBase:
         clone._flat_tokens_lru = OrderedDict()
         clone._sidecar_page_cache = {}
         clone._pytree_decoders = {}
+        clone._phys_matches_cache = {}
         return clone
 
     def _ensure_chunk_index(self) -> dict[str, Any]:
@@ -628,27 +635,39 @@ class _Ldv2StreamingDatasetBase:
         if local_path is not None and not meta["has_sidecars"] and not meta["is_encrypted"]:
             reader = self._get_open_reader_for_chunk(chunk_index, local_path)
             res_map = meta["snap"]._resolution_by_logical_id()
+            pm_cache = self._phys_matches_cache
 
             def _phys_matches(names: Sequence[str]) -> bool:
+                key = (chunk_index, tuple(names))
+                cached = pm_cache.get(key)
+                if cached is not None:
+                    return cached
                 schema_json_fn = getattr(reader, "schema_json", None)
                 if not callable(schema_json_fn):
+                    pm_cache[key] = False
                     return False
                 phys_cols = {c["name"]: c for c in json.loads(schema_json_fn())}
+                ok = True
                 for cn in names:
                     lc = schema_by_name.get(cn)
                     pc = phys_cols.get(cn)
                     if lc is None or pc is None:
-                        return False
+                        ok = False
+                        break
                     lcid = int(lc["logical_column_id"])
                     if int(pc["column_id"]) != int(res_map[lcid]["file_local_column_id"]):
-                        return False
+                        ok = False
+                        break
                     if int(lc["logical_type_id"]) != int(pc.get("logical_type_id", pc.get("type_id", -1))):
-                        return False
+                        ok = False
+                        break
                     if int(lc["logical_type_id"]) in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) and int(
                         lc.get("elem_dtype_id", 0)
                     ) != int(pc.get("elem_dtype_id", 0)):
-                        return False
-                return True
+                        ok = False
+                        break
+                pm_cache[key] = ok
+                return ok
 
             if is_tokens:
                 c0 = schema_by_name[col_names[0]]
