@@ -118,7 +118,8 @@ def _make_scalar_sample(i: int) -> str:
 
 
 def _make_flaky_sample(args: list[Any]) -> dict[str, Any]:
-    i, flag_path = int(args[0]), str(args[1])
+    i = int(args[0])
+    flag_path = str(args[1]).removeprefix("flag:")
     if i == 5 and not os.path.exists(flag_path):
         Path(flag_path).write_text("tripped")
         raise RuntimeError("simulated worker crash on item 5")
@@ -435,7 +436,8 @@ def test_v2_key_fn_append_build_keys_and_dataset_update(tmp_path: Path) -> None:
 def test_v2_checkpoint_crash_and_resume(tmp_path: Path) -> None:
     out = str(tmp_path / "ckpt_v2")
     flag_path = str(tmp_path / "crash.flag")
-    inputs = [[i, flag_path] for i in range(12)]
+    # Prefix so DataProcessor does not treat the sentinel path as an input data file to stage/reorder.
+    inputs = [[i, f"flag:{flag_path}"] for i in range(12)]
 
     with pytest.raises(RuntimeError):
         optimize(
