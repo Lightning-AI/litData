@@ -847,6 +847,7 @@ dependencies = [
  "tokio",
  "url",
  "xxhash-rust",
+ "zeroize",
  "zstd",
  "zune-jpeg",
 ]

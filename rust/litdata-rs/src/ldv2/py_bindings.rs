@@ -20,7 +20,7 @@ use crate::ldv2::format::{
     generate_uuid_v4, hex_to_uuid, uuid_to_hex, BlobRefRow, BlobRefTables, InitSegmentEntry,
     Ldv2Error, Ldv2Result, SidecarProvenance, VideoSegmentRow, CODEC_NONE, COL_FLAG_HAS_ZONE_MAP,
     COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN, COL_FLAG_ZONE_HAS_NULLS, FILE_KIND_BASE_CHUNK,
-    FILE_KIND_SIDECAR_CHUNK, TYPE_I32,
+    FILE_KIND_SIDECAR_CHUNK, TYPE_I32, TYPE_I64,
 };
 use crate::ldv2::manifest::{
     blake3_128, build_base_chunk_dir_entry, compute_chunks_per_page, decode_dir_page, decode_ldsm,
@@ -70,6 +70,7 @@ fn parse_key_ring(dek_map: Option<&Bound<'_, PyDict>>) -> PyResult<Option<KeyRin
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PyChunkWriteOpts {
     num_rows: u32,
     #[serde(default)]
@@ -96,19 +97,22 @@ struct PyChunkWriteOpts {
     blob_ref_tables: Option<BlobRefTablesJson>,
     #[serde(default)]
     sidecar: Option<PySidecarOpts>,
+    #[serde(default = "default_true")]
+    sync_file: bool,
 }
 
 fn default_true() -> bool {
     true
 }
 fn default_max_frame_rows() -> u32 {
-    64
+    1024
 }
 fn default_max_frame_bytes() -> usize {
     1024 * 1024
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PySidecarOpts {
     base_chunk_uuid_hex: String,
     base_snapshot_hash_hex: String,
@@ -117,6 +121,7 @@ struct PySidecarOpts {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InitSegmentEntryJson {
     uri_id: u32,
     version_id_idx: u32,
@@ -129,6 +134,7 @@ struct InitSegmentEntryJson {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BlobRefTablesJson {
     ns_table: Vec<(u32, String)>,
     uri_table: Vec<(u32, String)>,
@@ -139,6 +145,7 @@ struct BlobRefTablesJson {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BlobRefRowJson {
     uri_id: u32,
     version_id_idx: u32,
@@ -160,6 +167,7 @@ impl From<BlobRefRowJson> for BlobRefRow {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VideoSegmentRowJson {
     uri_id: u32,
     init_segment_id: u32,
@@ -191,6 +199,7 @@ impl From<VideoSegmentRowJson> for VideoSegmentRow {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PyBaseChunkDirEntryJson {
     chunk_uuid_hex: String,
     schema_fingerprint: u64,
@@ -241,6 +250,7 @@ impl TryFrom<PyBaseChunkDirEntryJson> for BaseChunkDirEntry {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PySidecarChunkDirEntryJson {
     sidecar_uuid_hex: String,
     base_chunk_uuid_hex: String,
@@ -549,7 +559,7 @@ fn build_write_options(opts_json: &str, dek: Option<&[u8]>) -> PyResult<(u32, Ch
             user_metadata: opts.user_metadata,
             blob_ref_tables,
             extra_tlvs: Vec::new(),
-            sync_file: true,
+            sync_file: opts.sync_file,
         },
     ))
 }
@@ -658,20 +668,43 @@ pub struct PyChunkReaderV2 {
 #[pymethods]
 impl PyChunkReaderV2 {
     #[staticmethod]
-    #[pyo3(signature = (path, dek_map=None))]
-    pub fn open_file(path: &str, dek_map: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+    #[pyo3(signature = (path, dek_map=None, require_encryption=false))]
+    pub fn open_file(
+        py: Python<'_>,
+        path: &str,
+        dek_map: Option<&Bound<'_, PyDict>>,
+        require_encryption: bool,
+    ) -> PyResult<Self> {
         let kr = parse_key_ring(dek_map)?;
-        let inner = ChunkReaderV2::open_file(Path::new(path), kr.as_ref()).map_err(to_py_err)?;
+        let path_owned = path.to_owned();
+        let inner = py
+            .detach(move || {
+                ChunkReaderV2::open_file_with_options(
+                    Path::new(&path_owned),
+                    kr.as_ref(),
+                    require_encryption,
+                )
+            })
+            .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
     }
 
     #[staticmethod]
-    #[pyo3(signature = (data, dek_map=None))]
-    pub fn from_bytes(data: Vec<u8>, dek_map: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+    #[pyo3(signature = (data, dek_map=None, require_encryption=false))]
+    pub fn from_bytes(
+        py: Python<'_>,
+        data: Vec<u8>,
+        dek_map: Option<&Bound<'_, PyDict>>,
+        require_encryption: bool,
+    ) -> PyResult<Self> {
         let kr = parse_key_ring(dek_map)?;
-        let inner = ChunkReaderV2::open_bytes(data, kr.as_ref()).map_err(to_py_err)?;
+        let inner = py
+            .detach(move || {
+                ChunkReaderV2::open_bytes_with_options(data, kr.as_ref(), require_encryption)
+            })
+            .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -691,6 +724,51 @@ impl PyChunkReaderV2 {
 
     pub fn column_names(&self) -> Vec<String> {
         self.inner.column_names.clone()
+    }
+
+    pub fn column_id_to_name(&self) -> HashMap<u32, String> {
+        self.inner
+            .columns
+            .iter()
+            .zip(self.inner.column_names.iter())
+            .map(|(c, name)| (c.column_id, name.clone()))
+            .collect()
+    }
+
+    pub fn schema_json(&self) -> PyResult<String> {
+        #[derive(Serialize)]
+        struct ColSchemaEntry<'a> {
+            column_id: u32,
+            name: &'a str,
+            logical_type_id: u16,
+            elem_dtype_id: u16,
+            shape: &'a [u32],
+            nullable: bool,
+            encoding_id: u16,
+            codec_id: u8,
+        }
+        let entries: Vec<ColSchemaEntry<'_>> = self
+            .inner
+            .columns
+            .iter()
+            .zip(self.inner.column_names.iter())
+            .map(|(c, name)| {
+                let s0 = c.shape_off as usize;
+                let s1 = s0.saturating_add(c.shape_ndim as usize);
+                let shape = self.inner.shape_table.get(s0..s1).unwrap_or(&[]);
+                ColSchemaEntry {
+                    column_id: c.column_id,
+                    name: name.as_str(),
+                    logical_type_id: c.logical_type_id,
+                    elem_dtype_id: c.elem_dtype_id,
+                    shape,
+                    nullable: c.is_nullable(),
+                    encoding_id: c.encoding_id,
+                    codec_id: c.codec_id,
+                }
+            })
+            .collect();
+        serde_json::to_string(&entries).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     pub fn pytree_spec_json(&self) -> Option<String> {
@@ -785,7 +863,7 @@ impl PyChunkReaderV2 {
 
     /// GIL-free zero-allocation batch copy of a fixed-width column directly into a caller-owned
     /// writable buffer (`torch.Tensor` / `PinnedBatchRing` slot). Returns `False` if fallback needed.
-    #[pyo3(signature = (name, row_indices, dst_buf, dst_row_offset=0))]
+    #[pyo3(signature = (name, row_indices, dst_buf, dst_row_offset=0, expected_row_bytes=None))]
     pub fn take_fixed_bytes_into(
         &self,
         py: Python<'_>,
@@ -793,10 +871,19 @@ impl PyChunkReaderV2 {
         row_indices: Vec<usize>,
         dst_buf: &Bound<'_, PyAny>,
         dst_row_offset: usize,
+        expected_row_bytes: Option<usize>,
     ) -> PyResult<bool> {
         let Some(layout) = self.inner.fast_fixed_layout(name).map_err(to_py_err)? else {
             return Ok(false);
         };
+        if let Some(exp) = expected_row_bytes {
+            if layout.elem_width != exp {
+                return Ok(false);
+            }
+        }
+        if row_indices.is_empty() {
+            return Ok(true);
+        }
         let wbuf = WritablePyBuf::acquire(dst_buf)?;
         let dst_slice = wbuf.as_send_slice();
         let start_byte = dst_row_offset
@@ -806,7 +893,10 @@ impl PyChunkReaderV2 {
             .len()
             .checked_mul(layout.elem_width)
             .ok_or_else(|| PyValueError::new_err("batch byte size overflow"))?;
-        if start_byte.saturating_add(needed) > dst_slice.len {
+        if start_byte
+            .checked_add(needed)
+            .is_none_or(|end| end > dst_slice.len)
+        {
             drop(wbuf);
             return Err(PyValueError::new_err(format!(
                 "destination buffer too small: need {} bytes at offset {}, got {}",
@@ -818,7 +908,8 @@ impl PyChunkReaderV2 {
         let res = py.detach(move || -> Ldv2Result<bool> {
             let dst = dst_slice;
             // SAFETY: `wbuf` keeps the pinned Py_buffer alive until after `py.detach` returns,
-            // and bounds were validated above.
+            // `needed > 0` (since `row_indices` is non-empty and `elem_width > 0`), and bounds
+            // were validated above.
             let target =
                 unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().add(start_byte), needed) };
             inner.take_fixed_bytes_into(&col_name, &row_indices, target)
@@ -864,10 +955,13 @@ impl PyChunkReaderV2 {
         else {
             return Ok(None);
         };
+        if bl.is_utf8 {
+            return Ok(None);
+        }
         let Some(il) = self.inner.fast_fixed_layout(i32_col).map_err(to_py_err)? else {
             return Ok(None);
         };
-        if il.elem_width != 4 {
+        if il.logical_type_id != TYPE_I32 || il.elem_width != 4 {
             return Ok(None);
         }
         let raw = self.inner.raw_bytes();
@@ -909,12 +1003,15 @@ impl PyChunkReaderV2 {
         let Some(idl) = self.inner.fast_fixed_layout(id_col).map_err(to_py_err)? else {
             return Ok(None);
         };
-        if idl.elem_width != 8 {
+        if idl.logical_type_id != TYPE_I64 || idl.elem_width != 8 {
             return Ok(None);
         }
         let Some(tl) = self.inner.fast_varlen_layout(text_col).map_err(to_py_err)? else {
             return Ok(None);
         };
+        if !tl.is_utf8 {
+            return Ok(None);
+        }
         let Some(iml) = self
             .inner
             .fast_list_binary_layout(images_col)
@@ -992,6 +1089,9 @@ impl PyChunkReaderV2 {
             let Some(l) = self.inner.fast_varlen_layout(c).map_err(to_py_err)? else {
                 return Ok(None);
             };
+            if !l.is_utf8 {
+                return Ok(None);
+            }
             slayouts.push((PyString::new(py, c), l));
         }
         let mut ilayouts = Vec::with_capacity(i64_cols.len());
@@ -999,7 +1099,7 @@ impl PyChunkReaderV2 {
             let Some(l) = self.inner.fast_fixed_layout(c).map_err(to_py_err)? else {
                 return Ok(None);
             };
-            if l.elem_width != 8 {
+            if l.logical_type_id != TYPE_I64 || l.elem_width != 8 {
                 return Ok(None);
             }
             ilayouts.push((PyString::new(py, c), l));
@@ -1153,8 +1253,6 @@ pub fn ldv2_encode_ldsm<'py>(
     auth_key_id: Option<u32>,
     auth_dek: Option<&[u8]>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let snap: SnapshotRoot =
-        serde_json::from_str(snapshot_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let auth_arr: Option<[u8; 32]> = match (auth_key_id, auth_dek) {
         (Some(_), Some(d)) => {
             if d.len() != 32 {
@@ -1171,24 +1269,36 @@ pub fn ldv2_encode_ldsm<'py>(
             ));
         }
     };
-    let auth = match (auth_key_id, auth_arr.as_ref()) {
-        (Some(kid), Some(a)) => Some((kid, a)),
-        _ => None,
-    };
-    let bytes = encode_ldsm(&snap, auth).map_err(to_py_err)?;
+    let snap_owned = snapshot_json.to_owned();
+    let bytes = py
+        .detach(move || -> Ldv2Result<Vec<u8>> {
+            let snap: SnapshotRoot = serde_json::from_str(&snap_owned)
+                .map_err(|e| Ldv2Error::InvalidArgument(e.to_string()))?;
+            let auth = match (auth_key_id, auth_arr.as_ref()) {
+                (Some(kid), Some(a)) => Some((kid, a)),
+                _ => None,
+            };
+            encode_ldsm(&snap, auth)
+        })
+        .map_err(to_py_err)?;
     Ok(PyBytes::new(py, &bytes))
 }
 
 #[pyfunction]
 #[pyo3(signature = (bytes, dek_map=None, require_encryption=false))]
 pub fn ldv2_decode_ldsm(
+    py: Python<'_>,
     bytes: &[u8],
     dek_map: Option<&Bound<'_, PyDict>>,
     require_encryption: bool,
 ) -> PyResult<String> {
     let kr = parse_key_ring(dek_map)?;
-    let (_hdr, snap) = decode_ldsm(bytes, kr.as_ref(), require_encryption).map_err(to_py_err)?;
-    serde_json::to_string(&snap).map_err(|e| PyValueError::new_err(e.to_string()))
+    let raw = bytes.to_vec();
+    py.detach(move || -> Ldv2Result<String> {
+        let (_hdr, snap) = decode_ldsm(&raw, kr.as_ref(), require_encryption)?;
+        serde_json::to_string(&snap).map_err(|e| Ldv2Error::InvalidArgument(e.to_string()))
+    })
+    .map_err(to_py_err)
 }
 
 #[pyfunction]
@@ -1196,13 +1306,18 @@ pub fn ldv2_encode_base_dir_page<'py>(
     py: Python<'py>,
     entries_json: &str,
 ) -> PyResult<(Bound<'py, PyBytes>, String)> {
-    let raw: Vec<PyBaseChunkDirEntryJson> =
-        serde_json::from_str(entries_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let mut entries = Vec::with_capacity(raw.len());
-    for r in raw {
-        entries.push(r.try_into().map_err(to_py_err)?);
-    }
-    let (bytes, hash) = encode_base_dir_page(&entries).map_err(to_py_err)?;
+    let raw_json = entries_json.to_owned();
+    let (bytes, hash) = py
+        .detach(move || -> Ldv2Result<(Vec<u8>, [u8; 16])> {
+            let raw: Vec<PyBaseChunkDirEntryJson> = serde_json::from_str(&raw_json)
+                .map_err(|e| Ldv2Error::InvalidArgument(e.to_string()))?;
+            let mut entries = Vec::with_capacity(raw.len());
+            for r in raw {
+                entries.push(r.try_into()?);
+            }
+            encode_base_dir_page(&entries)
+        })
+        .map_err(to_py_err)?;
     Ok((PyBytes::new(py, &bytes), uuid_to_hex(&hash)))
 }
 
@@ -1211,38 +1326,46 @@ pub fn ldv2_encode_sidecar_dir_page<'py>(
     py: Python<'py>,
     slots_json: &str,
 ) -> PyResult<(Bound<'py, PyBytes>, String)> {
-    let raw: Vec<Option<PySidecarChunkDirEntryJson>> =
-        serde_json::from_str(slots_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let mut slots = Vec::with_capacity(raw.len());
-    for r in raw {
-        slots.push(r.map(TryInto::try_into).transpose().map_err(to_py_err)?);
-    }
-    let (bytes, hash) = encode_sidecar_dir_page(&slots).map_err(to_py_err)?;
+    let raw_json = slots_json.to_owned();
+    let (bytes, hash) = py
+        .detach(move || -> Ldv2Result<(Vec<u8>, [u8; 16])> {
+            let raw: Vec<Option<PySidecarChunkDirEntryJson>> = serde_json::from_str(&raw_json)
+                .map_err(|e| Ldv2Error::InvalidArgument(e.to_string()))?;
+            let mut slots = Vec::with_capacity(raw.len());
+            for r in raw {
+                slots.push(r.map(TryInto::try_into).transpose()?);
+            }
+            encode_sidecar_dir_page(&slots)
+        })
+        .map_err(to_py_err)?;
     Ok((PyBytes::new(py, &bytes), uuid_to_hex(&hash)))
 }
 
 #[pyfunction]
-pub fn ldv2_decode_dir_page(bytes: &[u8]) -> PyResult<(String, String)> {
-    match decode_dir_page(bytes).map_err(to_py_err)? {
-        DecodedDirPage::Base { entries, .. } => {
-            let j: Vec<PyBaseChunkDirEntryJson> = entries.iter().map(Into::into).collect();
-            Ok((
-                "base".to_string(),
-                serde_json::to_string(&j).map_err(|e| PyValueError::new_err(e.to_string()))?,
-            ))
+pub fn ldv2_decode_dir_page(py: Python<'_>, bytes: &[u8]) -> PyResult<(String, String)> {
+    let raw = bytes.to_vec();
+    py.detach(move || -> Ldv2Result<(String, String)> {
+        match decode_dir_page(&raw)? {
+            DecodedDirPage::Base { entries, .. } => {
+                let j: Vec<PyBaseChunkDirEntryJson> = entries.iter().map(Into::into).collect();
+                let s = serde_json::to_string(&j)
+                    .map_err(|e| Ldv2Error::InvalidArgument(e.to_string()))?;
+                Ok(("base".to_string(), s))
+            }
+            DecodedDirPage::Sidecar { slots, .. } => {
+                let j: Vec<Option<PySidecarChunkDirEntryJson>> =
+                    slots.iter().map(|s| s.as_ref().map(Into::into)).collect();
+                let s = serde_json::to_string(&j)
+                    .map_err(|e| Ldv2Error::InvalidArgument(e.to_string()))?;
+                Ok(("sidecar".to_string(), s))
+            }
         }
-        DecodedDirPage::Sidecar { slots, .. } => {
-            let j: Vec<Option<PySidecarChunkDirEntryJson>> =
-                slots.iter().map(|s| s.as_ref().map(Into::into)).collect();
-            Ok((
-                "sidecar".to_string(),
-                serde_json::to_string(&j).map_err(|e| PyValueError::new_err(e.to_string()))?,
-            ))
-        }
-    }
+    })
+    .map_err(to_py_err)
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PySelChunk {
     chunk_uuid_hex: String,
     rows: Vec<u32>,
@@ -1256,51 +1379,61 @@ pub fn ldv2_encode_ldsv_page<'py>(
     chunks_json: &str,
     has_weights: bool,
 ) -> PyResult<(Bound<'py, PyBytes>, String)> {
-    let raw: Vec<PySelChunk> =
-        serde_json::from_str(chunks_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let mut inputs = Vec::with_capacity(raw.len());
-    for ch in raw {
-        let mut bm = RoaringBitmap::new();
-        for r in ch.rows {
-            bm.insert(r);
-        }
-        inputs.push(ChunkSelectionInput {
-            chunk_uuid: hex_to_uuid(&ch.chunk_uuid_hex).map_err(to_py_err)?,
-            bitmap: bm,
-            weights: ch.weights,
-        });
-    }
-    let (bytes, hash) = encode_ldsv_page(&inputs, has_weights).map_err(to_py_err)?;
+    let raw_json = chunks_json.to_owned();
+    let (bytes, hash) = py
+        .detach(move || -> Ldv2Result<(Vec<u8>, [u8; 16])> {
+            let raw: Vec<PySelChunk> = serde_json::from_str(&raw_json)
+                .map_err(|e| Ldv2Error::InvalidArgument(e.to_string()))?;
+            let mut inputs = Vec::with_capacity(raw.len());
+            for ch in raw {
+                let mut bm = RoaringBitmap::new();
+                for r in ch.rows {
+                    bm.insert(r);
+                }
+                inputs.push(ChunkSelectionInput {
+                    chunk_uuid: hex_to_uuid(&ch.chunk_uuid_hex)?,
+                    bitmap: bm,
+                    weights: ch.weights,
+                });
+            }
+            encode_ldsv_page(&inputs, has_weights)
+        })
+        .map_err(to_py_err)?;
     Ok((PyBytes::new(py, &bytes), uuid_to_hex(&hash)))
 }
 
 #[pyfunction]
 #[pyo3(signature = (bytes, base_chunk_rows=None))]
 pub fn ldv2_decode_ldsv_page(
+    py: Python<'_>,
     bytes: &[u8],
     base_chunk_rows: Option<HashMap<String, u32>>,
 ) -> PyResult<String> {
-    let bmap = match base_chunk_rows {
-        Some(m) => {
-            let mut out = HashMap::with_capacity(m.len());
-            for (k, v) in m {
-                out.insert(hex_to_uuid(&k).map_err(to_py_err)?, v);
+    let raw = bytes.to_vec();
+    py.detach(move || -> Ldv2Result<String> {
+        let bmap = match base_chunk_rows {
+            Some(m) => {
+                let mut out = HashMap::with_capacity(m.len());
+                for (k, v) in m {
+                    out.insert(hex_to_uuid(&k)?, v);
+                }
+                Some(out)
             }
-            Some(out)
-        }
-        None => None,
-    };
-    let page = decode_ldsv_page(bytes, bmap.as_ref()).map_err(to_py_err)?;
-    let out: Vec<PySelChunk> = page
-        .chunks
-        .into_iter()
-        .map(|c| PySelChunk {
-            chunk_uuid_hex: uuid_to_hex(&c.chunk_uuid),
-            rows: c.bitmap.iter().collect(),
-            weights: c.weights,
-        })
-        .collect();
-    serde_json::to_string(&out).map_err(|e| PyValueError::new_err(e.to_string()))
+            None => None,
+        };
+        let page = decode_ldsv_page(&raw, bmap.as_ref())?;
+        let out: Vec<PySelChunk> = page
+            .chunks
+            .into_iter()
+            .map(|c| PySelChunk {
+                chunk_uuid_hex: uuid_to_hex(&c.chunk_uuid),
+                rows: c.bitmap.iter().collect(),
+                weights: c.weights,
+            })
+            .collect();
+        serde_json::to_string(&out).map_err(|e| Ldv2Error::InvalidArgument(e.to_string()))
+    })
+    .map_err(to_py_err)
 }
 
 #[pyfunction]
@@ -1331,7 +1464,7 @@ pub fn ldv2_plan_ranges(
     )
 }
 
-#[pyclass(name = "Ldv2Store")]
+#[pyclass(frozen, name = "Ldv2Store")]
 pub struct PyLdv2Store {
     inner: Ldv2Store,
 }
@@ -1402,7 +1535,7 @@ impl PyLdv2Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (rel_path, cache_key, chunk_bytes, col_flids, fallback_names, row_indices=None, dek_map=None))]
+    #[pyo3(signature = (rel_path, cache_key, chunk_bytes, col_flids, fallback_names, row_indices=None, dek_map=None, require_encryption=false))]
     pub fn read_chunk_columns_remote(
         &self,
         py: Python<'_>,
@@ -1413,6 +1546,7 @@ impl PyLdv2Store {
         fallback_names: Vec<String>,
         row_indices: Option<Vec<u32>>,
         dek_map: Option<&Bound<'_, PyDict>>,
+        require_encryption: bool,
     ) -> PyResult<(Vec<Py<PyAny>>, u64, usize)> {
         let key_ring = parse_key_ring(dek_map)?;
         let (cols, bytes_fetched, http_reqs) = py
@@ -1425,6 +1559,7 @@ impl PyLdv2Store {
                     &fallback_names,
                     row_indices.as_deref(),
                     key_ring.as_ref(),
+                    require_encryption,
                 )
             })
             .map_err(to_py_err)?;

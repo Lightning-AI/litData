@@ -29,9 +29,9 @@ use crate::ldv2::format::{
     ENC_VAR_TENSOR, ENC_VIDEO_SEGMENT, FILE_HEADER_MAGIC, FILE_HEADER_SIZE, FILE_KIND_BASE_CHUNK,
     FILE_KIND_SIDECAR_CHUNK, FILE_TRAILER_MAGIC, FLAG_ALIGN_4K, FLAG_ENCRYPTED_AES_256_GCM,
     FLAG_HAS_STRIPE_CRCS, FOOTER_VERSION, FORMAT_MAJOR, FORMAT_MINOR, GROUP_FLAG_ENCRYPTED,
-    GROUP_FLAG_HAS_STRIPE_CRCS, MAX_USER_METADATA_COUNT, TLV_BLOB_REF_TABLES,
-    TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED, TLV_GROUP_DESCRIPTORS, TLV_PYTREE_SPEC,
-    TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE, TLV_STRING_TABLE, TLV_USER_METADATA,
+    GROUP_FLAG_HAS_STRIPE_CRCS, MAX_FOOTER_BYTES, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT,
+    TLV_BLOB_REF_TABLES, TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED, TLV_GROUP_DESCRIPTORS,
+    TLV_PYTREE_SPEC, TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE, TLV_STRING_TABLE, TLV_USER_METADATA,
     TRAILER_FLAG_HAS_FOOTER_AUTH_TAG, TYPE_ARROW_PASSTHROUGH, TYPE_BINARY, TYPE_BLOB_REF,
     TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_TEMPORAL_ARRAY, TYPE_UTF8, TYPE_VAR_TENSOR,
     TYPE_VIDEO_SEGMENT,
@@ -178,7 +178,7 @@ impl Default for ChunkWriteOptions {
             enable_stripe_crcs: true,
             encryption: None,
             allow_plaintext_zone_maps: false,
-            max_frame_rows: 64,
+            max_frame_rows: 1024,
             max_frame_uncompressed_bytes: 1024 * 1024, // 1 MiB
             group_codecs: Vec::new(),
             pytree_spec: None,
@@ -210,6 +210,11 @@ pub fn write_chunk_to_vec(
     mut columns_in: Vec<ColumnInput>,
     opts: &ChunkWriteOptions,
 ) -> Ldv2Result<WrittenChunk> {
+    if columns_in.is_empty() {
+        return Err(Ldv2Error::InvalidArgument(
+            "chunk must contain at least one column".into(),
+        ));
+    }
     if num_rows == u32::MAX {
         return Err(Ldv2Error::InvalidArgument(
             "num_rows must be <= u32::MAX - 1".into(),
@@ -333,6 +338,12 @@ pub fn write_chunk_to_vec(
 
         if let Some(gid) = target_gid {
             let g = gid as usize;
+            if g >= columns_in.len() {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "explicit ColumnGroup id {g} exceeds column count {}",
+                    columns_in.len()
+                )));
+            }
             if g >= group_members.len() {
                 group_members.resize_with(g + 1, Vec::new);
             }
@@ -789,6 +800,8 @@ pub fn write_chunk_to_vec(
                     [(first_row as usize) * row_stride..((first_row + rc) as usize) * row_stride];
                 let (fc, fp, mut stored) =
                     compress_frame(group_codec_id, group_codec_param, None, slice)?;
+                let slice_u32 = u32::try_from(slice.len())
+                    .map_err(|_| Ldv2Error::InvalidArgument("group frame exceeds u32".into()))?;
                 if let Some(keys) = &chunk_keys {
                     stored = keys.encrypt_stream(
                         STREAM_KIND_GROUP_DATA,
@@ -798,10 +811,13 @@ pub fn write_chunk_to_vec(
                         rc,
                         fc,
                         fp,
-                        slice.len() as u32,
+                        slice_u32,
                         &stored,
                     )?;
                 }
+                let stored_u32 = u32::try_from(stored.len()).map_err(|_| {
+                    Ldv2Error::InvalidArgument("compressed group frame exceeds u32".into())
+                })?;
                 let comp_off = (out.len() as u64) - data_off;
                 let crc = crc32c::crc32c(&stored);
                 out.extend_from_slice(&stored);
@@ -809,13 +825,19 @@ pub fn write_chunk_to_vec(
                     first_row,
                     row_count: rc,
                     comp_off,
-                    comp_len: stored.len() as u32,
-                    uncomp_len: slice.len() as u32,
+                    comp_len: stored_u32,
+                    uncomp_len: slice_u32,
                     crc32c_stored: crc,
                     frame_flags: FrameDescriptor::pack_frame_flags(fc, fp, encrypted),
                 });
                 first_row += rc;
                 frame_id += 1;
+            }
+            if frames.len() > MAX_FRAME_COUNT as usize {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "group frame_count {} exceeds MAX_FRAME_COUNT ({MAX_FRAME_COUNT})",
+                    frames.len()
+                )));
             }
             let data_len = (out.len() as u64) - data_off;
             pad_to(&mut out, 64);
@@ -1154,6 +1176,8 @@ pub fn write_chunk_to_vec(
                 }
                 let (fc, fp, mut stored) =
                     compress_frame(codec_id, codec_param, bitpack_dtype, &raw_frame)?;
+                let raw_u32 = u32::try_from(raw_frame.len())
+                    .map_err(|_| Ldv2Error::InvalidArgument("column frame exceeds u32".into()))?;
                 if let Some(keys) = &chunk_keys {
                     stored = keys.encrypt_stream(
                         STREAM_KIND_COLUMN_DATA,
@@ -1163,10 +1187,13 @@ pub fn write_chunk_to_vec(
                         rc,
                         fc,
                         fp,
-                        raw_frame.len() as u32,
+                        raw_u32,
                         &stored,
                     )?;
                 }
+                let stored_u32 = u32::try_from(stored.len()).map_err(|_| {
+                    Ldv2Error::InvalidArgument("compressed column frame exceeds u32".into())
+                })?;
                 let comp_off = (out.len() as u64) - data_off;
                 let crc = crc32c::crc32c(&stored);
                 out.extend_from_slice(&stored);
@@ -1174,11 +1201,17 @@ pub fn write_chunk_to_vec(
                     first_row,
                     row_count: rc,
                     comp_off,
-                    comp_len: stored.len() as u32,
-                    uncomp_len: raw_frame.len() as u32,
+                    comp_len: stored_u32,
+                    uncomp_len: raw_u32,
                     crc32c_stored: crc,
                     frame_flags: FrameDescriptor::pack_frame_flags(fc, fp, encrypted),
                 });
+            }
+            if frames.len() > MAX_FRAME_COUNT as usize {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "column frame_count {} exceeds MAX_FRAME_COUNT ({MAX_FRAME_COUNT})",
+                    frames.len()
+                )));
             }
             let data_len = (out.len() as u64) - data_off;
 
@@ -1353,20 +1386,29 @@ pub fn write_chunk_to_vec(
     out.extend_from_slice(&fhdr.to_le_bytes());
 
     for (tag, flags, payload) in &tlvs {
+        let pay_len = u32::try_from(payload.len())
+            .map_err(|_| Ldv2Error::InvalidArgument("TLV payload exceeds u32".into()))?;
         let rec_hdr = TlvRecordHeader {
             tag: *tag,
             flags: *flags,
-            len: payload.len() as u32,
+            len: pay_len,
         };
         out.extend_from_slice(&rec_hdr.to_le_bytes());
         out.extend_from_slice(payload);
-        let pad = align_up_usize(payload.len(), 8).unwrap() - payload.len();
+        let aligned = align_up_usize(payload.len(), 8)
+            .ok_or_else(|| Ldv2Error::InvalidArgument("TLV align overflow".into()))?;
+        let pad = aligned - payload.len();
         if pad > 0 {
             out.resize(out.len() + pad, 0u8);
         }
     }
 
     let footer_len_usize = out.len() - (footer_off as usize);
+    if (footer_len_usize as u64) > MAX_FOOTER_BYTES {
+        return Err(Ldv2Error::InvalidArgument(format!(
+            "footer size {footer_len_usize} exceeds MAX_FOOTER_BYTES ({MAX_FOOTER_BYTES})"
+        )));
+    }
     let footer_len = u32::try_from(footer_len_usize)
         .map_err(|_| Ldv2Error::InvalidArgument("footer exceeds u32".into()))?;
     let footer_crc32c = crc32c::crc32c(&out[footer_off as usize..]);
@@ -1406,7 +1448,7 @@ pub fn write_chunk_to_vec(
     })
 }
 
-/// Atomically writes a chunk to `path` via temp file + `fsync` + `rename`.
+/// Atomically writes a chunk to `path` via unique temp file + `fsync` + `rename` + dir `fsync`.
 pub fn write_chunk_to_file(
     path: &Path,
     num_rows: u32,
@@ -1414,18 +1456,43 @@ pub fn write_chunk_to_file(
     opts: &ChunkWriteOptions,
 ) -> Ldv2Result<WrittenChunk> {
     let written = write_chunk_to_vec(num_rows, columns, opts)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(p) = parent {
+        std::fs::create_dir_all(p)?;
     }
-    let tmp_path = path.with_extension("ld2.tmp");
-    {
+    let nonce = crate::ldv2::format::uuid_to_hex(&generate_uuid_v4()?);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("chunk.ld2");
+    let tmp_name = format!(".tmp.{file_name}.{}.{nonce}", std::process::id());
+    let tmp_path = match parent {
+        Some(p) => p.join(tmp_name),
+        None => std::path::PathBuf::from(tmp_name),
+    };
+    let write_res: Ldv2Result<()> = (|| {
         let mut f = std::fs::File::create(&tmp_path)?;
         f.write_all(&written.bytes)?;
         if opts.sync_file {
             f.sync_all()?;
         }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    std::fs::rename(&tmp_path, path)?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if opts.sync_file {
+        if let Some(p) = parent {
+            if let Ok(d) = std::fs::File::open(p) {
+                let _ = d.sync_all();
+            }
+        }
+    }
     Ok(written)
 }
 

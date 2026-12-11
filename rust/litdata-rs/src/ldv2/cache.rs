@@ -16,8 +16,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,40 +74,24 @@ impl CacheStats {
     }
 }
 
-/// Striped process-local fallback locks used alongside `flock` on non-Linux Unix systems.
+#[cfg(not(target_os = "linux"))]
+const NON_LINUX_LOCK_SHARDS: usize = 64;
+
+/// Striped process-local fallback locks used alongside sharded `File::lock` on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
 fn local_stripe_mutexes() -> &'static [Mutex<()>] {
     static STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
-    STRIPES.get_or_init(|| (0..FLIGHT_LOCK_STRIPES).map(|_| Mutex::new(())).collect())
+    STRIPES.get_or_init(|| (0..NON_LINUX_LOCK_SHARDS).map(|_| Mutex::new(())).collect())
 }
 
 /// Guard holding one or more `flight.lock` stripes in strictly ascending `stripe_idx` order.
 struct StripeLockGuard {
     #[cfg(target_os = "linux")]
-    fds: Vec<(File, u16)>,
+    _fd: File,
     #[cfg(not(target_os = "linux"))]
     _guards: Vec<std::sync::MutexGuard<'static, ()>>,
     #[cfg(not(target_os = "linux"))]
-    _file: Option<File>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for StripeLockGuard {
-    fn drop(&mut self) {
-        // Kernel releases F_OFD_SETLK locks automatically when each fresh fd closes.
-        self.fds.clear();
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-impl Drop for StripeLockGuard {
-    fn drop(&mut self) {
-        if let Some(f) = &self._file {
-            unsafe {
-                libc::flock(f.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
-    }
+    _files: Vec<File>,
 }
 
 fn stripe_index(key_hash: &[u8; 16]) -> u16 {
@@ -121,77 +105,68 @@ fn acquire_stripes(flight_lock_path: &Path, mut stripes: Vec<u16>) -> Ldv2Result
     stripes.sort_unstable();
     stripes.dedup();
 
-    // Linux F_OFD_SETLK (37): open file description lock, thread-safe when each lock opens its own fd!
-    const F_OFD_SETLK: libc::c_int = 37;
+    // Linux F_OFD_SETLKW (38): blocking open-file-description lock.
+    // Opening ONE fresh fd per lock guard bounds FD usage to 1 per call while still
+    // providing full cross-thread AND cross-process exclusion!
+    const F_OFD_SETLKW: libc::c_int = 38;
 
-    let mut fds = Vec::with_capacity(stripes.len());
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(flight_lock_path)?;
+    let fd = file.as_raw_fd();
     for stripe in stripes {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(flight_lock_path)?;
         let fl = libc::flock {
             l_type: libc::F_WRLCK as i16,
             l_whence: libc::SEEK_SET as i16,
             l_start: stripe as libc::off_t,
             l_len: 1,
-            l_pid: 0, // MUST be 0 for F_OFD_SETLK
+            l_pid: 0, // MUST be 0 for F_OFD_SETLKW
         };
-        let mut backoff_us = 200u64;
         loop {
-            let rc = unsafe { libc::fcntl(file.as_raw_fd(), F_OFD_SETLK, &fl) };
+            let rc = unsafe { libc::fcntl(fd, F_OFD_SETLKW, &fl) };
             if rc == 0 {
                 break;
             }
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EAGAIN)
-                || err.raw_os_error() == Some(libc::EACCES)
-                || err.raw_os_error() == Some(libc::EINTR)
-            {
-                std::thread::sleep(Duration::from_micros(backoff_us));
-                backoff_us = (backoff_us * 2).min(10_000);
+            if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            return Err(Ldv2Error::Io(format!("F_OFD_SETLK failed: {err}")));
+            return Err(Ldv2Error::Io(format!("F_OFD_SETLKW failed: {err}")));
         }
-        fds.push((file, stripe));
     }
-    Ok(StripeLockGuard { fds })
+    Ok(StripeLockGuard { _fd: file })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn acquire_stripes(flight_lock_path: &Path, mut stripes: Vec<u16>) -> Ldv2Result<StripeLockGuard> {
-    stripes.sort_unstable();
-    stripes.dedup();
+fn acquire_stripes(lock_dir: &Path, stripes: Vec<u16>) -> Ldv2Result<StripeLockGuard> {
+    let mut shards: Vec<usize> = stripes
+        .into_iter()
+        .map(|s| (s as usize) % NON_LINUX_LOCK_SHARDS)
+        .collect();
+    shards.sort_unstable();
+    shards.dedup();
+
     let table = local_stripe_mutexes();
-    let mut guards = Vec::with_capacity(stripes.len());
-    for s in &stripes {
-        let g = table[*s as usize].lock().unwrap_or_else(|e| e.into_inner());
+    let mut guards = Vec::with_capacity(shards.len());
+    let mut files = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let g = table[shard].lock().unwrap_or_else(|e| e.into_inner());
         guards.push(g);
-    }
-    #[cfg(unix)]
-    let file_opt = {
+        let shard_path = lock_dir.join(format!("flight-{shard:02}.lock"));
         let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
-            .open(flight_lock_path)?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(Ldv2Error::Io(format!(
-                "flock fallback failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        Some(file)
-    };
-    #[cfg(not(unix))]
-    let file_opt = {
-        let _ = flight_lock_path;
-        None
-    };
+            .open(&shard_path)?;
+        file.lock()
+            .map_err(|e| Ldv2Error::Io(format!("sharded cache lock failed: {e}")))?;
+        files.push(file);
+    }
     Ok(StripeLockGuard {
         _guards: guards,
-        _file: file_opt,
+        _files: files,
     })
 }
 
@@ -202,6 +177,8 @@ pub struct NodeCache {
     pub block_size: u64,
     pub max_bytes: u64,
     pub stats: CacheStats,
+    approx_bytes: AtomicU64,
+    write_ops: AtomicU64,
 }
 
 impl NodeCache {
@@ -223,20 +200,37 @@ impl NodeCache {
             .collect::<String>();
         let scope_hash = uuid_to_hex(&blake3_128(canonical_scope.as_bytes()));
         let root = base_dir.join(format!("{user_tag}-{scope_hash}"));
-        fs::create_dir_all(&root)?;
         #[cfg(unix)]
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-
-        let flight_lock_path = root.join("flight.lock");
-        if !flight_lock_path.exists() {
-            let f = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&flight_lock_path)?;
-            f.set_len(FLIGHT_LOCK_STRIPES as u64)?;
-            f.sync_all()?;
+        {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&root)?;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         }
+        #[cfg(not(unix))]
+        fs::create_dir_all(&root)?;
+
+        #[cfg(target_os = "linux")]
+        let flight_lock_path = {
+            let p = root.join("flight.lock");
+            if !p.exists() {
+                let f = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&p)?;
+                f.set_len(FLIGHT_LOCK_STRIPES as u64)?;
+                f.sync_all()?;
+            }
+            p
+        };
+        #[cfg(not(target_os = "linux"))]
+        let flight_lock_path = {
+            let p = root.join("locks");
+            fs::create_dir_all(&p)?;
+            p
+        };
 
         Ok(Self {
             root,
@@ -244,6 +238,8 @@ impl NodeCache {
             block_size: block_size.max(4096),
             max_bytes,
             stats: CacheStats::default(),
+            approx_bytes: AtomicU64::new(0),
+            write_ops: AtomicU64::new(0),
         })
     }
 
@@ -264,8 +260,10 @@ impl NodeCache {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Ldv2Error::Io(e.to_string())),
         };
-        let len = f.metadata()?.len() as usize;
+        let meta = f.metadata()?;
+        let len = meta.len() as usize;
         if len < CACHE_FOOTER_SIZE {
+            drop(f);
             let _ = fs::remove_file(path);
             self.stats
                 .cache_corrupt_evictions
@@ -274,6 +272,8 @@ impl NodeCache {
         }
         let mut buf = vec![0u8; len];
         f.read_exact(&mut buf)?;
+        let mtime = meta.modified().ok();
+        drop(f);
         let payload_len = len - CACHE_FOOTER_SIZE;
         let footer = &buf[payload_len..];
         let magic = &footer[0..4];
@@ -289,6 +289,15 @@ impl NodeCache {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
+        // Best-effort LRU touch when entry mtime is older than 60s (avoids write amplification on hot hits).
+        if let Some(mt) = mtime {
+            let now = SystemTime::now();
+            if now.duration_since(mt).unwrap_or_default() >= Duration::from_secs(60) {
+                if let Ok(wf) = OpenOptions::new().write(true).open(path) {
+                    let _ = wf.set_modified(now);
+                }
+            }
+        }
         buf.truncate(payload_len);
         Ok(Some(buf))
     }
@@ -302,15 +311,29 @@ impl NodeCache {
         let pid = std::process::id();
         let tmp_path = path.parent().unwrap().join(format!(".tmp.{pid}.{nonce}"));
         let hash = xxh3_64(payload);
-        {
+        let write_res: Ldv2Result<()> = (|| {
             let mut f = File::create(&tmp_path)?;
             f.write_all(payload)?;
             f.write_all(&CACHE_FOOTER_MAGIC)?;
             f.write_all(&CACHE_FOOTER_VER_FLAGS.to_le_bytes())?;
             f.write_all(&hash.to_le_bytes())?;
             f.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
         }
-        fs::rename(&tmp_path, path)?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        let entry_sz = (payload.len() + CACHE_FOOTER_SIZE) as u64;
+        let approx = self.approx_bytes.fetch_add(entry_sz, Ordering::Relaxed) + entry_sz;
+        let ops = self.write_ops.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.max_bytes > 0 && (approx > self.max_bytes || ops.is_multiple_of(64)) {
+            let _ = self.evict(None);
+        }
         Ok(())
     }
 
@@ -546,6 +569,7 @@ impl NodeCache {
         }
 
         if total <= budget {
+            self.approx_bytes.store(total, Ordering::Relaxed);
             return Ok(0);
         }
 
@@ -561,6 +585,7 @@ impl NodeCache {
                 evicted += sz;
             }
         }
+        self.approx_bytes.store(total, Ordering::Relaxed);
         self.stats
             .eviction_bytes
             .fetch_add(evicted, Ordering::Relaxed);

@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::ldv2::codecs::{bitpack_encoded_len, BitpackParam};
 use crate::ldv2::crypto::{compute_ldsm_auth_tag, verify_ldsm_auth_tag, KeyRing};
 use crate::ldv2::format::{
-    align_up_usize, primitive_byte_width, Ldv2Error, Ldv2Result, TlvRecordHeader, CODEC_BITPACK,
-    CODEC_NONE, COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN, COL_FLAG_ZONE_HAS_NULLS,
-    ENC_BLOB_REF, ENC_FIXED_WIDTH, ENC_PACKED_GROUP_MEMBER, ENC_VIDEO_SEGMENT, FORMAT_MAJOR,
-    FORMAT_MINOR, TLV_FLAG_REQUIRED, TYPE_BOOL, TYPE_FIXED_TENSOR,
+    align_up_usize, primitive_byte_width, uuid_to_hex, Ldv2Error, Ldv2Result, TlvRecordHeader,
+    CODEC_BITPACK, CODEC_NONE, COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN,
+    COL_FLAG_ZONE_HAS_NULLS, ENC_BLOB_REF, ENC_FIXED_WIDTH, ENC_PACKED_GROUP_MEMBER,
+    ENC_VIDEO_SEGMENT, FORMAT_MAJOR, FORMAT_MINOR, TLV_FLAG_REQUIRED, TYPE_BOOL, TYPE_FIXED_TENSOR,
 };
 use crate::ldv2::writer::WrittenChunk;
 
@@ -602,7 +602,8 @@ pub fn decode_ldsm(
         let pend = pstart
             .checked_add(rec.len as usize)
             .ok_or_else(|| Ldv2Error::InvalidFormat("LDSM TLV len overflow".into()))?;
-        let aligned = align_up_usize(pend, 8).unwrap();
+        let aligned = align_up_usize(pend, 8)
+            .ok_or_else(|| Ldv2Error::InvalidFormat("LDSM TLV align overflow".into()))?;
         if aligned > payload.len() {
             return Err(Ldv2Error::InvalidFormat("LDSM TLV extends past EOF".into()));
         }
@@ -661,18 +662,28 @@ pub fn decode_ldsm(
         ));
     }
 
+    let meta = meta.ok_or_else(|| Ldv2Error::InvalidFormat("missing SNAPSHOT_META".into()))?;
+    let schema = schema.ok_or_else(|| Ldv2Error::InvalidFormat("missing LOGICAL_SCHEMA".into()))?;
+    let resolution = resolution
+        .ok_or_else(|| Ldv2Error::InvalidFormat("missing COLUMN_RESOLUTION_TABLE".into()))?;
+    let base_pages =
+        base_pages.ok_or_else(|| Ldv2Error::InvalidFormat("missing BASE_PAGE_TABLE".into()))?;
+    if base_pages.page_row_prefix.last().copied().unwrap_or(0) != meta.total_rows {
+        return Err(Ldv2Error::InvalidFormat(format!(
+            "BASE_PAGE_TABLE final row prefix {} != SNAPSHOT_META.total_rows {}",
+            base_pages.page_row_prefix.last().copied().unwrap_or(0),
+            meta.total_rows
+        )));
+    }
+
     Ok((
         header,
         SnapshotRoot {
             tx_id: header.tx_id,
-            meta: meta.ok_or_else(|| Ldv2Error::InvalidFormat("missing SNAPSHOT_META".into()))?,
-            schema: schema
-                .ok_or_else(|| Ldv2Error::InvalidFormat("missing LOGICAL_SCHEMA".into()))?,
-            resolution: resolution.ok_or_else(|| {
-                Ldv2Error::InvalidFormat("missing COLUMN_RESOLUTION_TABLE".into())
-            })?,
-            base_pages: base_pages
-                .ok_or_else(|| Ldv2Error::InvalidFormat("missing BASE_PAGE_TABLE".into()))?,
+            meta,
+            schema,
+            resolution,
+            base_pages,
             sidecar_layers,
             selection_views,
             storage_namespaces,
@@ -1101,6 +1112,11 @@ pub fn decode_dir_page(bytes: &[u8]) -> Ldv2Result<DecodedDirPage> {
 
     let cc = header.chunk_count as usize;
     let offs_start = header.entry_offsets_off as usize;
+    if offs_start != DIR_PAGE_HEADER_SIZE {
+        return Err(Ldv2Error::InvalidFormat(format!(
+            "LDPG entry_offsets_off {offs_start} != {DIR_PAGE_HEADER_SIZE}"
+        )));
+    }
     let offs_len = cc
         .checked_add(1)
         .and_then(|n| n.checked_mul(4))
@@ -1108,7 +1124,8 @@ pub fn decode_dir_page(bytes: &[u8]) -> Ldv2Result<DecodedDirPage> {
     let offs_end = offs_start
         .checked_add(offs_len)
         .ok_or_else(|| Ldv2Error::InvalidFormat("LDPG offsets end overflow".into()))?;
-    let expected_entries_off = align_up_usize(offs_end, 8).unwrap();
+    let expected_entries_off = align_up_usize(offs_end, 8)
+        .ok_or_else(|| Ldv2Error::InvalidFormat("LDPG entries_off align overflow".into()))?;
     if header.entries_off as usize != expected_entries_off || expected_entries_off > bytes.len() - 4
     {
         return Err(Ldv2Error::InvalidFormat("LDPG entries_off invalid".into()));
@@ -1420,6 +1437,12 @@ pub fn decode_ldsv_page(
     }
     let header = read_ldsv_header(&bytes[..LDSV_HEADER_SIZE])?;
     let has_weights = (header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0;
+    if header.entries_off as usize != LDSV_HEADER_SIZE {
+        return Err(Ldv2Error::InvalidFormat(format!(
+            "LDSV entries_off {} != {LDSV_HEADER_SIZE}",
+            header.entries_off
+        )));
+    }
 
     let cc = header.chunk_count as usize;
     let entries_end = LDSV_HEADER_SIZE
@@ -1464,8 +1487,16 @@ pub fn decode_ldsv_page(
         }
         spans.push((e.bitmap_off, bm_end));
 
-        let bm = RoaringBitmap::deserialize_from(&bytes[e.bitmap_off as usize..bm_end as usize])
+        let mut bm_cur = std::io::Cursor::new(&bytes[e.bitmap_off as usize..bm_end as usize]);
+        let bm = RoaringBitmap::deserialize_from(&mut bm_cur)
             .map_err(|err| Ldv2Error::InvalidFormat(format!("bad Roaring bitmap: {err}")))?;
+        if bm_cur.position() as usize != e.bitmap_len as usize {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "LDSV Roaring bitmap trailing bytes: consumed {} != bitmap_len {}",
+                bm_cur.position(),
+                e.bitmap_len
+            )));
+        }
         if bm.len() != e.chunk_surviving_rows as u64 {
             return Err(Ldv2Error::InvalidFormat(format!(
                 "LDSV Roaring cardinality {} != chunk_surviving_rows {}",
@@ -1474,13 +1505,17 @@ pub fn decode_ldsv_page(
             )));
         }
         if let Some(map) = base_chunk_rows {
-            if let Some(&nrows) = map.get(&e.chunk_uuid) {
-                if let Some(mx) = bm.max() {
-                    if mx >= nrows {
-                        return Err(Ldv2Error::InvalidFormat(format!(
-                            "LDSV Roaring max row {mx} >= base_chunk.num_rows {nrows}"
-                        )));
-                    }
+            let Some(&nrows) = map.get(&e.chunk_uuid) else {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "LDSV references unknown base chunk_uuid {}",
+                    uuid_to_hex(&e.chunk_uuid)
+                )));
+            };
+            if let Some(mx) = bm.max() {
+                if mx >= nrows {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "LDSV Roaring max row {mx} >= base_chunk.num_rows {nrows}"
+                    )));
                 }
             }
         }
@@ -1732,7 +1767,12 @@ fn decode_column_resolution(data: &[u8]) -> Ldv2Result<Vec<ColumnResolution>> {
 fn decode_base_page_table(data: &[u8]) -> Ldv2Result<BasePageTable> {
     let mut c = Cursor::new(data);
     let num_pages = c.read_u32()? as usize;
-    let expected = 4 + (num_pages + 1) * 8 + num_pages * 16;
+    let expected = num_pages
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(8))
+        .and_then(|a| num_pages.checked_mul(16).and_then(|b| a.checked_add(b)))
+        .and_then(|s| s.checked_add(4))
+        .ok_or_else(|| Ldv2Error::InvalidFormat("BASE_PAGE_TABLE size overflow".into()))?;
     if data.len() != expected {
         return Err(Ldv2Error::InvalidFormat(
             "BASE_PAGE_TABLE byte len mismatch".into(),
@@ -1741,6 +1781,11 @@ fn decode_base_page_table(data: &[u8]) -> Ldv2Result<BasePageTable> {
     let mut page_row_prefix = Vec::with_capacity(num_pages + 1);
     for _ in 0..=num_pages {
         page_row_prefix.push(c.read_u64()?);
+    }
+    if page_row_prefix[0] != 0 {
+        return Err(Ldv2Error::InvalidFormat(
+            "BASE_PAGE_TABLE page_row_prefix[0] must be 0".into(),
+        ));
     }
     for w in page_row_prefix.windows(2) {
         if w[1] < w[0] {

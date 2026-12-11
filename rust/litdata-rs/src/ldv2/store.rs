@@ -15,9 +15,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,7 +32,7 @@ use crate::ldv2::planner::{plan_ranges, ByteRange, RangePlannerConfig};
 use crate::ldv2::reader::{ChunkReaderV2, DecodedColumn};
 
 #[cfg(feature = "cloud")]
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "cloud")]
 use bytes::Bytes;
@@ -102,7 +100,13 @@ fn fork_safe_runtime() -> Ldv2Result<&'static tokio::runtime::Runtime> {
 
 #[cfg(unix)]
 fn statfs_nearest_ancestor(dir: &Path) -> Ldv2Result<Option<(PathBuf, libc::statfs)>> {
-    let mut probe = dir.to_path_buf();
+    let mut probe = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(dir)
+    };
     while !probe.exists() {
         if !probe.pop() {
             return Ok(None);
@@ -242,14 +246,46 @@ impl LocalPosixStore {
         check_local_fs_safety(&self.root, self.allow_unsafe_local_fs)
     }
 
-    fn resolve(&self, rel: &str) -> Ldv2Result<PathBuf> {
-        let clean = rel.trim_start_matches('/');
-        if clean.split('/').any(|p| p == ".." || p.is_empty()) && !clean.is_empty() {
+    fn validate_rel_path(rel: &str, allow_empty: bool) -> Ldv2Result<PathBuf> {
+        if rel.contains('\\') || rel.contains('\0') {
             return Err(Ldv2Error::InvalidArgument(format!(
                 "invalid relative store path: {rel:?}"
             )));
         }
-        Ok(self.root.join(clean))
+        let clean = rel.trim_start_matches('/');
+        if clean.is_empty() {
+            if allow_empty {
+                return Ok(PathBuf::new());
+            }
+            return Err(Ldv2Error::InvalidArgument(
+                "empty relative store path".into(),
+            ));
+        }
+        if clean
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "invalid relative store path: {rel:?}"
+            )));
+        }
+        let mut out = PathBuf::new();
+        for comp in Path::new(clean).components() {
+            match comp {
+                Component::Normal(seg) => out.push(seg),
+                _ => {
+                    return Err(Ldv2Error::InvalidArgument(format!(
+                        "invalid relative store path component in {rel:?}"
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn resolve(&self, rel: &str) -> Ldv2Result<PathBuf> {
+        let safe = Self::validate_rel_path(rel, false)?;
+        Ok(self.root.join(safe))
     }
 
     fn lock_commit(&self) -> Ldv2Result<File> {
@@ -262,16 +298,8 @@ impl LocalPosixStore {
             .read(true)
             .write(true)
             .open(&lock_path)?;
-        #[cfg(unix)]
-        {
-            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
-                return Err(Ldv2Error::Io(format!(
-                    "flock(.commit.lock) failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
+        f.lock()
+            .map_err(|e| Ldv2Error::Io(format!("lock(.commit.lock) failed: {e}")))?;
         Ok(f)
     }
 
@@ -343,15 +371,28 @@ impl LocalPosixStore {
             parent.join(format!(".tmp.{}.{nonce}", std::process::id()))
         };
 
-        {
+        let write_res: Ldv2Result<()> = (|| {
             let mut f = File::create(&tmp)?;
             f.write_all(data)?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::rename(&tmp, &dest)?;
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Self::fsync_dir(parent)?;
+        let etag = if data.len() <= 1024 * 1024 {
+            Some(Self::compute_etag(data))
+        } else {
+            Self::file_summary(rel, &dest, None)?.e_tag
+        };
         Ok(PutResultMeta {
-            e_tag: Some(Self::compute_etag(data)),
+            e_tag: etag,
             version: None,
         })
     }
@@ -407,6 +448,9 @@ impl LocalPosixStore {
         data: &[u8],
         expected_etag: Option<&str>,
     ) -> Ldv2Result<PutResultMeta> {
+        let exp = expected_etag.ok_or_else(|| {
+            Ldv2Error::InvalidArgument(format!("put_if_match on {rel} requires expected_etag"))
+        })?;
         let _lock = self.lock_commit()?;
         let dest = self.resolve(rel)?;
         if !dest.exists() {
@@ -414,14 +458,13 @@ impl LocalPosixStore {
                 "missing target for CAS update: {rel}"
             )));
         }
-        let cur = fs::read(&dest)?;
-        let cur_etag = Self::compute_etag(&cur);
-        if let Some(exp) = expected_etag {
-            if cur_etag != exp {
-                return Err(Ldv2Error::CasConflict(format!(
-                    "ETag mismatch on {rel}: expected {exp}, found {cur_etag}"
-                )));
-            }
+        let cur_etag = Self::file_summary(rel, &dest, None)?
+            .e_tag
+            .unwrap_or_default();
+        if cur_etag != exp {
+            return Err(Ldv2Error::CasConflict(format!(
+                "ETag mismatch on {rel}: expected {exp}, found {cur_etag}"
+            )));
         }
         self.atomic_write(rel, data)
     }
@@ -467,13 +510,22 @@ impl LocalPosixStore {
     }
 
     fn list_prefix(&self, prefix: &str) -> Ldv2Result<Vec<ObjectSummary>> {
+        if prefix.contains('\\') || prefix.contains('\0') {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "invalid list prefix: {prefix:?}"
+            )));
+        }
         let clean_prefix = prefix.trim_start_matches('/');
+        let trimmed_check = clean_prefix.trim_end_matches('/');
+        if !trimmed_check.is_empty() {
+            Self::validate_rel_path(trimmed_check, false)?;
+        }
         let search_root = if clean_prefix.is_empty() {
             self.root.clone()
         } else if clean_prefix.ends_with('/') {
             // Trailing slash names a directory prefix strictly: if the directory does not
             // exist, return immediately in O(1) instead of falling back to parent / repo root.
-            let p = self.root.join(clean_prefix);
+            let p = self.root.join(trimmed_check);
             if !p.is_dir() {
                 return Ok(Vec::new());
             }
@@ -517,7 +569,13 @@ impl LocalPosixStore {
                         stack.push(path);
                     }
                 } else if path.is_file() && rel_s.starts_with(clean_prefix) {
-                    if let Ok(sum) = Self::file_summary_stat_only(&rel_s, &path) {
+                    let sum_res =
+                        if fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX) <= 64 * 1024 {
+                            Self::file_summary(&rel_s, &path, None)
+                        } else {
+                            Self::file_summary_stat_only(&rel_s, &path)
+                        };
+                    if let Ok(sum) = sum_res {
                         out.push(sum);
                     }
                 }
@@ -540,13 +598,68 @@ impl LocalPosixStore {
 // =============================================================================
 
 #[cfg(feature = "cloud")]
+fn shared_memory_store(bucket: &str) -> Arc<object_store::memory::InMemory> {
+    static MEMORY_REGISTRY: OnceLock<Mutex<HashMap<String, Arc<object_store::memory::InMemory>>>> =
+        OnceLock::new();
+    let reg = MEMORY_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = reg.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(bucket.to_string())
+        .or_insert_with(|| Arc::new(object_store::memory::InMemory::new()))
+        .clone()
+}
+
+#[cfg(feature = "cloud")]
 struct CloudObjectStore {
-    store: Arc<dyn ObjectStore>,
+    normalized_uri: String,
+    opts: HashMap<String, String>,
     base_prefix: String,
+    client: Mutex<Option<(u32, Arc<dyn ObjectStore>)>>,
 }
 
 #[cfg(feature = "cloud")]
 impl CloudObjectStore {
+    fn build_client(
+        normalized_uri: &str,
+        opts: &HashMap<String, String>,
+    ) -> Ldv2Result<(Arc<dyn ObjectStore>, String)> {
+        if let Some(rest) = normalized_uri.strip_prefix("memory://") {
+            let trimmed = rest.trim_matches('/');
+            let (bucket, prefix) = match trimmed.split_once('/') {
+                Some((b, p)) => (b, p.trim_matches('/').to_string()),
+                None => (trimmed, String::new()),
+            };
+            let store: Arc<dyn ObjectStore> = shared_memory_store(bucket);
+            return Ok((store, prefix));
+        }
+
+        let url = url::Url::parse(normalized_uri).map_err(|e| {
+            Ldv2Error::InvalidArgument(format!("invalid store URI '{normalized_uri}': {e}"))
+        })?;
+        let (store, path) = object_store::parse_url_opts(&url, opts.iter())
+            .map_err(|e| Ldv2Error::Io(format!("object_store::parse_url_opts failed: {e}")))?;
+        Ok((
+            Arc::from(store),
+            path.as_ref().trim_matches('/').to_string(),
+        ))
+    }
+
+    fn store_for_pid(&self) -> Ldv2Result<Arc<dyn ObjectStore>> {
+        let pid = std::process::id();
+        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((owner_pid, store)) = guard.as_ref() {
+            if *owner_pid == pid {
+                return Ok(Arc::clone(store));
+            }
+        }
+        // Forked child: leak the inherited parent HTTP pool rather than dropping dead Tokio tasks.
+        if let Some((_, stale)) = guard.take() {
+            std::mem::forget(stale);
+        }
+        let (fresh, _) = Self::build_client(&self.normalized_uri, &self.opts)?;
+        *guard = Some((pid, Arc::clone(&fresh)));
+        Ok(fresh)
+    }
+
     fn open(uri: &str, options: &HashMap<String, String>) -> Ldv2Result<Self> {
         let mut normalized_uri = uri.to_string();
         let mut opts = options.clone();
@@ -618,24 +731,12 @@ impl CloudObjectStore {
                 .or_insert_with(|| "etag".into());
         }
 
-        if normalized_uri.starts_with("memory://") {
-            let prefix = normalized_uri
-                .trim_start_matches("memory://")
-                .trim_matches('/')
-                .to_string();
-            return Ok(Self {
-                store: Arc::new(object_store::memory::InMemory::new()),
-                base_prefix: prefix,
-            });
-        }
-
-        let url = url::Url::parse(&normalized_uri)
-            .map_err(|e| Ldv2Error::InvalidArgument(format!("invalid store URI '{uri}': {e}")))?;
-        let (store, path) = object_store::parse_url_opts(&url, opts.iter())
-            .map_err(|e| Ldv2Error::Io(format!("object_store::parse_url_opts failed: {e}")))?;
+        let (store, base_prefix) = Self::build_client(&normalized_uri, &opts)?;
         Ok(Self {
-            store: Arc::from(store),
-            base_prefix: path.as_ref().trim_matches('/').to_string(),
+            normalized_uri,
+            opts,
+            base_prefix,
+            client: Mutex::new(Some((std::process::id(), store))),
         })
     }
 
@@ -701,7 +802,7 @@ impl CloudObjectStore {
     fn get(&self, rel: &str) -> Ldv2Result<GetResultBytes> {
         let path = self.full_path(rel)?;
         let rt = fork_safe_runtime()?;
-        let store = self.store.clone();
+        let store = self.store_for_pid()?;
         rt.block_on(async move {
             let res = store.get(&path).await.map_err(Self::map_err)?;
             let meta = self.meta_to_summary(&res.meta);
@@ -719,7 +820,7 @@ impl CloudObjectStore {
         }
         let path = self.full_path(rel)?;
         let rt = fork_safe_runtime()?;
-        let store = self.store.clone();
+        let store = self.store_for_pid()?;
         rt.block_on(async move {
             let bytes = store
                 .get_range(&path, (start as usize)..(end as usize))
@@ -739,7 +840,7 @@ impl CloudObjectStore {
             .map(|r| (r.start as usize)..(r.end as usize))
             .collect();
         let rt = fork_safe_runtime()?;
-        let store = self.store.clone();
+        let store = self.store_for_pid()?;
         rt.block_on(async move {
             let res = store
                 .get_ranges(&path, &std_ranges)
@@ -752,7 +853,7 @@ impl CloudObjectStore {
     fn head(&self, rel: &str) -> Ldv2Result<ObjectSummary> {
         let path = self.full_path(rel)?;
         let rt = fork_safe_runtime()?;
-        let store = self.store.clone();
+        let store = self.store_for_pid()?;
         rt.block_on(async move {
             let meta = store.head(&path).await.map_err(Self::map_err)?;
             Ok(self.meta_to_summary(&meta))
@@ -762,7 +863,7 @@ impl CloudObjectStore {
     fn put(&self, rel: &str, data: Vec<u8>, no_cache: bool) -> Ldv2Result<PutResultMeta> {
         let path = self.full_path(rel)?;
         let rt = fork_safe_runtime()?;
-        let store = self.store.clone();
+        let store = self.store_for_pid()?;
         let opts = PutOptions {
             mode: PutMode::Overwrite,
             attributes: Self::make_attrs(no_cache),
@@ -788,7 +889,7 @@ impl CloudObjectStore {
     ) -> Ldv2Result<PutResultMeta> {
         let path = self.full_path(rel)?;
         let rt = fork_safe_runtime()?;
-        let store = self.store.clone();
+        let store = self.store_for_pid()?;
         let opts = PutOptions {
             mode: PutMode::Create,
             attributes: Self::make_attrs(no_cache),
@@ -814,9 +915,14 @@ impl CloudObjectStore {
         expected_version: Option<String>,
         no_cache: bool,
     ) -> Ldv2Result<PutResultMeta> {
+        if expected_etag.is_none() && expected_version.is_none() {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "put_if_match on {rel} requires expected_etag or expected_version"
+            )));
+        }
         let path = self.full_path(rel)?;
         let rt = fork_safe_runtime()?;
-        let store = self.store.clone();
+        let store = self.store_for_pid()?;
         let opts = PutOptions {
             mode: PutMode::Update(UpdateVersion {
                 e_tag: expected_etag,
@@ -840,7 +946,7 @@ impl CloudObjectStore {
     fn delete(&self, rel: &str) -> Ldv2Result<()> {
         let path = self.full_path(rel)?;
         let rt = fork_safe_runtime()?;
-        let store = self.store.clone();
+        let store = self.store_for_pid()?;
         rt.block_on(async move {
             match store.delete(&path).await {
                 Ok(()) | Err(OsError::NotFound { .. }) => Ok(()),
@@ -852,7 +958,7 @@ impl CloudObjectStore {
     fn list_prefix(&self, prefix: &str) -> Ldv2Result<Vec<ObjectSummary>> {
         let path = self.full_path(prefix)?;
         let rt = fork_safe_runtime()?;
-        let store = self.store.clone();
+        let store = self.store_for_pid()?;
         rt.block_on(async move {
             let metas: Vec<object_store::ObjectMeta> = store
                 .list(Some(&path))
@@ -871,8 +977,20 @@ impl CloudObjectStore {
     fn server_time_unix_ms(&self) -> Ldv2Result<i64> {
         let probe = format!("gc/.clock_probe.{}", uuid_to_hex(&generate_uuid_v4()?));
         self.put(&probe, Vec::new(), true)?;
+        struct ProbeCleanup<'a> {
+            store: &'a CloudObjectStore,
+            probe: String,
+        }
+        impl Drop for ProbeCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.store.delete(&self.probe);
+            }
+        }
+        let _cleanup = ProbeCleanup {
+            store: self,
+            probe: probe.clone(),
+        };
         let meta = self.head(&probe)?;
-        let _ = self.delete(&probe);
         Ok(meta.last_modified_unix_ms)
     }
 }
@@ -891,6 +1009,14 @@ pub struct Ldv2Store {
     uri: String,
     backend: StoreBackend,
     cache: Option<Arc<NodeCache>>,
+}
+
+struct HeaderTailFetch {
+    hdr_bytes: Vec<u8>,
+    tail_off: u64,
+    tail_bytes: Vec<u8>,
+    bytes_fetched: u64,
+    http_reqs: usize,
 }
 
 impl Ldv2Store {
@@ -996,10 +1122,33 @@ impl Ldv2Store {
         }
     }
 
+    fn fetch_header_and_tail(
+        &self,
+        rel: &str,
+        tail_start: u64,
+        chunk_bytes: u64,
+    ) -> Ldv2Result<HeaderTailFetch> {
+        let bufs = self.get_ranges_raw(
+            rel,
+            &[
+                ByteRange::new(0, FILE_HEADER_SIZE as u64),
+                ByteRange::new(tail_start, chunk_bytes),
+            ],
+        )?;
+        let bytes_fetched = (bufs[0].len() + bufs[1].len()) as u64;
+        Ok(HeaderTailFetch {
+            hdr_bytes: bufs[0].clone(),
+            tail_off: tail_start,
+            tail_bytes: bufs[1].clone(),
+            bytes_fetched,
+            http_reqs: 2,
+        })
+    }
+
     /// Contract 3 §1.2 Range-Planned Remote Column Projection:
     /// - Hits NVMe `NodeCache` with 0 HTTP requests if the full chunk is already cached.
-    /// - For chunks > 128 KiB, fetches only the 64B header + tail footer (1 coalesced HTTP/2 call),
-    ///   plans exact column byte ranges via `plan_ranges`, and:
+    /// - For chunks above the small-chunk threshold, fetches only the 64B header + tail footer
+    ///   (1 coalesced HTTP/2 call), plans exact column byte ranges via `plan_ranges`, and:
     ///   - if requested columns cover `< 70%` of the chunk, fetches ONLY the needed column byte
     ///     ranges over parallel HTTP/2 `Range:` GETs (skipping unused columns completely!);
     ///   - if `>= 70%`, collapses to 1 full-chunk GET (populating `NodeCache` if configured).
@@ -1013,14 +1162,25 @@ impl Ldv2Store {
         fallback_names: &[String],
         row_indices: Option<&[u32]>,
         key_ring: Option<&KeyRing>,
+        require_encryption: bool,
     ) -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
+        let resolve_col_index = |reader: &ChunkReaderV2, i: usize, flid: usize| -> Option<usize> {
+            if let Ok(cid) = u32::try_from(flid) {
+                if let Some(&idx) = reader.id_to_index.get(&cid) {
+                    return Some(idx);
+                }
+            }
+            fallback_names
+                .get(i)
+                .and_then(|name| reader.name_to_index.get(name).copied())
+        };
         let decode_from_reader = |reader: &ChunkReaderV2| -> Ldv2Result<Vec<DecodedColumn>> {
             let names: Vec<&str> = col_flids
                 .iter()
                 .enumerate()
                 .map(|(i, &flid)| {
-                    if flid < reader.column_names.len() {
-                        reader.column_names[flid].as_str()
+                    if let Some(idx) = resolve_col_index(reader, i, flid) {
+                        reader.column_names[idx].as_str()
                     } else {
                         fallback_names.get(i).map(|s| s.as_str()).unwrap_or("")
                     }
@@ -1035,7 +1195,8 @@ impl Ldv2Store {
         // 1. Fast NVMe NodeCache full-chunk hit -> ZERO HTTP requests!
         if let Some(cache) = &self.cache {
             if let Some(full) = cache.try_get_exact(cache_key)? {
-                let reader = ChunkReaderV2::open_bytes(full, key_ring)?;
+                let reader =
+                    ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption)?;
                 let cols = decode_from_reader(&reader)?;
                 return Ok((cols, 0, 0));
             }
@@ -1047,11 +1208,23 @@ impl Ldv2Store {
             self.head(rel)?.size
         };
 
-        // 2. Small chunks (<= 128 KiB) or caller requesting all columns: single full-chunk GET.
-        if chunk_bytes <= 128 * 1024 || col_flids.is_empty() {
+        let planner_cfg = if self.is_local() {
+            RangePlannerConfig::default()
+        } else {
+            RangePlannerConfig::cloud_default()
+        };
+        let small_threshold = if self.is_local() {
+            128 * 1024
+        } else {
+            planner_cfg.min_range_chunk_bytes.max(128 * 1024)
+        };
+
+        // 2. Small chunks or caller requesting all columns: single full-chunk GET.
+        if chunk_bytes <= small_threshold || col_flids.is_empty() {
             let full = self.get_immutable_cached(rel, cache_key)?;
             let fetched = full.len() as u64;
-            let reader = ChunkReaderV2::open_bytes(full, key_ring)?;
+            let reader =
+                ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption)?;
             let cols = decode_from_reader(&reader)?;
             return Ok((cols, fetched, 1));
         }
@@ -1063,55 +1236,30 @@ impl Ldv2Store {
         let mut bytes_fetched: u64 = 0;
         let mut http_reqs: usize = 0;
 
-        let (hdr_bytes, mut tail_off, mut tail_bytes) = if let Some(cache) = &self.cache {
-            if let Some(packed) = cache.try_get_exact(&hdr_cache_key)? {
-                if packed.len() >= FILE_HEADER_SIZE + 8 {
-                    let h = packed[..FILE_HEADER_SIZE].to_vec();
-                    let t_off = u64::from_le_bytes(
-                        packed[FILE_HEADER_SIZE..FILE_HEADER_SIZE + 8]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    let t_buf = packed[FILE_HEADER_SIZE + 8..].to_vec();
-                    (h, t_off, t_buf)
-                } else {
-                    let bufs = self.get_ranges_raw(
-                        rel,
-                        &[
-                            ByteRange::new(0, FILE_HEADER_SIZE as u64),
-                            ByteRange::new(tail_start, chunk_bytes),
-                        ],
-                    )?;
-                    bytes_fetched += (bufs[0].len() + bufs[1].len()) as u64;
-                    http_reqs += 2;
-                    (bufs[0].clone(), tail_start, bufs[1].clone())
-                }
-            } else {
-                let bufs = self.get_ranges_raw(
-                    rel,
-                    &[
-                        ByteRange::new(0, FILE_HEADER_SIZE as u64),
-                        ByteRange::new(tail_start, chunk_bytes),
-                    ],
-                )?;
-                bytes_fetched += (bufs[0].len() + bufs[1].len()) as u64;
-                http_reqs += 2;
-                (bufs[0].clone(), tail_start, bufs[1].clone())
+        let cached_hdr = match &self.cache {
+            Some(cache) => cache.try_get_exact(&hdr_cache_key)?,
+            None => None,
+        };
+        let (hdr_bytes, mut tail_off, mut tail_bytes) = match cached_hdr {
+            Some(packed) if packed.len() >= FILE_HEADER_SIZE + 8 => {
+                let h = packed[..FILE_HEADER_SIZE].to_vec();
+                let t_off = u64::from_le_bytes(
+                    packed[FILE_HEADER_SIZE..FILE_HEADER_SIZE + 8]
+                        .try_into()
+                        .unwrap(),
+                );
+                let t_buf = packed[FILE_HEADER_SIZE + 8..].to_vec();
+                (h, t_off, t_buf)
             }
-        } else {
-            let bufs = self.get_ranges_raw(
-                rel,
-                &[
-                    ByteRange::new(0, FILE_HEADER_SIZE as u64),
-                    ByteRange::new(tail_start, chunk_bytes),
-                ],
-            )?;
-            bytes_fetched += (bufs[0].len() + bufs[1].len()) as u64;
-            http_reqs += 2;
-            (bufs[0].clone(), tail_start, bufs[1].clone())
+            _ => {
+                let fetched = self.fetch_header_and_tail(rel, tail_start, chunk_bytes)?;
+                bytes_fetched += fetched.bytes_fetched;
+                http_reqs += fetched.http_reqs;
+                (fetched.hdr_bytes, fetched.tail_off, fetched.tail_bytes)
+            }
         };
 
-        // Ensure complete footer is inside `tail_bytes` (only triggers when footer > 64 KiB).
+        // Ensure complete footer is inside `tail_bytes` (only triggers when footer > TAIL_PROBE).
         if tail_bytes.len() >= FILE_TRAILER_SIZE {
             let trailer =
                 FileTrailer::from_le_bytes(&tail_bytes[tail_bytes.len() - FILE_TRAILER_SIZE..])?;
@@ -1146,21 +1294,18 @@ impl Ldv2Store {
             }
         }
 
-        let header_reader = ChunkReaderV2::open_sparse(
+        let header_reader = ChunkReaderV2::open_sparse_with_options(
             chunk_bytes,
             vec![(0, hdr_bytes.clone()), (tail_off, tail_bytes.clone())],
             key_ring,
+            require_encryption,
         )?;
 
-        // Resolve requested column indices against the parsed footer schema.
+        // Resolve requested column indices against the parsed footer schema by column_id (flid) or name.
         let mut resolved_indices = Vec::with_capacity(col_flids.len());
         for (i, &flid) in col_flids.iter().enumerate() {
-            if flid < header_reader.columns.len() {
-                resolved_indices.push(flid);
-            } else if let Some(name) = fallback_names.get(i) {
-                if let Some(&idx) = header_reader.name_to_index.get(name) {
-                    resolved_indices.push(idx);
-                }
+            if let Some(idx) = resolve_col_index(&header_reader, i, flid) {
+                resolved_indices.push(idx);
             }
         }
 
@@ -1170,13 +1315,14 @@ impl Ldv2Store {
             return Ok((cols, bytes_fetched, http_reqs));
         }
 
-        let plan = plan_ranges(&needed_ranges, chunk_bytes, RangePlannerConfig::default());
+        let plan = plan_ranges(&needed_ranges, chunk_bytes, planner_cfg);
         if plan.collapsed_to_full_object {
             // Requested columns cover >= 70% of chunk -> single full-chunk GET (warms NodeCache!).
             let full = self.get_immutable_cached(rel, cache_key)?;
             bytes_fetched += full.len() as u64;
             http_reqs += 1;
-            let reader = ChunkReaderV2::open_bytes(full, key_ring)?;
+            let reader =
+                ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption)?;
             let cols = decode_from_reader(&reader)?;
             return Ok((cols, bytes_fetched, http_reqs));
         }
@@ -1217,7 +1363,12 @@ impl Ldv2Store {
             }
         }
 
-        let sparse_reader = ChunkReaderV2::open_sparse(chunk_bytes, segments, key_ring)?;
+        let sparse_reader = ChunkReaderV2::open_sparse_with_options(
+            chunk_bytes,
+            segments,
+            key_ring,
+            require_encryption,
+        )?;
         let cols = decode_from_reader(&sparse_reader)?;
         Ok((cols, bytes_fetched, http_reqs))
     }

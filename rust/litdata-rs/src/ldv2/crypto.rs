@@ -2,12 +2,14 @@
 //! cryptography matching Contract 1 §4.2 and Contract 2 §4.1 Rev 9.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use ring::aead::{Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_256_GCM};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::ldv2::format::{Ldv2Error, Ldv2Result, FORMAT_MAJOR};
 
@@ -24,9 +26,17 @@ pub const GCM_TAG_SIZE: usize = 16;
 pub const AAD_SIZE: usize = 44;
 
 /// Ring of 256-bit Data Encryption Keys indexed by non-zero `key_id`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct KeyRing {
-    keys: HashMap<u32, [u8; 32]>,
+    keys: HashMap<u32, Zeroizing<[u8; 32]>>,
+}
+
+impl fmt::Debug for KeyRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ids: Vec<u32> = self.keys.keys().copied().collect();
+        ids.sort_unstable();
+        f.debug_struct("KeyRing").field("key_ids", &ids).finish()
+    }
 }
 
 impl KeyRing {
@@ -40,12 +50,12 @@ impl KeyRing {
                 "key_id 0 is reserved for unencrypted chunks".into(),
             ));
         }
-        self.keys.insert(key_id, dek);
+        self.keys.insert(key_id, Zeroizing::new(dek));
         Ok(())
     }
 
     pub fn get(&self, key_id: u32) -> Ldv2Result<&[u8; 32]> {
-        self.keys.get(&key_id).ok_or_else(|| {
+        self.keys.get(&key_id).map(|k| &**k).ok_or_else(|| {
             Ldv2Error::Crypto(format!("encryption key_id {key_id} not found in KeyRing"))
         })
     }
@@ -64,22 +74,29 @@ pub struct ChunkKeys {
     chunk_uuid: [u8; 16],
 }
 
+impl Drop for ChunkKeys {
+    fn drop(&mut self) {
+        self.base_nonce.zeroize();
+        self.footer_mac_key.zeroize();
+    }
+}
+
 impl ChunkKeys {
     /// Derives `OKM[76] = HKDF-SHA256(ikm = DEK[key_id], salt = chunk_uuid, info = b"ldv2-keys-v1")`.
     pub fn derive(dek: &[u8; 32], chunk_uuid: [u8; 16]) -> Ldv2Result<Self> {
         let hk = Hkdf::<Sha256>::new(Some(&chunk_uuid), dek);
-        let mut okm = [0u8; 76];
-        hk.expand(b"ldv2-keys-v1", &mut okm)
+        let mut okm = Zeroizing::new([0u8; 76]);
+        hk.expand(b"ldv2-keys-v1", &mut *okm)
             .map_err(|e| Ldv2Error::Crypto(format!("HKDF expand failed: {e}")))?;
 
-        let mut frame_key = [0u8; 32];
+        let mut frame_key = Zeroizing::new([0u8; 32]);
         frame_key.copy_from_slice(&okm[0..32]);
         let mut base_nonce = [0u8; 12];
         base_nonce.copy_from_slice(&okm[32..44]);
         let mut footer_mac_key = [0u8; 32];
         footer_mac_key.copy_from_slice(&okm[44..76]);
 
-        let unbound = UnboundKey::new(&AES_256_GCM, &frame_key)
+        let unbound = UnboundKey::new(&AES_256_GCM, &*frame_key)
             .map_err(|_| Ldv2Error::Crypto("AES-256-GCM key init failed".into()))?;
         let cipher = LessSafeKey::new(unbound);
 
@@ -281,11 +298,11 @@ pub fn compute_ldsm_auth_tag(
         ));
     }
     let hk = Hkdf::<Sha256>::new(Some(tx_id), dek);
-    let mut mac_key = [0u8; 32];
-    hk.expand(b"ldv2-ldsm-mac-v1", &mut mac_key)
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"ldv2-ldsm-mac-v1", &mut *mac_key)
         .map_err(|e| Ldv2Error::Crypto(format!("LDSM HKDF expand failed: {e}")))?;
 
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key)
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(&*mac_key)
         .map_err(|e| Ldv2Error::Crypto(format!("LDSM HMAC init failed: {e}")))?;
     mac.update(ldsm_header_0_60);
     mac.update(payload);

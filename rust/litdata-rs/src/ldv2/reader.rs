@@ -35,8 +35,34 @@ use crate::ldv2::format::{
 #[derive(Clone)]
 pub(crate) struct SparseBacking {
     pub total_len: u64,
-    /// Fetched byte ranges `(start_offset, bytes)`.
+    /// Sorted, non-overlapping, merged byte ranges `(start_offset, bytes)`.
     pub segments: Vec<(u64, Vec<u8>)>,
+}
+
+impl SparseBacking {
+    pub(crate) fn from_segments(total_len: u64, mut segments: Vec<(u64, Vec<u8>)>) -> Self {
+        segments.retain(|(_, b)| !b.is_empty());
+        segments.sort_unstable_by_key(|(s, _)| *s);
+        let mut merged: Vec<(u64, Vec<u8>)> = Vec::with_capacity(segments.len());
+        for (start, bytes) in segments {
+            if let Some((prev_start, prev_bytes)) = merged.last_mut() {
+                let prev_end = prev_start.saturating_add(prev_bytes.len() as u64);
+                if start <= prev_end {
+                    let next_end = start.saturating_add(bytes.len() as u64);
+                    if next_end > prev_end {
+                        let skip = (prev_end - start) as usize;
+                        prev_bytes.extend_from_slice(&bytes[skip..]);
+                    }
+                    continue;
+                }
+            }
+            merged.push((start, bytes));
+        }
+        Self {
+            total_len,
+            segments: merged,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -174,10 +200,19 @@ pub struct ChunkReaderV2 {
 
 impl ChunkReaderV2 {
     pub fn open_bytes(bytes: Vec<u8>, key_ring: Option<&KeyRing>) -> Ldv2Result<Self> {
+        Self::open_bytes_with_options(bytes, key_ring, false)
+    }
+
+    pub fn open_bytes_with_options(
+        bytes: Vec<u8>,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<Self> {
         Self::open_backing(
             Backing::Owned(Arc::new(bytes)),
             key_ring,
             DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
+            require_encryption,
         )
     }
 
@@ -186,13 +221,20 @@ impl ChunkReaderV2 {
         segments: Vec<(u64, Vec<u8>)>,
         key_ring: Option<&KeyRing>,
     ) -> Ldv2Result<Self> {
+        Self::open_sparse_with_options(total_len, segments, key_ring, false)
+    }
+
+    pub fn open_sparse_with_options(
+        total_len: u64,
+        segments: Vec<(u64, Vec<u8>)>,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<Self> {
         Self::open_backing(
-            Backing::Sparse(Arc::new(SparseBacking {
-                total_len,
-                segments,
-            })),
+            Backing::Sparse(Arc::new(SparseBacking::from_segments(total_len, segments))),
             key_ring,
             DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
+            require_encryption,
         )
     }
 
@@ -236,6 +278,14 @@ impl ChunkReaderV2 {
     }
 
     pub fn open_file(path: &Path, key_ring: Option<&KeyRing>) -> Ldv2Result<Self> {
+        Self::open_file_with_options(path, key_ring, false)
+    }
+
+    pub fn open_file_with_options(
+        path: &Path,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<Self> {
         let file = File::open(path)?;
         // SAFETY: LDV2 chunks are immutable write-once files.
         let mmap = unsafe { Mmap::map(&file)? };
@@ -247,6 +297,7 @@ impl ChunkReaderV2 {
             Backing::Mmap(Arc::new(mmap)),
             key_ring,
             DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
+            require_encryption,
         )
     }
 
@@ -271,6 +322,7 @@ impl ChunkReaderV2 {
         backing: Backing,
         key_ring: Option<&KeyRing>,
         max_frame_alloc: usize,
+        require_encryption: bool,
     ) -> Ldv2Result<Self> {
         let file_len = backing.total_len();
         if file_len < (FILE_HEADER_SIZE + FILE_TRAILER_SIZE) as u64 {
@@ -330,6 +382,13 @@ impl ChunkReaderV2 {
         }
 
         // Verify FooterAuthTag in constant time BEFORE parsing any TLV byte!
+        if require_encryption
+            && (!header.is_encrypted() || !trailer.has_auth_tag() || header.key_id == 0)
+        {
+            return Err(Ldv2Error::Crypto(
+                "require_encryption=true rejected unencrypted or unauthenticated .ld2 chunk".into(),
+            ));
+        }
         let chunk_keys = if header.is_encrypted() {
             let kr = key_ring.ok_or_else(|| {
                 Ldv2Error::Crypto("encrypted chunk opened without KeyRing".into())
@@ -2182,6 +2241,9 @@ impl ChunkReaderV2 {
     /// Returns O(1) mmap layout for an unencrypted, non-nullable, unframed `CODEC_NONE`
     /// fixed-width column (standalone `ENC_FIXED_WIDTH` or packed `ENC_PACKED_GROUP_MEMBER`).
     pub fn fast_fixed_layout(&self, col_name: &str) -> Ldv2Result<Option<FastFixedLayout>> {
+        if matches!(self.backing, Backing::Sparse(_)) {
+            return Ok(None);
+        }
         let Some(&idx) = self.name_to_index.get(col_name) else {
             return Err(Ldv2Error::InvalidArgument(format!(
                 "unknown column '{col_name}'"
@@ -2193,11 +2255,12 @@ impl ChunkReaderV2 {
             || desc.is_encrypted()
             || desc.is_nullable()
             || desc.logical_type_id == TYPE_BOOL
+            || (desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL)
         {
             return Ok(None);
         }
         let file_len = self.backing.as_slice().len();
-        let (base_off, row_stride, elem_width) = match desc.encoding_id {
+        let (base_off, row_stride, elem_width, span_end) = match desc.encoding_id {
             ENC_FIXED_WIDTH => {
                 if desc.codec_id != CODEC_NONE || desc.is_framed() {
                     return Ok(None);
@@ -2216,7 +2279,10 @@ impl ChunkReaderV2 {
                 if w == 0 {
                     return Ok(None);
                 }
-                (desc.data_off as usize, w, w)
+                let d_end = (desc.data_off as usize)
+                    .checked_add(desc.data_len as usize)
+                    .ok_or_else(|| Ldv2Error::InvalidFormat("column data span overflow".into()))?;
+                (desc.data_off as usize, w, w, d_end)
             }
             ENC_PACKED_GROUP_MEMBER => {
                 let gi = desc.group_id as usize;
@@ -2243,7 +2309,10 @@ impl ChunkReaderV2 {
                 let base = (g.data_off as usize)
                     .checked_add(desc.group_field_off as usize)
                     .ok_or_else(|| Ldv2Error::InvalidFormat("group offset overflow".into()))?;
-                (base, g.row_stride as usize, w)
+                let g_end = (g.data_off as usize)
+                    .checked_add(g.data_len as usize)
+                    .ok_or_else(|| Ldv2Error::InvalidFormat("group data span overflow".into()))?;
+                (base, g.row_stride as usize, w, g_end)
             }
             _ => return Ok(None),
         };
@@ -2255,15 +2324,16 @@ impl ChunkReaderV2 {
             )
             .and_then(|v| v.checked_add(elem_width))
             .ok_or_else(|| Ldv2Error::InvalidFormat("fixed layout overflow".into()))?;
-        if last_end > file_len {
+        if last_end > span_end || span_end > file_len {
             return Err(Ldv2Error::InvalidFormat(
-                "fixed column extends past EOF".into(),
+                "fixed column extends past descriptor span or EOF".into(),
             ));
         }
         Ok(Some(FastFixedLayout {
             base_off,
             row_stride,
             elem_width,
+            logical_type_id: desc.logical_type_id,
         }))
     }
 
@@ -2327,6 +2397,9 @@ impl ChunkReaderV2 {
 
     /// Returns O(1) mmap layout for an unencrypted, non-nullable, unframed `CODEC_NONE` `VARLEN` column.
     pub fn fast_varlen_layout(&self, col_name: &str) -> Ldv2Result<Option<FastVarLenLayout>> {
+        if matches!(self.backing, Backing::Sparse(_)) {
+            return Ok(None);
+        }
         let Some(&idx) = self.name_to_index.get(col_name) else {
             return Err(Ldv2Error::InvalidArgument(format!(
                 "unknown column '{col_name}'"
@@ -2348,13 +2421,17 @@ impl ChunkReaderV2 {
         let offs_len = (num_rows + 1)
             .checked_mul(8)
             .ok_or_else(|| Ldv2Error::InvalidFormat("varlen offs overflow".into()))?;
+        let desc_offs_len = desc.offsets_len as usize;
         let data_off = desc.data_off as usize;
         let data_len = desc.data_len as usize;
-        if offs_off.saturating_add(offs_len) > file_len
-            || data_off.saturating_add(data_len) > file_len
+        if offs_len > desc_offs_len
+            || offs_off
+                .checked_add(desc_offs_len)
+                .is_none_or(|e| e > file_len)
+            || data_off.checked_add(data_len).is_none_or(|e| e > file_len)
         {
             return Err(Ldv2Error::InvalidFormat(
-                "varlen column extends past EOF".into(),
+                "varlen column extends past descriptor span or EOF".into(),
             ));
         }
         Ok(Some(FastVarLenLayout {
@@ -2395,6 +2472,9 @@ impl ChunkReaderV2 {
         &self,
         col_name: &str,
     ) -> Ldv2Result<Option<FastListBinaryLayout>> {
+        if matches!(self.backing, Backing::Sparse(_)) {
+            return Ok(None);
+        }
         let Some(&idx) = self.name_to_index.get(col_name) else {
             return Err(Ldv2Error::InvalidArgument(format!(
                 "unknown column '{col_name}'"
@@ -2416,12 +2496,19 @@ impl ChunkReaderV2 {
         let raw = self.backing.as_slice();
         let file_len = raw.len();
         let lvl0_off = desc.offsets_off as usize;
+        let desc_offs_end = lvl0_off
+            .checked_add(desc.offsets_len as usize)
+            .ok_or_else(|| Ldv2Error::InvalidFormat("list offsets span overflow".into()))?;
         let lvl0_bytes = (num_rows + 1)
             .checked_mul(8)
             .ok_or_else(|| Ldv2Error::InvalidFormat("list lvl0 overflow".into()))?;
-        if lvl0_off.saturating_add(lvl0_bytes) > file_len {
+        if lvl0_off
+            .checked_add(lvl0_bytes)
+            .is_none_or(|e| e > desc_offs_end)
+            || desc_offs_end > file_len
+        {
             return Err(Ldv2Error::InvalidFormat(
-                "list lvl0 extends past EOF".into(),
+                "list lvl0 extends past descriptor span or EOF".into(),
             ));
         }
         let total_elems = u64::from_le_bytes(
@@ -2434,16 +2521,19 @@ impl ChunkReaderV2 {
         let lvl1_off = lvl0_off
             .checked_add(lvl1_rel)
             .ok_or_else(|| Ldv2Error::InvalidFormat("list lvl1 off overflow".into()))?;
-        let lvl1_bytes = (total_elems + 1)
-            .checked_mul(8)
+        let lvl1_bytes = total_elems
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(8))
             .ok_or_else(|| Ldv2Error::InvalidFormat("list lvl1 bytes overflow".into()))?;
         let data_off = desc.data_off as usize;
         let data_len = desc.data_len as usize;
-        if lvl1_off.saturating_add(lvl1_bytes) > file_len
-            || data_off.saturating_add(data_len) > file_len
+        if lvl1_off
+            .checked_add(lvl1_bytes)
+            .is_none_or(|e| e > desc_offs_end)
+            || data_off.checked_add(data_len).is_none_or(|e| e > file_len)
         {
             return Err(Ldv2Error::InvalidFormat(
-                "list lvl1/data extends past EOF".into(),
+                "list lvl1/data extends past descriptor span or EOF".into(),
             ));
         }
         Ok(Some(FastListBinaryLayout {
@@ -2496,6 +2586,7 @@ pub struct FastFixedLayout {
     pub base_off: usize,
     pub row_stride: usize,
     pub elem_width: usize,
+    pub logical_type_id: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2616,7 +2707,7 @@ fn validate_all_regions(
     footer_off: u64,
     groups: &[ColumnGroupDescriptor],
     columns: &[ColumnDescriptor],
-    _shape_table: &[u32],
+    shape_table: &[u32],
 ) -> Ldv2Result<()> {
     let align = header.align();
     let num_rows = header.num_rows;
@@ -2678,6 +2769,22 @@ fn validate_all_regions(
             return Err(Ldv2Error::InvalidFormat(
                 "group region_off/data_off alignment mismatch".into(),
             ));
+        }
+        if (g.is_encrypted() || g.codec_id != CODEC_NONE) && !g.is_framed() {
+            return Err(Ldv2Error::InvalidFormat(
+                "encrypted or compressed ColumnGroup MUST be framed".into(),
+            ));
+        }
+        if !g.is_framed() {
+            let min_group_bytes = (num_rows as u64)
+                .checked_mul(g.row_stride as u64)
+                .ok_or_else(|| Ldv2Error::InvalidFormat("group byte size overflow".into()))?;
+            if g.data_len < min_group_bytes {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "unframed ColumnGroup {} data_len {} < num_rows*row_stride {}",
+                    g.group_id, g.data_len, min_group_bytes
+                )));
+            }
         }
         let data_end = g
             .data_off
@@ -2747,6 +2854,18 @@ fn validate_all_regions(
                     c.column_id
                 )));
             }
+            let min_bm = bitmap_bytes(num_rows) as u64
+                + if c.is_encrypted() {
+                    GCM_TAG_SIZE as u64
+                } else {
+                    0
+                };
+            if c.validity_len < min_bm {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "column {} validity_len {} < required {}",
+                    c.column_id, c.validity_len, min_bm
+                )));
+            }
             cursor = c
                 .validity_off
                 .checked_add(c.validity_len)
@@ -2759,6 +2878,15 @@ fn validate_all_regions(
             )));
         }
 
+        if (c.is_encrypted() || c.codec_id != CODEC_NONE || c.encoding_id == ENC_ARROW_PASSTHROUGH)
+            && !c.is_framed()
+        {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "column {} (encrypted/compressed/arrow) MUST be framed",
+                c.column_id
+            )));
+        }
+
         if c.offsets_off != 0 {
             if c.is_encrypted() || c.is_framed() {
                 return Err(Ldv2Error::InvalidFormat(format!(
@@ -2767,7 +2895,8 @@ fn validate_all_regions(
                 )));
             }
             let expected_offs = if has_prev {
-                align_up_u64(cursor, 64).unwrap()
+                align_up_u64(cursor, 64)
+                    .ok_or_else(|| Ldv2Error::InvalidFormat("offsets_off align overflow".into()))?
             } else {
                 c.region_off
             };
@@ -2776,6 +2905,17 @@ fn validate_all_regions(
                     "column {} offsets_off not canonically tightly packed",
                     c.column_id
                 )));
+            }
+            if matches!(c.encoding_id, ENC_VARLEN | ENC_LIST_VARLEN) {
+                let min_offs = ((num_rows as u64) + 1)
+                    .checked_mul(8)
+                    .ok_or_else(|| Ldv2Error::InvalidFormat("min offsets overflow".into()))?;
+                if c.offsets_len < min_offs {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "column {} offsets_len {} < required {}",
+                        c.column_id, c.offsets_len, min_offs
+                    )));
+                }
             }
             cursor = c
                 .offsets_off
@@ -2786,6 +2926,31 @@ fn validate_all_regions(
             return Err(Ldv2Error::InvalidFormat(
                 "offsets_off == 0 with offsets_len != 0".into(),
             ));
+        } else if !c.is_framed() && matches!(c.encoding_id, ENC_VARLEN | ENC_LIST_VARLEN) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "unframed VARLEN/LIST_VARLEN column {} missing offsets",
+                c.column_id
+            )));
+        }
+
+        if !c.is_framed() && c.encoding_id == ENC_FIXED_WIDTH {
+            let min_data = if c.logical_type_id == TYPE_BOOL {
+                bitmap_bytes(num_rows) as u64
+            } else {
+                let s0 = c.shape_off as usize;
+                let s1 = s0.saturating_add(c.shape_ndim as usize);
+                let shape_slice = shape_table.get(s0..s1).unwrap_or(&[]);
+                let row_w = standalone_fixed_row_bytes(c, shape_slice)? as u64;
+                (num_rows as u64)
+                    .checked_mul(row_w)
+                    .ok_or_else(|| Ldv2Error::InvalidFormat("fixed data size overflow".into()))?
+            };
+            if c.data_len < min_data {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "unframed FIXED_WIDTH column {} data_len {} < required {}",
+                    c.column_id, c.data_len, min_data
+                )));
+            }
         }
 
         let expected_data_off = if has_prev {
@@ -3317,7 +3482,19 @@ fn slice_decoded_column(full: &DecodedColumn, row_indices: &[u32]) -> Ldv2Result
                 data: out_data,
             }
         }
-        DecodedValues::ArrowPassthrough(frames) => DecodedValues::ArrowPassthrough(frames.clone()),
+        DecodedValues::ArrowPassthrough(frames) => {
+            let is_identity = row_indices.len() == full.num_rows
+                && row_indices
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &r)| (r as usize) == i);
+            if !is_identity {
+                return Err(Ldv2Error::InvalidArgument(
+                    "row-level slicing of ENC_ARROW_PASSTHROUGH columns is not supported; read the full column".into(),
+                ));
+            }
+            DecodedValues::ArrowPassthrough(frames.clone())
+        }
     };
 
     Ok(DecodedColumn {

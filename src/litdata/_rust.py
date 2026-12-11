@@ -87,6 +87,17 @@ def rust_available() -> bool:
     return get_rust_module() is not None
 
 
+def require_ldv2_rs() -> ModuleType:
+    """Return the compiled ``_litdata_rs`` extension required by the LDV2 storage engine."""
+    mod = get_rust_module()
+    if mod is None:
+        raise RuntimeError(
+            "LDV2 requires the compiled `litdata-rs` Rust extension (`_litdata_rs`). "
+            "Install `litdata-rs` or unset LITDATA_USE_RUST=0."
+        )
+    return mod
+
+
 def rust_info() -> dict[str, Any]:
     """Return diagnostic information about the optional Rust acceleration layer."""
     mode = _get_mode()

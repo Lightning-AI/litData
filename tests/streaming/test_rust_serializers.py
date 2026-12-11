@@ -30,7 +30,6 @@ from litdata.streaming.serializers import (
 from litdata.types import Graph
 
 rs = get_rust_module()
-pytestmark = pytest.mark.skipif(rs is None, reason="_litdata_rs not installed")
 
 
 def _make_jpeg_bytes(h: int, w: int, quality: int = 92, orientation: int | None = None) -> bytes:
@@ -88,12 +87,15 @@ def test_rust_json_serializer_exact_wire_parity():
         assert ser.deserialize(rust_bytes) == payload
         assert ser.deserialize(py_bytes) == payload
 
-    # Legacy raw JSON payloads still decode
+    # Legacy raw JSON payloads still decode (including leading whitespace \n and \t!)
     assert ser.deserialize(b'{"a":[1,2,3],"b":"ok"}') == {"a": [1, 2, 3], "b": "ok"}
+    assert ser.deserialize(b'\n{"a": 1}') == {"a": 1}
+    assert ser.deserialize(b'\t{"a": 1}') == {"a": 1}
 
-    # Batch API round-trip
-    batch_bytes = rs.nested_dumps_batch(payloads[:15])
-    assert rs.nested_loads_batch(batch_bytes) == payloads[:15]
+    # Batch API round-trip (Rust-only)
+    if rs is not None:
+        batch_bytes = rs.nested_dumps_batch(payloads[:15])
+        assert rs.nested_loads_batch(batch_bytes) == payloads[:15]
 
 
 @pytest.mark.parametrize("orientation", [1, 2, 3, 4, 5, 6, 7, 8])
@@ -103,7 +105,8 @@ def test_rust_jpeg_decode_all_8_exif_orientations(orientation: int):
     # Deliberately non-square (48x32) so 90/270 deg rotations swap H and W
     raw = _make_jpeg_bytes(48, 32, quality=98, orientation=orientation)
     assert _jpeg_has_exif_app1(raw) is True
-    assert rs.jpeg_exif_orientation(raw) == orientation
+    if rs is not None:
+        assert rs.jpeg_exif_orientation(raw) == orientation
 
     tensor = JPEGSerializer().deserialize(raw)
     assert tensor.dtype == torch.uint8
@@ -120,13 +123,14 @@ def test_rust_jpeg_decode_all_8_exif_orientations(orientation: int):
     assert int(diff.max()) <= 4, f"EXIF orientation {orientation} max_diff={int(diff.max())}"
     assert float(diff.mean()) < 0.5, f"EXIF orientation {orientation} mean_diff={float(diff.mean())}"
 
-    # HWC direct API matches too
-    hwc_buf, h, w = rs.decode_jpeg_hwc(raw)
-    hwc_arr = np.frombuffer(hwc_buf, dtype=np.uint8).reshape(h, w, 3)
-    assert hwc_arr.shape == ref_hwc.shape
-    hwc_diff = np.abs(hwc_arr.astype(np.int16) - ref_hwc.astype(np.int16))
-    assert int(hwc_diff.max()) <= 4
-    assert float(hwc_diff.mean()) < 0.5
+    # HWC direct API matches too (Rust-only)
+    if rs is not None:
+        hwc_buf, h, w = rs.decode_jpeg_hwc(raw)
+        hwc_arr = np.frombuffer(hwc_buf, dtype=np.uint8).reshape(h, w, 3)
+        assert hwc_arr.shape == ref_hwc.shape
+        hwc_diff = np.abs(hwc_arr.astype(np.int16) - ref_hwc.astype(np.int16))
+        assert int(hwc_diff.max()) <= 4
+        assert float(hwc_diff.mean()) < 0.5
 
 
 def test_rust_jpeg_quality_and_parallel_array_and_batch():
@@ -145,11 +149,12 @@ def test_rust_jpeg_quality_and_parallel_array_and_batch():
         assert t.dtype == torch.uint8
         assert tuple(t.shape) == (3, 32 + i * 8, 40 + i * 4)
 
-    batch_out = rs.decode_jpeg_batch_chw(jpegs)
-    assert len(batch_out) == 6
-    for i, (buf, h, w) in enumerate(batch_out):
-        assert (h, w) == (32 + i * 8, 40 + i * 4)
-        assert torch.equal(torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w), decoded[i])
+    if rs is not None:
+        batch_out = rs.decode_jpeg_batch_chw(jpegs)
+        assert len(batch_out) == 6
+        for i, (buf, h, w) in enumerate(batch_out):
+            assert (h, w) == (32 + i * 8, 40 + i * 4)
+            assert torch.equal(torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w), decoded[i])
 
 
 def test_rust_graph_tensor_numpy_serializers():
@@ -190,6 +195,7 @@ def test_ldv2_lazy_import_does_not_load_torch():
     assert proc.stdout.strip() == "OK"
 
 
+@pytest.mark.skipif(rs is None, reason="_litdata_rs not installed")
 def test_ldv2_add_columns_preserves_float32_parallel_and_subset(tmp_path):
     repo = DatasetRepo(str(tmp_path / "repo"))
     rows_seed = [{"id": c * 16 + i, "val": float(np.float32(i / 15.0))} for c in range(4) for i in range(16)]

@@ -930,3 +930,170 @@ fn test_node_cache_integrity_footer_corruption_evict_and_blocks() {
     let evicted = cache.evict(Some(0)).unwrap();
     assert!(evicted > 0);
 }
+
+#[test]
+fn test_phase0_and_phase1_security_wire_and_store_hardening() {
+    use crate::ldv2::cache::NodeCache;
+    use crate::ldv2::store::Ldv2Store;
+
+    // 1. P0-07: TYPE_BOOL zone-map pruning (min=1, max=1 -> Eq(0.0) MUST prune, Eq(1.0) MUST keep)
+    let mut min_b = [0u8; 8];
+    let mut max_b = [0u8; 8];
+    min_b[0] = 1;
+    max_b[0] = 1;
+    let bool_stats = ZoneMapStats {
+        flags: COL_FLAG_HAS_ZONE_MAP,
+        min: min_b,
+        max: max_b,
+    };
+    assert!(zone_map_can_prune(
+        TYPE_BOOL,
+        &bool_stats,
+        ZonePredicate::Eq(0.0)
+    ));
+    assert!(!zone_map_can_prune(
+        TYPE_BOOL,
+        &bool_stats,
+        ZonePredicate::Eq(1.0)
+    ));
+
+    // 2. P0-05 + P1-03: KeyRing Debug redacts secret bytes, and require_encryption rejects plaintext .ld2
+    let secret = [0xABu8; 32];
+    let mut kr = KeyRing::new();
+    kr.insert(7, secret).unwrap();
+    let dbg = format!("{kr:?}");
+    assert!(
+        !dbg.contains("171"),
+        "KeyRing Debug leaked raw secret bytes: {dbg}"
+    );
+    assert!(dbg.contains("7"));
+
+    let plain_cols = vec![
+        ColumnInput::scalar(10, "a", TYPE_I32, i32s_to_bytes(&[1, 2, 3])),
+        ColumnInput::scalar(25, "b", TYPE_I32, i32s_to_bytes(&[10, 20, 30])),
+    ];
+    let plain_written = write_chunk_to_vec(3, plain_cols, &ChunkWriteOptions::default()).unwrap();
+    let err = ChunkReaderV2::open_bytes_with_options(plain_written.bytes.clone(), Some(&kr), true);
+    assert!(
+        matches!(err, Err(Ldv2Error::Crypto(_))),
+        "require_encryption=true must reject unencrypted .ld2"
+    );
+
+    // 3. P0-04: Non-contiguous column_ids (10, 25) resolve properly via read_chunk_columns_remote
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Ldv2Store::open(tmp.path().to_str().unwrap(), &HashMap::new(), true, None).unwrap();
+    store
+        .put("chunks/noncontig.ld2", plain_written.bytes.clone(), false)
+        .unwrap();
+    let (decoded, _, _) = store
+        .read_chunk_columns_remote(
+            "chunks/noncontig.ld2",
+            "k1",
+            plain_written.bytes.len() as u64,
+            &[25],
+            &["b".to_string()],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].name, "b");
+    assert_eq!(decoded[0].column_id, 25);
+
+    // require_encryption=true on remote read rejects plaintext chunk
+    let enc_err = store.read_chunk_columns_remote(
+        "chunks/noncontig.ld2",
+        "k1",
+        plain_written.bytes.len() as u64,
+        &[25],
+        &["b".to_string()],
+        None,
+        Some(&kr),
+        true,
+    );
+    assert!(matches!(enc_err, Err(Ldv2Error::Crypto(_))));
+
+    // 4. P0-09: LocalPosixStore rejects path traversal & missing expected_etag on put_if_match
+    assert!(store.get("../escape").is_err());
+    assert!(store.get("a\\..\\b").is_err());
+    assert!(store.list_prefix("../escape").is_err());
+    assert!(store
+        .put_if_match("chunks/noncontig.ld2", b"x".to_vec(), None, None, true)
+        .is_err());
+
+    // 5. P2-02: Shared named memory:// store registry shares state across two handles
+    let shared_uri = format!(
+        "memory://shared-bucket-{}",
+        uuid_to_hex(&generate_uuid_v4().unwrap())
+    );
+    let m1 = Ldv2Store::open(&shared_uri, &HashMap::new(), true, None).unwrap();
+    let m2 = Ldv2Store::open(&shared_uri, &HashMap::new(), true, None).unwrap();
+    m1.put("refs/main", b"tx1".to_vec(), true).unwrap();
+    assert_eq!(m2.get("refs/main").unwrap().data, b"tx1");
+
+    // 6. Writer rejects 0-column chunks and out-of-bounds explicit_group_id
+    assert!(write_chunk_to_vec(3, vec![], &ChunkWriteOptions::default()).is_err());
+    let bad_gid = vec![ColumnInput {
+        column_id: 0,
+        name: "x".into(),
+        payload: ColumnPayload::Scalar {
+            logical_type_id: TYPE_I32,
+            data: i32s_to_bytes(&[1, 2, 3]),
+        },
+        validity: None,
+        codec_id: CODEC_NONE,
+        codec_param: 0,
+        force_standalone: false,
+        explicit_group_id: Some(9999),
+    }];
+    assert!(write_chunk_to_vec(3, bad_gid, &ChunkWriteOptions::default()).is_err());
+
+    // 7. ArrowPassthrough rejects non-identity take_column_rows slicing
+    let arrow_col = vec![ColumnInput {
+        column_id: 0,
+        name: "arrow".into(),
+        payload: ColumnPayload::ArrowPassthrough {
+            frames: vec![(3, b"fake-arrow-ipc-frame".to_vec())],
+        },
+        validity: None,
+        codec_id: CODEC_NONE,
+        codec_param: 0,
+        force_standalone: true,
+        explicit_group_id: None,
+    }];
+    let aw = write_chunk_to_vec(3, arrow_col, &ChunkWriteOptions::default()).unwrap();
+    let ar = ChunkReaderV2::open_bytes(aw.bytes, None).unwrap();
+    assert!(ar.take_column_rows("arrow", &[0, 2]).is_err());
+    assert!(ar.take_column_rows("arrow", &[0, 1, 2]).is_ok());
+
+    // 8. NodeCache auto-eviction enforces max_bytes automatically on writes
+    let cdir = tempfile::tempdir().unwrap();
+    let small_cache = NodeCache::open(cdir.path(), "s3://auto-evict/ds", 4096, 128).unwrap();
+    for i in 0..8 {
+        let payload = vec![i as u8; 64];
+        small_cache
+            .get_or_fetch_exact(&format!("k-{i}"), || Ok(payload))
+            .unwrap();
+    }
+    assert!(
+        small_cache.stats.snapshot().eviction_bytes > 0,
+        "NodeCache must automatically evict when max_bytes is exceeded"
+    );
+
+    // 9. LDSV rejects unknown base chunk UUID when base_chunk_rows map is provided
+    let mut bm = RoaringBitmap::new();
+    bm.insert(0);
+    let (ldsv_bytes, _) = encode_ldsv_page(
+        &[ChunkSelectionInput {
+            chunk_uuid: [0x11; 16],
+            bitmap: bm,
+            weights: None,
+        }],
+        false,
+    )
+    .unwrap();
+    let mut known_chunks = HashMap::new();
+    known_chunks.insert([0x22; 16], 10u32);
+    assert!(decode_ldsv_page(&ldsv_bytes, Some(&known_chunks)).is_err());
+}

@@ -360,7 +360,7 @@ pub fn bitpack_decode(
 #[inline]
 fn read_unsigned_le(dtype_id: u16, bytes: &[u8]) -> u64 {
     match dtype_id {
-        TYPE_U8 => bytes[0] as u64,
+        TYPE_BOOL | TYPE_U8 => bytes[0] as u64,
         TYPE_U16 => u16::from_le_bytes(bytes.try_into().unwrap()) as u64,
         TYPE_U32 => u32::from_le_bytes(bytes.try_into().unwrap()) as u64,
         TYPE_U64 => u64::from_le_bytes(bytes.try_into().unwrap()),

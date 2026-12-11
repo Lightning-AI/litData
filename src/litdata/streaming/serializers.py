@@ -329,7 +329,12 @@ class JPEGArraySerializer(Serializer):
                 return [torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w) for buf, h, w in decoded]
             except ValueError as exc:
                 msg = str(exc)
-                if "Input data is too short" in msg or "Number of images" in msg or "Data is too short" in msg:
+                if (
+                    "Input data is too short" in msg
+                    or "Number of images" in msg
+                    or "Data is too short" in msg
+                    or "truncated" in msg
+                ):
                     raise
                 # Fall back below if any embedded entry is a non-JPEG format (e.g. PNG/WebP).
 
@@ -998,8 +1003,17 @@ def _nested_loads(data: bytes | bytearray | memoryview) -> Any:
     tag = raw[0]
     if tag > 0x20:
         return _json_loads(raw)
-    value, _ = _nested_loads_at(raw, 0)
-    return value
+    # Disambiguate legacy JSON starting with `\t` (0x09 == _NEST_F64) whose body is 8-byte JSON (e.g. `{"a": 1}`)
+    if tag == _NEST_F64 and len(raw) == 9 and raw[1] in (0x7B, 0x5B, 0x22):
+        with suppress(Exception):
+            return _json_loads(raw)
+    try:
+        value, end_off = _nested_loads_at(raw, 0)
+        if end_off == len(raw):
+            return value
+    except (ValueError, IndexError, struct.error, UnicodeDecodeError):
+        pass
+    return _json_loads(raw)
 
 
 def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
@@ -1040,7 +1054,10 @@ def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
     if tag == _NEST_F64:
         return _F64.unpack_from(raw, offset + 1)[0], offset + 9
     if tag == _NEST_BOOL:
-        return bool(raw[offset + 1]), offset + 2
+        b = raw[offset + 1]
+        if b > 1:
+            raise ValueError(f"Invalid bool payload byte {b}")
+        return bool(b), offset + 2
     if tag == _NEST_NONE:
         return None, offset + 1
     if tag == _NEST_DICT:
@@ -1523,6 +1540,12 @@ def _decode_image_tensor(data: bytes) -> torch.Tensor:
             with suppress(ValueError, TypeError):
                 buf, h, w = rs.decode_jpeg_chw(data)
                 return torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w)
+        if _PIL_AVAILABLE:
+            from PIL import Image as PILImage
+
+            image = PILImage.open(io.BytesIO(data))
+            image.load()
+            return torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
         raise
 
     array = torch.frombuffer(data, dtype=torch.uint8)

@@ -6,9 +6,15 @@ Core `litdata` remains a pure-Python `py3-none-any` package with zero Rust build
 
 ## Architecture
 
-`litdata-rs` is structured as a single PyO3 (`0.30`, `gil_used = false`) extension crate (`rust/litdata-rs/`) with five focused modules:
+`litdata-rs` is structured as a single PyO3 (`0.27`, `gil_used = false`) extension crate (`rust/litdata-rs/`) containing both v1 acceleration and the **LDV2** versioned columnar storage engine:
 
-- **`chunk_reader.rs`** — Fork-safe, identity-validated `mmap` chunk cache (`ChunkCache`) and bounded LRU frame cache for classic `.bin`, batch-framed `LDFZ01` zstd, and per-sample zstd chunks:
+- **`ldv2/`** — LDV2 versioned columnar storage engine (Contracts 1–3):
+  - `format.rs` / `codecs.rs` / `crypto.rs` — `.ld2` chunk wire format, typed column codecs, ZoneMaps, BLAKE3-128 hashes, and zeroizing AES-256-GCM encryption (`KeyRing`, `require_encryption`).
+  - `writer.rs` / `reader.rs` — zero-copy mmap `ChunkReaderV2`, framed compression/encryption, `SparseBacking` range reads, and batched PyO3 fast paths (`take_fixed_bytes_into`, `take_vlm_batch_fast`, `take_text_meta_batch`).
+  - `manifest.rs` — `LDSM` snapshot manifests, `LDPG` directory pages, and Roaring-bitmap `LDSV` selection views.
+  - `store.rs` / `cache.rs` / `planner.rs` — Apache Arrow `object_store` backend (S3/R2/GCS/Azure/HTTP/Memory), fork-safe credential handling, cross-platform POSIX/Windows locking, range-request coalescing, and crash-safe LRU `NodeCache`.
+  - `py_bindings.rs` — GIL-free PyO3 bindings (typed stub in `src/litdata/_litdata_rs.pyi`).
+- **`chunk_reader.rs`** — Fork-safe, identity-validated `mmap` chunk cache (`ChunkCache`) and bounded LRU frame cache for classic v1 `.bin`, batch-framed `LDFZ01` zstd, and per-sample zstd chunks:
   - `read_tokens_batch` / `read_tokens_batch_into` for `TokensLoader` (coalesced runs, direct zero-copy fills into `PinnedBatchRing` buffers).
   - `read_pytree_items` / `read_pytree_batch_into` for `PyTreeLoader` (transactional slot fills with rollback-free pre-validation and wire-format parity with `litdata.streaming.serializers`).
 - **`packer.rs`** — `RustSequencePacker` backing `SequencePacker` / `PackOp` (`wrap`, `first_fit`, `best_fit`; `homogeneity="none"|"full"`; `truncate_long`, `eos_token_id`, `pad_token_id`) with exact `to_state()` / `from_state()` checkpoint interoperability with pure Python.

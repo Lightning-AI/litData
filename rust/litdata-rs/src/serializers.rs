@@ -80,6 +80,12 @@ pub fn jpeg_has_exif_app1_bytes(data: &[u8]) -> bool {
         if data[idx] != 0xFF {
             return false;
         }
+        while idx + 1 < data.len() && data[idx + 1] == 0xFF {
+            idx += 1;
+        }
+        if idx + 1 >= data.len() {
+            return false;
+        }
         let marker = data[idx + 1];
         if marker == 0xDA {
             return false;
@@ -87,6 +93,9 @@ pub fn jpeg_has_exif_app1_bytes(data: &[u8]) -> bool {
         if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
             idx += 2;
             continue;
+        }
+        if idx + 4 > data.len() {
+            return false;
         }
         let seg_len = u16::from_be_bytes([data[idx + 2], data[idx + 3]]) as usize;
         if seg_len < 2 {
@@ -111,6 +120,12 @@ pub fn jpeg_exif_orientation_bytes(data: &[u8]) -> u8 {
         if data[idx] != 0xFF {
             return 1;
         }
+        while idx + 1 < data.len() && data[idx + 1] == 0xFF {
+            idx += 1;
+        }
+        if idx + 1 >= data.len() {
+            return 1;
+        }
         let marker = data[idx + 1];
         if marker == 0xDA {
             return 1;
@@ -118,6 +133,9 @@ pub fn jpeg_exif_orientation_bytes(data: &[u8]) -> u8 {
         if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
             idx += 2;
             continue;
+        }
+        if idx + 4 > data.len() {
+            return 1;
         }
         let seg_len = u16::from_be_bytes([data[idx + 2], data[idx + 3]]) as usize;
         if seg_len < 2 || idx + 2 + seg_len > data.len() {
@@ -611,14 +629,23 @@ pub mod py_bindings {
     use crate::pybuf::ReadOnlyPyBuf;
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
+    use pyo3::types::{
+        PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
+    };
     use std::collections::HashSet;
+
+    const MAX_NEST_DEPTH: usize = 128;
 
     // -------------------------------------------------------------------------
     // JsonSerializer compact binary + legacy JSON codec
     // -------------------------------------------------------------------------
 
-    fn py_to_serde_json(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    fn py_to_serde_json(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<serde_json::Value> {
+        if depth > MAX_NEST_DEPTH {
+            return Err(PyValueError::new_err(
+                "nested payload exceeds maximum recursion depth",
+            ));
+        }
         if obj.is_none() {
             return Ok(serde_json::Value::Null);
         }
@@ -648,7 +675,14 @@ pub mod py_bindings {
         if let Ok(list) = obj.cast::<PyList>() {
             let mut arr = Vec::with_capacity(list.len());
             for item in list.iter() {
-                arr.push(py_to_serde_json(&item)?);
+                arr.push(py_to_serde_json(&item, depth + 1)?);
+            }
+            return Ok(serde_json::Value::Array(arr));
+        }
+        if let Ok(tuple) = obj.cast::<PyTuple>() {
+            let mut arr = Vec::with_capacity(tuple.len());
+            for item in tuple.iter() {
+                arr.push(py_to_serde_json(&item, depth + 1)?);
             }
             return Ok(serde_json::Value::Array(arr));
         }
@@ -658,7 +692,7 @@ pub mod py_bindings {
                 let ks = k
                     .cast::<PyString>()
                     .map_err(|_| PyValueError::new_err("non-string dict key"))?;
-                map.insert(ks.to_str()?.to_string(), py_to_serde_json(&v)?);
+                map.insert(ks.to_str()?.to_string(), py_to_serde_json(&v, depth + 1)?);
             }
             return Ok(serde_json::Value::Object(map));
         }
@@ -668,7 +702,13 @@ pub mod py_bindings {
     fn serde_json_to_py<'py>(
         py: Python<'py>,
         v: &serde_json::Value,
+        depth: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if depth > MAX_NEST_DEPTH {
+            return Err(PyValueError::new_err(
+                "JSON payload exceeds maximum recursion depth",
+            ));
+        }
         match v {
             serde_json::Value::Null => Ok(py.None().into_bound(py)),
             serde_json::Value::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any()),
@@ -687,14 +727,14 @@ pub mod py_bindings {
             serde_json::Value::Array(arr) => {
                 let mut items = Vec::with_capacity(arr.len());
                 for elem in arr {
-                    items.push(serde_json_to_py(py, elem)?);
+                    items.push(serde_json_to_py(py, elem, depth + 1)?);
                 }
                 Ok(PyList::new(py, items)?.into_any())
             }
             serde_json::Value::Object(map) => {
                 let d = PyDict::new(py);
                 for (k, val) in map {
-                    d.set_item(k, serde_json_to_py(py, val)?)?;
+                    d.set_item(k, serde_json_to_py(py, val, depth + 1)?)?;
                 }
                 Ok(d.into_any())
             }
@@ -707,8 +747,12 @@ pub mod py_bindings {
         out.extend_from_slice(s.as_bytes());
     }
 
-    fn encode_json_fallback(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>) -> PyResult<()> {
-        let val = py_to_serde_json(obj)?;
+    fn encode_json_fallback(
+        obj: &Bound<'_, PyAny>,
+        out: &mut Vec<u8>,
+        depth: usize,
+    ) -> PyResult<()> {
+        let val = py_to_serde_json(obj, depth)?;
         let raw = serde_json::to_vec(&val)
             .map_err(|e| PyValueError::new_err(format!("JSON encode failed: {e}")))?;
         out.push(NEST_JSON);
@@ -791,7 +835,12 @@ pub mod py_bindings {
         Ok(true)
     }
 
-    fn encode_nested_into(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>) -> PyResult<()> {
+    fn encode_nested_into(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>, depth: usize) -> PyResult<()> {
+        if depth > MAX_NEST_DEPTH {
+            return Err(PyValueError::new_err(
+                "nested payload exceeds maximum recursion depth",
+            ));
+        }
         if obj.is_none() {
             out.push(NEST_NONE);
             return Ok(());
@@ -812,7 +861,7 @@ pub mod py_bindings {
                 out.extend_from_slice(&i.to_le_bytes());
                 return Ok(());
             }
-            return encode_json_fallback(obj, out);
+            return encode_json_fallback(obj, out, depth);
         }
         if obj.is_instance_of::<PyFloat>() {
             let f = obj.extract::<f64>()?;
@@ -827,10 +876,10 @@ pub mod py_bindings {
             for (k, v) in dict.iter() {
                 let Ok(ks) = k.cast::<PyString>() else {
                     out.truncate(checkpoint);
-                    return encode_json_fallback(obj, out);
+                    return encode_json_fallback(obj, out, depth);
                 };
                 push_utf8(out, ks.to_str()?);
-                encode_nested_into(&v, out)?;
+                encode_nested_into(&v, out, depth + 1)?;
             }
             return Ok(());
         }
@@ -915,9 +964,9 @@ pub mod py_bindings {
             } else if first.is_instance_of::<PyDict>() && try_encode_recs(list, out)? {
                 return Ok(());
             }
-            return encode_json_fallback(obj, out);
+            return encode_json_fallback(obj, out, depth);
         }
-        encode_json_fallback(obj, out)
+        encode_json_fallback(obj, out, depth)
     }
 
     #[inline]
@@ -950,7 +999,13 @@ pub mod py_bindings {
         py: Python<'py>,
         raw: &[u8],
         off: &mut usize,
+        depth: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if depth > MAX_NEST_DEPTH {
+            return Err(PyValueError::new_err(
+                "nested payload exceeds maximum recursion depth",
+            ));
+        }
         if *off >= raw.len() {
             return Err(PyValueError::new_err("unexpected end of nested payload"));
         }
@@ -969,10 +1024,14 @@ pub mod py_bindings {
                 *off = end;
                 let parsed: serde_json::Value = serde_json::from_slice(slice)
                     .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))?;
-                serde_json_to_py(py, &parsed)
+                serde_json_to_py(py, &parsed, depth + 1)
             }
             NEST_STRS => {
                 let n = read_u32_le(raw, off)?;
+                let max_possible = (raw.len().saturating_sub(*off)) / 4;
+                if n > max_possible {
+                    return Err(PyValueError::new_err("truncated nested strs payload"));
+                }
                 let mut items = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
                     let s = read_utf8_str(raw, off)?;
@@ -1073,17 +1132,24 @@ pub mod py_bindings {
                 if *off >= raw.len() {
                     return Err(PyValueError::new_err("truncated bool payload"));
                 }
-                let b = raw[*off] != 0;
+                let byte = raw[*off];
+                if byte > 1 {
+                    return Err(PyValueError::new_err(format!("invalid bool byte {byte}")));
+                }
                 *off += 1;
-                Ok(PyBool::new(py, b).to_owned().into_any())
+                Ok(PyBool::new(py, byte != 0).to_owned().into_any())
             }
             NEST_NONE => Ok(py.None().into_bound(py)),
             NEST_DICT => {
                 let n = read_u32_le(raw, off)?;
+                let max_possible = (raw.len().saturating_sub(*off)) / 5;
+                if n > max_possible {
+                    return Err(PyValueError::new_err("truncated nested dict payload"));
+                }
                 let d = PyDict::new(py);
                 for _ in 0..n {
                     let k = read_utf8_str(raw, off)?;
-                    let v = decode_nested_at(py, raw, off)?;
+                    let v = decode_nested_at(py, raw, off, depth + 1)?;
                     d.set_item(k, v)?;
                 }
                 Ok(d.into_any())
@@ -1091,10 +1157,18 @@ pub mod py_bindings {
             NEST_RECS => {
                 let n_rows = read_u32_le(raw, off)?;
                 let n_keys = read_u32_le(raw, off)?;
-                let mut py_keys = Vec::with_capacity(n_keys);
+                let rem = raw.len().saturating_sub(*off);
+                if n_keys > rem / 4 {
+                    return Err(PyValueError::new_err("truncated nested recs keys"));
+                }
+                let mut py_keys = Vec::with_capacity(n_keys.min(4096));
                 for _ in 0..n_keys {
                     let k = read_utf8_str(raw, off)?;
                     py_keys.push(PyString::new(py, k));
+                }
+                let rem_rows = raw.len().saturating_sub(*off);
+                if n_keys > 0 && n_rows > rem_rows / n_keys {
+                    return Err(PyValueError::new_err("truncated nested recs rows"));
                 }
                 let mut rows = Vec::with_capacity(n_rows.min(4096));
                 for _ in 0..n_rows {
@@ -1169,19 +1243,36 @@ pub mod py_bindings {
                 let parsed: serde_json::Value = serde_json::from_slice(raw)
                     .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))?;
                 *off = raw.len();
-                serde_json_to_py(py, &parsed)
+                serde_json_to_py(py, &parsed, depth + 1)
             }
         }
     }
 
     fn decode_nested_bytes<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyAny>> {
-        if raw.is_empty() || raw[0] > 0x20 {
+        if raw.is_empty() || raw[0] > NEST_NONE {
             let parsed: serde_json::Value = serde_json::from_slice(raw)
                 .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))?;
-            return serde_json_to_py(py, &parsed);
+            return serde_json_to_py(py, &parsed, 0);
+        }
+        // Disambiguate 9-byte leading-tab JSON (e.g. b'\t{"a": 1}') from NEST_F64 (0x09 + 8B float).
+        if raw[0] == NEST_F64
+            && raw.len() == 9
+            && matches!(raw[1], b'{' | b'[' | b'"' | b' ' | b'\t' | b'\n' | b'\r')
+        {
+            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(raw) {
+                return serde_json_to_py(py, &parsed, 0);
+            }
         }
         let mut off = 0usize;
-        decode_nested_at(py, raw, &mut off)
+        if let Ok(val) = decode_nested_at(py, raw, &mut off, 0) {
+            if off == raw.len() {
+                return Ok(val);
+            }
+        }
+        // Fallback: legacy raw JSON with leading ASCII whitespace (\t == 0x09, \n == 0x0A).
+        let parsed: serde_json::Value = serde_json::from_slice(raw)
+            .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))?;
+        serde_json_to_py(py, &parsed, 0)
     }
 
     #[pyfunction]
@@ -1190,7 +1281,7 @@ pub mod py_bindings {
         obj: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let mut out = Vec::with_capacity(64);
-        encode_nested_into(obj, &mut out)?;
+        encode_nested_into(obj, &mut out, 0)?;
         Ok(PyBytes::new(py, &out))
     }
 
@@ -1213,7 +1304,7 @@ pub mod py_bindings {
         let mut scratch = Vec::with_capacity(128);
         for item in items.iter() {
             scratch.clear();
-            encode_nested_into(&item, &mut scratch)?;
+            encode_nested_into(&item, &mut scratch, 0)?;
             out.push(PyBytes::new(py, &scratch));
         }
         PyList::new(py, out)

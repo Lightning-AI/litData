@@ -40,6 +40,7 @@ tar = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
 url = { version = "2", optional = true }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zeroize = "1"
 zstd = "0.14"
 zune-jpeg = "0.4"
 
