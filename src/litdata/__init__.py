@@ -16,6 +16,7 @@ from typing import Any
 from litdata.__about__ import *  # noqa: F403
 from litdata.constants import _LIGHTNING_SDK_AVAILABLE
 from litdata.exceptions import ChunkWaitTimeoutError
+from litdata.ldv2 import DatasetRepo, col
 from litdata.pipeline import Pipeline
 from litdata.processing.complete import complete_dataset, is_complete_dataset
 from litdata.processing.functions import map, merge_datasets, optimize, walk
@@ -61,6 +62,8 @@ __all__ = [
     "get_gpu_affinity",
     "get_numa_affinity",
     "StreamingDataset",
+    "DatasetRepo",
+    "col",
     "StreamingRawDataset",
     "CombinedStreamingDataset",
     "StreamingDataLoader",

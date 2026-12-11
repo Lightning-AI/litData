@@ -97,6 +97,15 @@ class StreamingDataset(IterableDataset):
         window_direct_io: bool = False,
         *,
         allow_pickle: bool = False,
+        branch: str | None = None,
+        tag: str | None = None,
+        snapshot: str | None = None,
+        ref: str | None = None,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        format: str = "auto",
+        leases: str | bool = "auto",
+        dek_map: dict[int, bytes] | None = None,
     ) -> None:
         """The streaming dataset can be used once your data have been optimised using the DatasetOptimiser class.
 
@@ -146,15 +155,82 @@ class StreamingDataset(IterableDataset):
                 then items inside each block.
             allow_pickle: Enable pickle deserialization for trusted datasets only. Defaults to False.
                 This includes pickle-backed graph metadata. Pickle can execute arbitrary code.
+            branch: LDV2 branch name to read from (activates LDV2 reader).
+            tag: LDV2 immutable release tag to read from (activates LDV2 reader).
+            snapshot: LDV2 concrete snapshot ID to pin (activates LDV2 reader).
+            ref: LDV2 ref string (branch, tag, or snapshot ID) to resolve (activates LDV2 reader).
+            columns: Optional column subset for LDV2 zero-copy column projection.
+            view: Optional LDV2 Roaring selection view name to filter rows.
+            format: Storage format selection: ``"auto"`` (default, detects LDV2 via ``refs/branches/main``),
+                ``"v1"`` (force legacy LitData v1), or ``"v2"`` (force LDV2).
+            leases: LDV2 rank-0 reader lease mode (``"auto"``, ``True``, or ``False``).
+            dek_map: Optional mapping of ``key_id -> 32-byte DEK`` for encrypted LDV2 datasets.
         """
         _check_version_and_prompt_upgrade(__version__)
 
         super().__init__()
+        self._ldv2_delegate: Any = None
         if not isinstance(shuffle, bool):
             raise ValueError(f"Shuffle should be a boolean. Found {shuffle}")
 
         if not isinstance(subsample, float) or subsample <= 0.0:
             raise ValueError("subsample must be a float with value greater than 0.")
+
+        if format not in ("auto", "v1", "v2"):
+            raise ValueError(f"format must be 'auto', 'v1', or 'v2'; got {format!r}")
+
+        # LDV2 activation detection (Contract 2 §1: presence of `refs/branches/main` activates LDV2;
+        # `format="v1"` forces legacy v1 rollback path).
+        _ldv2_explicit = format == "v2" or any(x is not None for x in (branch, tag, snapshot, ref, columns, view))
+        _raw_uri = (
+            input_dir
+            if isinstance(input_dir, str)
+            else getattr(input_dir, "url", None) or getattr(input_dir, "path", None)
+        )
+        _use_ldv2 = False
+        if format != "v1" and isinstance(_raw_uri, str):
+            if _ldv2_explicit:
+                _use_ldv2 = True
+            elif "://" not in _raw_uri or _raw_uri.startswith("file://"):
+                _local_p = _raw_uri[len("file://") :] if _raw_uri.startswith("file://") else _raw_uri
+                _use_ldv2 = os.path.isfile(os.path.join(_local_p, "refs", "branches", "main"))
+            elif _raw_uri.startswith("memory://"):
+                import _litdata_rs as _rs
+
+                try:
+                    _use_ldv2 = _rs.Ldv2Store(_raw_uri).head("refs/branches/main") is not None
+                except Exception:
+                    _use_ldv2 = False
+
+        if _use_ldv2:
+            assert isinstance(_raw_uri, str)
+            from litdata.ldv2.repo import DatasetRepo, Ldv2StreamingDataset
+
+            _cache_str = cache_dir if isinstance(cache_dir, str) else getattr(cache_dir, "path", None)
+            _repo = DatasetRepo(
+                _raw_uri,
+                storage_options=storage_options,
+                dek_map=dek_map,
+                cache_dir=_cache_str,
+            )
+            self._ldv2_delegate = Ldv2StreamingDataset(
+                _repo,
+                branch=branch,
+                tag=tag,
+                snapshot_id=snapshot,
+                ref=ref,
+                columns=columns,
+                view=view,
+                shuffle=shuffle,
+                seed=seed,
+                leases=leases,
+            )
+            self.shuffle: bool = shuffle
+            self.seed = seed
+            self.current_epoch = 0
+            self.transform = transform
+            self._state_dict: dict[str, Any] | None = None
+            return
 
         fnmatch_pattern = None
         if isinstance(input_dir, str) and input_dir.endswith(".parquet"):
@@ -221,7 +297,7 @@ class StreamingDataset(IterableDataset):
             set_batch = getattr(self.item_loader, "set_batch_decode", None)
             if callable(set_batch):
                 set_batch(batch_decode)
-        self.shuffle: bool = shuffle
+        self.shuffle = shuffle
         self.distributed_env = _DistributedEnv.detect()
 
         if self.distributed_env.world_size > 1:
@@ -281,7 +357,7 @@ class StreamingDataset(IterableDataset):
         self.random_state = None
         self.shuffler: Shuffle | None = None
         self.serializers = serializers
-        self._state_dict: dict[str, Any] | None = None
+        self._state_dict = None
         self._force_override_state_dict = force_override_state_dict
         self.num_canonical_nodes = num_canonical_nodes
         self._elastic_item_lists: list[list[int]] | None = None
@@ -364,6 +440,10 @@ class StreamingDataset(IterableDataset):
         When using the StreamingDataLoader, this is done automatically
 
         """
+        if self._ldv2_delegate is not None:
+            self._ldv2_delegate.set_epoch(current_epoch)
+            self.current_epoch = current_epoch
+            return
         # If the state dict has been reloaded, don't override the current epoch
         # The StreamingDataloader would clean this out
         if self._state_dict is None:
@@ -500,6 +580,8 @@ class StreamingDataset(IterableDataset):
         return FullShuffle(cache, seed, drop_last, item_window=item_window)
 
     def __len__(self) -> int:
+        if self._ldv2_delegate is not None:
+            return len(self._ldv2_delegate)
         return self.get_len(self.num_workers, self.batch_size if self.batch_size else 1)
 
     def set_batch_size(self, batch_size: int) -> None:
@@ -755,6 +837,19 @@ class StreamingDataset(IterableDataset):
         reader._remaining_chunk_items = None
 
     def __iter__(self) -> "StreamingDataset":
+        if self._ldv2_delegate is not None:
+            transforms = self.transform
+            if transforms is None:
+                return iter(self._ldv2_delegate)  # type: ignore[return-value]
+            t_list = transforms if isinstance(transforms, list) else [transforms]
+
+            def _gen() -> Any:
+                for row in self._ldv2_delegate:
+                    for fn in t_list:
+                        row = fn(row)
+                    yield row
+
+            return _gen()  # type: ignore[return-value]
         if self.window_direct_io:
             raise RuntimeError("Use read_window/aread_window when window_direct_io=True.")
         # Release any locks/threads left over from an earlier aborted epoch on this dataset
@@ -1609,7 +1704,9 @@ class StreamingDataset(IterableDataset):
 
         return written
 
-    def state_dict(self, num_samples_yielded: int, num_workers: int, batch_size: int) -> dict[str, Any]:
+    def state_dict(self, num_samples_yielded: int = 0, num_workers: int = 1, batch_size: int = 1) -> dict[str, Any]:
+        if self._ldv2_delegate is not None:
+            return self._ldv2_delegate.state_dict()
         if _is_in_dataloader_worker():
             raise RuntimeError("The method `state_dict` should only be called in the main process.")
 
@@ -1656,6 +1753,9 @@ class StreamingDataset(IterableDataset):
         return payload
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        if self._ldv2_delegate is not None:
+            self._ldv2_delegate.load_state_dict(state_dict)
+            return
         if state_dict:
             # the state is restored within the workers
             self._state_dict = state_dict

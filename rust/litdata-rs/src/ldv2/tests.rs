@@ -1,0 +1,932 @@
+//! Comprehensive Rust unit & conformance tests for LDV2 Contracts 1, 2, and 3 (Rev 9).
+
+use std::collections::HashMap;
+
+use roaring::RoaringBitmap;
+
+use crate::ldv2::codecs::{
+    bitpack_decode, bitpack_encode, choose_bitpack_param, zone_map_can_prune, BitpackParam,
+    SimpleZoneOp, ZoneMapStats, ZonePredicate,
+};
+use crate::ldv2::crypto::KeyRing;
+use crate::ldv2::format::*;
+use crate::ldv2::manifest::*;
+use crate::ldv2::planner::*;
+use crate::ldv2::reader::{ChunkReaderV2, DecodedValues};
+use crate::ldv2::writer::*;
+
+fn i32s_to_bytes(vals: &[i32]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(vals.len() * 4);
+    for v in vals {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+fn f32s_to_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(vals.len() * 4);
+    for v in vals {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+fn varlen_from_slices(items: &[&[u8]], is_utf8: bool) -> ColumnPayload {
+    let mut offsets = Vec::with_capacity(items.len() + 1);
+    let mut data = Vec::new();
+    offsets.push(0u64);
+    for s in items {
+        data.extend_from_slice(s);
+        offsets.push(data.len() as u64);
+    }
+    ColumnPayload::VarLen {
+        is_utf8,
+        offsets,
+        data,
+    }
+}
+
+#[test]
+fn test_exact_896_byte_worked_example_contract1_sec5() {
+    let cols = vec![
+        ColumnInput::scalar(0, "label", TYPE_I32, i32s_to_bytes(&[10, 20, 30])),
+        ColumnInput::scalar(1, "score", TYPE_F32, f32s_to_bytes(&[0.5, 1.5, 2.5])),
+        ColumnInput {
+            column_id: 2,
+            name: "caption".into(),
+            payload: varlen_from_slices(&[b"cat", b"", b""], true),
+            validity: Some(vec![0x05]), // bits 0 and 2 valid; row 1 NULL
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+        },
+    ];
+
+    let opts = ChunkWriteOptions {
+        chunk_uuid: Some([0x42; 16]),
+        enable_stripe_crcs: false,
+        ..Default::default()
+    };
+    let written = write_chunk_to_vec(3, cols, &opts).expect("write worked example");
+
+    // Exact byte-for-byte Contract 1 §5 verification!
+    assert_eq!(written.bytes.len(), 896, "exact 896B worked example size");
+    assert_eq!(written.footer_off, 320);
+    assert_eq!(written.footer_len, 560);
+    assert_eq!(&written.bytes[0..4], b"LDV2");
+    assert_eq!(&written.bytes[892..896], b"2VDL");
+
+    assert_eq!(written.groups.len(), 1);
+    let g0 = &written.groups[0];
+    assert_eq!(g0.region_off, 64);
+    assert_eq!(g0.region_len, 24);
+    assert_eq!(g0.row_stride, 8);
+    assert_eq!(g0.member_count, 2);
+
+    let caption = &written.columns[2];
+    assert_eq!(caption.region_off, 128);
+    assert_eq!(caption.validity_off, 128);
+    assert_eq!(caption.validity_len, 1);
+    assert_eq!(written.bytes[128], 0x05);
+    assert_eq!(caption.offsets_off, 192);
+    assert_eq!(caption.offsets_len, 32);
+    assert_eq!(caption.data_off, 256);
+    assert_eq!(caption.data_len, 3);
+    assert_eq!(caption.region_len, 131);
+    assert_eq!(&written.bytes[256..259], b"cat");
+
+    // Verify STRING_TABLE bytes at 336..368 (8B hdr + 17B "labelscorecaption" + 7B zero pad)
+    assert_eq!(&written.bytes[344..361], b"labelscorecaption");
+    assert_eq!(&written.bytes[361..368], &[0u8; 7]);
+
+    // Roundtrip via ChunkReaderV2 + verify(deep=true)
+    let reader = ChunkReaderV2::open_bytes(written.bytes.clone(), None).expect("open 896B chunk");
+    reader.verify(true).expect("deep verify 896B chunk");
+    assert_eq!(reader.header.num_rows, 3);
+
+    let label = reader.read_column("label").unwrap();
+    assert!(label.validity.is_none());
+    match label.values {
+        DecodedValues::Fixed { data, .. } => assert_eq!(data, i32s_to_bytes(&[10, 20, 30])),
+        _ => panic!("wrong variant"),
+    }
+
+    let cap = reader.read_column("caption").unwrap();
+    assert_eq!(cap.validity, Some(vec![1, 0, 1]));
+    match cap.values {
+        DecodedValues::VarLen { offsets, data, .. } => {
+            assert_eq!(offsets, vec![0, 3, 3, 3]);
+            assert_eq!(data, b"cat");
+        }
+        _ => panic!("wrong variant"),
+    }
+
+    // Targeted random take
+    let taken = reader.take_column_rows("caption", &[2, 0, 1]).unwrap();
+    assert_eq!(taken.validity, Some(vec![1, 1, 0]));
+    match taken.values {
+        DecodedValues::VarLen { offsets, data, .. } => {
+            assert_eq!(offsets, vec![0, 0, 3, 3]);
+            assert_eq!(data, b"cat");
+        }
+        _ => panic!("wrong variant"),
+    }
+}
+
+#[test]
+fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
+    let mut dek = [0u8; 32];
+    for (i, b) in dek.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(7).wrapping_add(13);
+    }
+    let mut kr = KeyRing::new();
+    kr.insert(7, dek).unwrap();
+
+    // 1. num_rows == 0 (plaintext AND encrypted!)
+    for encrypted in [false, true] {
+        let cols = vec![
+            ColumnInput::scalar(0, "x", TYPE_I32, Vec::new()),
+            ColumnInput {
+                column_id: 1,
+                name: "s".into(),
+                payload: ColumnPayload::VarLen {
+                    is_utf8: true,
+                    offsets: vec![0],
+                    data: Vec::new(),
+                },
+                validity: Some(Vec::new()),
+                codec_id: CODEC_ZSTD,
+                codec_param: 3,
+                force_standalone: true,
+                explicit_group_id: None,
+            },
+        ];
+        let mut opts = ChunkWriteOptions::default();
+        if encrypted {
+            opts.encryption = Some((7, dek));
+        }
+        let w = write_chunk_to_vec(0, cols, &opts).expect("0-row chunk write");
+        let r = ChunkReaderV2::open_bytes(w.bytes, if encrypted { Some(&kr) } else { None })
+            .expect("0-row chunk open");
+        r.verify(true).expect("0-row deep verify");
+        assert_eq!(r.header.num_rows, 0);
+        let s = r.read_column("s").unwrap();
+        assert_eq!(s.num_rows, 0);
+        assert_eq!(s.validity, Some(Vec::new()));
+    }
+
+    // 2. All-empty VARLEN rows (num_rows > 0, data_len == 0) + LZ4/ZSTD + BITPACK + AES-256-GCM
+    let nrows = 37usize; // intentionally not a multiple of 8!
+    let mut bp_vals = Vec::with_capacity(nrows * 4);
+    for i in 0..nrows {
+        let v: i32 = if i % 2 == 0 {
+            -(i as i32) * 3
+        } else {
+            (i as i32) * 5
+        };
+        bp_vals.extend_from_slice(&v.to_le_bytes());
+    }
+    let bp_param = choose_bitpack_param(TYPE_I32, &bp_vals)
+        .unwrap()
+        .expect("bitpackable");
+
+    // Validity bitmap for 37 rows (5 bytes)
+    let mut bp_val_bmp = vec![0u8; bitmap_bytes(nrows as u32)];
+    for i in 0..nrows {
+        if i % 7 != 0 {
+            bp_val_bmp[i >> 3] |= 1 << (i & 7);
+        }
+    }
+
+    // FixedTensor FP8_E4M3FN [2, 3]
+    let fp8_data: Vec<u8> = (0..(nrows * 6)).map(|i| (i & 0x7E) as u8).collect();
+
+    // VarTensor: shape_dims = [0, 2], elem_dtype = F16
+    let mut vt_offsets = vec![0u64];
+    let mut vt_shapes = Vec::new();
+    let mut vt_data = Vec::new();
+    for i in 0..nrows {
+        let h = ((i % 4) + 1) as u32;
+        let w = 2u32;
+        vt_shapes.push(h);
+        vt_shapes.push(w);
+        let elems = (h * w) as u64;
+        vt_offsets.push(*vt_offsets.last().unwrap() + elems);
+        vt_data.extend(vec![i as u8; (elems * 2) as usize]);
+    }
+
+    // TemporalArray: clips of variable frame counts
+    let mut clip_offs = vec![0u64];
+    let mut frame_offs = vec![0u64];
+    let mut temp_data = Vec::new();
+    for i in 0..nrows {
+        let frames = (i % 3) + 1;
+        clip_offs.push(*clip_offs.last().unwrap() + frames as u64);
+        for f in 0..frames {
+            let payload = format!("clip{i}_f{f}").into_bytes();
+            temp_data.extend_from_slice(&payload);
+            frame_offs.push(temp_data.len() as u64);
+        }
+    }
+
+    // ListVarLen: list<i32>, depth 1
+    let mut list_offs = vec![0u64];
+    let mut list_data = Vec::new();
+    for i in 0..nrows {
+        let n = (i % 5) as i32;
+        for k in 0..n {
+            list_data.extend_from_slice(&k.to_le_bytes());
+        }
+        list_offs.push(*list_offs.last().unwrap() + n as u64);
+    }
+
+    let tables = BlobRefTables {
+        ns_table: vec![(0, "s3://bucket/prefix/".into())],
+        uri_table: vec![(0, "vid0.mp4".into()), (0, "vid1.mp4".into())],
+        version_id_table: vec![],
+        init_segment_table: vec![InitSegmentEntry {
+            uri_id: 0,
+            version_id_idx: 0,
+            etag_hint64: compute_etag_hint64("\"abc123\""),
+            ftyp_off: 0,
+            ftyp_len: 32,
+            moov_off: 32,
+            moov_len: 512,
+            extradata: vec![0x01, 0x02, 0x03],
+        }],
+    };
+    let blob_rows: Vec<BlobRefRow> = (0..nrows)
+        .map(|i| BlobRefRow {
+            uri_id: (i % 2) as u32,
+            version_id_idx: 0,
+            byte_off: (i as u64) * 4096,
+            byte_len: 1024,
+            etag_hint64: compute_etag_hint64("\"abc123\""),
+        })
+        .collect();
+    let vid_rows: Vec<VideoSegmentRow> = blob_rows
+        .iter()
+        .enumerate()
+        .map(|(i, b)| VideoSegmentRow {
+            uri_id: b.uri_id,
+            init_segment_id: 0,
+            media_byte_off: b.byte_off,
+            media_byte_len: b.byte_len as u32,
+            flags: 0,
+            reserved16: 0,
+            decode_start_dts_us: (i as i64) * 1_000_000,
+            requested_pts_start_us: (i as i64) * 1_000_000,
+            requested_pts_end_us: ((i as i64) + 1) * 1_000_000,
+            codec_fourcc: *b"avc1",
+            reserved32: 0,
+        })
+        .collect();
+
+    for encrypted in [false, true] {
+        let cols = vec![
+            ColumnInput::scalar(
+                0,
+                "id",
+                TYPE_I32,
+                i32s_to_bytes(&(0..nrows as i32).collect::<Vec<_>>()),
+            ),
+            ColumnInput::scalar(1, "bp_signed", TYPE_I32, bp_vals.clone())
+                .with_validity(bp_val_bmp.clone())
+                .with_codec(CODEC_BITPACK, bp_param.to_wire())
+                .standalone(),
+            ColumnInput {
+                column_id: 2,
+                name: "empty_strings".into(),
+                payload: ColumnPayload::VarLen {
+                    is_utf8: true,
+                    offsets: vec![0u64; nrows + 1],
+                    data: Vec::new(),
+                },
+                validity: None,
+                codec_id: CODEC_LZ4,
+                codec_param: 0,
+                force_standalone: true,
+                explicit_group_id: None,
+            },
+            ColumnInput {
+                column_id: 3,
+                name: "fp8_tensor".into(),
+                payload: ColumnPayload::FixedTensor {
+                    elem_dtype_id: TYPE_FP8_E4M3FN,
+                    shape: vec![2, 3],
+                    data: fp8_data.clone(),
+                },
+                validity: None,
+                codec_id: CODEC_ZSTD,
+                codec_param: 1,
+                force_standalone: true,
+                explicit_group_id: None,
+            },
+            ColumnInput {
+                column_id: 4,
+                name: "vt".into(),
+                payload: ColumnPayload::VarTensor {
+                    elem_dtype_id: TYPE_F16,
+                    shape_dims: vec![0, 2],
+                    row_offsets: vt_offsets.clone(),
+                    row_shapes: vt_shapes.clone(),
+                    data: vt_data.clone(),
+                },
+                validity: None,
+                codec_id: CODEC_LZ4,
+                codec_param: 0,
+                force_standalone: true,
+                explicit_group_id: None,
+            },
+            ColumnInput {
+                column_id: 5,
+                name: "temp".into(),
+                payload: ColumnPayload::TemporalArray {
+                    clip_offsets: clip_offs.clone(),
+                    frame_offsets: frame_offs.clone(),
+                    data: temp_data.clone(),
+                },
+                validity: None,
+                codec_id: CODEC_NONE,
+                codec_param: 0,
+                force_standalone: true,
+                explicit_group_id: None,
+            },
+            ColumnInput {
+                column_id: 6,
+                name: "toks".into(),
+                payload: ColumnPayload::ListVarLen {
+                    elem_dtype_id: TYPE_I32,
+                    list_depth: 1,
+                    offset_levels: vec![list_offs.clone()],
+                    data: list_data.clone(),
+                },
+                validity: None,
+                codec_id: CODEC_ZSTD,
+                codec_param: 3,
+                force_standalone: true,
+                explicit_group_id: None,
+            },
+            ColumnInput {
+                column_id: 7,
+                name: "blob".into(),
+                payload: ColumnPayload::BlobRef {
+                    rows: blob_rows.clone(),
+                },
+                validity: None,
+                codec_id: CODEC_NONE,
+                codec_param: 0,
+                force_standalone: true,
+                explicit_group_id: None,
+            },
+            ColumnInput {
+                column_id: 8,
+                name: "vid".into(),
+                payload: ColumnPayload::VideoSegment {
+                    rows: vid_rows.clone(),
+                },
+                validity: None,
+                codec_id: CODEC_NONE,
+                codec_param: 0,
+                force_standalone: true,
+                explicit_group_id: None,
+            },
+            ColumnInput {
+                column_id: 9,
+                name: "arrow".into(),
+                payload: ColumnPayload::ArrowPassthrough {
+                    frames: vec![(nrows as u32, b"ARROW_FAKE_IPC_BYTES".to_vec())],
+                },
+                validity: None,
+                codec_id: CODEC_NONE,
+                codec_param: 0,
+                force_standalone: true,
+                explicit_group_id: None,
+            },
+        ];
+
+        let opts = ChunkWriteOptions {
+            align_4k: true,
+            enable_stripe_crcs: !encrypted,
+            max_frame_rows: 12,
+            group_codecs: vec![(0, CODEC_LZ4, 0)],
+            pytree_spec: Some(r#"{"kind":"dict"}"#.into()),
+            blob_ref_tables: Some(tables.clone()),
+            extra_tlvs: vec![(0x9999, 0, b"future-optional".to_vec())],
+            encryption: if encrypted { Some((7, dek)) } else { None },
+            ..Default::default()
+        };
+
+        let w = write_chunk_to_vec(nrows as u32, cols, &opts).expect("write rich chunk");
+        let r =
+            ChunkReaderV2::open_bytes(w.bytes.clone(), if encrypted { Some(&kr) } else { None })
+                .expect("open rich chunk");
+        r.verify(true).expect("deep verify rich chunk");
+
+        match r.read_column("bp_signed").unwrap().values {
+            DecodedValues::Fixed { data, .. } => assert_eq!(data, bp_vals),
+            _ => panic!("wrong variant"),
+        }
+        match r.read_column("fp8_tensor").unwrap().values {
+            DecodedValues::Fixed { data, shape, .. } => {
+                assert_eq!(shape, vec![2, 3]);
+                assert_eq!(data, fp8_data);
+            }
+            _ => panic!("wrong variant"),
+        }
+        match r.read_column("vt").unwrap().values {
+            DecodedValues::VarTensor {
+                row_offsets,
+                row_shapes,
+                data,
+                ..
+            } => {
+                assert_eq!(row_offsets, vt_offsets);
+                assert_eq!(row_shapes, vt_shapes);
+                assert_eq!(data, vt_data);
+            }
+            _ => panic!("wrong variant"),
+        }
+        match r.read_column("temp").unwrap().values {
+            DecodedValues::TemporalArray {
+                clip_offsets,
+                frame_offsets,
+                data,
+            } => {
+                assert_eq!(clip_offsets, clip_offs);
+                assert_eq!(frame_offsets, frame_offs);
+                assert_eq!(data, temp_data);
+            }
+            _ => panic!("wrong variant"),
+        }
+        match r.read_column("toks").unwrap().values {
+            DecodedValues::ListVarLen {
+                offset_levels,
+                data,
+                ..
+            } => {
+                assert_eq!(offset_levels, vec![list_offs.clone()]);
+                assert_eq!(data, list_data);
+            }
+            _ => panic!("wrong variant"),
+        }
+        match r.read_column("vid").unwrap().values {
+            DecodedValues::VideoSegment(rows) => assert_eq!(rows, vid_rows),
+            _ => panic!("wrong variant"),
+        }
+        match r.read_column("arrow").unwrap().values {
+            DecodedValues::ArrowPassthrough(frames) => {
+                assert_eq!(
+                    frames,
+                    vec![(nrows as u32, b"ARROW_FAKE_IPC_BYTES".to_vec())]
+                );
+            }
+            _ => panic!("wrong variant"),
+        }
+
+        // Verify corruption detection: flip a byte in Footer -> must fail!
+        let mut tampered = w.bytes.clone();
+        let footer_mid = (w.footer_off as usize) + 20;
+        tampered[footer_mid] ^= 0x01;
+        assert!(
+            ChunkReaderV2::open_bytes(tampered, if encrypted { Some(&kr) } else { None }).is_err(),
+            "tampered footer must fail"
+        );
+    }
+}
+
+#[test]
+fn test_bitpack_all_widths_and_i32_min_zigzag() {
+    for zigzag in [false, true] {
+        let dtype_id = if zigzag { TYPE_I32 } else { TYPE_U32 };
+        for bit_width in 1u8..=32u8 {
+            let param = BitpackParam { bit_width, zigzag };
+            for count in [1usize, 7, 8, 9, 15, 16, 23] {
+                let mask: u32 = if bit_width == 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << bit_width) - 1
+                };
+                let mut raw = Vec::with_capacity(count * 4);
+                for i in 0..count {
+                    let u: u32 = if bit_width == 32 && zigzag && i == 0 {
+                        // i32::MIN -> ZigZag = 0xFFFF_FFFF (bit_width = 32)
+                        u32::MAX
+                    } else {
+                        ((i as u32).wrapping_mul(2654435761)) & mask
+                    };
+                    let val_u32 = if zigzag {
+                        ((u >> 1) ^ (0u32.wrapping_sub(u & 1))) as i32 as u32
+                    } else {
+                        u
+                    };
+                    raw.extend_from_slice(&val_u32.to_le_bytes());
+                }
+                let encoded = bitpack_encode(dtype_id, param, &raw).expect("encode");
+                let decoded = bitpack_decode(dtype_id, param, &encoded, count).expect("decode");
+                assert_eq!(
+                    decoded, raw,
+                    "mismatch w={bit_width} zigzag={zigzag} n={count}"
+                );
+            }
+        }
+    }
+    // Verify i32::MIN selects bit_width == 32 (ZigZag = 0xFFFF_FFFF)
+    let min_bytes = i32::MIN.to_le_bytes();
+    assert_eq!(
+        choose_bitpack_param(TYPE_I32, &min_bytes).unwrap(),
+        Some(BitpackParam {
+            bit_width: 32,
+            zigzag: true,
+        })
+    );
+    // And an i64 outside i32 range returns None (falls back to NONE/LZ4)
+    let big_i64 = ((i32::MIN as i64) - 1).to_le_bytes();
+    assert!(choose_bitpack_param(TYPE_I64, &big_i64).unwrap().is_none());
+}
+
+#[test]
+fn test_zone_map_ieee_neg_zero_nan_and_u64_precision_guard() {
+    // 1. -0.0 == +0.0 equivalence: min=-0.0, max=-0.0 must NOT prune x == +0.0
+    let mut min_b = [0u8; 8];
+    min_b[..4].copy_from_slice(&(-0.0f32).to_le_bytes());
+    let zm = ZoneMapStats {
+        flags: COL_FLAG_HAS_ZONE_MAP,
+        min: min_b,
+        max: min_b,
+    };
+    assert!(!zone_map_can_prune(TYPE_F32, &zm, ZonePredicate::Eq(0.0)));
+    assert!(zone_map_can_prune(TYPE_F32, &zm, ZonePredicate::Gt(1.0)));
+
+    // 2. Negated predicate with HAS_NAN must NEVER prune
+    let zm_nan = ZoneMapStats {
+        flags: COL_FLAG_HAS_ZONE_MAP | COL_FLAG_ZONE_HAS_NAN,
+        ..zm
+    };
+    assert!(!zone_map_can_prune(
+        TYPE_F32,
+        &zm_nan,
+        ZonePredicate::Not(SimpleZoneOp::Gt(100.0))
+    ));
+
+    // 3. U64 > 2^53 must NOT prune via f64 comparison (precision loss guard)
+    let big: u64 = (1u64 << 53) + 7;
+    let zm_u64 = ZoneMapStats {
+        flags: COL_FLAG_HAS_ZONE_MAP,
+        min: big.to_le_bytes(),
+        max: big.to_le_bytes(),
+    };
+    assert!(!zone_map_can_prune(
+        TYPE_U64,
+        &zm_u64,
+        ZonePredicate::Eq((big + 1) as f64)
+    ));
+}
+
+#[test]
+fn test_contract2_ldsm_ldpg_590_chunks_and_ldsv() {
+    // 1. Verify exact Contract 2 §4.2 page sizing math: 440 B/chunk -> 590 chunks -> 262,036 B!
+    assert_eq!(compute_chunks_per_page(440), 590);
+    let mut entries = Vec::with_capacity(590);
+    for i in 0..590u32 {
+        let mut uuid = [0u8; 16];
+        uuid[0..4].copy_from_slice(&i.to_le_bytes());
+        entries.push(BaseChunkDirEntry {
+            header: ChunkDirHeader {
+                chunk_uuid: uuid,
+                schema_fingerprint: 0xDEAD_BEEF,
+                chunk_bytes: 64 * 1024 * 1024,
+                footer_off: 64 * 1024 * 1024 - 1024,
+                num_rows: 1000,
+                key_id: 0,
+                footer_len: 1008,
+                span_count: 6,
+                zone_map_count: 4,
+            },
+            spans: vec![DirSpanEntry::default(); 6],
+            zone_maps: vec![ZoneMapEntry::default(); 4],
+        });
+    }
+    let (page_bytes, page_hash) = encode_base_dir_page(&entries).expect("encode 590-chunk LDPG");
+    assert_eq!(
+        page_bytes.len(),
+        262_036,
+        "exact Contract 2 §4.2 verified 262,036 B page size!"
+    );
+    assert!(page_bytes.len() <= TARGET_DIR_PAGE_BYTES);
+    match decode_dir_page(&page_bytes).expect("decode LDPG") {
+        DecodedDirPage::Base { header, entries: d } => {
+            assert_eq!(header.chunk_count, 590);
+            assert_eq!(header.total_rows, 590_000);
+            assert_eq!(d.len(), 590);
+        }
+        _ => panic!("expected base dir page"),
+    }
+
+    // 2. Verify non-zero inter-gap padding in LDPG is rejected!
+    let mut bad_pad = page_bytes.clone();
+    // 64 + 591*4 = 2428 -> align8 = 2432 -> bytes [2428..2432] are inter-gap pad!
+    bad_pad[2429] = 0xFF;
+    let new_crc = crc32c::crc32c(&bad_pad[..bad_pad.len() - 4]);
+    let len = bad_pad.len();
+    bad_pad[len - 4..].copy_from_slice(&new_crc.to_le_bytes());
+    assert!(
+        decode_dir_page(&bad_pad).is_err(),
+        "non-zero LDPG pad must fail"
+    );
+
+    // 3. Authenticated LDSM roundtrip + verify-before-parse tamper rejection + require_encryption
+    let dek = [0xAB; 32];
+    let mut kr = KeyRing::new();
+    kr.insert(1, dek).unwrap();
+
+    let snap = SnapshotRoot {
+        tx_id: [0x11; 16],
+        meta: SnapshotMeta {
+            snapshot_id: "v000001-a1b2c3d4".into(),
+            seq: 1,
+            parent_snapshot_ids: vec![],
+            rollback_of_snapshot_id: None,
+            created_at_unix_ms: 1_700_000_000_000,
+            total_rows: 590_000,
+            total_chunks: 590,
+            next_column_id: 9,
+        },
+        schema: LogicalSchema {
+            columns: vec![LogicalColumn {
+                column_uuid: [0x22; 16],
+                logical_column_id: 0,
+                name: "id".into(),
+                logical_type_id: TYPE_I64,
+                elem_dtype_id: 0,
+                flags: 0,
+                list_depth: 0,
+                shape: vec![],
+                default_value_bytes: vec![],
+            }],
+            group_layouts_json: "{}".into(),
+            pytree_spec_json: "{}".into(),
+        },
+        resolution: vec![ColumnResolution {
+            logical_column_id: 0,
+            layer_id: 0,
+            file_local_column_id: 0,
+            flags: 0,
+            fallback_layer_id: 0,
+            fallback_file_local_column_id: 0,
+        }],
+        base_pages: BasePageTable {
+            page_row_prefix: vec![0, 590_000],
+            page_hashes: vec![page_hash],
+        },
+        sidecar_layers: vec![],
+        selection_views: vec![],
+        storage_namespaces: vec![],
+        commit_meta: Some(CommitMeta {
+            message: "initial commit".into(),
+            author: "tester".into(),
+            metadata: vec![("env".into(), "ci".into())],
+        }),
+    };
+
+    let ldsm_auth = encode_ldsm(&snap, Some((1, &dek))).expect("encode auth LDSM");
+    let (_, decoded) = decode_ldsm(&ldsm_auth, Some(&kr), true).expect("decode auth LDSM");
+    assert_eq!(decoded, snap);
+
+    // Unauthenticated LDSM must fail when require_encryption=true
+    let ldsm_plain = encode_ldsm(&snap, None).expect("encode plain LDSM");
+    assert!(decode_ldsm(&ldsm_plain, Some(&kr), true).is_err());
+    assert!(decode_ldsm(&ldsm_plain, None, false).is_ok());
+
+    // Tampered auth tag must fail
+    let mut tampered = ldsm_auth.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x80;
+    assert!(decode_ldsm(&tampered, Some(&kr), true).is_err());
+
+    // 4. LDSV roundtrip with weights + 0-row chunk omission + bounds validation
+    let mut bm0 = RoaringBitmap::new();
+    bm0.insert(0);
+    bm0.insert(5);
+    bm0.insert(9);
+    let empty_bm = RoaringBitmap::new();
+    let (ldsv_bytes, _) = encode_ldsv_page(
+        &[
+            ChunkSelectionInput {
+                chunk_uuid: [0x01; 16],
+                bitmap: bm0.clone(),
+                weights: Some(vec![1.0, 2.5, 0.5]),
+            },
+            ChunkSelectionInput {
+                chunk_uuid: [0x02; 16],
+                bitmap: empty_bm,
+                weights: Some(vec![]),
+            },
+        ],
+        true,
+    )
+    .expect("encode LDSV");
+
+    let mut base_rows = HashMap::new();
+    base_rows.insert([0x01; 16], 10u32);
+    let dec_ldsv = decode_ldsv_page(&ldsv_bytes, Some(&base_rows)).expect("decode LDSV");
+    assert_eq!(dec_ldsv.chunks.len(), 1); // 0-row chunk omitted!
+    assert_eq!(dec_ldsv.chunks[0].bitmap, bm0);
+
+    // Out-of-bounds base_chunk.num_rows must reject!
+    base_rows.insert([0x01; 16], 9u32);
+    assert!(decode_ldsv_page(&ldsv_bytes, Some(&base_rows)).is_err());
+}
+
+#[test]
+fn test_contract3_range_planner_coalesce_and_multi_range_collapse() {
+    let cfg = RangePlannerConfig::default();
+
+    // 1. Single contiguous range covering 85% of chunk -> MUST NOT collapse to whole GET!
+    let single = plan_ranges(&[ByteRange::new(0, 850_000)], 1_000_000, cfg);
+    assert!(!single.collapsed_to_full_object);
+    assert_eq!(single.ranges, vec![ByteRange::new(0, 850_000)]);
+
+    // 2. Two ranges separated by > 64 KiB, totaling 75% of chunk -> MUST collapse to [0..chunk_bytes]
+    let multi_collapse = plan_ranges(
+        &[ByteRange::new(0, 400_000), ByteRange::new(500_000, 850_000)],
+        1_000_000,
+        cfg,
+    );
+    assert!(multi_collapse.collapsed_to_full_object);
+    assert_eq!(multi_collapse.ranges, vec![ByteRange::new(0, 1_000_000)]);
+
+    // 3. Two ranges separated by <= 64 KiB -> coalesced into 1 range, stays single range (not collapsed!)
+    let coalesced = plan_ranges(
+        &[
+            ByteRange::new(100_000, 200_000),
+            ByteRange::new(250_000, 350_000), // gap = 50_000 <= 65_536
+        ],
+        1_000_000,
+        cfg,
+    );
+    assert!(!coalesced.collapsed_to_full_object);
+    assert_eq!(coalesced.ranges, vec![ByteRange::new(100_000, 350_000)]);
+}
+
+#[test]
+fn test_ldv2_store_local_posix_and_cloud_memory_cas_and_ranges() {
+    use crate::ldv2::store::Ldv2Store;
+    let empty_opts = HashMap::new();
+
+    // 1. Test both LocalPosixStore AND Rust object_store (memory://) identically!
+    let tmp = tempfile::tempdir().unwrap();
+    let uris = vec![
+        tmp.path().to_string_lossy().to_string(),
+        "memory://test-bucket/dataset".to_string(),
+    ];
+
+    for uri in uris {
+        let store = Ldv2Store::open(&uri, &empty_opts, false, None).expect("open store");
+        // Dual startup CAS probe (proves If-None-Match + If-Match work!)
+        store.verify_cas_support().expect("dual CAS probe");
+
+        // Write ref via CAS Create -> duplicate Create fails -> Update with valid ETag succeeds -> stale ETag fails
+        let r1 = store
+            .put_if_not_exists("refs/branches/main", b"v1".to_vec(), true)
+            .expect("create main");
+        assert!(matches!(
+            store.put_if_not_exists("refs/branches/main", b"v1-dup".to_vec(), true),
+            Err(Ldv2Error::CasConflict(_))
+        ));
+        let r2 = store
+            .put_if_match(
+                "refs/branches/main",
+                b"v2".to_vec(),
+                r1.e_tag.clone(),
+                r1.version.clone(),
+                true,
+            )
+            .expect("CAS update main");
+        assert!(matches!(
+            store.put_if_match(
+                "refs/branches/main",
+                b"v3-stale".to_vec(),
+                r1.e_tag,
+                r1.version,
+                true
+            ),
+            Err(Ldv2Error::CasConflict(_))
+        ));
+        assert_eq!(store.get("refs/branches/main").unwrap().data, b"v2");
+        assert!(r2.e_tag.is_some());
+
+        // Range planner over store (coalesced multi-range fetch)
+        let payload: Vec<u8> = (0..10_000u32).map(|i| (i & 0xFF) as u8).collect();
+        store
+            .put("chunks/aa/test.ld2", payload.clone(), false)
+            .expect("put chunk");
+        let (slices, collapsed, http_reqs) = store
+            .get_ranges_planned(
+                "chunks/aa/test.ld2",
+                &[ByteRange::new(100, 250), ByteRange::new(300, 500)],
+                payload.len() as u64,
+                RangePlannerConfig::default(),
+            )
+            .expect("planned ranges");
+        assert!(!collapsed);
+        assert_eq!(http_reqs, 1, "50B gap coalesces into 1 GET!");
+        assert_eq!(slices[0], payload[100..250]);
+        assert_eq!(slices[1], payload[300..500]);
+
+        // List prefix + server_time + delete
+        let listed = store.list_prefix("refs/").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "refs/branches/main");
+        assert!(store.server_time_unix_ms().unwrap() > 1_700_000_000_000);
+        store.delete("refs/branches/main").unwrap();
+        assert!(matches!(
+            store.get("refs/branches/main"),
+            Err(Ldv2Error::NotFound(_))
+        ));
+    }
+}
+
+#[test]
+fn test_node_cache_integrity_footer_corruption_evict_and_blocks() {
+    use crate::ldv2::cache::NodeCache;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = NodeCache::open(tmp.path(), "s3://bucket/ds", 4096, 1024 * 1024).unwrap();
+
+    // 1. Exact fetch + hit + corrupt footer auto-eviction & single-retry re-fetch
+    let calls = AtomicUsize::new(0);
+    let data = cache
+        .get_or_fetch_exact("ldsm:v1", || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(b"immutable-manifest-bytes".to_vec())
+        })
+        .unwrap();
+    assert_eq!(data, b"immutable-manifest-bytes");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Second read hits cache (0 remote calls)
+    let hit = cache
+        .get_or_fetch_exact("ldsm:v1", || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(b"should-not-call".to_vec())
+        })
+        .unwrap();
+    assert_eq!(hit, b"immutable-manifest-bytes");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Corrupt a payload byte inside the cached .ldcb file -> must auto-evict & re-fetch cleanly!
+    for shard in std::fs::read_dir(cache.root()).unwrap() {
+        let p = shard.unwrap().path();
+        if p.is_dir() {
+            for ent in std::fs::read_dir(p).unwrap() {
+                let fp = ent.unwrap().path();
+                if fp.extension().is_some_and(|e| e == "ldcb") {
+                    let mut raw = std::fs::read(&fp).unwrap();
+                    raw[0] ^= 0xFF;
+                    std::fs::write(&fp, raw).unwrap();
+                }
+            }
+        }
+    }
+    let healed = cache
+        .get_or_fetch_exact("ldsm:v1", || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(b"immutable-manifest-bytes".to_vec())
+        })
+        .unwrap();
+    assert_eq!(healed, b"immutable-manifest-bytes");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(cache.stats.snapshot().cache_corrupt_evictions, 1);
+
+    // 2. Multi-block fetch with coalescing & ascending stripe order
+    let backing: Vec<u8> = (0..12_000u32).map(|i| (i % 251) as u8).collect();
+    let mut remote_calls = 0usize;
+    let slice = cache
+        .get_or_fetch_blocks("chunk-abc", 3000, 9000, backing.len() as u64, |s, e| {
+            remote_calls += 1;
+            Ok(backing[s as usize..e as usize].to_vec())
+        })
+        .unwrap();
+    assert_eq!(slice, backing[3000..9000]);
+    assert_eq!(
+        remote_calls, 1,
+        "3 contiguous missing blocks coalesced into 1 remote GET"
+    );
+
+    // Re-read overlapping subrange -> 0 remote calls!
+    let slice2 = cache
+        .get_or_fetch_blocks("chunk-abc", 4096, 8192, backing.len() as u64, |_, _| {
+            remote_calls += 1;
+            Ok(Vec::new())
+        })
+        .unwrap();
+    assert_eq!(slice2, backing[4096..8192]);
+    assert_eq!(remote_calls, 1);
+
+    // Evict down to 0 bytes -> evicts all cached .ldcb files cleanly
+    let evicted = cache.evict(Some(0)).unwrap();
+    assert!(evicted > 0);
+}

@@ -11,6 +11,7 @@
 pub mod chunk_reader;
 pub mod ingest;
 pub mod lanes;
+pub mod ldv2;
 pub mod packer;
 #[cfg(feature = "python")]
 mod pybuf;
@@ -90,6 +91,9 @@ mod py_module {
             ingest::py_bindings::read_tar_entries_parallel,
             m
         )?)?;
+
+        // LDV2 Storage Engine (Contracts 1, 2, 3)
+        ldv2::py_bindings::register_ldv2_module(m)?;
 
         Ok(())
     }

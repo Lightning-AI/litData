@@ -1,0 +1,175 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+"""`litdata` CLI for LDV2 dataset inspection, versioning, verification, and garbage collection."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+
+from litdata.ldv2.repo import DatasetRepo
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="litdata", description="LitData LDV2 dataset CLI")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    # info
+    s_info = sub.add_parser("info", help="Show dataset summary for a ref")
+    s_info.add_argument("uri")
+    s_info.add_argument("--ref", default="main")
+
+    # log
+    s_log = sub.add_parser("log", help="Show commit log for a ref")
+    s_log.add_argument("uri")
+    s_log.add_argument("--ref", default="main")
+    s_log.add_argument("--limit", type=int, default=20)
+
+    # diff
+    s_diff = sub.add_parser("diff", help="Diff two refs")
+    s_diff.add_argument("uri")
+    s_diff.add_argument("ref_a")
+    s_diff.add_argument("ref_b")
+
+    # branches / tags
+    s_br = sub.add_parser("branches", help="List branches")
+    s_br.add_argument("uri")
+    s_tg = sub.add_parser("tags", help="List tags")
+    s_tg.add_argument("uri")
+
+    # branch create / delete
+    s_bc = sub.add_parser("branch", help="Create or delete a branch")
+    s_bc.add_argument("uri")
+    s_bc.add_argument("name")
+    s_bc.add_argument("--from", dest="source", default="main")
+    s_bc.add_argument("--delete", action="store_true")
+
+    # tag create / delete
+    s_tc = sub.add_parser("tag", help="Create or delete a tag")
+    s_tc.add_argument("uri")
+    s_tc.add_argument("name")
+    s_tc.add_argument("--ref", default="main")
+    s_tc.add_argument("--message", default="")
+    s_tc.add_argument("--delete", action="store_true")
+    s_tc.add_argument("--force", action="store_true")
+
+    # rollback
+    s_rb = sub.add_parser("rollback", help="Roll back a branch to a target ref")
+    s_rb.add_argument("uri")
+    s_rb.add_argument("target_ref")
+    s_rb.add_argument("--branch", default="main")
+    s_rb.add_argument("--message", default="")
+
+    # verify
+    s_vf = sub.add_parser("verify", help="Verify LDV2 integrity (CRCs, BLAKE3 hashes, auth tags)")
+    s_vf.add_argument("uri")
+    s_vf.add_argument("--ref", default="main")
+    s_vf.add_argument("--deep", action="store_true")
+
+    # gc
+    s_gc = sub.add_parser("gc", help="Run two-phase Peterson-barrier garbage collection")
+    s_gc.add_argument("uri")
+    s_gc.add_argument("--retention-hours", type=float, default=24.0)
+    s_gc.add_argument("--min-retained-snapshots", type=int, default=5)
+    s_gc.add_argument("--orphan-grace-hours", type=float, default=6.0)
+    s_gc.add_argument("--dry-run", action="store_true")
+
+    # inspect
+    s_in = sub.add_parser("inspect", help="Preview first N rows")
+    s_in.add_argument("uri")
+    s_in.add_argument("--ref", default="main")
+    s_in.add_argument("--view", default=None)
+    s_in.add_argument("--limit", type=int, default=5)
+
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    repo = DatasetRepo(args.uri)
+
+    if args.command == "info":
+        snap = repo.ref(args.ref)
+        print(
+            json.dumps(
+                {
+                    "uri": repo.uri,
+                    "snapshot_id": snap.id,
+                    "seq": snap.seq,
+                    "total_rows": snap.total_rows,
+                    "total_chunks": snap.total_chunks,
+                    "columns": snap.columns,
+                    "sidecar_layers": snap.sidecar_layers,
+                    "views": snap.views,
+                    "message": snap.message,
+                    "author": snap.author,
+                },
+                indent=2,
+            )
+        )
+    elif args.command == "log":
+        for s in repo.log(args.ref, limit=args.limit):
+            print(f"{s.id}  seq={s.seq}  rows={s.total_rows}  chunks={s.total_chunks}  {s.message}")
+    elif args.command == "diff":
+        d = repo.diff(args.ref_a, args.ref_b)
+        print(json.dumps(d.__dict__, indent=2))
+    elif args.command == "branches":
+        for b in repo.list_branches():
+            print(b)
+    elif args.command == "tags":
+        for t in repo.list_tags():
+            print(t)
+    elif args.command == "branch":
+        if args.delete:
+            repo.delete_branch(args.name)
+            print(f"Deleted branch {args.name}")
+        else:
+            repo.create_branch(args.name, source=args.source)
+            print(f"Created branch {args.name} from {args.source}")
+    elif args.command == "tag":
+        if args.delete:
+            repo.delete_tag(args.name, force=args.force)
+            print(f"Deleted tag {args.name}")
+        else:
+            t = repo.create_tag(args.name, ref=args.ref, message=args.message)
+            print(f"Created tag {t.name} -> {t.snapshot_id}")
+    elif args.command == "rollback":
+        s = repo.branch(args.branch).rollback(args.target_ref, message=args.message)
+        print(f"Rolled back {args.branch} -> {s.id} (rollback_of={s.rollback_of})")
+    elif args.command == "verify":
+        r = repo.verify(args.ref, deep=args.deep)
+        print(json.dumps(r.__dict__, indent=2))
+    elif args.command == "gc":
+        r = repo.gc(
+            retention_hours=args.retention_hours,
+            min_retained_snapshots=args.min_retained_snapshots,
+            orphan_grace_hours=args.orphan_grace_hours,
+            dry_run=args.dry_run,
+        )
+        print(
+            json.dumps(
+                {
+                    "gc_tx": r.gc_tx,
+                    "dry_run": r.dry_run,
+                    "live_snapshots": sorted(r.live_snapshots),
+                    "deleted_snapshots": r.deleted_snapshots,
+                    "deleted_pages": r.deleted_pages,
+                    "deleted_chunks": r.deleted_chunks,
+                    "deleted_leases": r.deleted_leases,
+                    "bytes_reclaimed": r.bytes_reclaimed,
+                },
+                indent=2,
+            )
+        )
+    elif args.command == "inspect":
+        snap = repo.ref(args.ref)
+        head = snap.head(args.limit, view=args.view)
+        print(json.dumps({k: [str(v)[:80] for v in vs] for k, vs in head.items()}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

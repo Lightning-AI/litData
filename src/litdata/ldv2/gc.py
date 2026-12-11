@@ -1,0 +1,595 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+"""Contract 2 §3 Strict-Order Peterson-Barrier Two-Phase Garbage Collector (`repo.gc()`)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+try:
+    import _litdata_rs as rs
+except ImportError:  # pragma: no cover - optional native extension
+
+    class _MissingLitdataRs:
+        def __getattr__(self, name: str) -> Any:
+            raise ImportError(
+                f"LDV2 requires the optional `litdata-rs` native extension (missing `_litdata_rs.{name}`). "
+                "Install it with `pip install litdata-rs`."
+            )
+
+    rs = _MissingLitdataRs()
+
+from litdata.ldv2.exceptions import GcAbortedError
+
+WRITER_HB_TTL_MS = (2 * 3600 + 15 * 60) * 1000  # 2h + 15m grace
+READER_LEASE_GRACE_MS = 15 * 60 * 1000  # 15m grace
+DEFAULT_READER_TTL_MS = 4 * 3600 * 1000  # 4h default
+BIRTH_WATERMARK_MARGIN_MS = 15 * 60 * 1000  # 15m clock margin
+GC_LOCK_TTL_MS = 15 * 60 * 1000  # 15m TTL
+GC_LOCK_TAKEOVER_MS = 30 * 60 * 1000  # gc_lock_ttl + max_request_auth_lifetime (30m)
+GC_LOCK_ZOMBIE_LIMIT_SECS = 10 * 60.0  # gc_lock_ttl - 5m
+
+# Scoped enumeration: GC ONLY touches these 6 data/metadata prefixes (+ expired leases & probes).
+# NEVER enumerates or deletes `profiles/*`, `.commit.lock`, `HEAD`, or legacy v1 files (`index.json`, `chunk-*.bin`).
+LDV2_SCOPED_PREFIXES = (
+    "snapshots/",
+    "pages/",
+    "chunks/",
+    "sidecars/",
+    "sidecar_pages/",
+    "selections/",
+)
+
+
+@dataclass
+class GcReport:
+    gc_tx: str
+    dry_run: bool
+    live_snapshots: set[str] = field(default_factory=set)
+    candidate_snapshots: list[str] = field(default_factory=list)
+    deleted_snapshots: list[str] = field(default_factory=list)
+    deleted_pages: list[str] = field(default_factory=list)
+    deleted_chunks: list[str] = field(default_factory=list)
+    deleted_leases: list[str] = field(default_factory=list)
+    deleted_temp_files: list[str] = field(default_factory=list)
+    bytes_reclaimed: int = 0
+
+
+def _list_prefix(store: Any, prefix: str) -> list[dict[str, Any]]:
+    return json.loads(store.list_prefix(prefix))
+
+
+def _evaluate_paired_writer_leases(
+    writer_entries: list[dict[str, Any]],
+    server_now_ms: int,
+    writer_ttl_ms: int = WRITER_HB_TTL_MS,
+) -> tuple[int | None, list[tuple[str, str | None, str | None]]]:
+    """Evaluates paired `(<tx>.born, <tx>.hb)` writer leases strictly per Contract 2 §3.
+
+    Returns:
+      - `min_active_born_ms`: minimum server `LastModified` across all active writers (or `None`)
+      - `expired_pairs`: list of `(tx_id, hb_path_or_none, born_path_or_none)` safe to sweep
+        (deleting `.hb` BEFORE `.born`).
+
+    FAIL-CLOSED: Raises `GcAbortedError` if any unexpired `.hb` lacks a matching `.born`!
+    """
+    borns: dict[str, dict[str, Any]] = {}
+    hbs: dict[str, dict[str, Any]] = {}
+    for ent in writer_entries:
+        p = ent["path"]
+        name = p.rsplit("/", 1)[-1]
+        if name.endswith(".born"):
+            borns[name[: -len(".born")]] = ent
+        elif name.endswith(".hb"):
+            hbs[name[: -len(".hb")]] = ent
+
+    all_txs = set(borns.keys()) | set(hbs.keys())
+    min_active_born_ms: int | None = None
+    expired_pairs: list[tuple[str, str | None, str | None]] = []
+
+    for tx in sorted(all_txs):
+        born_ent = borns.get(tx)
+        hb_ent = hbs.get(tx)
+
+        hb_unexpired = hb_ent is not None and (server_now_ms - hb_ent["last_modified_unix_ms"]) <= writer_ttl_ms
+        born_recent = born_ent is not None and (server_now_ms - born_ent["last_modified_unix_ms"]) <= writer_ttl_ms
+
+        # CRITICAL FAIL-CLOSED INVARIANT (Contract 2 §3):
+        # An unexpired .hb without a matching .born means we lost the birth watermark -> ABORT!
+        if hb_unexpired and born_ent is None:
+            assert hb_ent is not None
+            raise GcAbortedError(
+                f"Fail-closed GC abort: observed unexpired writer heartbeat {hb_ent['path']!r} "
+                f"with no matching .born marker"
+            )
+
+        if hb_unexpired or born_recent:
+            assert born_ent is not None
+            b_ms = born_ent["last_modified_unix_ms"]
+            min_active_born_ms = b_ms if min_active_born_ms is None else min(min_active_born_ms, b_ms)
+        else:
+            expired_pairs.append(
+                (
+                    tx,
+                    hb_ent["path"] if hb_ent is not None else None,
+                    born_ent["path"] if born_ent is not None else None,
+                )
+            )
+
+    return min_active_born_ms, expired_pairs
+
+
+def _evaluate_reader_leases(
+    store: Any,
+    reader_entries: list[dict[str, Any]],
+    server_now_ms: int,
+) -> tuple[set[str], list[str]]:
+    """Returns `(pinned_snapshot_ids, expired_reader_lease_paths)`."""
+    pinned: set[str] = set()
+    expired: list[str] = []
+    for ent in reader_entries:
+        path = ent["path"]
+        parts = path.split("/")
+        # Expected: leases/readers/<snapshot_id>/<job_id>.json
+        if len(parts) < 4:
+            continue
+        snap_id = parts[2]
+        ttl_ms = DEFAULT_READER_TTL_MS
+        try:
+            raw, _ = store.get(path)
+            doc = json.loads(raw.decode("utf-8"))
+            if "ttl_secs" in doc:
+                ttl_ms = int(float(doc["ttl_secs"]) * 1000)
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            raise GcAbortedError(f"Fail-closed GC abort: unreadable reader lease {path!r}: {exc}") from exc
+
+        if (server_now_ms - ent["last_modified_unix_ms"]) <= (ttl_ms + READER_LEASE_GRACE_MS):
+            pinned.add(snap_id)
+        else:
+            expired.append(path)
+    return pinned, expired
+
+
+def _read_snapshot_root(
+    store: Any,
+    snapshot_id: str,
+    dek_map: dict[int, bytes] | None,
+    require_encryption: bool,
+) -> tuple[dict[str, Any], int]:
+    """Reads & decodes `snapshots/<snapshot_id>.ldm`, returning `(snapshot_dict, last_modified_unix_ms)`."""
+    raw, meta_json = store.get(f"snapshots/{snapshot_id}.ldm")
+    meta = json.loads(meta_json)
+    snap_json = rs.ldv2_decode_ldsm(raw, dek_map, require_encryption)
+    return json.loads(snap_json), int(meta["last_modified_unix_ms"])
+
+
+def _compute_live_snapshots_and_keys(
+    store: Any,
+    server_now_ms: int,
+    retention_hours: float,
+    min_retained_snapshots: int,
+    dek_map: dict[int, bytes] | None,
+    require_encryption: bool,
+    writer_ttl_ms: int = WRITER_HB_TTL_MS,
+) -> tuple[
+    set[str],  # live_snapshots
+    set[str],  # live_object_keys
+    int | None,  # min_active_writer_born_ms
+    list[tuple[str, str | None, str | None]],  # expired_writer_pairs
+    list[str],  # expired_reader_paths
+]:
+    """Executes the MANDATORY Contract 2 §3 sequential scan order:
+    STEP A: list `leases/writers/*` and `leases/readers/*` FIRST
+    STEP B: ONLY AFTER Step A completes, list `refs/branches/*` and `refs/tags/*`
+    STEP C: Traverse snapshots & pages to compute the full live object key set!
+    """
+    # --- STEP A: Leases FIRST (mandatory Peterson scan order!) ---
+    writer_entries = _list_prefix(store, "leases/writers/")
+    reader_entries = _list_prefix(store, "leases/readers/")
+    min_active_born_ms, expired_writer_pairs = _evaluate_paired_writer_leases(
+        writer_entries, server_now_ms, writer_ttl_ms=writer_ttl_ms
+    )
+    pinned_by_readers, expired_reader_paths = _evaluate_reader_leases(store, reader_entries, server_now_ms)
+
+    # --- STEP B: Refs SECOND (never before or in parallel with leases!) ---
+    branch_entries = _list_prefix(store, "refs/branches/")
+    tag_entries = _list_prefix(store, "refs/tags/")
+
+    tag_roots: set[str] = set()
+    for ent in tag_entries:
+        try:
+            raw, _ = store.get(ent["path"])
+            ref = json.loads(raw.decode("utf-8"))
+            tag_roots.add(ref["snapshot_id"])
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            raise GcAbortedError(f"Fail-closed GC abort: unreadable tag ref {ent['path']!r}: {exc}") from exc
+
+    branch_roots: set[str] = set()
+    for ent in branch_entries:
+        try:
+            raw, _ = store.get(ent["path"])
+            ref = json.loads(raw.decode("utf-8"))
+            branch_roots.add(ref["snapshot_id"])
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            raise GcAbortedError(f"Fail-closed GC abort: unreadable branch ref {ent['path']!r}: {exc}") from exc
+
+    # --- STEP C: BFS with visited set to compute live snapshots ---
+    retention_ms = int(retention_hours * 3600 * 1000)
+    live_snapshots: set[str] = set()
+    decoded_cache: dict[str, dict[str, Any]] = {}
+
+    def _load(sid: str) -> tuple[dict[str, Any], int] | None:
+        if sid in decoded_cache:
+            return decoded_cache[sid], 0
+        try:
+            snap, mtime_ms = _read_snapshot_root(store, sid, dek_map, require_encryption)
+            decoded_cache[sid] = snap
+            return snap, mtime_ms
+        except FileNotFoundError:
+            return None
+        except Exception as exc:
+            raise GcAbortedError(f"Fail-closed GC abort: corrupted snapshot {sid!r}: {exc}") from exc
+
+    # 1. Permanent roots: tags & active reader leases
+    for sid in tag_roots | pinned_by_readers:
+        res = _load(sid)
+        if res is not None:
+            live_snapshots.add(sid)
+
+    # 2. Branch heads + ancestors within retention_hours OR shortest-path min_retained_snapshots hops
+    for head_sid in branch_roots:
+        visited: set[str] = set()
+        queue: deque[tuple[str, int]] = deque([(head_sid, 0)])
+        while queue:
+            sid, depth = queue.popleft()
+            if sid in visited:
+                continue
+            visited.add(sid)
+            try:
+                snap, mtime_ms = _read_snapshot_root(store, sid, dek_map, require_encryption)
+            except FileNotFoundError:
+                # Historical ancestor already pruned in an earlier GC cycle -> normal termination
+                if depth == 0:
+                    raise GcAbortedError(f"Fail-closed GC abort: branch head snapshot {sid!r} is missing")
+                continue
+            except Exception as exc:
+                raise GcAbortedError(f"Fail-closed GC abort: corrupted snapshot {sid!r}: {exc}") from exc
+
+            decoded_cache[sid] = snap
+            within_hops = depth < max(1, min_retained_snapshots)
+            within_time = (server_now_ms - mtime_ms) <= retention_ms
+            if depth == 0 or within_hops or within_time:
+                live_snapshots.add(sid)
+                child_seq = int(snap["meta"]["seq"])
+                for parent_sid in snap["meta"].get("parent_snapshot_ids", []):
+                    if parent_sid not in visited:
+                        # Cycle defense: parent must have strictly smaller seq when loaded
+                        if parent_sid in decoded_cache and int(decoded_cache[parent_sid]["meta"]["seq"]) >= child_seq:
+                            raise GcAbortedError(
+                                f"Fail-closed GC abort: snapshot DAG cycle at {sid!r} -> {parent_sid!r}"
+                            )
+                        queue.append((parent_sid, depth + 1))
+
+    # --- STEP D: Collect all reachable object keys across every live snapshot ---
+    live_keys: set[str] = set()
+    seen_base_pages: set[str] = set()
+    seen_sidecar_pages: set[str] = set()
+
+    for sid in live_snapshots:
+        live_keys.add(f"snapshots/{sid}.ldm")
+        snap = decoded_cache[sid]
+
+        # Base directory pages -> base chunks
+        for h_bytes in snap["base_pages"]["page_hashes"]:
+            h_hex = bytes(h_bytes).hex()
+            if h_hex == "0" * 32:
+                continue
+            page_path = f"pages/{h_hex}.ldm"
+            live_keys.add(page_path)
+            if page_path not in seen_base_pages:
+                seen_base_pages.add(page_path)
+                try:
+                    p_raw, _ = store.get(page_path)
+                    kind, entries_json = rs.ldv2_decode_dir_page(p_raw)
+                    if kind != "base":
+                        raise GcAbortedError(f"Expected base dir page at {page_path!r}")
+                    for ent in json.loads(entries_json):
+                        cu = ent["chunk_uuid_hex"]
+                        live_keys.add(f"chunks/{cu[:2]}/{cu}.ld2")
+                except Exception as exc:
+                    raise GcAbortedError(f"Fail-closed GC abort: unreadable base page {page_path!r}: {exc}") from exc
+
+        # Sidecar directory pages -> sidecar chunks
+        for layer in snap.get("sidecar_layers", []):
+            lname = layer["layer_name"]
+            for h_bytes in layer["sidecar_page_hashes"]:
+                h_hex = bytes(h_bytes).hex()
+                if h_hex == "0" * 32:
+                    continue
+                sp_path = f"sidecar_pages/{lname}/{h_hex}.ldm"
+                live_keys.add(sp_path)
+                if sp_path not in seen_sidecar_pages:
+                    seen_sidecar_pages.add(sp_path)
+                    try:
+                        p_raw, _ = store.get(sp_path)
+                        kind, slots_json = rs.ldv2_decode_dir_page(p_raw)
+                        if kind != "sidecar":
+                            raise GcAbortedError(f"Expected sidecar dir page at {sp_path!r}")
+                        for slot in json.loads(slots_json):
+                            if slot is not None:
+                                su = slot["sidecar_uuid_hex"]
+                                live_keys.add(f"sidecars/{su[:2]}/{su}.col.ld2")
+                    except Exception as exc:
+                        raise GcAbortedError(
+                            f"Fail-closed GC abort: unreadable sidecar page {sp_path!r}: {exc}"
+                        ) from exc
+
+        # Selection view pages (LDSV)
+        for view in snap.get("selection_views", []):
+            vname = view["view_name"]
+            for h_bytes in view["view_page_hashes"]:
+                h_hex = bytes(h_bytes).hex()
+                if h_hex == "0" * 32:
+                    continue
+                live_keys.add(f"selections/{vname}/{h_hex}.lds")
+
+    return (
+        live_snapshots,
+        live_keys,
+        min_active_born_ms,
+        expired_writer_pairs,
+        expired_reader_paths,
+    )
+
+
+def _acquire_or_takeover_gc_lock(store: Any, gc_tx: str, server_now_ms: int) -> tuple[str | None, str | None, float]:
+    """Acquires CAS-fenced `gc/lock`, taking over an expired lock ONLY after 30 min (`GC_LOCK_TAKEOVER_MS`)."""
+    payload = json.dumps({"gc_tx": gc_tx, "acquired_at_unix_ms": server_now_ms}).encode("utf-8")
+    try:
+        res = json.loads(store.put_if_not_exists("gc/lock", payload, True))
+        return res.get("e_tag"), res.get("version"), time.monotonic()
+    except rs.Ldv2CasConflictError:
+        # Check if existing lock is expired past gc_lock_ttl + max_request_auth_lifetime (30m)
+        meta = json.loads(store.head("gc/lock"))
+        age_ms = server_now_ms - int(meta["last_modified_unix_ms"])
+        if age_ms <= GC_LOCK_TAKEOVER_MS:
+            raise GcAbortedError(
+                f"Another GC coordinator holds gc/lock (age={age_ms / 1000:.1f}s <= {GC_LOCK_TAKEOVER_MS / 1000:.0f}s)"
+            )
+        try:
+            res = json.loads(store.put_if_match("gc/lock", payload, meta.get("e_tag"), meta.get("version"), True))
+            # Clean up stale tombstones from the abandoned GC after takeover
+            for ent in _list_prefix(store, "gc/tombstone-"):
+                store.delete(ent["path"])
+            return res.get("e_tag"), res.get("version"), time.monotonic()
+        except rs.Ldv2CasConflictError as exc:
+            raise GcAbortedError("Lost CAS race attempting gc/lock takeover") from exc
+
+
+def _renew_gc_lock(
+    store: Any,
+    gc_tx: str,
+    etag: str | None,
+    version: str | None,
+    last_ack_mono: float,
+) -> tuple[str | None, str | None, float]:
+    """Renews `gc/lock` via CAS and enforces the monotonic zombie-GC fence (`<= 10 min`)."""
+    elapsed = time.monotonic() - last_ack_mono
+    if elapsed > GC_LOCK_ZOMBIE_LIMIT_SECS:
+        raise GcAbortedError(
+            f"GC monotonic lock fence tripped ({elapsed:.1f}s > {GC_LOCK_ZOMBIE_LIMIT_SECS:.0f}s); aborting"
+        )
+    payload = json.dumps({"gc_tx": gc_tx, "renewed_at_unix_ms": store.server_time_unix_ms()}).encode("utf-8")
+    try:
+        res = json.loads(store.put_if_match("gc/lock", payload, etag, version, True))
+        return res.get("e_tag"), res.get("version"), time.monotonic()
+    except rs.Ldv2CasConflictError as exc:
+        raise GcAbortedError("Lost gc/lock CAS during renewal; aborting fail-closed") from exc
+
+
+def run_gc(
+    store: Any,
+    *,
+    retention_hours: float = 24.0,
+    min_retained_snapshots: int = 5,
+    orphan_grace_hours: float = 6.0,
+    dry_run: bool = False,
+    dek_map: dict[int, bytes] | None = None,
+    require_encryption: bool = False,
+    cooldown_secs: float = 900.0,
+    writer_ttl_ms: int = WRITER_HB_TTL_MS,
+    delete_batch_size: int = 256,
+) -> GcReport:
+    """Executes Contract 2 §3 two-phase server-timestamp GC with Peterson barrier."""
+    gc_tx = uuid.uuid4().hex
+    report = GcReport(gc_tx=gc_tx, dry_run=dry_run)
+    orphan_grace_ms = int(orphan_grace_hours * 3600 * 1000)
+
+    server_now_ms = store.server_time_unix_ms()
+
+    if dry_run:
+        live_snaps, live_keys, min_born_ms, exp_writers, exp_readers = _compute_live_snapshots_and_keys(
+            store,
+            server_now_ms,
+            retention_hours,
+            min_retained_snapshots,
+            dek_map,
+            require_encryption,
+            writer_ttl_ms=writer_ttl_ms,
+        )
+        watermark_ms = server_now_ms - orphan_grace_ms
+        if min_born_ms is not None:
+            watermark_ms = min(watermark_ms, min_born_ms - BIRTH_WATERMARK_MARGIN_MS)
+        report.live_snapshots = live_snaps
+        for prefix in LDV2_SCOPED_PREFIXES:
+            for ent in _list_prefix(store, prefix):
+                p = ent["path"]
+                if p not in live_keys and int(ent["last_modified_unix_ms"]) < watermark_ms:
+                    if p.startswith("snapshots/") and p.endswith(".ldm"):
+                        report.candidate_snapshots.append(p[len("snapshots/") : -len(".ldm")])
+                        report.deleted_snapshots.append(p)
+                    elif p.startswith(("pages/", "sidecar_pages/", "selections/")):
+                        report.deleted_pages.append(p)
+                    else:
+                        report.deleted_chunks.append(p)
+                    report.bytes_reclaimed += int(ent["size"])
+        for _, hb_p, born_p in exp_writers:
+            if hb_p:
+                report.deleted_leases.append(hb_p)
+            if born_p:
+                report.deleted_leases.append(born_p)
+        report.deleted_leases.extend(exp_readers)
+        return report
+
+    # === Full Two-Phase Execution ===
+    lock_etag, lock_ver, last_ack_mono = _acquire_or_takeover_gc_lock(store, gc_tx, server_now_ms)
+    tombstone_path = f"gc/tombstone-{gc_tx}.json"
+
+    try:
+        # --- Phase 1: Strict leases -> refs scan + write tombstone ---
+        live_snaps_1, live_keys_1, min_born_1, _, _ = _compute_live_snapshots_and_keys(
+            store,
+            server_now_ms,
+            retention_hours,
+            min_retained_snapshots,
+            dek_map,
+            require_encryption,
+            writer_ttl_ms=writer_ttl_ms,
+        )
+        watermark_1 = server_now_ms - orphan_grace_ms
+        if min_born_1 is not None:
+            watermark_1 = min(watermark_1, min_born_1 - BIRTH_WATERMARK_MARGIN_MS)
+
+        candidates_meta: dict[str, tuple[int, str | None, int]] = {}  # path -> (mtime_ms, etag, size)
+        candidate_snapshots: list[str] = []
+        for prefix in LDV2_SCOPED_PREFIXES:
+            for ent in _list_prefix(store, prefix):
+                p = ent["path"]
+                mtime = int(ent["last_modified_unix_ms"])
+                if p not in live_keys_1 and mtime < watermark_1:
+                    candidates_meta[p] = (mtime, ent.get("e_tag"), int(ent["size"]))
+                    if p.startswith("snapshots/") and p.endswith(".ldm"):
+                        candidate_snapshots.append(p[len("snapshots/") : -len(".ldm")])
+
+        tombstone_doc = {
+            "gc_tx": gc_tx,
+            "created_at_unix_ms": server_now_ms,
+            "candidate_snapshots": candidate_snapshots,
+            "candidate_keys": sorted(candidates_meta.keys()),
+        }
+        store.put(tombstone_path, json.dumps(tombstone_doc).encode("utf-8"), True)
+
+        # --- Phase 2: Cooldown sleep (renewing gc/lock every 5 min) ---
+        remaining = max(0.0, cooldown_secs)
+        while remaining > 0.0:
+            step = min(remaining, 300.0)
+            time.sleep(step)
+            remaining -= step
+            if remaining > 0.0:
+                lock_etag, lock_ver, last_ack_mono = _renew_gc_lock(store, gc_tx, lock_etag, lock_ver, last_ack_mono)
+
+        # --- Phase 3: Renew gc/lock + re-run STRICT sequential scan (leases -> refs -> pages) ---
+        lock_etag, lock_ver, last_ack_mono = _renew_gc_lock(store, gc_tx, lock_etag, lock_ver, last_ack_mono)
+        server_now_3 = store.server_time_unix_ms()
+        live_snaps_3, live_keys_3, min_born_3, exp_writers_3, exp_readers_3 = _compute_live_snapshots_and_keys(
+            store,
+            server_now_3,
+            retention_hours,
+            min_retained_snapshots,
+            dek_map,
+            require_encryption,
+            writer_ttl_ms=writer_ttl_ms,
+        )
+        report.live_snapshots = live_snaps_3
+        watermark_3 = server_now_3 - orphan_grace_ms
+        if min_born_3 is not None:
+            watermark_3 = min(watermark_3, min_born_3 - BIRTH_WATERMARK_MARGIN_MS)
+
+        # Re-inspect candidate metadata to detect resurrected/re-uploaded content-addressed keys!
+        current_meta_by_path: dict[str, dict[str, Any]] = {}
+        for prefix in LDV2_SCOPED_PREFIXES:
+            for ent in _list_prefix(store, prefix):
+                current_meta_by_path[ent["path"]] = ent
+
+        snaps_to_del: list[tuple[str, int]] = []
+        pages_to_del: list[tuple[str, int]] = []
+        chunks_to_del: list[tuple[str, int]] = []
+
+        for path, (mtime_1, etag_1, sz_1) in sorted(candidates_meta.items()):
+            if path in live_keys_3:
+                continue
+            cur = current_meta_by_path.get(path)
+            if cur is None:
+                continue
+            cur_mtime = int(cur["last_modified_unix_ms"])
+            cur_etag = cur.get("e_tag")
+            # Resurrection guard: skip if LastModified >= active watermark OR (LastModified, ETag) changed!
+            if cur_mtime >= watermark_3 or cur_mtime != mtime_1 or cur_etag != etag_1:
+                continue
+            if path.startswith("snapshots/"):
+                snaps_to_del.append((path, sz_1))
+            elif path.startswith(("pages/", "sidecar_pages/", "selections/")):
+                pages_to_del.append((path, sz_1))
+            else:
+                chunks_to_del.append((path, sz_1))
+
+        # --- Phase 4: Strict TOP-DOWN deletion (snapshots -> pages -> chunks/sidecars) ---
+        ordered_batches: list[tuple[str, list[tuple[str, int]]]] = [
+            ("snapshots", snaps_to_del),
+            ("pages", pages_to_del),
+            ("chunks", chunks_to_del),
+        ]
+        for bucket_kind, items in ordered_batches:
+            for i in range(0, len(items), delete_batch_size):
+                lock_etag, lock_ver, last_ack_mono = _renew_gc_lock(store, gc_tx, lock_etag, lock_ver, last_ack_mono)
+                for path, sz in items[i : i + delete_batch_size]:
+                    store.delete(path)
+                    report.bytes_reclaimed += sz
+                    if bucket_kind == "snapshots":
+                        report.deleted_snapshots.append(path)
+                        if path.endswith(".ldm"):
+                            report.candidate_snapshots.append(path[len("snapshots/") : -len(".ldm")])
+                    elif bucket_kind == "pages":
+                        report.deleted_pages.append(path)
+                    else:
+                        report.deleted_chunks.append(path)
+
+        # Sweep expired paired writer leases (ALWAYS deleting .hb BEFORE .born!)
+        for _, hb_p, born_p in exp_writers_3:
+            if hb_p:
+                store.delete(hb_p)
+                report.deleted_leases.append(hb_p)
+            if born_p:
+                store.delete(born_p)
+                report.deleted_leases.append(born_p)
+
+        # Sweep expired reader leases
+        for rp in exp_readers_3:
+            store.delete(rp)
+            report.deleted_leases.append(rp)
+
+        # Sweep stale .cas_probe/* and refs/.tmp/* older than orphan_grace_hours
+        for tmp_prefix in (".cas_probe/", "refs/.tmp/"):
+            for ent in _list_prefix(store, tmp_prefix):
+                if (server_now_3 - int(ent["last_modified_unix_ms"])) > orphan_grace_ms:
+                    store.delete(ent["path"])
+                    report.deleted_temp_files.append(ent["path"])
+
+        return report
+    finally:
+        with contextlib.suppress(Exception):
+            store.delete(tombstone_path)
+        with contextlib.suppress(Exception):
+            store.delete("gc/lock")

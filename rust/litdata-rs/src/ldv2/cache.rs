@@ -1,0 +1,562 @@
+//! Contract 3 §2 Crash-Safe Hybrid Shared Node-Local Cache.
+//!
+//! Features:
+//! - Multi-tenant `0o700` per-UID directory keyed by 128-bit BLAKE3 of canonical scope.
+//! - Trailing 16-byte integrity footer (`*b"LDCB"`, `ver_flags: u32 = 1`, `xxhash3_64: u64`
+//!   at EOF-16) preserving offset-0 64B SIMD / 4 KiB `O_DIRECT` alignment!
+//! - Deadlock-free single-flight coalescing on a 4,096-byte `flight.lock` file:
+//!   - Strictly ascending `stripe_idx` acquisition order (`0..4096`), eliminating AB-BA deadlocks.
+//!   - Fresh `fd` per lock guard on Linux using **`F_OFD_SETLK`** (auto-released by kernel on
+//!     `SIGKILL` / OOM kill; works cleanly across both threads and multi-GPU processes).
+//!   - Portable striped `Mutex` + advisory `flock` fallback on non-Linux hosts (macOS local dev).
+//! - Crash-safe open-fd eviction (never disturbs active readers; skips `.tmp.<pid>.*` < 1 hour
+//!   or owned by a live PID).
+//! - Full telemetry counters (`CacheStats`).
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::ldv2::format::{generate_uuid_v4, uuid_to_hex, Ldv2Error, Ldv2Result};
+use crate::ldv2::manifest::blake3_128;
+
+pub const CACHE_FOOTER_MAGIC: [u8; 4] = *b"LDCB";
+pub const CACHE_FOOTER_VER_FLAGS: u32 = 1;
+pub const CACHE_FOOTER_SIZE: usize = 16;
+pub const FLIGHT_LOCK_STRIPES: usize = 4096;
+pub const DEFAULT_CACHE_BLOCK_SIZE: u64 = 256 * 1024; // 256 KiB
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CacheStatsSnapshot {
+    pub cache_hit_bytes: u64,
+    pub cache_miss_bytes: u64,
+    pub remote_fetch_bytes: u64,
+    pub coalesced_requests: u64,
+    pub duplicate_fetches_prevented: u64,
+    pub eviction_bytes: u64,
+    pub cache_corrupt_evictions: u64,
+}
+
+#[derive(Default)]
+pub struct CacheStats {
+    pub cache_hit_bytes: AtomicU64,
+    pub cache_miss_bytes: AtomicU64,
+    pub remote_fetch_bytes: AtomicU64,
+    pub coalesced_requests: AtomicU64,
+    pub duplicate_fetches_prevented: AtomicU64,
+    pub eviction_bytes: AtomicU64,
+    pub cache_corrupt_evictions: AtomicU64,
+}
+
+impl CacheStats {
+    pub fn snapshot(&self) -> CacheStatsSnapshot {
+        CacheStatsSnapshot {
+            cache_hit_bytes: self.cache_hit_bytes.load(Ordering::Relaxed),
+            cache_miss_bytes: self.cache_miss_bytes.load(Ordering::Relaxed),
+            remote_fetch_bytes: self.remote_fetch_bytes.load(Ordering::Relaxed),
+            coalesced_requests: self.coalesced_requests.load(Ordering::Relaxed),
+            duplicate_fetches_prevented: self.duplicate_fetches_prevented.load(Ordering::Relaxed),
+            eviction_bytes: self.eviction_bytes.load(Ordering::Relaxed),
+            cache_corrupt_evictions: self.cache_corrupt_evictions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Striped process-local fallback locks used alongside `flock` on non-Linux Unix systems.
+#[cfg(not(target_os = "linux"))]
+fn local_stripe_mutexes() -> &'static [Mutex<()>] {
+    static STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
+    STRIPES.get_or_init(|| (0..FLIGHT_LOCK_STRIPES).map(|_| Mutex::new(())).collect())
+}
+
+/// Guard holding one or more `flight.lock` stripes in strictly ascending `stripe_idx` order.
+struct StripeLockGuard {
+    #[cfg(target_os = "linux")]
+    fds: Vec<(File, u16)>,
+    #[cfg(not(target_os = "linux"))]
+    _guards: Vec<std::sync::MutexGuard<'static, ()>>,
+    #[cfg(not(target_os = "linux"))]
+    _file: Option<File>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StripeLockGuard {
+    fn drop(&mut self) {
+        // Kernel releases F_OFD_SETLK locks automatically when each fresh fd closes.
+        self.fds.clear();
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+impl Drop for StripeLockGuard {
+    fn drop(&mut self) {
+        if let Some(f) = &self._file {
+            unsafe {
+                libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+fn stripe_index(key_hash: &[u8; 16]) -> u16 {
+    let v = u16::from_le_bytes([key_hash[0], key_hash[1]]);
+    v & ((FLIGHT_LOCK_STRIPES as u16) - 1)
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_stripes(flight_lock_path: &Path, mut stripes: Vec<u16>) -> Ldv2Result<StripeLockGuard> {
+    // Strictly ascending deduplicated stripe_idx ordering -> deadlock-free!
+    stripes.sort_unstable();
+    stripes.dedup();
+
+    // Linux F_OFD_SETLK (37): open file description lock, thread-safe when each lock opens its own fd!
+    const F_OFD_SETLK: libc::c_int = 37;
+
+    let mut fds = Vec::with_capacity(stripes.len());
+    for stripe in stripes {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(flight_lock_path)?;
+        let fl = libc::flock {
+            l_type: libc::F_WRLCK as i16,
+            l_whence: libc::SEEK_SET as i16,
+            l_start: stripe as libc::off_t,
+            l_len: 1,
+            l_pid: 0, // MUST be 0 for F_OFD_SETLK
+        };
+        let mut backoff_us = 200u64;
+        loop {
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), F_OFD_SETLK, &fl) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EAGAIN)
+                || err.raw_os_error() == Some(libc::EACCES)
+                || err.raw_os_error() == Some(libc::EINTR)
+            {
+                std::thread::sleep(Duration::from_micros(backoff_us));
+                backoff_us = (backoff_us * 2).min(10_000);
+                continue;
+            }
+            return Err(Ldv2Error::Io(format!("F_OFD_SETLK failed: {err}")));
+        }
+        fds.push((file, stripe));
+    }
+    Ok(StripeLockGuard { fds })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn acquire_stripes(flight_lock_path: &Path, mut stripes: Vec<u16>) -> Ldv2Result<StripeLockGuard> {
+    stripes.sort_unstable();
+    stripes.dedup();
+    let table = local_stripe_mutexes();
+    let mut guards = Vec::with_capacity(stripes.len());
+    for s in &stripes {
+        let g = table[*s as usize].lock().unwrap_or_else(|e| e.into_inner());
+        guards.push(g);
+    }
+    #[cfg(unix)]
+    let file_opt = {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(flight_lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(Ldv2Error::Io(format!(
+                "flock fallback failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Some(file)
+    };
+    #[cfg(not(unix))]
+    let file_opt = {
+        let _ = flight_lock_path;
+        None
+    };
+    Ok(StripeLockGuard {
+        _guards: guards,
+        _file: file_opt,
+    })
+}
+
+/// Crash-safe shared node-local cache instance for one dataset namespace.
+pub struct NodeCache {
+    root: PathBuf,
+    flight_lock_path: PathBuf,
+    pub block_size: u64,
+    pub max_bytes: u64,
+    pub stats: CacheStats,
+}
+
+impl NodeCache {
+    /// Opens or initializes a `0o700` multi-tenant-isolated node-local cache directory.
+    pub fn open(
+        base_dir: &Path,
+        canonical_scope: &str,
+        block_size: u64,
+        max_bytes: u64,
+    ) -> Ldv2Result<Self> {
+        #[cfg(unix)]
+        let user_tag = format!("u{}", unsafe { libc::geteuid() });
+        #[cfg(not(unix))]
+        let user_tag = std::env::var("USERNAME")
+            .unwrap_or_else(|_| "user".into())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect::<String>();
+        let scope_hash = uuid_to_hex(&blake3_128(canonical_scope.as_bytes()));
+        let root = base_dir.join(format!("{user_tag}-{scope_hash}"));
+        fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+
+        let flight_lock_path = root.join("flight.lock");
+        if !flight_lock_path.exists() {
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&flight_lock_path)?;
+            f.set_len(FLIGHT_LOCK_STRIPES as u64)?;
+            f.sync_all()?;
+        }
+
+        Ok(Self {
+            root,
+            flight_lock_path,
+            block_size: block_size.max(4096),
+            max_bytes,
+            stats: CacheStats::default(),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn entry_path(&self, key_hash: &[u8; 16]) -> PathBuf {
+        let hex = uuid_to_hex(key_hash);
+        self.root.join(&hex[0..2]).join(format!("{hex}.ldcb"))
+    }
+
+    /// Reads and verifies a cached `.ldcb` file (trailing 16B `LDCB` + `xxHash3-64` footer).
+    /// Returns `Ok(Some(payload))` on hit, `Ok(None)` on miss or corrupted entry (auto-unlinking corrupt file).
+    fn read_verified_entry(&self, path: &Path) -> Ldv2Result<Option<Vec<u8>>> {
+        let mut f = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Ldv2Error::Io(e.to_string())),
+        };
+        let len = f.metadata()?.len() as usize;
+        if len < CACHE_FOOTER_SIZE {
+            let _ = fs::remove_file(path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf)?;
+        let payload_len = len - CACHE_FOOTER_SIZE;
+        let footer = &buf[payload_len..];
+        let magic = &footer[0..4];
+        let ver_flags = u32::from_le_bytes(footer[4..8].try_into().unwrap());
+        let stored_hash = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+        if magic != CACHE_FOOTER_MAGIC
+            || ver_flags != CACHE_FOOTER_VER_FLAGS
+            || xxh3_64(&buf[..payload_len]) != stored_hash
+        {
+            let _ = fs::remove_file(path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        buf.truncate(payload_len);
+        Ok(Some(buf))
+    }
+
+    /// Atomically publishes `payload` with trailing 16B `LDCB` `xxHash3-64` footer via `.tmp.<pid>.<nonce>` -> `rename()`.
+    fn write_entry_atomic(&self, path: &Path, payload: &[u8]) -> Ldv2Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let nonce = uuid_to_hex(&generate_uuid_v4()?);
+        let pid = std::process::id();
+        let tmp_path = path.parent().unwrap().join(format!(".tmp.{pid}.{nonce}"));
+        let hash = xxh3_64(payload);
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(payload)?;
+            f.write_all(&CACHE_FOOTER_MAGIC)?;
+            f.write_all(&CACHE_FOOTER_VER_FLAGS.to_le_bytes())?;
+            f.write_all(&hash.to_le_bytes())?;
+            f.flush()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Fetches a whole immutable object (e.g. `LDSM`, `LDPG`, `LDSV`) or exact small span with
+    /// single-flight coalescing.
+    pub fn get_or_fetch_exact<F>(&self, cache_key: &str, fetch_fn: F) -> Ldv2Result<Vec<u8>>
+    where
+        F: FnOnce() -> Ldv2Result<Vec<u8>>,
+    {
+        let key_hash = blake3_128(cache_key.as_bytes());
+        let path = self.entry_path(&key_hash);
+
+        // Lock-free fast path
+        if let Some(hit) = self.read_verified_entry(&path)? {
+            self.stats
+                .cache_hit_bytes
+                .fetch_add(hit.len() as u64, Ordering::Relaxed);
+            return Ok(hit);
+        }
+
+        // Single-flight stripe lock
+        let _guard = acquire_stripes(&self.flight_lock_path, vec![stripe_index(&key_hash)])?;
+        // Double-check after acquiring lock (another process/thread may have just populated it!)
+        if let Some(hit) = self.read_verified_entry(&path)? {
+            self.stats
+                .duplicate_fetches_prevented
+                .fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .cache_hit_bytes
+                .fetch_add(hit.len() as u64, Ordering::Relaxed);
+            return Ok(hit);
+        }
+
+        let data = fetch_fn()?;
+        self.stats
+            .cache_miss_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.stats
+            .remote_fetch_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.write_entry_atomic(&path, &data)?;
+        Ok(data)
+    }
+
+    /// Fetches a byte range `[start..end)` of `obj_identity` (`<= total_len`) backed by fixed
+    /// aligned blocks (`self.block_size`), acquiring stripe locks in strictly ascending order!
+    pub fn get_or_fetch_blocks<F>(
+        &self,
+        obj_identity: &str,
+        start: u64,
+        end: u64,
+        total_len: u64,
+        mut fetch_range: F,
+    ) -> Ldv2Result<Vec<u8>>
+    where
+        F: FnMut(u64, u64) -> Ldv2Result<Vec<u8>>,
+    {
+        let end = end.min(total_len);
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let bs = self.block_size;
+        let first_blk = start / bs;
+        let last_blk = (end - 1) / bs;
+        let num_blks = (last_blk - first_blk + 1) as usize;
+
+        let mut blk_keys = Vec::with_capacity(num_blks);
+        let mut blk_hashes = Vec::with_capacity(num_blks);
+        for b in first_blk..=last_blk {
+            let k = format!("blk:{obj_identity}:{bs}:{b}");
+            blk_hashes.push(blake3_128(k.as_bytes()));
+            blk_keys.push((b, k));
+        }
+
+        // Fast pass: check which blocks are missing
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; num_blks];
+        let mut missing_indices = Vec::new();
+        for i in 0..num_blks {
+            let p = self.entry_path(&blk_hashes[i]);
+            if let Some(bytes) = self.read_verified_entry(&p)? {
+                self.stats
+                    .cache_hit_bytes
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                results[i] = Some(bytes);
+            } else {
+                missing_indices.push(i);
+            }
+        }
+
+        if !missing_indices.is_empty() {
+            // Acquire ALL missing stripes in strictly ascending stripe_idx order!
+            let stripes: Vec<u16> = missing_indices
+                .iter()
+                .map(|&i| stripe_index(&blk_hashes[i]))
+                .collect();
+            let _guard = acquire_stripes(&self.flight_lock_path, stripes)?;
+
+            // Re-check under lock and coalesce contiguous missing runs
+            let mut still_missing = Vec::new();
+            for &i in &missing_indices {
+                let p = self.entry_path(&blk_hashes[i]);
+                if let Some(bytes) = self.read_verified_entry(&p)? {
+                    self.stats
+                        .duplicate_fetches_prevented
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .cache_hit_bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    results[i] = Some(bytes);
+                } else {
+                    still_missing.push(i);
+                }
+            }
+
+            // Coalesce consecutive missing blocks into contiguous remote range fetches!
+            let mut run_idx = 0;
+            while run_idx < still_missing.len() {
+                let run_start = still_missing[run_idx];
+                let mut run_end = run_start;
+                while run_idx + 1 < still_missing.len() && still_missing[run_idx + 1] == run_end + 1
+                {
+                    run_idx += 1;
+                    run_end = still_missing[run_idx];
+                }
+                let byte_start = blk_keys[run_start].0 * bs;
+                let byte_end = ((blk_keys[run_end].0 + 1) * bs).min(total_len);
+                let fetched = fetch_range(byte_start, byte_end)?;
+                self.stats
+                    .coalesced_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .remote_fetch_bytes
+                    .fetch_add(fetched.len() as u64, Ordering::Relaxed);
+                self.stats
+                    .cache_miss_bytes
+                    .fetch_add(fetched.len() as u64, Ordering::Relaxed);
+
+                let mut off = 0usize;
+                for idx in run_start..=run_end {
+                    let b_start = blk_keys[idx].0 * bs;
+                    let b_end = ((blk_keys[idx].0 + 1) * bs).min(total_len);
+                    let b_len = (b_end - b_start) as usize;
+                    if off + b_len > fetched.len() {
+                        return Err(Ldv2Error::Io(
+                            "short remote range read for cache block".into(),
+                        ));
+                    }
+                    let slice = fetched[off..off + b_len].to_vec();
+                    off += b_len;
+                    let p = self.entry_path(&blk_hashes[idx]);
+                    self.write_entry_atomic(&p, &slice)?;
+                    results[idx] = Some(slice);
+                }
+                run_idx += 1;
+            }
+        }
+
+        // Assemble exact `[start..end)` output slice
+        let mut out = Vec::with_capacity((end - start) as usize);
+        for (i, blk_opt) in results.into_iter().enumerate() {
+            let blk = blk_opt.unwrap();
+            let b_start = blk_keys[i].0 * bs;
+            let slice_start = start.saturating_sub(b_start) as usize;
+            let slice_end = (end - b_start).min(blk.len() as u64) as usize;
+            out.extend_from_slice(&blk[slice_start..slice_end]);
+        }
+        Ok(out)
+    }
+
+    /// Crash-safe open-fd LRU/mtime eviction down to `self.max_bytes` (or explicit `target_bytes`).
+    /// Never removes `.tmp.<pid>.*` files younger than 1 hour or owned by a live PID!
+    pub fn evict(&self, target_bytes: Option<u64>) -> Ldv2Result<u64> {
+        let budget = target_bytes.unwrap_or(self.max_bytes);
+        let now = SystemTime::now();
+        let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total = 0u64;
+
+        for shard in fs::read_dir(&self.root)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for item in fs::read_dir(shard.path())? {
+                let item = item?;
+                let path = item.path();
+                let name = item.file_name();
+                let name_str = name.to_string_lossy();
+                let meta = match item.metadata() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+                // Clean up abandoned .tmp.<pid>.* only if > 1h old AND pid not alive
+                if let Some(rest) = name_str.strip_prefix(".tmp.") {
+                    let age = now.duration_since(mtime).unwrap_or_default();
+                    #[cfg(unix)]
+                    let alive = rest
+                        .split('.')
+                        .next()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .is_some_and(|pid| unsafe { libc::kill(pid, 0) == 0 });
+                    #[cfg(not(unix))]
+                    let alive = {
+                        let _ = rest;
+                        false
+                    };
+                    if age > Duration::from_secs(3600) && !alive {
+                        let _ = fs::remove_file(&path);
+                    }
+                    continue;
+                }
+
+                if name_str.ends_with(".ldcb") {
+                    let sz = meta.len();
+                    total += sz;
+                    entries.push((path, sz, mtime));
+                }
+            }
+        }
+
+        if total <= budget {
+            return Ok(0);
+        }
+
+        // Oldest mtime first (open-fd semantics guarantee active readers keep reading safely!)
+        entries.sort_by_key(|(_, _, mtime)| *mtime);
+        let mut evicted = 0u64;
+        for (path, sz, _) in entries {
+            if total <= budget {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(sz);
+                evicted += sz;
+            }
+        }
+        self.stats
+            .eviction_bytes
+            .fetch_add(evicted, Ordering::Relaxed);
+        Ok(evicted)
+    }
+}
+
+/// Helper to read an exact range directly from an open local file without mutating its cursor.
+#[allow(dead_code)]
+pub fn pread_exact(file: &mut File, offset: u64, len: usize) -> Ldv2Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}

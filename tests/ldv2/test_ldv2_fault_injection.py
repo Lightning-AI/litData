@@ -1,0 +1,210 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+"""Fault-injection, concurrency, Peterson-barrier GC, and NodeCache self-healing tests for LDV2."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+pytest.importorskip("_litdata_rs")
+
+import litdata as ld
+from litdata.ldv2 import (
+    BranchDeletedError,
+    GcAbortedError,
+    ReaderLease,
+    SnapshotBeingGarbageCollectedError,
+    VerificationError,
+)
+
+
+def _rows(start: int, count: int) -> list[dict[str, Any]]:
+    return [{"id": i, "val": np.float32(i * 1.5)} for i in range(start, start + count)]
+
+
+def test_concurrent_cas_append_auto_rebase(tmp_path: Path) -> None:
+    """Spawns concurrent threads appending to `main`; CAS auto-rebase MUST preserve EVERY row with zero loss!"""
+    uri = str(tmp_path / "cas_race")
+    repo = ld.DatasetRepo(uri)
+    repo.optimize(None, _rows(0, 20), chunk_size=10, message="init")
+
+    def _worker(worker_idx: int) -> str:
+        r = ld.DatasetRepo(uri)
+        base = 1000 * (worker_idx + 1)
+        snap = r.branch("main").append(_rows(base, 15), chunk_size=15, message=f"w{worker_idx}")
+        return snap.id
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_worker, i) for i in range(4)]
+        for f in futs:
+            f.result()
+
+    final = repo.branch("main").snapshot()
+    assert final.total_rows == 20 + 4 * 15
+    all_ids = [r["id"] for r in final.stream(columns=["id"])]
+    expected = set(range(20))
+    for w in range(4):
+        expected |= set(range(1000 * (w + 1), 1000 * (w + 1) + 15))
+    assert set(all_ids) == expected
+    assert repo.verify("main", deep=True).ok
+
+
+def test_deleted_branch_mid_tx_raises_branch_deleted_error(tmp_path: Path) -> None:
+    """Deleting a branch after opening a handle triggers BranchDeletedError on commit."""
+    uri = str(tmp_path / "del_branch")
+    repo = ld.DatasetRepo(uri)
+    repo.optimize(None, _rows(0, 10), chunk_size=10)
+    b = repo.create_branch("ephemeral", source="main")
+
+    # Delete the branch out from under `b`
+    repo.delete_branch("ephemeral")
+    with pytest.raises(BranchDeletedError):
+        b.rename_columns({"val": "val2"})
+
+
+def test_gc_fail_closed_on_heartbeat_without_born(tmp_path: Path) -> None:
+    """Contract 2 §3: an orphaned `.hb` file without its paired `.born` MUST abort GC fail-closed (`GcAbortedError`)."""
+    uri = str(tmp_path / "gc_hb_orphan")
+    repo = ld.DatasetRepo(uri)
+    repo.optimize(None, _rows(0, 10), chunk_size=10)
+    store = repo._get_store()
+
+    # Inject a lone `.hb` lease without matching `.born`
+    store.put(
+        "leases/writers/corrupt-tx-1.hb",
+        json.dumps({"tx_id": "corrupt-tx-1", "heartbeat_unix_ms": int(time.time() * 1000)}).encode(),
+        True,
+    )
+    with pytest.raises(GcAbortedError):
+        repo.gc(retention_hours=0.0, min_retained_snapshots=1)
+
+
+def test_gc_peterson_barrier_reader_lease_and_tombstone_race(tmp_path: Path) -> None:
+    """Verifies Peterson barrier: active `gc/tombstone-*` aborts new `ReaderLease` cleanly."""
+    uri = str(tmp_path / "peterson_race")
+    repo = ld.DatasetRepo(uri)
+    s1 = repo.optimize(None, _rows(0, 10), chunk_size=10)
+    store = repo._get_store()
+
+    # Simulate GC having published Phase-1 tombstone for s1
+    store.put(
+        "gc/tombstone-sim.json",
+        json.dumps({"gc_tx": "gc-sim", "candidate_snapshots": [s1.id]}).encode(),
+        True,
+    )
+    with pytest.raises(SnapshotBeingGarbageCollectedError):
+        ReaderLease(store, s1.id, job_id="job-1", background_heartbeat=False).acquire()
+
+    # Clean up simulated tombstone; acquiring lease now succeeds cleanly!
+    store.delete("gc/tombstone-sim.json")
+    with ReaderLease(store, s1.id, job_id="job-2", background_heartbeat=False) as rl:
+        rl.assert_valid_before_mutation()
+
+
+def test_gc_reclaims_unreferenced_objects_and_preserves_tags_leases_and_v1(tmp_path: Path) -> None:
+    """Full two-phase GC sweep: deletes expired unreferenced snapshots/chunks, preserves tags/active leases/v1 files."""
+    uri = str(tmp_path / "gc_sweep")
+    repo = ld.DatasetRepo(uri)
+
+    # Create s1 (tagged), s2 (will be unreferenced after overwrite), s3 (HEAD on main)
+    s1 = repo.optimize(None, _rows(0, 10), chunk_size=10, message="s1")
+    repo.create_tag("keep-s1", ref=s1)
+
+    # Overwrite main with s2 (pinned by ReaderLease), then s3_dead (expired), then s4_head (HEAD)
+    s2 = repo.optimize(None, _rows(100, 10), chunk_size=10, mode="overwrite", message="s2")
+    s3_dead = repo.optimize(None, _rows(200, 10), chunk_size=10, mode="overwrite", message="s3-dead")
+    s4_head = repo.optimize(None, _rows(300, 10), chunk_size=10, mode="overwrite", message="s4-head")
+
+    # Place v1 legacy files + profiles/* to ensure GC NEVER deletes them!
+    store = repo._get_store()
+    store.put("index.json", b'{"chunks": []}', False)
+    store.put("profiles/default.json", b'{"preset": "nvme"}', False)
+    # Place an old orphan chunk directly in chunks/00/
+    orphan_path = tmp_path / "gc_sweep" / "chunks" / "00" / f"{'00' * 16}.ld2"
+    orphan_path.parent.mkdir(parents=True, exist_ok=True)
+    orphan_path.write_bytes(b"orphan-garbage")
+    # Backdate mtime of s3_dead snapshot & orphan chunk so retention/grace window triggers cleanly
+    old_ts = time.time() - 48 * 3600
+    os.utime(orphan_path, (old_ts, old_ts))
+    os.utime(tmp_path / "gc_sweep" / "snapshots" / f"{s3_dead.id}.ldm", (old_ts, old_ts))
+    # Also backdate s3_dead's chunk(s)
+    s3_entries = s3_dead._load_base_page(0)
+    s3_chunk_hex = s3_entries[0]["chunk_uuid_hex"]
+    s3_chunk_file = tmp_path / "gc_sweep" / "chunks" / s3_chunk_hex[:2] / f"{s3_chunk_hex}.ld2"
+    os.utime(s3_chunk_file, (old_ts, old_ts))
+
+    # Hold an active ReaderLease on s2 during GC!
+    with ReaderLease(store, s2.id, job_id="active-trainer", background_heartbeat=False):
+        report = repo.gc(
+            retention_hours=0.0,
+            min_retained_snapshots=1,
+            orphan_grace_hours=1.0,
+            dry_run=False,
+            cooldown_secs=0.0,
+        )
+
+    # s1 (tag), s2 (active ReaderLease), and s4_head (main branch) MUST ALL survive!
+    assert s1.id in report.live_snapshots
+    assert s2.id in report.live_snapshots
+    assert s4_head.id in report.live_snapshots
+    # s3_dead and its chunk + orphan chunk MUST be reclaimed!
+    assert f"snapshots/{s3_dead.id}.ldm" in report.deleted_snapshots
+    assert not (tmp_path / "gc_sweep" / "snapshots" / f"{s3_dead.id}.ldm").exists()
+    assert not s3_chunk_file.exists()
+    assert not orphan_path.exists()
+
+    # Preserved control & v1 files MUST remain intact!
+    assert (tmp_path / "gc_sweep" / "index.json").exists()
+    assert (tmp_path / "gc_sweep" / "profiles" / "default.json").exists()
+    assert (tmp_path / "gc_sweep" / "HEAD").exists()
+    assert repo.verify("main", deep=True).ok
+    assert repo.verify(s1.id, deep=True).ok
+    assert repo.verify(s2.id, deep=True).ok
+
+
+def test_corruption_detection_and_node_cache_self_healing(tmp_path: Path) -> None:
+    """Verifies deep chunk verification catches bit flips and NodeCache heals corrupted blocks."""
+    # Part 1: Local chunk bit-rot detection
+    local_uri = str(tmp_path / "corrupt_local")
+    repo_local = ld.DatasetRepo(local_uri)
+    repo_local.optimize(None, _rows(0, 30), chunk_size=30)
+    chunk_file = next((tmp_path / "corrupt_local" / "chunks").rglob("*.ld2"))
+    raw = bytearray(chunk_file.read_bytes())
+    raw[80] ^= 0xFF  # Flip payload byte -> breaks stripe CRC!
+    chunk_file.write_bytes(bytes(raw))
+    with pytest.raises((VerificationError, ValueError, RuntimeError)):
+        repo_local.verify("main", deep=True)
+
+    # Part 2: Hybrid NodeCache bit-rot self-healing on `memory://` cloud backend!
+    mem_uri = f"memory://heal-{uuid.uuid4().hex}"
+    cache_dir = tmp_path / "node_cache"
+    repo_mem = ld.DatasetRepo(mem_uri, cache_dir=str(cache_dir), cache_block_size=4096)
+    s = repo_mem.optimize(None, _rows(0, 40), chunk_size=20)
+
+    # First read populates NodeCache
+    first = s.take([0, 39], columns=["id", "val"])
+    assert first["id"] == [0, 39]
+
+    # Locate cached `.ldcb` files inside cache_dir and corrupt EVERY ONE of them on disk!
+    blk_files = list(cache_dir.rglob("*.ldcb"))
+    assert len(blk_files) > 0, "Expected NodeCache to have materialized `.ldcb` files"
+    for bf in blk_files:
+        bdata = bytearray(bf.read_bytes())
+        bdata[0] ^= 0xAA  # Flip first byte -> breaks trailing 16B LDCB xxHash3-64 CRC!
+        bf.write_bytes(bytes(bdata))
+
+    # Next read MUST transparently detect CRC mismatch, auto-evict, re-fetch from memory:// store, and succeed!
+    second = s.take([0, 39], columns=["id", "val"])
+    assert second == first
+    stats = repo_mem.cache_stats()
+    assert stats is not None
+    assert stats["cache_corrupt_evictions"] >= 1, f"Expected NodeCache to heal corruption, stats={stats}"

@@ -6,16 +6,22 @@ on:
     paths:
       - "rust/litdata-rs/**"
       - "src/litdata/_rust.py"
+      - "src/litdata/ldv2/**"
       - "src/litdata/streaming/rust_ingest.py"
       - "tests/streaming/test_rust_accel.py"
+      - "tests/ldv2/**"
+      - "tests/conformance/ldv2/**"
       - ".github/workflows/ci-rust.yml"
   pull_request:
     branches: [main]
     paths:
       - "rust/litdata-rs/**"
       - "src/litdata/_rust.py"
+      - "src/litdata/ldv2/**"
       - "src/litdata/streaming/rust_ingest.py"
       - "tests/streaming/test_rust_accel.py"
+      - "tests/ldv2/**"
+      - "tests/conformance/ldv2/**"
       - ".github/workflows/ci-rust.yml"
   workflow_dispatch:
 
@@ -184,14 +190,14 @@ jobs:
           print("litdata-rs wheel smoke test PASSED on", sys.version)
           PY
 
-      - name: Run full Rust parity test suite (GIL & Rust=0/1)
+      - name: Run full Rust parity & LDV2 test suite (GIL & Rust=0/1)
         if: matrix.python-version == '3.10' || matrix.python-version == '3.12' || matrix.python-version == '3.13' || matrix.python-version == '3.14'
         run: |
-          uv pip install -e . pytest torch pillow
+          uv pip install -e . pytest torch pillow cryptography
           if python -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
             uv pip install zstd
           fi
-          LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py
+          LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py tests/conformance/ldv2/ tests/ldv2/
           LITDATA_USE_RUST=0 pytest -q tests/streaming/test_rust_accel.py
 
   build-and-test-native:
@@ -296,14 +302,14 @@ jobs:
           print("litdata-rs wheel smoke test PASSED on", sys.version)
           PY
 
-      - name: Run full Rust parity test suite
+      - name: Run full Rust parity & LDV2 test suite
         if: (matrix.os == 'macos-26' && (matrix.python-version == '3.12' || matrix.python-version == '3.13')) || (matrix.os == 'windows-2025' && matrix.python-version == '3.12')
         run: |
-          uv pip install -e . pytest torch pillow
+          uv pip install -e . pytest torch pillow cryptography
           if "${{ steps.py.outputs.exe }}" -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
             uv pip install zstd
           fi
-          LITDATA_USE_RUST=1 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py
+          LITDATA_USE_RUST=1 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py tests/conformance/ldv2/ tests/ldv2/
           LITDATA_USE_RUST=0 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py
 
       - name: Upload wheel artifact
