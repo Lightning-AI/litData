@@ -75,7 +75,7 @@ impl CacheStats {
 }
 
 #[cfg(not(target_os = "linux"))]
-const NON_LINUX_LOCK_SHARDS: usize = 64;
+const NON_LINUX_LOCK_SHARDS: usize = 16;
 
 /// Striped process-local fallback locks used alongside sharded `File::lock` on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
@@ -253,8 +253,14 @@ impl NodeCache {
     }
 
     /// Reads and verifies a cached `.ldcb` file (trailing 16B `LDCB` + `xxHash3-64` footer).
-    /// Returns `Ok(Some(payload))` on hit, `Ok(None)` on miss or corrupted entry (auto-unlinking corrupt file).
-    fn read_verified_entry(&self, path: &Path) -> Ldv2Result<Option<Vec<u8>>> {
+    /// When `expected_len` is `Some(n)`, entries with a different payload length are treated as
+    /// corrupt and evicted automatically.
+    /// Returns `Ok(Some(payload))` on hit, `Ok(None)` on miss or corrupted entry.
+    fn read_verified_entry(
+        &self,
+        path: &Path,
+        expected_len: Option<usize>,
+    ) -> Ldv2Result<Option<Vec<u8>>> {
         let mut f = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -270,11 +276,21 @@ impl NodeCache {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
+        let payload_len = len - CACHE_FOOTER_SIZE;
+        if let Some(exp) = expected_len {
+            if payload_len != exp {
+                drop(f);
+                let _ = fs::remove_file(path);
+                self.stats
+                    .cache_corrupt_evictions
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+        }
         let mut buf = vec![0u8; len];
         f.read_exact(&mut buf)?;
         let mtime = meta.modified().ok();
         drop(f);
-        let payload_len = len - CACHE_FOOTER_SIZE;
         let footer = &buf[payload_len..];
         let magic = &footer[0..4];
         let ver_flags = u32::from_le_bytes(footer[4..8].try_into().unwrap());
@@ -304,6 +320,11 @@ impl NodeCache {
 
     /// Atomically publishes `payload` with trailing 16B `LDCB` `xxHash3-64` footer via `.tmp.<pid>.<nonce>` -> `rename()`.
     fn write_entry_atomic(&self, path: &Path, payload: &[u8]) -> Ldv2Result<()> {
+        let entry_sz = (payload.len() + CACHE_FOOTER_SIZE) as u64;
+        // Skip caching single objects larger than the entire cache budget (avoids write-then-self-evict thrash).
+        if self.max_bytes > 0 && entry_sz > self.max_bytes {
+            return Ok(());
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -328,20 +349,27 @@ impl NodeCache {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }
-        let entry_sz = (payload.len() + CACHE_FOOTER_SIZE) as u64;
         let approx = self.approx_bytes.fetch_add(entry_sz, Ordering::Relaxed) + entry_sz;
         let ops = self.write_ops.fetch_add(1, Ordering::Relaxed) + 1;
         if self.max_bytes > 0 && (approx > self.max_bytes || ops.is_multiple_of(64)) {
-            let _ = self.evict(None);
+            let _ = self.evict_preserving(None, Some(path));
         }
         Ok(())
+    }
+
+    /// Directly stores a verified payload into the cache under `cache_key` (used after remote
+    /// integrity/AEAD verification succeeds so unverified bytes never poison the cache).
+    pub fn put_verified_exact(&self, cache_key: &str, payload: &[u8]) -> Ldv2Result<()> {
+        let key_hash = blake3_128(cache_key.as_bytes());
+        let path = self.entry_path(&key_hash);
+        self.write_entry_atomic(&path, payload)
     }
 
     /// Lock-free verified lookup of a cached entry without fetching on miss.
     pub fn try_get_exact(&self, cache_key: &str) -> Ldv2Result<Option<Vec<u8>>> {
         let key_hash = blake3_128(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
-        if let Some(hit) = self.read_verified_entry(&path)? {
+        if let Some(hit) = self.read_verified_entry(&path, None)? {
             self.stats
                 .cache_hit_bytes
                 .fetch_add(hit.len() as u64, Ordering::Relaxed);
@@ -360,7 +388,7 @@ impl NodeCache {
         let path = self.entry_path(&key_hash);
 
         // Lock-free fast path
-        if let Some(hit) = self.read_verified_entry(&path)? {
+        if let Some(hit) = self.read_verified_entry(&path, None)? {
             self.stats
                 .cache_hit_bytes
                 .fetch_add(hit.len() as u64, Ordering::Relaxed);
@@ -370,7 +398,7 @@ impl NodeCache {
         // Single-flight stripe lock
         let _guard = acquire_stripes(&self.flight_lock_path, vec![stripe_index(&key_hash)])?;
         // Double-check after acquiring lock (another process/thread may have just populated it!)
-        if let Some(hit) = self.read_verified_entry(&path)? {
+        if let Some(hit) = self.read_verified_entry(&path, None)? {
             self.stats
                 .duplicate_fetches_prevented
                 .fetch_add(1, Ordering::Relaxed);
@@ -421,12 +449,15 @@ impl NodeCache {
             blk_keys.push((b, k));
         }
 
-        // Fast pass: check which blocks are missing
+        // Fast pass: check which blocks are missing (validate exact expected block length!)
         let mut results: Vec<Option<Vec<u8>>> = vec![None; num_blks];
         let mut missing_indices = Vec::new();
         for i in 0..num_blks {
+            let b_start = blk_keys[i].0 * bs;
+            let b_end = ((blk_keys[i].0 + 1) * bs).min(total_len);
+            let exp_len = (b_end - b_start) as usize;
             let p = self.entry_path(&blk_hashes[i]);
-            if let Some(bytes) = self.read_verified_entry(&p)? {
+            if let Some(bytes) = self.read_verified_entry(&p, Some(exp_len))? {
                 self.stats
                     .cache_hit_bytes
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -447,8 +478,11 @@ impl NodeCache {
             // Re-check under lock and coalesce contiguous missing runs
             let mut still_missing = Vec::new();
             for &i in &missing_indices {
+                let b_start = blk_keys[i].0 * bs;
+                let b_end = ((blk_keys[i].0 + 1) * bs).min(total_len);
+                let exp_len = (b_end - b_start) as usize;
                 let p = self.entry_path(&blk_hashes[i]);
-                if let Some(bytes) = self.read_verified_entry(&p)? {
+                if let Some(bytes) = self.read_verified_entry(&p, Some(exp_len))? {
                     self.stats
                         .duplicate_fetches_prevented
                         .fetch_add(1, Ordering::Relaxed);
@@ -511,6 +545,11 @@ impl NodeCache {
             let b_start = blk_keys[i].0 * bs;
             let slice_start = start.saturating_sub(b_start) as usize;
             let slice_end = (end - b_start).min(blk.len() as u64) as usize;
+            if slice_start > slice_end || slice_end > blk.len() {
+                return Err(Ldv2Error::Corruption(
+                    "cached block length shorter than requested slice".into(),
+                ));
+            }
             out.extend_from_slice(&blk[slice_start..slice_end]);
         }
         Ok(out)
@@ -519,6 +558,14 @@ impl NodeCache {
     /// Crash-safe open-fd LRU/mtime eviction down to `self.max_bytes` (or explicit `target_bytes`).
     /// Never removes `.tmp.<pid>.*` files younger than 1 hour or owned by a live PID!
     pub fn evict(&self, target_bytes: Option<u64>) -> Ldv2Result<u64> {
+        self.evict_preserving(target_bytes, None)
+    }
+
+    fn evict_preserving(
+        &self,
+        target_bytes: Option<u64>,
+        preserve: Option<&Path>,
+    ) -> Ldv2Result<u64> {
         let budget = target_bytes.unwrap_or(self.max_bytes);
         let now = SystemTime::now();
         let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
@@ -548,7 +595,13 @@ impl NodeCache {
                         .split('.')
                         .next()
                         .and_then(|s| s.parse::<i32>().ok())
-                        .is_some_and(|pid| unsafe { libc::kill(pid, 0) == 0 });
+                        .filter(|&pid| pid > 0)
+                        .is_some_and(|pid| {
+                            let rc = unsafe { libc::kill(pid, 0) };
+                            rc == 0
+                                || std::io::Error::last_os_error().raw_os_error()
+                                    == Some(libc::EPERM)
+                        });
                     #[cfg(not(unix))]
                     let alive = {
                         let _ = rest;
@@ -579,6 +632,9 @@ impl NodeCache {
         for (path, sz, _) in entries {
             if total <= budget {
                 break;
+            }
+            if preserve.is_some_and(|p| p == path) {
+                continue;
             }
             if fs::remove_file(&path).is_ok() {
                 total = total.saturating_sub(sz);

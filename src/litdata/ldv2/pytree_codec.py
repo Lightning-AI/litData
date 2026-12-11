@@ -76,7 +76,21 @@ def _looks_like_existing_file(s: str) -> bool:
     return os.path.isfile(s)
 
 
-def _is_native_list(val: list[Any]) -> bool:
+def _is_materializable_file_path(s: str, ser_map: dict[str, Serializer] | None) -> bool:
+    """Return True iff ``s`` is an existing file claimed by a non-string, non-pickle serializer."""
+    if not _looks_like_existing_file(s):
+        return False
+    if ser_map is None:
+        return False
+    for ser_name, serializer in ser_map.items():
+        if ser_name in ("str", "pickle"):
+            continue
+        if serializer.can_serialize(s):
+            return True
+    return False
+
+
+def _is_native_list(val: list[Any], ser_map: dict[str, Serializer] | None = None) -> bool:
     if not val:
         return True
     first = val[0]
@@ -92,18 +106,22 @@ def _is_native_list(val: list[Any]) -> bool:
     if isinstance(first, (float, np.floating)):
         return all(isinstance(x, (float, np.floating, int, np.integer)) and not isinstance(x, bool) for x in val)
     if isinstance(first, str):
-        return all(isinstance(x, str) and not _looks_like_existing_file(x) for x in val)
+        return all(isinstance(x, str) and not _is_materializable_file_path(x, ser_map) for x in val)
     if isinstance(first, (bytes, bytearray, memoryview)):
         return all(isinstance(x, (bytes, bytearray, memoryview)) for x in val)
     return False
 
 
-def _is_native_v2_value(val: Any, custom_serializers: list[Serializer]) -> bool:
+def _is_native_v2_value(
+    val: Any,
+    custom_serializers: list[Serializer],
+    ser_map: dict[str, Serializer] | None = None,
+) -> bool:
     if val is None:
         return True
     if custom_serializers:
-        for ser in custom_serializers:
-            if ser.can_serialize(val):
+        for serializer in custom_serializers:
+            if serializer.can_serialize(val):
                 return False
     if isinstance(val, (bool, np.bool_)):
         return True
@@ -114,11 +132,11 @@ def _is_native_v2_value(val: Any, custom_serializers: list[Serializer]) -> bool:
     if isinstance(val, (bytes, bytearray, memoryview)):
         return True
     if isinstance(val, str):
-        return not _looks_like_existing_file(val)
+        return not _is_materializable_file_path(val, ser_map)
     if isinstance(val, np.ndarray):
         return val.ndim >= 1 and val.dtype in _NATIVE_NP_DTYPES
     if isinstance(val, list):
-        return _is_native_list(val)
+        return _is_native_list(val, ser_map)
     return False
 
 
@@ -128,10 +146,10 @@ def _custom_serializer_list(serializers: dict[str, Serializer] | None) -> list[S
     from litdata.streaming.serializers import _SERIALIZERS
 
     out: list[Serializer] = []
-    for k, ser in serializers.items():
+    for k, serializer in serializers.items():
         default_ser = _SERIALIZERS.get(k)
-        if default_ser is None or type(ser) is not type(default_ser):
-            out.append(ser)
+        if default_ser is None or type(serializer) is not type(default_ser):
+            out.append(serializer)
     return out
 
 
@@ -144,47 +162,46 @@ class _MaterializedTaggedValue:
         self.tagged_bytes = tagged_bytes
 
 
-def materialize_ephemeral_paths(
-    item: Any,
-    *,
-    serializers: dict[str, Serializer] | None = None,
-    allow_pickle: bool = False,
-) -> Any:
-    """Eagerly read & serialize any existing local file path strings inside ``item``.
+def _contains_materialized(obj: Any) -> bool:
+    if isinstance(obj, _MaterializedTaggedValue):
+        return True
+    t = type(obj)
+    if t is dict:
+        return any(_contains_materialized(v) for v in obj.values())
+    if t is list or t is tuple:
+        return any(_contains_materialized(v) for v in obj)
+    return False
 
-    Called at ``V2ChunkSink._add_item`` time so background downloaded-input deletion
-    (``delete_cached_files=True``) cannot unlink a file before ``_flush_chunk`` runs.
-    """
+
+def _materialize_walk(item: Any, ser_map: dict[str, Serializer]) -> Any:
     if isinstance(item, str):
-        if _looks_like_existing_file(item):
-            from litdata.streaming.serializers import _get_serializers
-
-            ser_map = _get_serializers(serializers, allow_pickle=allow_pickle)
+        if _is_materializable_file_path(item, ser_map):
             return _MaterializedTaggedValue(_serialize_one_tagged(item, ser_map))
         return item
-    if type(item) is dict:
+    t = type(item)
+    if t is dict:
         out_d: dict[Any, Any] | None = None
         for k, v in item.items():
-            mv = materialize_ephemeral_paths(v, serializers=serializers, allow_pickle=allow_pickle)
+            mv = _materialize_walk(v, ser_map)
             if mv is not v:
                 if out_d is None:
                     out_d = dict(item)
                 out_d[k] = mv
         return out_d if out_d is not None else item
-    if type(item) is tuple:
+    if t is tuple:
         changed = False
         new_items = []
         for v in item:
-            mv = materialize_ephemeral_paths(v, serializers=serializers, allow_pickle=allow_pickle)
+            mv = _materialize_walk(v, ser_map)
             if mv is not v:
                 changed = True
             new_items.append(mv)
         return tuple(new_items) if changed else item
-    if type(item) is list:
+    if t is list:
         changed = False
         new_items = []
         for v in item:
-            mv = materialize_ephemeral_paths(v, serializers=serializers, allow_pickle=allow_pickle)
+            mv = _materialize_walk(v, ser_map)
             if mv is not v:
                 changed = True
             new_items.append(mv)
@@ -192,16 +209,62 @@ def materialize_ephemeral_paths(
     return item
 
 
+def materialize_ephemeral_paths(
+    item: Any,
+    *,
+    serializers: dict[str, Serializer] | None = None,
+    allow_pickle: bool = False,
+    _ser_map: dict[str, Serializer] | None = None,
+) -> Any:
+    """Eagerly read & serialize any existing local media file path strings inside ``item``.
+
+    Called at ``V2ChunkSink._add_item`` time so background downloaded-input deletion
+    (``delete_cached_files=True``) cannot unlink a file before ``_flush_chunk`` runs.
+    Plain file paths not claimed by any media/custom serializer (e.g. ``.csv``/``.txt``)
+    remain native UTF-8 strings.
+    """
+    if _ser_map is None:
+        from litdata.streaming.serializers import _get_serializers
+
+        _ser_map = _get_serializers(serializers, allow_pickle=allow_pickle)
+    return _materialize_walk(item, _ser_map)
+
+
+def _pack_tagged_blob(tag_str: str, payload: bytes) -> bytes:
+    tag = tag_str.encode("utf-8")
+    if len(tag) > 0xFFFF:
+        raise ValueError(f"Serializer tag too long ({len(tag)} bytes)")
+    return struct.pack("<H", len(tag)) + tag + payload
+
+
 def _serialize_one_tagged(val: Any, ser_map: dict[str, Serializer]) -> bytes:
+    if val is None:
+        return _pack_tagged_blob("__ldv2_none", b"")
     if isinstance(val, _MaterializedTaggedValue):
         return val.tagged_bytes
-    for ser_name, ser in ser_map.items():
-        if ser.can_serialize(val):
-            blob, fmt = ser.serialize(val)
-            tag = (fmt or ser_name).encode("utf-8")
-            if len(tag) > 0xFFFF:
-                raise ValueError(f"Serializer tag too long ({len(tag)} bytes)")
-            return struct.pack("<H", len(tag)) + tag + bytes(blob)
+    if type(val) in (dict, list, tuple) and _contains_materialized(val):
+        buf = bytearray()
+        if type(val) is dict:
+            buf.append(ord("D"))
+            buf.extend(struct.pack("<I", len(val)))
+            for k, v in val.items():
+                kb = _serialize_one_tagged(k, ser_map)
+                vb = _serialize_one_tagged(v, ser_map)
+                buf.extend(struct.pack("<II", len(kb), len(vb)))
+                buf.extend(kb)
+                buf.extend(vb)
+        else:
+            buf.append(ord("L") if type(val) is list else ord("T"))
+            buf.extend(struct.pack("<I", len(val)))
+            for elem in val:
+                eb = _serialize_one_tagged(elem, ser_map)
+                buf.extend(struct.pack("<I", len(eb)))
+                buf.extend(eb)
+        return _pack_tagged_blob("__ldv2_hetero", bytes(buf))
+    for ser_name, serializer in ser_map.items():
+        if serializer.can_serialize(val):
+            blob, fmt = serializer.serialize(val)
+            return _pack_tagged_blob(fmt or ser_name, bytes(blob))
     raise ValueError(f"The provided item isn't serializable: {val!r} (type={type(val).__name__})")
 
 
@@ -259,7 +322,7 @@ def _pack_column_values(
         return values, None
 
     # 1. Pure LDV2-native check (must also be type-consistent across rows, e.g. no int+str mix)
-    if all(_is_native_v2_value(v, custom_serializers) for v in non_null):
+    if all(_is_native_v2_value(v, custom_serializers, ser_map) for v in non_null):
         # Verify rows won't clash on Python type category (e.g. int mixed with str or ndarray rank mismatch)
         kinds = set()
         ndims = set()
@@ -335,7 +398,7 @@ def pack_samples_for_v2(
         for v in d.values():
             if isinstance(v, (dict, tuple)):
                 return True
-            if isinstance(v, list) and not _is_native_list(v):
+            if isinstance(v, list) and not _is_native_list(v, ser_map):
                 return True
         return False
 
@@ -488,14 +551,58 @@ class PyTreeRowDecoder:
             from litdata.streaming.serializers import _get_serializers
 
             self._ser_map = _get_serializers(self._serializers, allow_pickle=self._allow_pickle)
-        key = data_format.split(":", 1)[0]
+        # Mirror PyTreeLoader._data_format_to_key: prefer subtype override after `:` when registered,
+        # otherwise use prefix before `:`, plus alias TIFFSerializer's `"tiff"` format tag to `"tifffile"`.
+        if ":" in data_format:
+            prefix, sub_type = data_format.split(":", 1)
+            key = sub_type if sub_type in self._ser_map else prefix
+        else:
+            key = data_format
+        if key not in self._ser_map and key == "tiff" and "tifffile" in self._ser_map:
+            key = "tifffile"
         base = self._ser_map.get(key)
         if base is None:
             raise KeyError(f"Unknown LitData serializer format {data_format!r} (key={key!r})")
-        ser = copy(base)
-        ser.setup(data_format)
-        self._configured[data_format] = ser
-        return ser
+        serializer = copy(base)
+        serializer.setup(data_format)
+        self._configured[data_format] = serializer
+        return serializer
+
+    def _decode_hetero(self, payload: bytes) -> Any:
+        mv = memoryview(payload)
+        if len(mv) < 5:
+            raise ValueError("Corrupt heterogeneous tagged container")
+        kind = chr(mv[0])
+        count = struct.unpack_from("<I", mv, 1)[0]
+        off = 5
+        if kind == "D":
+            out_d: dict[Any, Any] = {}
+            for _ in range(count):
+                if off + 8 > len(mv):
+                    raise ValueError("Truncated heterogeneous dict entry")
+                klen, vlen = struct.unpack_from("<II", mv, off)
+                off += 8
+                if off + klen + vlen > len(mv):
+                    raise ValueError("Truncated heterogeneous dict payload")
+                k = self._decode_tagged(mv[off : off + klen])
+                off += klen
+                v = self._decode_tagged(mv[off : off + vlen])
+                off += vlen
+                out_d[k] = v
+            return out_d
+        if kind in ("L", "T"):
+            items: list[Any] = []
+            for _ in range(count):
+                if off + 4 > len(mv):
+                    raise ValueError("Truncated heterogeneous sequence entry")
+                elen = struct.unpack_from("<I", mv, off)[0]
+                off += 4
+                if off + elen > len(mv):
+                    raise ValueError("Truncated heterogeneous sequence payload")
+                items.append(self._decode_tagged(mv[off : off + elen]))
+                off += elen
+            return tuple(items) if kind == "T" else items
+        raise ValueError(f"Unknown heterogeneous container kind {kind!r}")
 
     def _decode_tagged(self, raw: bytes | bytearray | memoryview | None) -> Any:
         if raw is None:
@@ -508,6 +615,10 @@ class PyTreeRowDecoder:
             raise ValueError("Corrupt tagged serialized cell (truncated tag)")
         fmt = bytes(mv[2 : 2 + tag_len]).decode("utf-8")
         payload = bytes(mv[2 + tag_len :])
+        if fmt == "__ldv2_none":
+            return None
+        if fmt == "__ldv2_hetero":
+            return self._decode_hetero(payload)
         return self._get_ser(fmt).deserialize(payload)
 
     @staticmethod

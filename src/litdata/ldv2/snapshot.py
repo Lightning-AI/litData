@@ -13,7 +13,7 @@ import numpy as np
 
 from litdata.ldv2._helpers import _ZERO_HASH_HEX, _uuid_list_to_hex, rs
 from litdata.ldv2.exceptions import VerificationError
-from litdata.ldv2.types import COL_SCHEMA_FLAG_TOMBSTONED, TYPE_FIXED_TENSOR, decode_rust_column
+from litdata.ldv2.types import COL_SCHEMA_FLAG_TOMBSTONED, TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR, decode_rust_column
 
 if TYPE_CHECKING:
     from litdata.ldv2.repo import DatasetRepo
@@ -240,7 +240,7 @@ class Snapshot:
                 )
             for (logical_name, c_meta, _), raw_col in zip(base_cols_to_read, raw_cols):
                 target_tid = int(c_meta["logical_type_id"])
-                target_ed = int(c_meta["elem_dtype_id"]) if target_tid == TYPE_FIXED_TENSOR else None
+                target_ed = int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
                 out[logical_name] = decode_rust_column(raw_col, target_tid, target_ed)
 
         # 2. Read sidecar layer columns (verifying base_chunk_uuid + num_rows on EVERY read!)
@@ -282,7 +282,7 @@ class Snapshot:
                 )
             for (logical_name, c_meta, _), raw_col in zip(col_specs, s_raw_cols):
                 target_tid = int(c_meta["logical_type_id"])
-                target_ed = int(c_meta["elem_dtype_id"]) if target_tid == TYPE_FIXED_TENSOR else None
+                target_ed = int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
                 out[logical_name] = decode_rust_column(raw_col, target_tid, target_ed)
 
         return out

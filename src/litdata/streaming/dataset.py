@@ -1188,14 +1188,44 @@ class StreamingDataset(IterableDataset):
             raise ValueError("Window reads require the built-in array serializers.")
         if index >= len(self):
             raise IndexError("Unknown record index.")
-        raw_item = self._backend._delegate.read_global_index(
-            index,
-            serializers=None,
-            item_loader=getattr(self, "item_loader", None),
-        )
+        if fields is not None and len(fields) == 0:
+            return {}
+        delegate = self._backend._delegate
+        meta = delegate._ensure_chunk_index()
+        pytree_spec = meta.get("pytree_spec_json", "{}")
+        selected_fields = list(fields) if fields is not None else None
+        if selected_fields is not None and (not pytree_spec or pytree_spec == "{}") and not meta.get("dynamic_tokens"):
+            # Flat native LDV2 dict: project only the requested columns and single row (no wasted I/O).
+            from bisect import bisect_right
+
+            begins = meta["begins"]
+            chunk_idx = bisect_right(begins, index) - 1
+            local_row = index - begins[chunk_idx]
+            known_cols = set(meta.get("col_names", ()))
+            for k in selected_fields:
+                if k not in known_cols:
+                    raise KeyError(f"Unknown field {k!r}.")
+            p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_idx]
+            row_maps = meta.get("row_maps")
+            phys_row = row_maps[chunk_idx][local_row] if row_maps is not None else local_row
+            cols_dict = meta["snap"]._read_chunk_columns(
+                p_idx,
+                slot_idx,
+                ent,
+                selected_fields,
+                local_row_indices=[phys_row],
+                sidecar_page_cache=delegate._sidecar_page_cache,
+            )
+            raw_item: Any = {k: cols_dict[k][0] for k in selected_fields}
+        else:
+            raw_item = delegate.read_global_index(
+                index,
+                serializers=None,
+                item_loader=getattr(self, "item_loader", None),
+            )
         if not isinstance(raw_item, dict):
             raise ValueError("Window reads require dictionary records.")
-        selected = list(raw_item.keys()) if fields is None else list(fields)
+        selected = list(raw_item.keys()) if selected_fields is None else selected_fields
         out: dict[str, Any] = {}
         for k in selected:
             if k not in raw_item:

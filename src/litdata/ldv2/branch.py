@@ -246,7 +246,7 @@ class Branch:
                             if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == col_name:
                                 found = True
                                 cur_tid = int(c["logical_type_id"])
-                                if cur_tid == TYPE_FIXED_TENSOR:
+                                if cur_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR):
                                     cur_ed = int(c["elem_dtype_id"])
                                     if target_tid != cur_ed and target_tid not in SAFE_WIDENINGS.get(cur_ed, set()):
                                         raise SchemaEvolutionError(
@@ -520,13 +520,28 @@ class Branch:
                     raise ConcurrentCommitConflictError(
                         f"Branch {self.name!r} was force-reset or recreated; cannot auto-rebase"
                     )
-                # Verify base schema column_ids did not conflict
-                new_active = cur_snap._active_columns_by_name()
-                if set(col_ids.keys()) != {
-                    n
-                    for n, c in new_active.items()
-                    if int(cur_snap._resolution_by_logical_id()[int(c["logical_column_id"])]["layer_id"]) == 0
-                }:
+                # Verify base schema column identities, physical column_ids, and dtypes did not change
+                base_active = base_snap._active_columns_by_name()
+                base_res = base_snap._resolution_by_logical_id()
+                cur_active = cur_snap._active_columns_by_name()
+                cur_res = cur_snap._resolution_by_logical_id()
+
+                def _base_sig(
+                    active_map: dict[str, dict[str, Any]], res_map: dict[int, dict[str, Any]]
+                ) -> dict[str, tuple[Any, ...]]:
+                    sig: dict[str, tuple[Any, ...]] = {}
+                    for n, c in active_map.items():
+                        r = res_map[int(c["logical_column_id"])]
+                        if int(r["layer_id"]) == 0:
+                            sig[n] = (
+                                tuple(c["column_uuid"]),
+                                int(r["file_local_column_id"]),
+                                int(c["logical_type_id"]),
+                                int(c.get("elem_dtype_id", 0)),
+                            )
+                    return sig
+
+                if _base_sig(base_active, base_res) != _base_sig(cur_active, cur_res):
                     raise ConcurrentCommitConflictError(
                         "Concurrent base schema change prevents safe auto-rebase of append"
                     )
@@ -709,7 +724,15 @@ class Branch:
                 if existing_layer_meta is not None and target_chunks is not None:
                     for sd in schema_descs:
                         prev_c = existing_layer_cols_by_name[sd["name"]]
-                        if (
+                        if sd.get("_all_null"):
+                            # Subset chunk had all nulls/empty lists -> adopt existing column schema + nullability.
+                            sd["logical_type_id"] = int(prev_c["logical_type_id"])
+                            sd["elem_dtype_id"] = int(prev_c.get("elem_dtype_id", 0))
+                            sd["list_depth"] = int(prev_c.get("list_depth", 0))
+                            sd["shape"] = list(prev_c.get("shape", []))
+                            sd["flags"] = int(prev_c.get("flags", 0)) | COL_SCHEMA_FLAG_NULLABLE
+                            sd.pop("_all_null", None)
+                        elif (
                             int(sd["logical_type_id"]) != int(prev_c["logical_type_id"])
                             or int(sd["elem_dtype_id"]) != int(prev_c["elem_dtype_id"])
                             or list(sd.get("shape", [])) != list(prev_c.get("shape", []))
@@ -717,6 +740,10 @@ class Branch:
                             raise SchemaEvolutionError(
                                 f"Subset replace=True on layer {layer_name!r} changed schema of column {sd['name']!r}"
                             )
+                        else:
+                            # Untouched existing sidecars may still contain nulls -> preserve NULLABLE flag.
+                            prev_null = int(prev_c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE
+                            sd["flags"] = int(sd.get("flags", 0)) | prev_null
                 with schema_lock:
                     new_col_schemas = _merge_schema_descs(new_col_schemas, schema_descs)
 
@@ -866,17 +893,28 @@ class Branch:
                 for sd in new_col_schemas:
                     cname = sd["name"]
                     target_uuid = sidecar_col_uuids[cname]
+                    preserved_flags = int(sd["flags"])
                     if replace:
                         # Remove superseded entries sharing this column_uuid (keeps column_uuid unique + stable!)
                         # and tombstone any other remaining active column of the same name.
                         kept_cols = []
+                        removed_uu_lcids: set[int] = set()
                         for c in new_root["schema"]["columns"]:
                             if list(c["column_uuid"]) == target_uuid:
+                                removed_uu_lcids.add(int(c["logical_column_id"]))
+                                if target_chunks is not None:
+                                    preserved_flags |= int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE
                                 continue
                             if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == cname:
                                 c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
                             kept_cols.append(c)
                         new_root["schema"]["columns"] = kept_cols
+                        if removed_uu_lcids:
+                            new_root["resolution"] = [
+                                r
+                                for r in new_root.get("resolution", [])
+                                if int(r["logical_column_id"]) not in removed_uu_lcids
+                            ]
                     lcid = next_cid
                     next_cid += 1
                     new_root["schema"]["columns"].append(
@@ -886,7 +924,7 @@ class Branch:
                             "name": cname,
                             "logical_type_id": sd["logical_type_id"],
                             "elem_dtype_id": sd["elem_dtype_id"],
-                            "flags": sd["flags"],
+                            "flags": preserved_flags,
                             "list_depth": sd["list_depth"],
                             "shape": sd["shape"],
                             "default_value_bytes": [],
@@ -951,7 +989,7 @@ class Branch:
         parent_v_entry = base_snap._view_entry(parent_view) if parent_view else None
 
         if isinstance(where, ColumnExpr):
-            req_cols = set(where.referenced_columns())
+            req_cols = set(where.referenced_columns()) | set(input_columns or [])
             pred_desc = where.describe()
         else:
             if not input_columns:
@@ -972,7 +1010,6 @@ class Branch:
             if int(res["layer_id"]) == 0:
                 flid_to_base_name[int(res["file_local_column_id"])] = cname
 
-        store = self._repo._get_store()
         tx_id = uuid.uuid4().hex
         has_weights = weights is not None
 
@@ -1058,7 +1095,7 @@ class Branch:
                 else:
                     ldsv_bytes, ldsv_hash_hex = rs.ldv2_encode_ldsv_page(json.dumps(surviving_chunks), has_weights)
                     vp_path = f"selections/{view_name}/{ldsv_hash_hex}.lds"
-                    store.put(vp_path, ldsv_bytes, False)
+                    self._repo._get_store().put(vp_path, ldsv_bytes, False)
                     new_ca_keys.append(vp_path)
                     view_page_hashes.append(_hex_to_uuid_list(ldsv_hash_hex))
 

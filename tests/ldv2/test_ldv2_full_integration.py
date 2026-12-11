@@ -555,13 +555,15 @@ def test_ldv2_resolve_dir_bypasses_fuse_and_refreshes_creds(monkeypatch: pytest.
         }
 
     monkeypatch.setattr(streaming_client, "_login_and_get_temp_bucket_credentials", fake_temp_creds)
-    opts, refresh_at = r1._build_store_options()
+    opts, refresh_at, hard_expiry = r1._build_store_options()
     assert opts["aws_access_key_id"] == "test-secret-r2-access-key"
     assert opts["endpoint"] == "https://test-account-123.r2.cloudflarestorage.com"
     assert opts["region"] == "auto"
     assert opts["virtual_hosted_style_request"] == "false"
     assert refresh_at is not None
     assert refresh_at > 0
+    assert hard_expiry is not None
+    assert hard_expiry > refresh_at
 
     # 6. Local NVMe path passes check_write_safety()
     r_nvme = DatasetRepo(str(tmp_path / "nvme_ok"))

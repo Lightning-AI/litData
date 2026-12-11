@@ -1229,7 +1229,7 @@ Use it when you want to train or prototype on JPEGs, masks, audio, JSONL, etc. *
 
 | | `StreamingRawDataset` | `StreamingDataset` (optimized) |
 |--|----------------------|--------------------------------|
-| Prep | None — point at a folder | One-time `optimize` → `chunk-*.bin` + `index.json` |
+| Prep | None — point at a folder | One-time `optimize` → LDV2 (`.ld2` + `LDSM` by default, or `format="v1"` `chunk-*.bin` + `index.json`) |
 | Item | **Raw file `bytes`** (you decide how to decode) | Deserialized samples (dict/tensor/…) |
 | I/O | Fully async, batched downloads + retries | Chunk prefetch / cache pipeline |
 | Loader | `torch.utils.data.DataLoader` | Prefer `StreamingDataLoader` (shuffle, resume) |

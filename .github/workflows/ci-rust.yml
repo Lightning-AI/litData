@@ -15,6 +15,9 @@ on:
       - "src/litdata/streaming/dataset_update.py"
       - "src/litdata/streaming/rust_ingest.py"
       - "src/litdata/streaming/serializers.py"
+      - "src/litdata/streaming/elastic.py"
+      - "src/litdata/streaming/item_loader.py"
+      - "src/litdata/pipeline/packing.py"
       - "src/litdata/processing/writer_backend.py"
       - "src/litdata/processing/data_processor.py"
       - "src/litdata/processing/functions.py"
@@ -41,6 +44,9 @@ on:
       - "src/litdata/streaming/dataset_update.py"
       - "src/litdata/streaming/rust_ingest.py"
       - "src/litdata/streaming/serializers.py"
+      - "src/litdata/streaming/elastic.py"
+      - "src/litdata/streaming/item_loader.py"
+      - "src/litdata/pipeline/packing.py"
       - "src/litdata/processing/writer_backend.py"
       - "src/litdata/processing/data_processor.py"
       - "src/litdata/processing/functions.py"
@@ -238,7 +244,7 @@ jobs:
           PYTHON_GIL: "0"
         run: |
           uv pip install -e . pytest torch pillow cryptography
-          LITDATA_USE_RUST=1 pytest -q tests/conformance/ldv2/ tests/ldv2/
+          LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py tests/streaming/test_rust_serializers.py tests/conformance/ldv2/ tests/ldv2/
 
   build-and-test-native:
     name: Build & test ${{ matrix.label }} wheel (Python ${{ matrix.python-version }})

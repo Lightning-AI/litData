@@ -644,7 +644,9 @@ def infer_and_pack_columns(
                     "shape": [],
                 }
             )
-        elif isinstance(sample, (int, np.integer)):
+        elif isinstance(sample, (int, np.integer)) and not any(
+            isinstance(v, (float, np.floating)) for v in raw_list if v is not None
+        ):
             int_type_map = {
                 np.int8: (TYPE_I8, "<i1"),
                 np.int16: (TYPE_I16, "<i2"),
@@ -684,8 +686,8 @@ def infer_and_pack_columns(
                     "shape": [],
                 }
             )
-        elif isinstance(sample, (float, np.floating)):
-            is_f32 = isinstance(sample, np.float32)
+        elif isinstance(sample, (int, np.integer, float, np.floating)):
+            is_f32 = all(isinstance(v, np.float32) for v in raw_list if v is not None)
             tid = TYPE_F32 if is_f32 else TYPE_F64
             arr = np.asarray([0.0 if v is None else float(v) for v in raw_list], dtype="<f4" if is_f32 else "<f8")
             rust_inputs.append(
@@ -1085,17 +1087,19 @@ def infer_and_pack_columns(
                         "codec_param": codec_param,
                     }
                 )
-                schema_descs.append(
-                    {
-                        "name": name,
-                        "logical_column_id": cid,
-                        "logical_type_id": TYPE_LIST,
-                        "elem_dtype_id": elem_tid,
-                        "flags": schema_flags,
-                        "list_depth": 1,
-                        "shape": [],
-                    }
-                )
+                sd_entry: dict[str, Any] = {
+                    "name": name,
+                    "logical_column_id": cid,
+                    "logical_type_id": TYPE_LIST,
+                    "elem_dtype_id": elem_tid,
+                    "flags": schema_flags,
+                    "list_depth": 1,
+                    "shape": [],
+                }
+                if not non_none_elems:
+                    # All rows had empty lists `[]` — allow subsequent chunks to lock the real element type.
+                    sd_entry["_all_null"] = True
+                schema_descs.append(sd_entry)
         else:
             # Fallback: JSON-encoded UTF-8
             offsets = [0]
@@ -1223,6 +1227,8 @@ def decode_rust_column(
         row_offsets = raw_col["row_offsets"]
         row_shapes = raw_col["row_shapes"]
         flat = _decode_fixed_array(edtype, raw_col["data"])
+        if target_elem_dtype_id and target_elem_dtype_id != edtype and target_elem_dtype_id in TYPE_ID_TO_NP_DTYPE:
+            flat = flat.astype(TYPE_ID_TO_NP_DTYPE[target_elem_dtype_id])
         out = []
         for i in range(num_rows):
             if validity is not None and not validity[i]:

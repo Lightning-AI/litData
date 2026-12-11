@@ -54,6 +54,23 @@ impl KeyRing {
         Ok(())
     }
 
+    pub fn insert_slice(&mut self, key_id: u32, dek: &[u8]) -> Ldv2Result<()> {
+        if key_id == 0 {
+            return Err(Ldv2Error::InvalidArgument(
+                "key_id 0 is reserved for unencrypted chunks".into(),
+            ));
+        }
+        if dek.len() != 32 {
+            return Err(Ldv2Error::InvalidArgument(
+                "DEK must be exactly 32 bytes".into(),
+            ));
+        }
+        let mut z = Zeroizing::new([0u8; 32]);
+        z.copy_from_slice(dek);
+        self.keys.insert(key_id, z);
+        Ok(())
+    }
+
     pub fn get(&self, key_id: u32) -> Ldv2Result<&[u8; 32]> {
         self.keys.get(&key_id).map(|k| &**k).ok_or_else(|| {
             Ldv2Error::Crypto(format!("encryption key_id {key_id} not found in KeyRing"))

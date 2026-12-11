@@ -182,28 +182,42 @@ pub fn plan_random_rows_rtt1(
     let is_encrypted = (span.flags & DIR_SPAN_ENCRYPTED) != 0;
     let has_frame_table = (span.flags & DIR_SPAN_HAS_FRAME_TABLE) != 0;
     let has_global_offsets = (span.flags & DIR_SPAN_HAS_GLOBAL_OFFSETS) != 0;
+    let region_end = span
+        .region_off
+        .saturating_add(span.region_len)
+        .min(chunk_bytes);
+    let data_start = span
+        .region_off
+        .saturating_add(span.data_rel_off)
+        .min(region_end);
 
     if !is_encrypted && !has_frame_table && !has_global_offsets {
         // Direct 1-RTT fixed-width seek!
-        let mut req = Vec::with_capacity(row_indices.len() + usize::from(is_nullable));
-        if is_nullable && span.data_rel_off > 0 {
-            req.push(ByteRange::new(
-                span.region_off,
-                span.region_off + span.data_rel_off,
-            ));
+        let mut req = Vec::with_capacity(row_indices.len().min(65_536) + usize::from(is_nullable));
+        if is_nullable && data_start > span.region_off {
+            req.push(ByteRange::new(span.region_off, data_start));
         }
-        let data_start = span.region_off + span.data_rel_off;
         if span.row_stride > 0 {
             let stride = span.row_stride as u64;
             for &r in row_indices {
-                let off = data_start + (r as u64) * stride;
-                req.push(ByteRange::new(off, off + stride));
+                if let Some(off) = (r as u64)
+                    .checked_mul(stride)
+                    .and_then(|d| data_start.checked_add(d))
+                {
+                    let end = off.saturating_add(stride).min(region_end);
+                    if off < end {
+                        req.push(ByteRange::new(off, end));
+                    }
+                }
             }
         } else {
             // Standalone 1-bit BOOL: byte = row_idx >> 3
             for &r in row_indices {
-                let off = data_start + ((r as u64) >> 3);
-                req.push(ByteRange::new(off, off + 1));
+                let off = data_start.saturating_add((r as u64) >> 3);
+                let end = off.saturating_add(1).min(region_end);
+                if off < end {
+                    req.push(ByteRange::new(off, end));
+                }
             }
         }
         return (plan_ranges(&req, chunk_bytes, cfg), false);
@@ -211,17 +225,17 @@ pub fn plan_random_rows_rtt1(
 
     // 2-RTT path: RTT 1 fetches metadata sub-components (validity/offsets and/or frame_table)
     let mut req = Vec::with_capacity(2);
-    if span.data_rel_off > 0 && (is_nullable || has_global_offsets) {
-        req.push(ByteRange::new(
-            span.region_off,
-            span.region_off + span.data_rel_off,
-        ));
+    if data_start > span.region_off && (is_nullable || has_global_offsets) {
+        req.push(ByteRange::new(span.region_off, data_start));
     }
-    if has_frame_table && span.frame_table_rel_off > 0 {
-        req.push(ByteRange::new(
-            span.region_off + span.frame_table_rel_off,
-            span.region_off + span.region_len,
-        ));
+    if has_frame_table && span.frame_table_rel_off < span.region_len {
+        let ft_start = span
+            .region_off
+            .saturating_add(span.frame_table_rel_off)
+            .min(region_end);
+        if ft_start < region_end {
+            req.push(ByteRange::new(ft_start, region_end));
+        }
     }
     (plan_ranges(&req, chunk_bytes, cfg), true)
 }

@@ -519,23 +519,25 @@ def run_gc(
                     if p.startswith("snapshots/") and p.endswith(".ldm"):
                         candidate_snapshots.append(p[len("snapshots/") : -len(".ldm")])
 
-        tombstone_doc = {
-            "gc_tx": gc_tx,
-            "created_at_unix_ms": server_now_ms,
-            "candidate_snapshots": candidate_snapshots,
-            "candidate_keys": sorted(candidates_meta.keys()),
-        }
-        cur_store.put(tombstone_path, json.dumps(tombstone_doc).encode("utf-8"), True)
-        tombstone_written = True
+        # --- Phase 1b: Short-circuit tombstone + cooldown when there are 0 reclaimable objects! ---
+        if candidates_meta:
+            tombstone_doc = {
+                "gc_tx": gc_tx,
+                "created_at_unix_ms": server_now_ms,
+                "candidate_snapshots": candidate_snapshots,
+                "candidate_keys": sorted(candidates_meta.keys()),
+            }
+            cur_store.put(tombstone_path, json.dumps(tombstone_doc).encode("utf-8"), True)
+            tombstone_written = True
 
-        # --- Phase 2: Cooldown sleep (renewing gc/lock every <= 180s) ---
-        remaining = max(0.0, cooldown_secs)
-        while remaining > 0.0:
-            step = min(remaining, 180.0)
-            time.sleep(step)
-            remaining -= step
-            if remaining > 0.0:
-                _renew()
+            # --- Phase 2: Cooldown sleep (renewing gc/lock every <= 180s) ---
+            remaining = max(0.0, cooldown_secs)
+            while remaining > 0.0:
+                step = min(remaining, 180.0)
+                time.sleep(step)
+                remaining -= step
+                if remaining > 0.0:
+                    _renew()
 
         # --- Phase 3: Renew gc/lock + re-run STRICT sequential scan (leases -> refs -> pages) ---
         _renew()
@@ -558,9 +560,11 @@ def run_gc(
 
         # Re-inspect candidate metadata to detect resurrected/re-uploaded content-addressed keys!
         current_meta_by_path: dict[str, dict[str, Any]] = {}
-        for prefix in LDV2_SCOPED_PREFIXES:
-            for ent in _list_prefix(cur_store, prefix):
-                current_meta_by_path[ent["path"]] = ent
+        if candidates_meta:
+            for prefix in LDV2_SCOPED_PREFIXES:
+                _renew_if_needed()
+                for ent in _list_prefix(cur_store, prefix):
+                    current_meta_by_path[ent["path"]] = ent
 
         snaps_to_del: list[tuple[str, int]] = []
         pages_to_del: list[tuple[str, int]] = []
@@ -595,6 +599,7 @@ def run_gc(
                 _renew()
                 cur_store = store_factory()
                 for path, sz in items[i : i + delete_batch_size]:
+                    _renew_if_needed()
                     cur_store.delete(path)
                     report.bytes_reclaimed += sz
                     if bucket_kind == "snapshots":
@@ -609,6 +614,7 @@ def run_gc(
         # Sweep expired paired writer leases (ALWAYS deleting .hb BEFORE .born!)
         cur_store = store_factory()
         for _, hb_p, born_p in exp_writers_3:
+            _renew_if_needed()
             if hb_p:
                 cur_store.delete(hb_p)
                 report.deleted_leases.append(hb_p)
@@ -618,12 +624,15 @@ def run_gc(
 
         # Sweep expired reader leases
         for rp in exp_readers_3:
+            _renew_if_needed()
             cur_store.delete(rp)
             report.deleted_leases.append(rp)
 
         # Sweep stale .cas_probe/* and refs/.tmp/* older than orphan_grace_hours
         for tmp_prefix in (".cas_probe/", "refs/.tmp/"):
+            _renew_if_needed()
             for ent in _list_prefix(cur_store, tmp_prefix):
+                _renew_if_needed()
                 if (server_now_3 - int(ent["last_modified_unix_ms"])) > orphan_grace_ms:
                     cur_store.delete(ent["path"])
                     report.deleted_temp_files.append(ent["path"])
@@ -633,7 +642,7 @@ def run_gc(
         if tombstone_written:
             with contextlib.suppress(Exception):
                 store_factory().delete(tombstone_path)
-        if owns_lock:
+        if owns_lock and (time.monotonic() - last_ack_mono) < GC_LOCK_ZOMBIE_LIMIT_SECS:
             with contextlib.suppress(Exception):
                 s = store_factory()
                 raw_lock, _ = s.get("gc/lock")

@@ -39,11 +39,17 @@ use bytes::Bytes;
 #[cfg(feature = "cloud")]
 use futures::TryStreamExt;
 #[cfg(feature = "cloud")]
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+#[cfg(feature = "cloud")]
+use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
+#[cfg(feature = "cloud")]
+use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
+#[cfg(feature = "cloud")]
 use object_store::path::Path as ObjPath;
 #[cfg(feature = "cloud")]
 use object_store::{
-    Attribute, AttributeValue, Attributes, Error as OsError, ObjectStore, PutMode, PutOptions,
-    PutPayload, UpdateVersion,
+    Attribute, AttributeValue, Attributes, Error as OsError, ObjectStore, ObjectStoreScheme,
+    PutMode, PutOptions, PutPayload, UpdateVersion,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,19 +113,31 @@ fn statfs_nearest_ancestor(dir: &Path) -> Ldv2Result<Option<(PathBuf, libc::stat
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(dir)
     };
-    while !probe.exists() {
-        if !probe.pop() {
-            return Ok(None);
+    loop {
+        while !probe.exists() {
+            if !probe.pop() {
+                return Ok(None);
+            }
         }
+        let c_path = std::ffi::CString::new(probe.as_os_str().as_encoded_bytes())
+            .map_err(|_| Ldv2Error::InvalidArgument("path contains NUL byte".into()))?;
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut st) };
+        if rc == 0 {
+            return Ok(Some((probe, st)));
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
+            if !probe.pop() {
+                return Ok(None);
+            }
+            continue;
+        }
+        return Err(Ldv2Error::Io(format!(
+            "statfs('{}') failed while verifying filesystem safety: {err}",
+            probe.display()
+        )));
     }
-    let c_path = std::ffi::CString::new(probe.as_os_str().as_encoded_bytes())
-        .map_err(|_| Ldv2Error::InvalidArgument("path contains NUL byte".into()))?;
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut st) };
-    if rc != 0 {
-        return Ok(None); // best-effort when statfs unavailable
-    }
-    Ok(Some((probe, st)))
 }
 
 /// Unconditionally refuses writes on FUSE/autofs mounts (never bypassable by `allow_unsafe_local_fs`).
@@ -189,11 +207,18 @@ pub(crate) fn check_local_fs_safety(dir: &Path, allow_unsafe_local_fs: bool) -> 
         const SMB_SUPER_MAGIC: i64 = 0x517B;
         const CIFS_SUPER_MAGIC: i64 = 0xFF534D42;
         const SMB2_SUPER_MAGIC: i64 = 0xFE534D42;
+        const LL_SUPER_MAGIC: i64 = 0x0BD00BD0; // Lustre
+        const CEPH_SUPER_MAGIC: i64 = 0x00C36400; // CephFS
         #[allow(clippy::unnecessary_cast)]
         let ftype = st.f_type as i64;
         if matches!(
             ftype,
-            NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC
+            NFS_SUPER_MAGIC
+                | SMB_SUPER_MAGIC
+                | CIFS_SUPER_MAGIC
+                | SMB2_SUPER_MAGIC
+                | LL_SUPER_MAGIC
+                | CEPH_SUPER_MAGIC
         ) {
             return Err(Ldv2Error::Io(format!(
                 "refusing local POSIX flock CAS on network filesystem (f_type={ftype:#x}) at '{}'; \
@@ -246,6 +271,31 @@ impl LocalPosixStore {
         check_local_fs_safety(&self.root, self.allow_unsafe_local_fs)
     }
 
+    fn verify_containment(&self, target: &Path) -> Ldv2Result<()> {
+        if !self.root.exists() {
+            return Ok(());
+        }
+        let canon_root = fs::canonicalize(&self.root)?;
+        let mut probe = target.to_path_buf();
+        while !probe.exists() {
+            if !probe.pop() {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "store path '{}' escapes repository root",
+                    target.display()
+                )));
+            }
+        }
+        let canon_target = fs::canonicalize(&probe)?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "store path '{}' resolves outside repository root '{}' (symlink escape blocked)",
+                target.display(),
+                canon_root.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn validate_rel_path(rel: &str, allow_empty: bool) -> Ldv2Result<PathBuf> {
         if rel.contains('\\') || rel.contains('\0') {
             return Err(Ldv2Error::InvalidArgument(format!(
@@ -285,7 +335,9 @@ impl LocalPosixStore {
 
     fn resolve(&self, rel: &str) -> Ldv2Result<PathBuf> {
         let safe = Self::validate_rel_path(rel, false)?;
-        Ok(self.root.join(safe))
+        let joined = self.root.join(safe);
+        self.verify_containment(&joined)?;
+        Ok(joined)
     }
 
     fn lock_commit(&self) -> Ldv2Result<File> {
@@ -328,23 +380,20 @@ impl LocalPosixStore {
                 Ldv2Error::Io(e.to_string())
             }
         })?;
-        let mtime_ms = meta
+        let mtime_dur = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let etag = match known_bytes {
-            Some(b) => Some(Self::compute_etag(b)),
-            None => {
-                // Compute content SHA-256 only for small mutable control files (< 1 MiB);
-                // large immutable chunks use mtime+size.
-                if meta.len() <= 1024 * 1024 {
-                    fs::read(path).ok().map(|b| Self::compute_etag(&b))
-                } else {
-                    Some(format!("\"{mtime_ms}:{}\"", meta.len()))
-                }
+            .unwrap_or_default();
+        let mtime_ms = mtime_dur.as_millis() as i64;
+        const SHA256_ETAG_MAX_BYTES: u64 = 1024 * 1024;
+        let etag = if meta.len() <= SHA256_ETAG_MAX_BYTES {
+            match known_bytes {
+                Some(b) => Some(Self::compute_etag(b)),
+                None => fs::read(path).ok().map(|b| Self::compute_etag(&b)),
             }
+        } else {
+            Some(Self::stat_etag(&meta, mtime_dur))
         };
         Ok(ObjectSummary {
             path: rel.trim_start_matches('/').to_string(),
@@ -355,11 +404,25 @@ impl LocalPosixStore {
         })
     }
 
+    fn stat_etag(meta: &fs::Metadata, mtime_dur: std::time::Duration) -> String {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            format!("\"{}:{}:{}\"", meta.ino(), meta.len(), mtime_dur.as_nanos())
+        }
+        #[cfg(not(unix))]
+        {
+            format!("\"{}:{}\"", meta.len(), mtime_dur.as_nanos())
+        }
+    }
+
     fn atomic_write(&self, rel: &str, data: &[u8]) -> Ldv2Result<PutResultMeta> {
         self.require_safe_write_fs()?;
         let dest = self.resolve(rel)?;
         let parent = dest.parent().unwrap_or(&self.root);
         fs::create_dir_all(parent)?;
+        self.verify_containment(&dest)?;
+        check_local_fs_safety(parent, self.allow_unsafe_local_fs)?;
 
         // Stage inside refs/.tmp/ for ref writes (Contract 2 §2.1), or sibling .tmp.<pid>.<nonce>
         let nonce = uuid_to_hex(&generate_uuid_v4()?);
@@ -381,7 +444,41 @@ impl LocalPosixStore {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        if let Err(e) = fs::rename(&tmp, &dest) {
+        let rename_res = {
+            #[cfg(windows)]
+            {
+                let mut last_err = None;
+                let mut ok = false;
+                for attempt in 0..8u32 {
+                    match fs::rename(&tmp, &dest) {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            last_err = Some(e);
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                10 * (attempt as u64 + 1),
+                            ));
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    Ok(())
+                } else {
+                    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(&tmp, &dest)
+            }
+        };
+        if let Err(e) = rename_res {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
@@ -406,7 +503,12 @@ impl LocalPosixStore {
                 Ldv2Error::Io(e.to_string())
             }
         })?;
-        let meta = Self::file_summary(rel, &path, Some(&data))?;
+        let known = if data.len() <= 1024 * 1024 {
+            Some(data.as_slice())
+        } else {
+            None
+        };
+        let meta = Self::file_summary(rel, &path, known)?;
         Ok(GetResultBytes { data, meta })
     }
 
@@ -422,8 +524,17 @@ impl LocalPosixStore {
                 Ldv2Error::Io(e.to_string())
             }
         })?;
+        let file_len = f.metadata()?.len();
+        if start > file_len || end > file_len {
+            return Err(Ldv2Error::Io(format!(
+                "range [{start}..{end}) out of bounds for '{rel}' (size {file_len})"
+            )));
+        }
+        let range_len = usize::try_from(end - start).map_err(|_| {
+            Ldv2Error::InvalidArgument("range length exceeds platform usize".into())
+        })?;
         f.seek(SeekFrom::Start(start))?;
-        let mut buf = vec![0u8; (end - start) as usize];
+        let mut buf = vec![0u8; range_len];
         f.read_exact(&mut buf)?;
         Ok(buf)
     }
@@ -470,43 +581,20 @@ impl LocalPosixStore {
     }
 
     fn delete(&self, rel: &str) -> Ldv2Result<()> {
-        self.require_safe_write_fs()?;
+        let _lock = self.lock_commit()?;
         let path = self.resolve(rel)?;
+        let parent = path.parent().unwrap_or(&self.root);
+        check_local_fs_safety(parent, self.allow_unsafe_local_fs)?;
         match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if parent.exists() {
+                    let _ = Self::fsync_dir(parent);
+                }
+                Ok(())
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Ldv2Error::Io(e.to_string())),
         }
-    }
-
-    fn file_summary_stat_only(rel: &str, path: &Path) -> Ldv2Result<ObjectSummary> {
-        let md = fs::metadata(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Ldv2Error::NotFound(rel.to_string())
-            } else {
-                Ldv2Error::Io(e.to_string())
-            }
-        })?;
-        let mtime_dur = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .unwrap_or_default();
-        let mtime_ms = mtime_dur.as_millis() as i64;
-        #[cfg(unix)]
-        let stat_etag = {
-            use std::os::unix::fs::MetadataExt;
-            format!("\"{}:{}:{}\"", md.ino(), md.len(), mtime_dur.as_nanos())
-        };
-        #[cfg(not(unix))]
-        let stat_etag = format!("\"{}:{}\"", md.len(), mtime_dur.as_nanos());
-        Ok(ObjectSummary {
-            path: rel.to_string(),
-            size: md.len(),
-            last_modified_unix_ms: mtime_ms,
-            e_tag: Some(stat_etag),
-            version: None,
-        })
     }
 
     fn list_prefix(&self, prefix: &str) -> Ldv2Result<Vec<ObjectSummary>> {
@@ -569,13 +657,7 @@ impl LocalPosixStore {
                         stack.push(path);
                     }
                 } else if path.is_file() && rel_s.starts_with(clean_prefix) {
-                    let sum_res =
-                        if fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX) <= 64 * 1024 {
-                            Self::file_summary(&rel_s, &path, None)
-                        } else {
-                            Self::file_summary_stat_only(&rel_s, &path)
-                        };
-                    if let Ok(sum) = sum_res {
+                    if let Ok(sum) = Self::file_summary(&rel_s, &path, None) {
                         out.push(sum);
                     }
                 }
@@ -635,12 +717,65 @@ impl CloudObjectStore {
         let url = url::Url::parse(normalized_uri).map_err(|e| {
             Ldv2Error::InvalidArgument(format!("invalid store URI '{normalized_uri}': {e}"))
         })?;
-        let (store, path) = object_store::parse_url_opts(&url, opts.iter())
-            .map_err(|e| Ldv2Error::Io(format!("object_store::parse_url_opts failed: {e}")))?;
-        Ok((
-            Arc::from(store),
-            path.as_ref().trim_matches('/').to_string(),
-        ))
+        let (scheme, path) = ObjectStoreScheme::parse(&url).map_err(|e| {
+            Ldv2Error::InvalidArgument(format!("unsupported store URI '{normalized_uri}': {e}"))
+        })?;
+        let prefix = path.as_ref().trim_matches('/').to_string();
+
+        // Use scheme-specific `::from_env()` builders so standard cloud environment variables
+        // (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, GOOGLE_APPLICATION_CREDENTIALS,
+        // GOOGLE_SERVICE_ACCOUNT, AZURE_STORAGE_*, IMDS / workload identity) are honored out of the box,
+        // while explicit `storage_options` layered via `with_config()` override env defaults.
+        let store: Arc<dyn ObjectStore> = match scheme {
+            ObjectStoreScheme::AmazonS3 => {
+                let mut builder = AmazonS3Builder::from_env().with_url(url.as_str());
+                for (k, v) in opts {
+                    let key = k.parse::<AmazonS3ConfigKey>().map_err(|e| {
+                        Ldv2Error::InvalidArgument(format!("invalid S3 storage option '{k}': {e}"))
+                    })?;
+                    builder = builder.with_config(key, v);
+                }
+                Arc::new(
+                    builder.build().map_err(|e| {
+                        Ldv2Error::Io(format!("AmazonS3Builder::build failed: {e}"))
+                    })?,
+                )
+            }
+            ObjectStoreScheme::GoogleCloudStorage => {
+                let mut builder = GoogleCloudStorageBuilder::from_env().with_url(url.as_str());
+                for (k, v) in opts {
+                    let key = k.parse::<GoogleConfigKey>().map_err(|e| {
+                        Ldv2Error::InvalidArgument(format!("invalid GCS storage option '{k}': {e}"))
+                    })?;
+                    builder = builder.with_config(key, v);
+                }
+                Arc::new(builder.build().map_err(|e| {
+                    Ldv2Error::Io(format!("GoogleCloudStorageBuilder::build failed: {e}"))
+                })?)
+            }
+            ObjectStoreScheme::MicrosoftAzure => {
+                let mut builder = MicrosoftAzureBuilder::from_env().with_url(url.as_str());
+                for (k, v) in opts {
+                    let key = k.parse::<AzureConfigKey>().map_err(|e| {
+                        Ldv2Error::InvalidArgument(format!(
+                            "invalid Azure storage option '{k}': {e}"
+                        ))
+                    })?;
+                    builder = builder.with_config(key, v);
+                }
+                Arc::new(builder.build().map_err(|e| {
+                    Ldv2Error::Io(format!("MicrosoftAzureBuilder::build failed: {e}"))
+                })?)
+            }
+            _ => {
+                let (parsed_store, _) =
+                    object_store::parse_url_opts(&url, opts.iter()).map_err(|e| {
+                        Ldv2Error::Io(format!("object_store::parse_url_opts failed: {e}"))
+                    })?;
+                Arc::from(parsed_store)
+            }
+        };
+        Ok((store, prefix))
     }
 
     fn store_for_pid(&self) -> Ldv2Result<Arc<dyn ObjectStore>> {
@@ -664,28 +799,53 @@ impl CloudObjectStore {
         let mut normalized_uri = uri.to_string();
         let mut opts = options.clone();
 
+        // Normalize scheme aliases before dispatching to object_store.
+        if let Some(rest) = uri.strip_prefix("gcs://") {
+            normalized_uri = format!("gs://{rest}");
+        } else if let Some(rest) = uri.strip_prefix("s3a://") {
+            normalized_uri = format!("s3://{rest}");
+        }
+
         // Normalize Cloudflare R2 `r2://bucket/prefix` -> `s3://bucket/prefix` + R2 endpoint + region=auto
         if let Some(rest) = uri.strip_prefix("r2://") {
             normalized_uri = format!("s3://{rest}");
             opts.entry("region".into()).or_insert_with(|| "auto".into());
             if !opts.contains_key("endpoint") && !opts.contains_key("aws_endpoint") {
-                if let Ok(ep) = std::env::var("R2_ENDPOINT_URL") {
-                    opts.insert("endpoint".into(), ep);
-                } else if let Ok(acc) = std::env::var("CLOUDFLARE_ACCOUNT_ID") {
-                    opts.insert(
-                        "endpoint".into(),
-                        format!("https://{acc}.r2.cloudflarestorage.com"),
-                    );
+                if let Ok(ep) = std::env::var("R2_ENDPOINT_URL").map(|s| s.trim().to_string()) {
+                    if !ep.is_empty() {
+                        opts.insert("endpoint".into(), ep);
+                    }
+                } else if let Ok(acc) =
+                    std::env::var("CLOUDFLARE_ACCOUNT_ID").map(|s| s.trim().to_string())
+                {
+                    if !acc.is_empty() {
+                        opts.insert(
+                            "endpoint".into(),
+                            format!("https://{acc}.r2.cloudflarestorage.com"),
+                        );
+                    }
                 }
             }
+            if opts
+                .get("endpoint")
+                .or_else(|| opts.get("aws_endpoint"))
+                .is_some_and(|e| e.starts_with("http://"))
+            {
+                opts.entry("allow_http".into())
+                    .or_insert_with(|| "true".into());
+            }
             if !opts.contains_key("aws_access_key_id") {
-                if let Ok(k) = std::env::var("R2_ACCESS_KEY_ID") {
-                    opts.insert("aws_access_key_id".into(), k);
+                if let Ok(k) = std::env::var("R2_ACCESS_KEY_ID").map(|s| s.trim().to_string()) {
+                    if !k.is_empty() {
+                        opts.insert("aws_access_key_id".into(), k);
+                    }
                 }
             }
             if !opts.contains_key("aws_secret_access_key") {
-                if let Ok(s) = std::env::var("R2_SECRET_ACCESS_KEY") {
-                    opts.insert("aws_secret_access_key".into(), s);
+                if let Ok(s) = std::env::var("R2_SECRET_ACCESS_KEY").map(|s| s.trim().to_string()) {
+                    if !s.is_empty() {
+                        opts.insert("aws_secret_access_key".into(), s);
+                    }
                 }
             }
             // R2 natively supports S3 conditional PutObject (`If-None-Match` / `If-Match`)
@@ -698,6 +858,7 @@ impl CloudObjectStore {
                     .or_else(|_| std::env::var("AWS_ENDPOINT_URL_S3"))
                     .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
                 {
+                    let ep = ep.trim().to_string();
                     if !ep.is_empty() {
                         if ep.starts_with("http://") {
                             opts.entry("allow_http".into())
@@ -715,6 +876,7 @@ impl CloudObjectStore {
                 if let Ok(reg) =
                     std::env::var("AWS_REGION").or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
                 {
+                    let reg = reg.trim().to_string();
                     if !reg.is_empty() {
                         opts.insert("region".into(), reg);
                     }
@@ -729,6 +891,17 @@ impl CloudObjectStore {
             // Enable standard S3 native conditional PutObject (`If-None-Match` / `If-Match`)
             opts.entry("aws_conditional_put".into())
                 .or_insert_with(|| "etag".into());
+        } else if normalized_uri.starts_with("https://") || normalized_uri.starts_with("http://") {
+            // Virtual-hosted S3 URLs (`https://<bucket>.s3...`) also use AmazonS3Builder.
+            if let Ok(parsed) = url::Url::parse(&normalized_uri) {
+                if matches!(
+                    ObjectStoreScheme::parse(&parsed),
+                    Ok((ObjectStoreScheme::AmazonS3, _))
+                ) {
+                    opts.entry("aws_conditional_put".into())
+                        .or_insert_with(|| "etag".into());
+                }
+            }
         }
 
         let (store, base_prefix) = Self::build_client(&normalized_uri, &opts)?;
@@ -956,17 +1129,38 @@ impl CloudObjectStore {
     }
 
     fn list_prefix(&self, prefix: &str) -> Ldv2Result<Vec<ObjectSummary>> {
-        let path = self.full_path(prefix)?;
+        let clean_prefix = prefix.trim_start_matches('/');
+        // `object_store::path::Path` matches `/`-delimited directory segments only; when the caller
+        // passes a partial filename prefix such as `"gc/tombstone-"`, list its parent directory
+        // prefix (`"gc/"`) and filter client-side by `s.path.starts_with(clean_prefix)`.
+        let list_dir = if clean_prefix.is_empty() || clean_prefix.ends_with('/') {
+            clean_prefix
+        } else {
+            match clean_prefix.rfind('/') {
+                Some(idx) => &clean_prefix[..=idx],
+                None => "",
+            }
+        };
+        let path = self.full_path(list_dir)?;
+        let list_arg = if path.as_ref().is_empty() {
+            None
+        } else {
+            Some(&path)
+        };
         let rt = fork_safe_runtime()?;
         let store = self.store_for_pid()?;
+        let filter_prefix = clean_prefix.to_string();
         rt.block_on(async move {
             let metas: Vec<object_store::ObjectMeta> = store
-                .list(Some(&path))
+                .list(list_arg)
                 .try_collect()
                 .await
                 .map_err(Self::map_err)?;
-            let mut out: Vec<ObjectSummary> =
-                metas.iter().map(|m| self.meta_to_summary(m)).collect();
+            let mut out: Vec<ObjectSummary> = metas
+                .iter()
+                .map(|m| self.meta_to_summary(m))
+                .filter(|s| filter_prefix.is_empty() || s.path.starts_with(&filter_prefix))
+                .collect();
             out.sort_by(|a, b| a.path.cmp(&b.path));
             Ok(out)
         })
@@ -1045,8 +1239,26 @@ impl Ldv2Store {
                 ));
             }
         } else {
-            let local_path = if let Some(rest) = trimmed.strip_prefix("file://") {
-                PathBuf::from(rest)
+            let local_path = if trimmed.starts_with("file://") {
+                #[cfg(feature = "cloud")]
+                {
+                    let parsed = url::Url::parse(trimmed).map_err(|e| {
+                        Ldv2Error::InvalidArgument(format!("invalid file:// URI '{trimmed}': {e}"))
+                    })?;
+                    parsed.to_file_path().map_err(|()| {
+                        Ldv2Error::InvalidArgument(format!(
+                            "file:// URI '{trimmed}' is not a valid local filesystem path"
+                        ))
+                    })?
+                }
+                #[cfg(not(feature = "cloud"))]
+                {
+                    let rest = trimmed
+                        .strip_prefix("file://localhost")
+                        .or_else(|| trimmed.strip_prefix("file://"))
+                        .unwrap_or(trimmed);
+                    PathBuf::from(rest)
+                }
             } else {
                 PathBuf::from(trimmed)
             };
@@ -1220,17 +1432,31 @@ impl Ldv2Store {
         };
 
         // 2. Small chunks or caller requesting all columns: single full-chunk GET.
+        // Validate chunk integrity / AEAD / require_encryption BEFORE caching in NodeCache!
         if chunk_bytes <= small_threshold || col_flids.is_empty() {
-            let full = self.get_immutable_cached(rel, cache_key)?;
-            let fetched = full.len() as u64;
+            let (full, from_cache) = match &self.cache {
+                Some(cache) => match cache.try_get_exact(cache_key)? {
+                    Some(hit) => (hit, true),
+                    None => (self.get(rel)?.data, false),
+                },
+                None => (self.get(rel)?.data, false),
+            };
+            let fetched = if from_cache { 0 } else { full.len() as u64 };
+            let reqs = usize::from(!from_cache);
             let reader =
-                ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption)?;
+                ChunkReaderV2::open_bytes_with_options(full.clone(), key_ring, require_encryption)?;
             let cols = decode_from_reader(&reader)?;
-            return Ok((cols, fetched, 1));
+            if !from_cache {
+                if let Some(cache) = &self.cache {
+                    let _ = cache.put_verified_exact(cache_key, &full);
+                }
+            }
+            return Ok((cols, fetched, reqs));
         }
 
         // 3. Fetch 64B FileHeader + <=8 KiB tail (typical LDV2 footer is ~1-2 KiB; larger footers fetch remainder).
         const TAIL_PROBE: u64 = 8 * 1024;
+        const MAX_FOOTER_BYTES: u64 = 64 * 1024 * 1024;
         let tail_start = chunk_bytes.saturating_sub(TAIL_PROBE);
         let hdr_cache_key = format!("hdr:{cache_key}");
         let mut bytes_fetched: u64 = 0;
@@ -1259,6 +1485,13 @@ impl Ldv2Store {
             }
         };
 
+        if hdr_bytes.len() != FILE_HEADER_SIZE {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "short chunk header: got {} bytes, expected {FILE_HEADER_SIZE}",
+                hdr_bytes.len()
+            )));
+        }
+
         // Ensure complete footer is inside `tail_bytes` (only triggers when footer > TAIL_PROBE).
         if tail_bytes.len() >= FILE_TRAILER_SIZE {
             let trailer =
@@ -1268,9 +1501,23 @@ impl Ldv2Store {
             } else {
                 FILE_TRAILER_SIZE as u64
             };
+            let footer_len = trailer.footer_len as u64;
+            if footer_len > MAX_FOOTER_BYTES {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "chunk footer_len {footer_len} exceeds safety cap {MAX_FOOTER_BYTES}"
+                )));
+            }
             let needed_footer_off = chunk_bytes
-                .saturating_sub(tail_overhead)
-                .saturating_sub(trailer.footer_len as u64);
+                .checked_sub(tail_overhead)
+                .and_then(|v| v.checked_sub(footer_len))
+                .ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("chunk trailer footer_len exceeds chunk_bytes".into())
+                })?;
+            if needed_footer_off < FILE_HEADER_SIZE as u64 {
+                return Err(Ldv2Error::InvalidFormat(
+                    "chunk footer overlaps 64-byte FileHeader".into(),
+                ));
+            }
             if needed_footer_off < tail_off {
                 let extra = self.get_range(rel, needed_footer_off, tail_off)?;
                 bytes_fetched += extra.len() as u64;
@@ -1283,23 +1530,24 @@ impl Ldv2Store {
             }
         }
 
-        // Persist tiny header+footer in NodeCache if configured and we just fetched it.
-        if bytes_fetched > 0 {
-            if let Some(cache) = &self.cache {
-                let mut packed = Vec::with_capacity(FILE_HEADER_SIZE + 8 + tail_bytes.len());
-                packed.extend_from_slice(&hdr_bytes);
-                packed.extend_from_slice(&tail_off.to_le_bytes());
-                packed.extend_from_slice(&tail_bytes);
-                let _ = cache.get_or_fetch_exact(&hdr_cache_key, || Ok(packed));
-            }
-        }
-
+        // Validate FileHeader + FileTrailer + Footer CRC32C / HMAC-SHA256 + require_encryption
+        // BEFORE persisting `hdr:{cache_key}` in NodeCache (prevents remote cache poisoning!).
         let header_reader = ChunkReaderV2::open_sparse_with_options(
             chunk_bytes,
             vec![(0, hdr_bytes.clone()), (tail_off, tail_bytes.clone())],
             key_ring,
             require_encryption,
         )?;
+
+        if bytes_fetched > 0 {
+            if let Some(cache) = &self.cache {
+                let mut packed = Vec::with_capacity(FILE_HEADER_SIZE + 8 + tail_bytes.len());
+                packed.extend_from_slice(&hdr_bytes);
+                packed.extend_from_slice(&tail_off.to_le_bytes());
+                packed.extend_from_slice(&tail_bytes);
+                let _ = cache.put_verified_exact(&hdr_cache_key, &packed);
+            }
+        }
 
         // Resolve requested column indices against the parsed footer schema by column_id (flid) or name.
         let mut resolved_indices = Vec::with_capacity(col_flids.len());
@@ -1317,13 +1565,26 @@ impl Ldv2Store {
 
         let plan = plan_ranges(&needed_ranges, chunk_bytes, planner_cfg);
         if plan.collapsed_to_full_object {
-            // Requested columns cover >= 70% of chunk -> single full-chunk GET (warms NodeCache!).
-            let full = self.get_immutable_cached(rel, cache_key)?;
-            bytes_fetched += full.len() as u64;
-            http_reqs += 1;
+            // Requested columns cover >= 70% of chunk -> single full-chunk GET; verify BEFORE caching.
+            let (full, from_cache) = match &self.cache {
+                Some(cache) => match cache.try_get_exact(cache_key)? {
+                    Some(hit) => (hit, true),
+                    None => (self.get(rel)?.data, false),
+                },
+                None => (self.get(rel)?.data, false),
+            };
+            if !from_cache {
+                bytes_fetched += full.len() as u64;
+                http_reqs += 1;
+            }
             let reader =
-                ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption)?;
+                ChunkReaderV2::open_bytes_with_options(full.clone(), key_ring, require_encryption)?;
             let cols = decode_from_reader(&reader)?;
+            if !from_cache {
+                if let Some(cache) = &self.cache {
+                    let _ = cache.put_verified_exact(cache_key, &full);
+                }
+            }
             return Ok((cols, bytes_fetched, http_reqs));
         }
 
@@ -1331,6 +1592,7 @@ impl Ldv2Store {
         let mut segments = Vec::with_capacity(2 + plan.ranges.len());
         segments.push((0u64, hdr_bytes));
         segments.push((tail_off, tail_bytes));
+        let mut unverified_spans: Vec<(String, Vec<u8>)> = Vec::new();
 
         if let Some(cache) = &self.cache {
             let mut misses: Vec<ByteRange> = Vec::new();
@@ -1350,7 +1612,7 @@ impl Ldv2Store {
                 for (r, buf) in misses.into_iter().zip(fetched_bufs) {
                     bytes_fetched += buf.len() as u64;
                     let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
-                    let _ = cache.get_or_fetch_exact(&sk, || Ok(buf.clone()));
+                    unverified_spans.push((sk, buf.clone()));
                     segments.push((r.start, buf));
                 }
             }
@@ -1369,7 +1631,13 @@ impl Ldv2Store {
             key_ring,
             require_encryption,
         )?;
+        // Decode & verify ALL stripe/frame CRCs and AES-GCM tags BEFORE persisting spans into NodeCache!
         let cols = decode_from_reader(&sparse_reader)?;
+        if let Some(cache) = &self.cache {
+            for (sk, buf) in unverified_spans {
+                let _ = cache.put_verified_exact(&sk, &buf);
+            }
+        }
         Ok((cols, bytes_fetched, http_reqs))
     }
 

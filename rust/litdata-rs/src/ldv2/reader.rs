@@ -199,6 +199,27 @@ pub struct ChunkReaderV2 {
 }
 
 impl ChunkReaderV2 {
+    pub fn backing_overlaps(&self, ptr: *const u8, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let a_start = ptr as usize;
+        let a_end = a_start.saturating_add(len);
+        let check = |s: &[u8]| {
+            if s.is_empty() {
+                return false;
+            }
+            let b_start = s.as_ptr() as usize;
+            let b_end = b_start.saturating_add(s.len());
+            a_start < b_end && b_start < a_end
+        };
+        match &self.backing {
+            Backing::Owned(v) => check(v),
+            Backing::Mmap(m) => check(m),
+            Backing::Sparse(sp) => sp.segments.iter().any(|(_, b)| check(b)),
+        }
+    }
+
     pub fn open_bytes(bytes: Vec<u8>, key_ring: Option<&KeyRing>) -> Ldv2Result<Self> {
         Self::open_bytes_with_options(bytes, key_ring, false)
     }
@@ -1382,13 +1403,18 @@ impl ChunkReaderV2 {
         self.backing.slice_range(off, len)
     }
 
-    fn column_shape(&self, desc: &ColumnDescriptor) -> Vec<u32> {
+    pub fn column_shape_slice(&self, desc: &ColumnDescriptor) -> &[u32] {
         if desc.shape_ndim == 0 {
-            Vec::new()
+            &[]
         } else {
             let s = (desc.shape_off as usize) / 4;
-            self.shape_table[s..s + desc.shape_ndim as usize].to_vec()
+            let e = s.saturating_add(desc.shape_ndim as usize);
+            self.shape_table.get(s..e).unwrap_or(&[])
         }
+    }
+
+    fn column_shape(&self, desc: &ColumnDescriptor) -> Vec<u32> {
+        self.column_shape_slice(desc).to_vec()
     }
 
     fn read_validity_bitmap(&self, desc: &ColumnDescriptor) -> Ldv2Result<Vec<u8>> {
@@ -1670,7 +1696,10 @@ impl ChunkReaderV2 {
         }
 
         let frames = self.read_group_frame_table(g)?;
-        let mut out = Vec::with_capacity(num_rows * (g.row_stride as usize));
+        let total_bytes = num_rows
+            .checked_mul(g.row_stride as usize)
+            .ok_or_else(|| Ldv2Error::InvalidFormat("group decoded size overflow".into()))?;
+        let mut out = Vec::with_capacity(total_bytes.min(64 * 1024));
         for (fi, fd) in frames.iter().enumerate() {
             out.extend_from_slice(&self.decode_group_frame(g, fi, fd)?);
         }
@@ -1732,12 +1761,18 @@ impl ChunkReaderV2 {
                         ));
                     }
                     let packed_row = bitpack_encoded_len(elems_per_row, bp.bit_width);
-                    if data.len() != num_rows * packed_row {
+                    let expected_packed = num_rows.checked_mul(packed_row).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("BITPACK data_len overflow".into())
+                    })?;
+                    if data.len() != expected_packed {
                         return Err(Ldv2Error::InvalidFormat(
                             "unframed BITPACK data_len mismatch".into(),
                         ));
                     }
-                    let mut out = Vec::with_capacity(num_rows * row_w);
+                    let total_out = num_rows.checked_mul(row_w).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("BITPACK output overflow".into())
+                    })?;
+                    let mut out = Vec::with_capacity(total_out.min(64 * 1024));
                     for r in 0..num_rows {
                         let dec = bitpack_decode(
                             dtype,
@@ -1753,11 +1788,13 @@ impl ChunkReaderV2 {
                         data: out,
                     })
                 } else {
-                    if data.len() != num_rows * row_w {
+                    let expected_len = num_rows.checked_mul(row_w).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("FIXED_WIDTH size overflow".into())
+                    })?;
+                    if data.len() != expected_len {
                         return Err(Ldv2Error::InvalidFormat(format!(
-                            "FIXED_WIDTH data_len {} != {}",
+                            "FIXED_WIDTH data_len {} != {expected_len}",
                             data.len(),
-                            num_rows * row_w
                         )));
                     }
                     if desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL
@@ -1811,7 +1848,9 @@ impl ChunkReaderV2 {
                 let mut levels = Vec::with_capacity(k);
                 for li in 0..k {
                     if li > 0 {
-                        let aligned = align_up_usize(pos, 64).unwrap();
+                        let aligned = align_up_usize(pos, 64).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("LIST offset align overflow".into())
+                        })?;
                         if aligned > offs_raw.len()
                             || offs_raw[pos..aligned].iter().any(|&b| b != 0)
                         {
@@ -1821,10 +1860,14 @@ impl ChunkReaderV2 {
                         }
                         pos = aligned;
                     }
-                    let byte_len = (prev_count + 1)
-                        .checked_mul(8)
+                    let byte_len = prev_count
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(8))
                         .ok_or_else(|| Ldv2Error::InvalidFormat("LIST offset overflow".into()))?;
-                    if pos + byte_len > offs_raw.len() {
+                    let level_end = pos.checked_add(byte_len).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("LIST offset end overflow".into())
+                    })?;
+                    if level_end > offs_raw.len() {
                         return Err(Ldv2Error::InvalidFormat(
                             "truncated LIST offset level".into(),
                         ));
@@ -1844,14 +1887,14 @@ impl ChunkReaderV2 {
                     } else {
                         None
                     };
-                    let lvl = parse_u64_offsets(
-                        &offs_raw[pos..pos + byte_len],
-                        prev_count,
-                        expected_end,
-                    )?;
-                    prev_count = *lvl.last().unwrap() as usize;
+                    let lvl =
+                        parse_u64_offsets(&offs_raw[pos..level_end], prev_count, expected_end)?;
+                    let last = *lvl.last().unwrap();
+                    prev_count = usize::try_from(last).map_err(|_| {
+                        Ldv2Error::InvalidFormat("LIST offset exceeds platform usize".into())
+                    })?;
                     levels.push(lvl);
-                    pos += byte_len;
+                    pos = level_end;
                 }
                 if pos != offs_raw.len() {
                     return Err(Ldv2Error::InvalidFormat(
@@ -1898,10 +1941,23 @@ impl ChunkReaderV2 {
                         "VAR_TENSOR payload not multiple of elem width".into(),
                     ));
                 }
-                let off_bytes = (num_rows + 1) * 8;
-                let shapes_start = align_up_usize(off_bytes, 64).unwrap();
-                let shapes_bytes = num_rows * ndim * 4;
-                if shapes_start + shapes_bytes != offs_raw.len() {
+                let off_bytes = num_rows
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("VAR_TENSOR offsets overflow".into())
+                    })?;
+                let shapes_start = align_up_usize(off_bytes, 64).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("VAR_TENSOR shapes align overflow".into())
+                })?;
+                let shapes_bytes = num_rows
+                    .checked_mul(ndim)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| Ldv2Error::InvalidFormat("VAR_TENSOR shapes overflow".into()))?;
+                let total_offs = shapes_start.checked_add(shapes_bytes).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("VAR_TENSOR total offs overflow".into())
+                })?;
+                if total_offs != offs_raw.len() {
                     return Err(Ldv2Error::InvalidFormat(
                         "VAR_TENSOR offsets_len mismatch".into(),
                     ));
@@ -1935,24 +1991,30 @@ impl ChunkReaderV2 {
                 })
             }
             ENC_BLOB_REF => {
-                if data.len() != num_rows * 32 {
+                let expected = num_rows
+                    .checked_mul(32)
+                    .ok_or_else(|| Ldv2Error::InvalidFormat("BLOB_REF size overflow".into()))?;
+                if data.len() != expected {
                     return Err(Ldv2Error::InvalidFormat(
                         "BLOB_REF data_len mismatch".into(),
                     ));
                 }
-                let mut rows = Vec::with_capacity(num_rows);
+                let mut rows = Vec::with_capacity(num_rows.min(64 * 1024));
                 for chunk in data.as_chunks::<32>().0 {
                     rows.push(BlobRefRow::from_le_bytes(chunk)?);
                 }
                 Ok(DecodedValues::BlobRef(rows))
             }
             ENC_VIDEO_SEGMENT => {
-                if data.len() != num_rows * 56 {
+                let expected = num_rows.checked_mul(56).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("VIDEO_SEGMENT size overflow".into())
+                })?;
+                if data.len() != expected {
                     return Err(Ldv2Error::InvalidFormat(
                         "VIDEO_SEGMENT data_len mismatch".into(),
                     ));
                 }
-                let mut rows = Vec::with_capacity(num_rows);
+                let mut rows = Vec::with_capacity(num_rows.min(64 * 1024));
                 for chunk in data.as_chunks::<56>().0 {
                     rows.push(VideoSegmentRow::from_le_bytes(chunk)?);
                 }
@@ -1977,7 +2039,7 @@ impl ChunkReaderV2 {
         match desc.encoding_id {
             ENC_FIXED_WIDTH => {
                 if desc.logical_type_id == TYPE_BOOL {
-                    let mut out = Vec::with_capacity(num_rows);
+                    let mut out = Vec::with_capacity(num_rows.min(64 * 1024));
                     for (fi, fd) in frames.iter().enumerate() {
                         let fbytes = self.decode_column_frame(desc, fi, fd)?;
                         let expected = bitmap_bytes(fd.row_count);
@@ -1996,10 +2058,15 @@ impl ChunkReaderV2 {
                     });
                 }
                 let row_w = standalone_fixed_row_bytes(desc, shape)?;
-                let mut out = Vec::with_capacity(num_rows * row_w);
+                let total_bytes = num_rows.checked_mul(row_w).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("framed FIXED_WIDTH size overflow".into())
+                })?;
+                let mut out = Vec::with_capacity(total_bytes.min(64 * 1024));
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
-                    let expected = (fd.row_count as usize) * row_w;
+                    let expected = (fd.row_count as usize).checked_mul(row_w).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("framed FIXED_WIDTH frame overflow".into())
+                    })?;
                     if fbytes.len() != expected {
                         return Err(Ldv2Error::InvalidFormat(format!(
                             "framed FIXED_WIDTH len {} != expected {expected}",
@@ -2020,13 +2087,18 @@ impl ChunkReaderV2 {
             }
             ENC_VARLEN => {
                 let is_utf8 = desc.logical_type_id == TYPE_UTF8;
-                let mut out_offs = Vec::with_capacity(num_rows + 1);
+                let mut out_offs = Vec::with_capacity(num_rows.saturating_add(1).min(64 * 1024));
                 out_offs.push(0u64);
                 let mut out_data = Vec::new();
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
                     let rc = fd.row_count as usize;
-                    let hdr_len = (rc + 1) * 4;
+                    let hdr_len = rc
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("framed VARLEN header overflow".into())
+                        })?;
                     if fbytes.len() < hdr_len {
                         return Err(Ldv2Error::InvalidFormat("truncated framed VARLEN".into()));
                     }
@@ -2076,26 +2148,38 @@ impl ChunkReaderV2 {
                     let mut prev_count = fd.row_count as usize;
                     let mut frame_levels = Vec::with_capacity(k);
                     for _ in 0..k {
-                        let byte_len = (prev_count + 1) * 4;
-                        if pos + byte_len > fbytes.len() {
+                        let byte_len = prev_count
+                            .checked_add(1)
+                            .and_then(|n| n.checked_mul(4))
+                            .ok_or_else(|| {
+                                Ldv2Error::InvalidFormat("framed LIST offset overflow".into())
+                            })?;
+                        let level_end = pos.checked_add(byte_len).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("framed LIST offset end overflow".into())
+                        })?;
+                        if level_end > fbytes.len() {
                             return Err(Ldv2Error::InvalidFormat(
                                 "truncated framed LIST offsets".into(),
                             ));
                         }
-                        let lvl =
-                            parse_u32_offsets(&fbytes[pos..pos + byte_len], prev_count, None)?;
+                        let lvl = parse_u32_offsets(&fbytes[pos..level_end], prev_count, None)?;
                         prev_count = *lvl.last().unwrap() as usize;
                         frame_levels.push(lvl);
-                        pos += byte_len;
+                        pos = level_end;
                     }
-                    let pay_start = align_up_usize(pos, 8).unwrap();
+                    let pay_start = align_up_usize(pos, 8).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("framed LIST align overflow".into())
+                    })?;
                     if pay_start > fbytes.len() || fbytes[pos..pay_start].iter().any(|&b| b != 0) {
                         return Err(Ldv2Error::InvalidFormat(
                             "non-zero/truncated framed LIST 8B alignment padding".into(),
                         ));
                     }
                     let pay = &fbytes[pay_start..];
-                    if pay.len() != prev_count * elem_w {
+                    let expected_pay = prev_count.checked_mul(elem_w).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("framed LIST payload overflow".into())
+                    })?;
+                    if pay.len() != expected_pay {
                         return Err(Ldv2Error::InvalidFormat(
                             "framed LIST payload byte length mismatch".into(),
                         ));
@@ -2139,17 +2223,32 @@ impl ChunkReaderV2 {
             ENC_VAR_TENSOR => {
                 let ndim = shape.len();
                 let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
-                let mut row_offsets = Vec::with_capacity(num_rows + 1);
+                let mut row_offsets = Vec::with_capacity(num_rows.saturating_add(1).min(64 * 1024));
                 row_offsets.push(0u64);
-                let mut row_shapes = Vec::with_capacity(num_rows * ndim);
+                let mut row_shapes =
+                    Vec::with_capacity(num_rows.saturating_mul(ndim).min(64 * 1024));
                 let mut out_data = Vec::new();
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
                     let rc = fd.row_count as usize;
-                    let off_bytes = (rc + 1) * 4;
-                    let shape_bytes = rc * ndim * 4;
-                    let hdr_end = off_bytes + shape_bytes;
-                    let pay_start = align_up_usize(hdr_end, 8).unwrap();
+                    let off_bytes = rc
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("framed VAR_TENSOR offsets overflow".into())
+                        })?;
+                    let shape_bytes = rc
+                        .checked_mul(ndim)
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("framed VAR_TENSOR shapes overflow".into())
+                        })?;
+                    let hdr_end = off_bytes.checked_add(shape_bytes).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("framed VAR_TENSOR header overflow".into())
+                    })?;
+                    let pay_start = align_up_usize(hdr_end, 8).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("framed VAR_TENSOR align overflow".into())
+                    })?;
                     if pay_start > fbytes.len()
                         || fbytes[hdr_end..pay_start].iter().any(|&b| b != 0)
                     {
@@ -2190,10 +2289,13 @@ impl ChunkReaderV2 {
                 })
             }
             ENC_BLOB_REF => {
-                let mut rows = Vec::with_capacity(num_rows);
+                let mut rows = Vec::with_capacity(num_rows.min(64 * 1024));
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
-                    if fbytes.len() != (fd.row_count as usize) * 32 {
+                    let expected = (fd.row_count as usize).checked_mul(32).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("framed BLOB_REF overflow".into())
+                    })?;
+                    if fbytes.len() != expected {
                         return Err(Ldv2Error::InvalidFormat(
                             "framed BLOB_REF byte len mismatch".into(),
                         ));
@@ -2205,10 +2307,13 @@ impl ChunkReaderV2 {
                 Ok(DecodedValues::BlobRef(rows))
             }
             ENC_VIDEO_SEGMENT => {
-                let mut rows = Vec::with_capacity(num_rows);
+                let mut rows = Vec::with_capacity(num_rows.min(64 * 1024));
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
-                    if fbytes.len() != (fd.row_count as usize) * 56 {
+                    let expected = (fd.row_count as usize).checked_mul(56).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("framed VIDEO_SEGMENT overflow".into())
+                    })?;
+                    if fbytes.len() != expected {
                         return Err(Ldv2Error::InvalidFormat(
                             "framed VIDEO_SEGMENT byte len mismatch".into(),
                         ));
@@ -2878,7 +2983,14 @@ fn validate_all_regions(
             )));
         }
 
-        if (c.is_encrypted() || c.codec_id != CODEC_NONE || c.encoding_id == ENC_ARROW_PASSTHROUGH)
+        let is_unframed_bitpack = !c.is_encrypted()
+            && !c.is_framed()
+            && c.encoding_id == ENC_FIXED_WIDTH
+            && c.codec_id == CODEC_BITPACK
+            && c.logical_type_id != TYPE_BOOL;
+        if (c.is_encrypted()
+            || (c.codec_id != CODEC_NONE && !is_unframed_bitpack)
+            || c.encoding_id == ENC_ARROW_PASSTHROUGH)
             && !c.is_framed()
         {
             return Err(Ldv2Error::InvalidFormat(format!(
@@ -2906,7 +3018,10 @@ fn validate_all_regions(
                     c.column_id
                 )));
             }
-            if matches!(c.encoding_id, ENC_VARLEN | ENC_LIST_VARLEN) {
+            if matches!(
+                c.encoding_id,
+                ENC_VARLEN | ENC_LIST_VARLEN | ENC_VAR_TENSOR | ENC_TEMPORAL_ARRAY
+            ) {
                 let min_offs = ((num_rows as u64) + 1)
                     .checked_mul(8)
                     .ok_or_else(|| Ldv2Error::InvalidFormat("min offsets overflow".into()))?;
@@ -2926,9 +3041,14 @@ fn validate_all_regions(
             return Err(Ldv2Error::InvalidFormat(
                 "offsets_off == 0 with offsets_len != 0".into(),
             ));
-        } else if !c.is_framed() && matches!(c.encoding_id, ENC_VARLEN | ENC_LIST_VARLEN) {
+        } else if !c.is_framed()
+            && matches!(
+                c.encoding_id,
+                ENC_VARLEN | ENC_LIST_VARLEN | ENC_VAR_TENSOR | ENC_TEMPORAL_ARRAY
+            )
+        {
             return Err(Ldv2Error::InvalidFormat(format!(
-                "unframed VARLEN/LIST_VARLEN column {} missing offsets",
+                "unframed variable-offset column {} missing offsets",
                 c.column_id
             )));
         }
@@ -2937,13 +3057,53 @@ fn validate_all_regions(
             let min_data = if c.logical_type_id == TYPE_BOOL {
                 bitmap_bytes(num_rows) as u64
             } else {
-                let s0 = c.shape_off as usize;
-                let s1 = s0.saturating_add(c.shape_ndim as usize);
-                let shape_slice = shape_table.get(s0..s1).unwrap_or(&[]);
-                let row_w = standalone_fixed_row_bytes(c, shape_slice)? as u64;
-                (num_rows as u64)
-                    .checked_mul(row_w)
-                    .ok_or_else(|| Ldv2Error::InvalidFormat("fixed data size overflow".into()))?
+                let shape_slice = if c.shape_ndim == 0 {
+                    &[][..]
+                } else {
+                    if !c.shape_off.is_multiple_of(4) {
+                        return Err(Ldv2Error::InvalidFormat(format!(
+                            "column {} unaligned shape_off {}",
+                            c.column_id, c.shape_off
+                        )));
+                    }
+                    let s0 = (c.shape_off / 4) as usize;
+                    let s1 = s0
+                        .checked_add(c.shape_ndim as usize)
+                        .ok_or_else(|| Ldv2Error::InvalidFormat("shape_off overflow".into()))?;
+                    shape_table.get(s0..s1).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat(format!(
+                            "column {} shape_off out of bounds",
+                            c.column_id
+                        ))
+                    })?
+                };
+                let row_w = standalone_fixed_row_bytes(c, shape_slice)?;
+                if is_unframed_bitpack {
+                    let dtype = if c.logical_type_id == TYPE_FIXED_TENSOR {
+                        c.elem_dtype_id
+                    } else {
+                        c.logical_type_id
+                    };
+                    let bp = BitpackParam::from_wire(c.codec_param)?;
+                    bp.validate_for_dtype(dtype, false)?;
+                    let elem_w = primitive_byte_width(dtype)
+                        .ok_or_else(|| Ldv2Error::InvalidFormat("invalid BITPACK dtype".into()))?;
+                    let elems_per_row = row_w / elem_w;
+                    if elems_per_row < 8 {
+                        return Err(Ldv2Error::InvalidFormat(format!(
+                            "unframed BITPACK column {} requires elems_per_row >= 8",
+                            c.column_id
+                        )));
+                    }
+                    let packed_row = bitpack_encoded_len(elems_per_row, bp.bit_width) as u64;
+                    (num_rows as u64).checked_mul(packed_row).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("BITPACK data size overflow".into())
+                    })?
+                } else {
+                    (num_rows as u64).checked_mul(row_w as u64).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("fixed data size overflow".into())
+                    })?
+                }
             };
             if c.data_len < min_data {
                 return Err(Ldv2Error::InvalidFormat(format!(
@@ -3177,11 +3337,14 @@ fn parse_u64_offsets(
     count: usize,
     expected_total: Option<u64>,
 ) -> Ldv2Result<Vec<u64>> {
-    if raw.len() != (count + 1) * 8 {
+    let expected_len = count
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or_else(|| Ldv2Error::InvalidFormat("u64 offsets length overflow".into()))?;
+    if raw.len() != expected_len {
         return Err(Ldv2Error::InvalidFormat(format!(
-            "u64 offsets byte len {} != {}",
+            "u64 offsets byte len {} != {expected_len}",
             raw.len(),
-            (count + 1) * 8
         )));
     }
     let offs: Vec<u64> = raw
@@ -3214,11 +3377,14 @@ fn parse_u32_offsets(
     count: usize,
     expected_total: Option<u32>,
 ) -> Ldv2Result<Vec<u32>> {
-    if raw.len() != (count + 1) * 4 {
+    let expected_len = count
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| Ldv2Error::InvalidFormat("u32 offsets length overflow".into()))?;
+    if raw.len() != expected_len {
         return Err(Ldv2Error::InvalidFormat(format!(
-            "u32 offsets byte len {} != {}",
+            "u32 offsets byte len {} != {expected_len}",
             raw.len(),
-            (count + 1) * 4
         )));
     }
     let offs: Vec<u32> = raw

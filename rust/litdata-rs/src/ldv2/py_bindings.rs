@@ -12,6 +12,7 @@ use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::ldv2::cache::{NodeCache, DEFAULT_CACHE_BLOCK_SIZE};
 use crate::ldv2::codecs::{zone_map_can_prune, SimpleZoneOp, ZoneMapStats, ZonePredicate};
@@ -30,7 +31,7 @@ use crate::ldv2::manifest::{
 };
 use crate::ldv2::planner::{plan_ranges, ByteRange, RangePlannerConfig};
 use crate::ldv2::reader::{Backing, ChunkReaderV2, DecodedColumn, DecodedValues};
-use crate::ldv2::store::{check_not_fuse, Ldv2Store};
+use crate::ldv2::store::{check_local_fs_safety, check_not_fuse, Ldv2Store};
 use crate::ldv2::writer::{
     write_chunk_to_file, write_chunk_to_vec, ChunkWriteOptions, ColumnInput, ColumnPayload,
     WrittenChunk,
@@ -58,13 +59,13 @@ fn parse_key_ring(dek_map: Option<&Bound<'_, PyDict>>) -> PyResult<Option<KeyRin
     let mut kr = KeyRing::new();
     for (k, v) in dict.iter() {
         let kid: u32 = k.extract()?;
-        let raw: Vec<u8> = v.extract()?;
-        if raw.len() != 32 {
-            return Err(PyValueError::new_err("DEK must be exactly 32 bytes"));
+        if let Ok(py_bytes) = v.cast::<PyBytes>() {
+            kr.insert_slice(kid, py_bytes.as_bytes())
+                .map_err(to_py_err)?;
+        } else {
+            let raw = Zeroizing::new(v.extract::<Vec<u8>>()?);
+            kr.insert_slice(kid, &raw).map_err(to_py_err)?;
         }
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&raw);
-        kr.insert(kid, arr).map_err(to_py_err)?;
     }
     Ok(Some(kr))
 }
@@ -579,10 +580,15 @@ pub fn ldv2_write_chunk<'py>(
     dek: Option<&[u8]>,
 ) -> PyResult<(Bound<'py, PyBytes>, String)> {
     let col_inputs = parse_column_inputs(columns)?;
-    let (num_rows, opts) = build_write_options(options_json, dek)?;
-    let written = py
-        .detach(|| write_chunk_to_vec(num_rows, col_inputs, &opts))
-        .map_err(to_py_err)?;
+    let (num_rows, mut opts) = build_write_options(options_json, dek)?;
+    let written = py.detach(|| {
+        let res = write_chunk_to_vec(num_rows, col_inputs, &opts);
+        if let Some((_, ref mut key)) = opts.encryption {
+            zeroize::Zeroize::zeroize(key);
+        }
+        res
+    });
+    let written = written.map_err(to_py_err)?;
     let dir_json = written_to_dir_entry_json(&written)?;
     Ok((PyBytes::new(py, &written.bytes), dir_json))
 }
@@ -599,10 +605,16 @@ pub fn ldv2_write_chunk_file(
     let target_path = Path::new(path);
     check_not_fuse(target_path.parent().unwrap_or(target_path)).map_err(to_py_err)?;
     let col_inputs = parse_column_inputs(columns)?;
-    let (num_rows, opts) = build_write_options(options_json, dek)?;
+    let (num_rows, mut opts) = build_write_options(options_json, dek)?;
     let path_owned = path.to_owned();
     let written = py
-        .detach(|| write_chunk_to_file(Path::new(&path_owned), num_rows, col_inputs, &opts))
+        .detach(|| {
+            let res = write_chunk_to_file(Path::new(&path_owned), num_rows, col_inputs, &opts);
+            if let Some((_, ref mut key)) = opts.encryption {
+                zeroize::Zeroize::zeroize(key);
+            }
+            res
+        })
         .map_err(to_py_err)?;
     written_to_dir_entry_json(&written)
 }
@@ -753,9 +765,7 @@ impl PyChunkReaderV2 {
             .iter()
             .zip(self.inner.column_names.iter())
             .map(|(c, name)| {
-                let s0 = c.shape_off as usize;
-                let s1 = s0.saturating_add(c.shape_ndim as usize);
-                let shape = self.inner.shape_table.get(s0..s1).unwrap_or(&[]);
+                let shape = self.inner.column_shape_slice(c);
                 ColSchemaEntry {
                     column_id: c.column_id,
                     name: name.as_str(),
@@ -902,6 +912,14 @@ impl PyChunkReaderV2 {
                 "destination buffer too small: need {} bytes at offset {}, got {}",
                 needed, start_byte, dst_slice.len
             )));
+        }
+        // Guard against aliasing the chunk reader's backing buffer with the destination buffer.
+        let dst_ptr = unsafe { dst_slice.as_mut_ptr().add(start_byte) };
+        if self.inner.backing_overlaps(dst_ptr, needed) {
+            drop(wbuf);
+            return Err(PyValueError::new_err(
+                "destination buffer aliases ChunkReaderV2 backing memory",
+            ));
         }
         let inner = Arc::clone(&self.inner);
         let col_name = name.to_owned();
@@ -1253,12 +1271,12 @@ pub fn ldv2_encode_ldsm<'py>(
     auth_key_id: Option<u32>,
     auth_dek: Option<&[u8]>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let auth_arr: Option<[u8; 32]> = match (auth_key_id, auth_dek) {
+    let auth_arr: Option<Zeroizing<[u8; 32]>> = match (auth_key_id, auth_dek) {
         (Some(_), Some(d)) => {
             if d.len() != 32 {
                 return Err(PyValueError::new_err("LDSM DEK must be 32 bytes"));
             }
-            let mut a = [0u8; 32];
+            let mut a = Zeroizing::new([0u8; 32]);
             a.copy_from_slice(d);
             Some(a)
         }
@@ -1274,7 +1292,7 @@ pub fn ldv2_encode_ldsm<'py>(
         .detach(move || -> Ldv2Result<Vec<u8>> {
             let snap: SnapshotRoot = serde_json::from_str(&snap_owned)
                 .map_err(|e| Ldv2Error::InvalidArgument(e.to_string()))?;
-            let auth = match (auth_key_id, auth_arr.as_ref()) {
+            let auth = match (auth_key_id, auth_arr.as_deref()) {
                 (Some(kid), Some(a)) => Some((kid, a)),
                 _ => None,
             };
@@ -1484,9 +1502,32 @@ impl PyLdv2Store {
         let opts = storage_options.unwrap_or_default();
         let cache = match cache_dir {
             Some(dir) => {
+                // Include non-secret endpoint/region/account scope alongside `uri` so two repos
+                // sharing a bucket name on different endpoints or accounts never collide in NodeCache.
+                let endpoint = opts
+                    .get("endpoint")
+                    .or_else(|| opts.get("aws_endpoint"))
+                    .or_else(|| opts.get("azure_endpoint"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let region = opts
+                    .get("region")
+                    .or_else(|| opts.get("aws_region"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let account = opts
+                    .get("account_name")
+                    .or_else(|| opts.get("azure_storage_account_name"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let scope = if endpoint.is_empty() && region.is_empty() && account.is_empty() {
+                    uri.to_string()
+                } else {
+                    format!("{uri}\0ep={endpoint}\0reg={region}\0acct={account}")
+                };
                 let nc = NodeCache::open(
                     Path::new(dir),
-                    uri,
+                    &scope,
                     cache_block_size.unwrap_or(DEFAULT_CACHE_BLOCK_SIZE),
                     cache_max_bytes.unwrap_or(10 * 1024 * 1024 * 1024),
                 )
@@ -1835,10 +1876,11 @@ pub fn ldv2_ingest_image_files(
     }
     let encryption = match (key_id, dek) {
         (Some(kid), Some(raw)) => {
+            let raw = Zeroizing::new(raw);
             if raw.len() != 32 {
                 return Err(PyValueError::new_err("DEK must be exactly 32 bytes"));
             }
-            let mut arr = [0u8; 32];
+            let mut arr = Zeroizing::new([0u8; 32]);
             arr.copy_from_slice(&raw);
             Some((kid, arr))
         }
@@ -1850,7 +1892,8 @@ pub fn ldv2_ingest_image_files(
         }
     };
     let chunks_root = Path::new(repo_root).join("chunks");
-    check_not_fuse(Path::new(repo_root)).map_err(to_py_err)?;
+    check_local_fs_safety(Path::new(repo_root), false).map_err(to_py_err)?;
+    check_not_fuse(&chunks_root).map_err(to_py_err)?;
     let target = target_shard_bytes.max(1024 * 1024);
     let threads = max_concurrency.max(1);
     let overrides_map = overrides.unwrap_or_default();
@@ -1954,16 +1997,20 @@ pub fn ldv2_ingest_image_files(
                                 force_standalone: false,
                             },
                         ];
-                        let opts = ChunkWriteOptions {
+                        let mut opts = ChunkWriteOptions {
                             chunk_uuid: Some(chunk_uuid),
                             file_kind: FILE_KIND_BASE_CHUNK,
                             align_4k: false,
                             enable_stripe_crcs,
-                            encryption,
+                            encryption: encryption.as_ref().map(|(kid, z)| (*kid, **z)),
                             sync_file: sync_files,
                             ..ChunkWriteOptions::default()
                         };
-                        let written = write_chunk_to_file(&shard_path, n as u32, cols, &opts)?;
+                        let written = write_chunk_to_file(&shard_path, n as u32, cols, &opts);
+                        if let Some((_, ref mut key)) = opts.encryption {
+                            zeroize::Zeroize::zeroize(key);
+                        }
+                        let written = written?;
                         let dir_entry = build_base_chunk_dir_entry(&written)?;
                         Ok(PyBaseChunkDirEntryJson::from(&dir_entry))
                     })

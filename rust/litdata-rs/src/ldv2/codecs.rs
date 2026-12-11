@@ -838,13 +838,11 @@ pub fn zone_map_can_prune(logical_type_id: u16, stats: &ZoneMapStats, pred: Zone
         _ => {}
     }
 
-    if all_null {
-        return true;
-    }
-
-    // For negated predicates `~(x op c)`, NaN rows evaluate `x op c` to false, so `~(x op c)` is TRUE!
+    // For negated predicates `~(x op c)`, both NULL and NaN rows evaluate `x op c` to false in
+    // Python (`BinaryExpr` + `UnaryExpr("~")`), so `~(x op c)` evaluates to TRUE on them — never
+    // prune a chunk that contains any NULL or NaN (including all-NULL chunks).
     if let ZonePredicate::Not(op) = pred {
-        if has_nan {
+        if all_null || has_nulls || has_nan {
             return false;
         }
         let inv = match op {
@@ -856,6 +854,10 @@ pub fn zone_map_can_prune(logical_type_id: u16, stats: &ZoneMapStats, pred: Zone
             SimpleZoneOp::Ge(v) => ZonePredicate::Lt(v),
         };
         return zone_map_can_prune(logical_type_id, stats, inv);
+    }
+
+    if all_null {
+        return true;
     }
 
     let Some(width) = primitive_byte_width(logical_type_id) else {

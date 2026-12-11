@@ -12,7 +12,7 @@ import threading
 import uuid
 import warnings
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -396,6 +396,7 @@ class _Ldv2StreamingDatasetBase:
             selection = sel
 
         entries: list[tuple[int, int, dict[str, Any], list[int] | None, str | None]] = []
+        entry_view_rows: list[list[int] | None] = []
         entry_eff_lens: list[int] = []
         # Track canonical (raw_entry_idx, raw_local_rows_into_raw_entry_surviving) for every entry
         # so nested train_test_split / subset_dataset on subsampled/split datasets never mis-indexes!
@@ -407,17 +408,21 @@ class _Ldv2StreamingDatasetBase:
                 if dyn_tokens_cfg is not None:
                     eff_surv = list(sub_rows) if sub_rows is not None else None
                     eff_rows = len(eff_surv) if eff_surv is not None else raw_eff_lens[base_idx]
+                    view_rows = surviving
                 elif sub_rows is None:
                     eff_surv = surviving
                     eff_rows = raw_eff_lens[base_idx]
+                    view_rows = surviving
                 else:
                     eff_surv = [surviving[r] for r in sub_rows] if surviving is not None else list(sub_rows)
                     eff_rows = len(eff_surv)
+                    view_rows = eff_surv
                 if eff_rows <= 0:
                     continue
                 begins.append(cursor)
                 intervals.append([cursor, cursor, cursor + eff_rows, cursor + eff_rows])
                 entries.append((p_idx, slot_idx, ent, eff_surv, local_path))
+                entry_view_rows.append(view_rows)
                 entry_eff_lens.append(eff_rows)
                 canonical_sources.append((base_idx, list(sub_rows) if sub_rows is not None else None))
                 cursor += eff_rows
@@ -428,7 +433,8 @@ class _Ldv2StreamingDatasetBase:
                     continue
                 begins.append(cursor)
                 intervals.append([cursor, cursor, cursor + eff_rows, cursor + eff_rows])
-                entries.append((p_idx, slot_idx, ent, surviving, local_path))
+                entries.append((p_idx, slot_idx, ent, None if dyn_tokens_cfg is not None else surviving, local_path))
+                entry_view_rows.append(surviving)
                 entry_eff_lens.append(eff_rows)
                 canonical_sources.append((raw_idx, None))
                 cursor += eff_rows
@@ -447,6 +453,7 @@ class _Ldv2StreamingDatasetBase:
             "intervals": intervals,
             "begins": begins,
             "entries": entries,
+            "entry_view_rows": entry_view_rows,
             "entry_eff_lens": entry_eff_lens,
             "canonical_sources": canonical_sources,
             "total_rows": cursor,
@@ -498,11 +505,13 @@ class _Ldv2StreamingDatasetBase:
         dyn = meta["dynamic_tokens"]
         assert dyn is not None
         p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_index]
+        view_rows = meta["entry_view_rows"][chunk_index]
         cvals = meta["snap"]._read_chunk_columns(
             p_idx,
             slot_idx,
             ent,
             [dyn["col"]],
+            local_row_indices=view_rows,
             sidecar_page_cache=self._sidecar_page_cache,
         )[dyn["col"]]
         if isinstance(cvals, np.ndarray):
@@ -533,10 +542,11 @@ class _Ldv2StreamingDatasetBase:
             return arr
         import torch
 
-        t = torch.from_numpy(arr if arr.flags.writeable else arr.copy())
+        writable = arr if arr.flags.writeable else arr.copy()
         if torch_dtype == "bfloat16":
-            return t.view(torch.bfloat16)
-        return t
+            # PyTorch does not support torch.from_numpy on uint16; reinterpret via int16 then view(bfloat16).
+            return torch.from_numpy(writable.view(np.int16)).view(torch.bfloat16)
+        return torch.from_numpy(writable)
 
     def read_chunk_row(
         self,
@@ -613,14 +623,38 @@ class _Ldv2StreamingDatasetBase:
         )
 
         # Fast zero-copy single-row mmap read ONLY when local, unencrypted, no sidecars,
-        # and the physical chunk schema matches the requested logical names & dtypes (no rename/cast)!
+        # and the physical chunk schema (name, file_local_column_id, logical_type_id, elem_dtype_id)
+        # matches the requested logical schema (no rename, column swap, or cast)!
         if local_path is not None and not meta["has_sidecars"] and not meta["is_encrypted"]:
             reader = self._get_open_reader_for_chunk(chunk_index, local_path)
+            res_map = meta["snap"]._resolution_by_logical_id()
+
+            def _phys_matches(names: Sequence[str]) -> bool:
+                schema_json_fn = getattr(reader, "schema_json", None)
+                if not callable(schema_json_fn):
+                    return False
+                phys_cols = {c["name"]: c for c in json.loads(schema_json_fn())}
+                for cn in names:
+                    lc = schema_by_name.get(cn)
+                    pc = phys_cols.get(cn)
+                    if lc is None or pc is None:
+                        return False
+                    lcid = int(lc["logical_column_id"])
+                    if int(pc["column_id"]) != int(res_map[lcid]["file_local_column_id"]):
+                        return False
+                    if int(lc["logical_type_id"]) != int(pc.get("logical_type_id", pc.get("type_id", -1))):
+                        return False
+                    if int(lc["logical_type_id"]) in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) and int(
+                        lc.get("elem_dtype_id", 0)
+                    ) != int(pc.get("elem_dtype_id", 0)):
+                        return False
+                return True
+
             if is_tokens:
                 c0 = schema_by_name[col_names[0]]
                 np_dt = _LDV2_ELEM_DTYPE_TO_NP.get(int(c0.get("elem_dtype_id", 0)))
                 shape = tuple(int(d) for d in (c0.get("shape") or []))
-                if np_dt is not None and shape and col_names[0] in reader.column_names():
+                if np_dt is not None and shape and _phys_matches([col_names[0]]):
                     expected_row_bytes = int(np.dtype(np_dt).itemsize)
                     for d in shape:
                         expected_row_bytes *= d
@@ -630,8 +664,7 @@ class _Ldv2StreamingDatasetBase:
                             np.frombuffer(ba, dtype=np_dt).reshape(shape).copy(), tok_torch_dtype
                         )
             elif is_image_label:
-                r_names = set(reader.column_names())
-                if "image" in r_names and "label" in r_names:
+                if _phys_matches(["image", "label"]):
                     pair = reader.take_bytes_slices_and_i32("image", "label", [local_row])
                     if pair is not None:
                         slices, labels = pair
@@ -639,12 +672,10 @@ class _Ldv2StreamingDatasetBase:
                         dec = serializers.get("jpeg") or serializers.get("jpg")
                         assert dec is not None
                         return (dec.deserialize(memoryview(slices[0])), int(labels[0]))
-            elif is_vlm:
-                r_names = set(reader.column_names())
-                if {"id", "text", "images"}.issubset(r_names):
-                    batch = reader.take_vlm_batch_fast("id", "text", "images", [local_row])
-                    if batch is not None:
-                        return batch[0]
+            elif is_vlm and _phys_matches(["id", "text", "images"]):
+                batch = reader.take_vlm_batch_fast("id", "text", "images", [local_row])
+                if batch is not None:
+                    return batch[0]
 
         # General path (supports Zstd, dict, AES-256-GCM encryption, sidecars, remote stores, arbitrary schemas)
         cols = self._get_decoded_cols_for_chunk(chunk_index, meta)
@@ -738,11 +769,12 @@ class _Ldv2StreamingDatasetBase:
             if surviving is not None:
                 any_row_map = True
 
-        # Detect whether any requested column was renamed or widened via cast_columns relative to
+        # Detect whether any requested column was renamed, swapped, or widened via cast_columns relative to
         # the physical chunk schema across ALL distinct schema_fingerprints (if so, route through
         # the delegate decoder which resolves file_local_column_id and applies logical widening safely).
         has_schema_evolution = False
         if is_local and not has_sidecars and chunks:
+            res_map = snap._resolution_by_logical_id()
             probed_fps: set[int] = set()
             for m_idx in meta_indices:
                 _, _, ent, _, lp = meta["entries"][m_idx]
@@ -765,10 +797,14 @@ class _Ldv2StreamingDatasetBase:
                             lc = schema_by_name.get(cn)
                             pc = phys_cols.get(cn)
                             if lc is not None and pc is not None:
+                                lcid = int(lc["logical_column_id"])
+                                if int(pc["column_id"]) != int(res_map[lcid]["file_local_column_id"]):
+                                    has_schema_evolution = True
+                                    break
                                 if int(lc["logical_type_id"]) != int(pc.get("logical_type_id", pc.get("type_id", -1))):
                                     has_schema_evolution = True
                                     break
-                                if int(lc["logical_type_id"]) == TYPE_FIXED_TENSOR and int(
+                                if int(lc["logical_type_id"]) in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) and int(
                                     lc.get("elem_dtype_id", 0)
                                 ) != int(pc.get("elem_dtype_id", 0)):
                                     has_schema_evolution = True
@@ -860,7 +896,7 @@ class _Ldv2StreamingDatasetBase:
             cd = schema_by_name.get(cname)
             if cd is not None:
                 tid = int(cd["logical_type_id"])
-                ed = int(cd["elem_dtype_id"]) if tid == TYPE_FIXED_TENSOR else None
+                ed = int(cd["elem_dtype_id"]) if tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
                 col_types[cname] = (tid, ed)
 
         return Ldv2SharedPlan(
@@ -1301,6 +1337,7 @@ class Ldv2FastWorkerIter:
         self._decoded_cols = None
         self._flat_tokens = None
         self._row_order = None
+        self._logical_row_order: np.ndarray | None = None
         self._row_pos = 0
         self._row_len = 0
 
@@ -1328,10 +1365,12 @@ class Ldv2FastWorkerIter:
                     self._decoded_cols = None
                     self._flat_tokens = None
                 rmap = row_maps[s_idx] if row_maps is not None else None
+                logical_arr = np.asarray(local_rows, dtype=np.int64)
+                self._logical_row_order = logical_arr
                 if rmap is not None:
                     self._row_order = np.asarray([rmap[r] for r in local_rows], dtype=np.int64)
                 else:
-                    self._row_order = np.asarray(local_rows, dtype=np.int64)
+                    self._row_order = logical_arr
                 self._row_pos = 0
                 self._row_len = len(local_rows)
                 return True
@@ -1339,12 +1378,14 @@ class Ldv2FastWorkerIter:
             self._open_s_idx = -1
             self._decoded_cols = None
             self._flat_tokens = None
+            self._logical_row_order = None
             return False
 
         self._reader = None
         self._open_s_idx = -1
         self._decoded_cols = None
         self._flat_tokens = None
+        self._logical_row_order = None
         while self._shard_cursor < len(self._my_shards):
             s_idx, slice_start, slice_end = self._my_shards[self._shard_cursor]
             self._shard_cursor += 1
@@ -1365,21 +1406,44 @@ class Ldv2FastWorkerIter:
                 rs.feistel_permute_range(0, nrows, nrows, self._epoch_seed + s_idx + 1, out=order)
                 if slice_start > 0 or slice_end < nrows:
                     order = order[slice_start:slice_end]
+                self._logical_row_order = order
                 if rmap is not None:
                     self._row_order = np.asarray([rmap[int(r)] for r in order], dtype=np.int64)
                 else:
                     self._row_order = order
             elif rmap is not None:
+                self._logical_row_order = (
+                    np.arange(slice_start, slice_end, dtype=np.int64)
+                    if (slice_start > 0 or slice_end < nrows)
+                    else None
+                )
                 self._row_order = np.asarray(rmap[slice_start:slice_end], dtype=np.int64)
             elif slice_start > 0 or slice_end < nrows:
-                self._row_order = np.arange(slice_start, slice_end, dtype=np.int64)
+                arr = np.arange(slice_start, slice_end, dtype=np.int64)
+                self._logical_row_order = arr
+                self._row_order = arr
             else:
+                self._logical_row_order = None
                 self._row_order = None
             self._row_pos = self._skip_pending
             self._skip_pending = 0
             self._row_len = slice_len
             return True
         return False
+
+    def next_chunked_index(self) -> tuple[int, int]:
+        """Advance by one logical item and return ``(chunk_idx, global_idx)`` for subclass ``__getitem__``."""
+        if self._row_pos >= self._row_len and not self._advance_shard():
+            raise StopIteration
+        pos = self._row_pos
+        self._row_pos = pos + 1
+        logical_rel = int(self._logical_row_order[pos]) if self._logical_row_order is not None else pos
+        plan = self._plan
+        meta_idx = plan.meta_indices[self._open_s_idx] if plan.meta_indices is not None else self._open_s_idx
+        assert self._delegate is not None
+        meta = self._delegate._ensure_chunk_index()
+        global_idx = int(meta["begins"][meta_idx]) + logical_rel
+        return meta_idx, global_idx
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -1622,12 +1686,14 @@ class Ldv2FastWorkerIter:
 
             row_shape = plan.token_shape if plan.token_shape else (plan.token_block_size,)
             expected_row_bytes = plan.token_block_size * int(np.dtype(plan.token_np_dtype).itemsize)
+            expected_torch_dt = getattr(torch, plan.token_torch_dtype, None) if plan.token_torch_dtype else None
             if (
                 not isinstance(slot, torch.Tensor)
                 or slot.device.type != "cpu"
                 or not slot.is_contiguous()
                 or tuple(slot.shape[1:]) != row_shape
                 or int(slot.element_size()) != int(np.dtype(plan.token_np_dtype).itemsize)
+                or (expected_torch_dt is not None and slot.dtype != expected_torch_dt)
             ):
                 return -1
             dst_u8 = slot.view(torch.uint8).numpy().reshape(-1)
@@ -1659,12 +1725,20 @@ class Ldv2FastWorkerIter:
 
     def can_direct_tensor(self) -> bool:
         plan = self._plan
-        return plan.mode == "tokens" and plan.transform is None and plan.token_col is not None
+        if not (plan.mode == "tokens" and plan.transform is None and plan.token_col is not None):
+            return False
+        np_dt = np.dtype(plan.token_np_dtype)
+        # torch.from_numpy() rejects uint16/uint32/uint64 (bfloat16 is handled safely via int16 view).
+        if np_dt in (np.dtype(np.uint32), np.dtype(np.uint64)):
+            return False
+        is_bf16 = plan.token_torch_dtype == "bfloat16"  # noqa: S105
+        return not (np_dt == np.dtype(np.uint16) and not is_bf16)
 
     def next_batch_tensor(self, batch_size: int, drop_last: bool) -> Any:
         import torch
 
         plan = self._plan
+        is_bf16 = plan.token_torch_dtype == "bfloat16"  # noqa: S105
         row_shape = plan.token_shape if plan.token_shape else (plan.token_block_size,)
         expected_row_bytes = plan.token_block_size * int(np.dtype(plan.token_np_dtype).itemsize)
         arr = np.empty((batch_size, *row_shape), dtype=plan.token_np_dtype)
@@ -1676,8 +1750,10 @@ class Ldv2FastWorkerIter:
                 if not self._advance_shard():
                     if written == 0 or (drop_last and written < batch_size):
                         raise StopIteration
-                    out_t = torch.from_numpy(arr[:written])
-                    return out_t.view(torch.bfloat16) if plan.token_torch_dtype == "bfloat16" else out_t  # noqa: S105
+                    sub = arr[:written]
+                    if is_bf16:
+                        return torch.from_numpy(sub.view(np.int16)).view(torch.bfloat16)
+                    return torch.from_numpy(sub)
                 avail = self._row_len - self._row_pos
             take = min(batch_size - written, avail)
             rows = self._take_row_indices(take)
@@ -1692,8 +1768,9 @@ class Ldv2FastWorkerIter:
                 for i, r in enumerate(rows):
                     arr[written + i] = col_arr[r]
             written += take
-        out_t = torch.from_numpy(arr)
-        return out_t.view(torch.bfloat16) if plan.token_torch_dtype == "bfloat16" else out_t  # noqa: S105
+        if is_bf16:
+            return torch.from_numpy(arr.view(np.int16)).view(torch.bfloat16)
+        return torch.from_numpy(arr)
 
     def __iter__(self) -> Ldv2FastWorkerIter:
         return self

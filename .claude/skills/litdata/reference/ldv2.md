@@ -17,15 +17,14 @@ dl = ld.StreamingDataLoader(ds, batch_size=256, num_workers=4, backend="auto")
 
 # 3. Git-like dataset versioning & zero-rewrite sidecars
 repo = DatasetRepo("s3://my-bucket/ds")
-repo.create_branch("exp-features")
-repo.checkout("exp-features")
-repo.add_columns(
-    fn=score_chunk,           # writes .col.ld2 sidecars without rewriting base .ld2 chunks
+exp = repo.create_branch("exp-features")
+exp.add_columns(
+    score_chunk,              # writes .col.ld2 sidecars without rewriting base .ld2 chunks
+    input_columns=["id"],
     max_workers=16,
 )
-repo.checkout("main")
-repo.merge("exp-features")
-repo.create_tag("v1.0")
+repo.branch("main").merge("exp-features")
+repo.create_tag("v1.0", ref="main")
 ```
 
 To force the legacy v1 format: `ld.optimize(..., format="v1")`.

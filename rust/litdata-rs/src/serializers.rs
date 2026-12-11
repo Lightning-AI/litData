@@ -204,24 +204,34 @@ fn jpeg_luma_qtable(data: &[u8]) -> Option<[u16; 64]> {
     }
     let mut idx = 2usize;
     let mut first: Option<[u16; 64]> = None;
-    while idx + 4 <= data.len() {
+    while idx + 2 <= data.len() {
         if data[idx] != 0xFF {
             return first;
         }
-        let marker = data[idx + 1];
-        if marker == 0xDA {
+        // Per ITU-T T.81 §B.1.1.2, any number of 0xFF fill bytes may precede a marker.
+        while idx < data.len() && data[idx] == 0xFF {
+            idx += 1;
+        }
+        if idx >= data.len() {
+            return first;
+        }
+        let marker = data[idx];
+        idx += 1;
+        if marker == 0xDA || marker == 0xD9 {
             break;
         }
-        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
-            idx += 2;
+        if marker == 0x00 || marker == 0x01 || marker == 0xD8 || (0xD0..=0xD7).contains(&marker) {
             continue;
         }
-        let seg_len = u16::from_be_bytes([data[idx + 2], data[idx + 3]]) as usize;
-        if seg_len < 2 || idx + 2 + seg_len > data.len() {
+        if idx + 2 > data.len() {
+            return first;
+        }
+        let seg_len = u16::from_be_bytes([data[idx], data[idx + 1]]) as usize;
+        if seg_len < 2 || idx + seg_len > data.len() {
             return first;
         }
         if marker == 0xDB {
-            let payload = &data[idx + 4..idx + 2 + seg_len];
+            let payload = &data[idx + 2..idx + seg_len];
             let mut pos = 0usize;
             while pos < payload.len() {
                 let info = payload[pos];
@@ -252,7 +262,7 @@ fn jpeg_luma_qtable(data: &[u8]) -> Option<[u16; 64]> {
                 }
             }
         }
-        idx += 2 + seg_len;
+        idx += seg_len;
     }
     first
 }
@@ -287,6 +297,24 @@ pub fn estimate_jpeg_quality_bytes(data: &[u8]) -> Option<u8> {
     Some(best_q)
 }
 
+/// Match Pillow's hard DecompressionBombError threshold (2 * 89,478,485 pixels) to block
+/// tiny crafted JPEG headers claiming 65535x65535 (25.76 GiB allocations).
+const MAX_JPEG_DECODE_PIXELS: usize = 178_956_970;
+
+#[inline]
+fn orient_src_coords(orientation: u8, dy: usize, dx: usize, h: usize, w: usize) -> (usize, usize) {
+    match orientation {
+        2 => (dy, w - 1 - dx),
+        3 => (h - 1 - dy, w - 1 - dx),
+        4 => (h - 1 - dy, dx),
+        5 => (dx, dy),
+        6 => (h - 1 - dx, dy),
+        7 => (h - 1 - dx, w - 1 - dy),
+        8 => (dx, w - 1 - dy),
+        _ => (dy, dx),
+    }
+}
+
 /// Decode a JPEG byte slice into contiguous RGB CHW `[3, out_h, out_w]` uint8 bytes,
 /// applying EXIF orientation (1..=8) in a single cache-friendly pass.
 pub fn decode_jpeg_to_chw(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
@@ -299,27 +327,60 @@ pub fn decode_jpeg_to_chw(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String
         .set_max_width(65535)
         .set_max_height(65535);
     let mut decoder = JpegDecoder::new_with_options(data, opts);
-    let pixels = decoder
-        .decode()
-        .map_err(|e| format!("JPEG decode failed: {e}"))?;
+    decoder
+        .decode_headers()
+        .map_err(|e| format!("JPEG header decode failed: {e}"))?;
     let (w, h) = decoder
         .dimensions()
         .ok_or_else(|| "JPEG decoder missing dimensions".to_string())?;
-    let expected = w
+    let plane = w
         .checked_mul(h)
-        .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| "JPEG dimensions overflow".to_string())?;
-    if pixels.len() != expected {
+    if plane > MAX_JPEG_DECODE_PIXELS {
+        return Err(format!(
+            "JPEG image size ({w}x{h} = {plane} pixels) exceeds decompression bomb limit ({MAX_JPEG_DECODE_PIXELS})"
+        ));
+    }
+    let expected = plane
+        .checked_mul(3)
+        .ok_or_else(|| "JPEG dimensions overflow".to_string())?;
+    let pixels = decoder
+        .decode()
+        .map_err(|e| format!("JPEG decode failed: {e}"))?;
+    let is_luma =
+        pixels.len() == plane && decoder.get_output_colorspace() == Some(ColorSpace::Luma);
+    if !is_luma && pixels.len() != expected {
         return Err(format!(
             "unexpected RGB pixel count {} (expected {})",
             pixels.len(),
             expected
         ));
     }
-    let plane = w * h;
     let mut out = vec![0u8; expected];
     let (r_dst, gb) = out.split_at_mut(plane);
     let (g_dst, b_dst) = gb.split_at_mut(plane);
+
+    if is_luma {
+        if orientation == 1 {
+            r_dst.copy_from_slice(&pixels);
+            g_dst.copy_from_slice(&pixels);
+            b_dst.copy_from_slice(&pixels);
+            return Ok((out, h, w));
+        }
+        let (out_h, out_w) = if orientation >= 5 { (w, h) } else { (h, w) };
+        for dy in 0..out_h {
+            let row_dst = dy * out_w;
+            for dx in 0..out_w {
+                let (sy, sx) = orient_src_coords(orientation, dy, dx, h, w);
+                let y = pixels[sy * w + sx];
+                let di = row_dst + dx;
+                r_dst[di] = y;
+                g_dst[di] = y;
+                b_dst[di] = y;
+            }
+        }
+        return Ok((out, out_h, out_w));
+    }
 
     if orientation == 1 {
         // Hot path (99%+ of ImageNet / VLM datasets): linear sequential HWC -> CHW deinterleave.
@@ -336,16 +397,7 @@ pub fn decode_jpeg_to_chw(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String
     for dy in 0..out_h {
         let row_dst = dy * out_w;
         for dx in 0..out_w {
-            let (sy, sx) = match orientation {
-                2 => (dy, w - 1 - dx),
-                3 => (h - 1 - dy, w - 1 - dx),
-                4 => (h - 1 - dy, dx),
-                5 => (dx, dy),
-                6 => (h - 1 - dx, dy),
-                7 => (h - 1 - dx, w - 1 - dy),
-                8 => (dx, w - 1 - dy),
-                _ => (dy, dx),
-            };
+            let (sy, sx) = orient_src_coords(orientation, dy, dx, h, w);
             let sp = (sy * w + sx) * 3;
             let di = row_dst + dx;
             r_dst[di] = pixels[sp];
@@ -368,22 +420,58 @@ pub fn decode_jpeg_to_hwc(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String
         .set_max_width(65535)
         .set_max_height(65535);
     let mut decoder = JpegDecoder::new_with_options(data, opts);
-    let pixels = decoder
-        .decode()
-        .map_err(|e| format!("JPEG decode failed: {e}"))?;
+    decoder
+        .decode_headers()
+        .map_err(|e| format!("JPEG header decode failed: {e}"))?;
     let (w, h) = decoder
         .dimensions()
         .ok_or_else(|| "JPEG decoder missing dimensions".to_string())?;
-    let expected = w
+    let plane = w
         .checked_mul(h)
-        .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| "JPEG dimensions overflow".to_string())?;
-    if pixels.len() != expected {
+    if plane > MAX_JPEG_DECODE_PIXELS {
+        return Err(format!(
+            "JPEG image size ({w}x{h} = {plane} pixels) exceeds decompression bomb limit ({MAX_JPEG_DECODE_PIXELS})"
+        ));
+    }
+    let expected = plane
+        .checked_mul(3)
+        .ok_or_else(|| "JPEG dimensions overflow".to_string())?;
+    let pixels = decoder
+        .decode()
+        .map_err(|e| format!("JPEG decode failed: {e}"))?;
+    let is_luma =
+        pixels.len() == plane && decoder.get_output_colorspace() == Some(ColorSpace::Luma);
+    if !is_luma && pixels.len() != expected {
         return Err(format!(
             "unexpected RGB pixel count {} (expected {})",
             pixels.len(),
             expected
         ));
+    }
+    if is_luma {
+        let mut out = vec![0u8; expected];
+        if orientation == 1 {
+            for (i, &y) in pixels.iter().enumerate() {
+                let d = i * 3;
+                out[d] = y;
+                out[d + 1] = y;
+                out[d + 2] = y;
+            }
+            return Ok((out, h, w));
+        }
+        let (out_h, out_w) = if orientation >= 5 { (w, h) } else { (h, w) };
+        for dy in 0..out_h {
+            for dx in 0..out_w {
+                let (sy, sx) = orient_src_coords(orientation, dy, dx, h, w);
+                let y = pixels[sy * w + sx];
+                let d = (dy * out_w + dx) * 3;
+                out[d] = y;
+                out[d + 1] = y;
+                out[d + 2] = y;
+            }
+        }
+        return Ok((out, out_h, out_w));
     }
     if orientation == 1 {
         return Ok((pixels, h, w));
@@ -392,16 +480,7 @@ pub fn decode_jpeg_to_hwc(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String
     let mut out = vec![0u8; expected];
     for dy in 0..out_h {
         for dx in 0..out_w {
-            let (sy, sx) = match orientation {
-                2 => (dy, w - 1 - dx),
-                3 => (h - 1 - dy, w - 1 - dx),
-                4 => (h - 1 - dy, dx),
-                5 => (dx, dy),
-                6 => (h - 1 - dx, dy),
-                7 => (h - 1 - dx, w - 1 - dy),
-                8 => (dx, w - 1 - dy),
-                _ => (dy, dx),
-            };
+            let (sy, sx) = orient_src_coords(orientation, dy, dx, h, w);
             let sp = (sy * w + sx) * 3;
             let dp = (dy * out_w + dx) * 3;
             out[dp..dp + 3].copy_from_slice(&pixels[sp..sp + 3]);
@@ -742,9 +821,16 @@ pub mod py_bindings {
     }
 
     #[inline]
-    fn push_utf8(out: &mut Vec<u8>, s: &str) {
-        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    fn checked_u32_len(len: usize, what: &str) -> PyResult<u32> {
+        u32::try_from(len).map_err(|_| PyValueError::new_err(format!("{what} exceeds u32::MAX")))
+    }
+
+    #[inline]
+    fn push_utf8(out: &mut Vec<u8>, s: &str) -> PyResult<()> {
+        let len = checked_u32_len(s.len(), "UTF-8 string length")?;
+        out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(s.as_bytes());
+        Ok(())
     }
 
     fn encode_json_fallback(
@@ -755,8 +841,9 @@ pub mod py_bindings {
         let val = py_to_serde_json(obj, depth)?;
         let raw = serde_json::to_vec(&val)
             .map_err(|e| PyValueError::new_err(format!("JSON encode failed: {e}")))?;
+        let raw_len = checked_u32_len(raw.len(), "JSON payload length")?;
         out.push(NEST_JSON);
-        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&raw_len.to_le_bytes());
         out.extend_from_slice(&raw);
         Ok(())
     }
@@ -773,6 +860,7 @@ pub mod py_bindings {
         if first_dict.is_empty() {
             return Ok(false);
         }
+        let n_rows_u32 = checked_u32_len(n_rows, "record row count")?;
         let mut keys: Vec<String> = Vec::with_capacity(first_dict.len());
         let mut py_keys: Vec<Bound<'_, PyString>> = Vec::with_capacity(first_dict.len());
         for (k, _) in first_dict.iter() {
@@ -782,14 +870,15 @@ pub mod py_bindings {
             keys.push(ks.to_str()?.to_string());
             py_keys.push(ks.clone());
         }
+        let n_keys_u32 = checked_u32_len(keys.len(), "record key count")?;
         let key_set: HashSet<&str> = keys.iter().map(|s| s.as_str()).collect();
         let checkpoint = out.len();
 
         out.push(NEST_RECS);
-        out.extend_from_slice(&(n_rows as u32).to_le_bytes());
-        out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        out.extend_from_slice(&n_rows_u32.to_le_bytes());
+        out.extend_from_slice(&n_keys_u32.to_le_bytes());
         for k in &keys {
-            push_utf8(out, k);
+            push_utf8(out, k)?;
         }
 
         for row_obj in list.iter() {
@@ -813,7 +902,7 @@ pub mod py_bindings {
                     out.push(u8::from(val.extract::<bool>()?));
                 } else if let Ok(s) = val.cast::<PyString>() {
                     out.push(REC_STR);
-                    push_utf8(out, s.to_str()?);
+                    push_utf8(out, s.to_str()?)?;
                 } else if val.is_instance_of::<PyInt>() {
                     if let Ok(i) = val.extract::<i64>() {
                         out.push(REC_I64);
@@ -852,7 +941,7 @@ pub mod py_bindings {
         }
         if let Ok(s) = obj.cast::<PyString>() {
             out.push(NEST_STR);
-            push_utf8(out, s.to_str()?);
+            push_utf8(out, s.to_str()?)?;
             return Ok(());
         }
         if obj.is_instance_of::<PyInt>() {
@@ -871,14 +960,15 @@ pub mod py_bindings {
         }
         if let Ok(dict) = obj.cast::<PyDict>() {
             let checkpoint = out.len();
+            let dict_len = checked_u32_len(dict.len(), "dict length")?;
             out.push(NEST_DICT);
-            out.extend_from_slice(&(dict.len() as u32).to_le_bytes());
+            out.extend_from_slice(&dict_len.to_le_bytes());
             for (k, v) in dict.iter() {
                 let Ok(ks) = k.cast::<PyString>() else {
                     out.truncate(checkpoint);
                     return encode_json_fallback(obj, out, depth);
                 };
-                push_utf8(out, ks.to_str()?);
+                push_utf8(out, ks.to_str()?)?;
                 encode_nested_into(&v, out, depth + 1)?;
             }
             return Ok(());
@@ -890,15 +980,16 @@ pub mod py_bindings {
                 out.extend_from_slice(&0u32.to_le_bytes());
                 return Ok(());
             }
+            let n_u32 = checked_u32_len(n, "list length")?;
             let first = list.get_item(0)?;
             if first.is_instance_of::<PyString>() {
                 let checkpoint = out.len();
                 out.push(NEST_STRS);
-                out.extend_from_slice(&(n as u32).to_le_bytes());
+                out.extend_from_slice(&n_u32.to_le_bytes());
                 let mut all_str = true;
                 for item in list.iter() {
                     if let Ok(s) = item.cast::<PyString>() {
-                        push_utf8(out, s.to_str()?);
+                        push_utf8(out, s.to_str()?)?;
                     } else {
                         all_str = false;
                         break;
@@ -911,7 +1002,7 @@ pub mod py_bindings {
             } else if first.is_instance_of::<PyBool>() {
                 let checkpoint = out.len();
                 out.push(NEST_BOOLS);
-                out.extend_from_slice(&(n as u32).to_le_bytes());
+                out.extend_from_slice(&n_u32.to_le_bytes());
                 let mut all_bool = true;
                 for item in list.iter() {
                     if item.is_instance_of::<PyBool>() {
@@ -928,7 +1019,7 @@ pub mod py_bindings {
             } else if first.is_instance_of::<PyInt>() {
                 let checkpoint = out.len();
                 out.push(NEST_I64S);
-                out.extend_from_slice(&(n as u32).to_le_bytes());
+                out.extend_from_slice(&n_u32.to_le_bytes());
                 let mut all_i64 = true;
                 for item in list.iter() {
                     if item.is_instance_of::<PyInt>() && !item.is_instance_of::<PyBool>() {
@@ -947,7 +1038,7 @@ pub mod py_bindings {
             } else if first.is_instance_of::<PyFloat>() {
                 let checkpoint = out.len();
                 out.push(NEST_F64S);
-                out.extend_from_slice(&(n as u32).to_le_bytes());
+                out.extend_from_slice(&n_u32.to_le_bytes());
                 let mut all_f64 = true;
                 for item in list.iter() {
                     if item.is_instance_of::<PyFloat>() {
@@ -1087,7 +1178,13 @@ pub mod py_bindings {
                 }
                 let slice = &raw[*off..end];
                 *off = end;
-                let vals: Vec<bool> = slice.iter().map(|&b| b != 0).collect();
+                let mut vals = Vec::with_capacity(slice.len());
+                for &b in slice {
+                    if b > 1 {
+                        return Err(PyValueError::new_err(format!("invalid bool byte {b}")));
+                    }
+                    vals.push(b != 0);
+                }
                 Ok(PyList::new(py, vals)?.into_any())
             }
             NEST_STR => {
@@ -1157,6 +1254,14 @@ pub mod py_bindings {
             NEST_RECS => {
                 let n_rows = read_u32_le(raw, off)?;
                 let n_keys = read_u32_le(raw, off)?;
+                if n_keys == 0 {
+                    if n_rows > 0 {
+                        return Err(PyValueError::new_err(
+                            "invalid nested recs payload: zero keys with non-zero rows",
+                        ));
+                    }
+                    return Ok(PyList::empty(py).into_any());
+                }
                 let rem = raw.len().saturating_sub(*off);
                 if n_keys > rem / 4 {
                     return Err(PyValueError::new_err("truncated nested recs keys"));
@@ -1167,7 +1272,7 @@ pub mod py_bindings {
                     py_keys.push(PyString::new(py, k));
                 }
                 let rem_rows = raw.len().saturating_sub(*off);
-                if n_keys > 0 && n_rows > rem_rows / n_keys {
+                if n_rows > rem_rows / n_keys {
                     return Err(PyValueError::new_err("truncated nested recs rows"));
                 }
                 let mut rows = Vec::with_capacity(n_rows.min(4096));
@@ -1223,9 +1328,14 @@ pub mod py_bindings {
                                 if *off >= raw.len() {
                                     return Err(PyValueError::new_err("truncated record bool"));
                                 }
-                                let b = raw[*off] != 0;
+                                let byte = raw[*off];
+                                if byte > 1 {
+                                    return Err(PyValueError::new_err(format!(
+                                        "invalid record bool byte {byte}"
+                                    )));
+                                }
                                 *off += 1;
-                                d.set_item(k, b)?;
+                                d.set_item(k, byte != 0)?;
                             }
                             other => {
                                 return Err(PyValueError::new_err(format!(
@@ -1601,5 +1711,44 @@ mod tests {
         let (dt2, sh2, off2) = parse_tensor_header_bytes(&le, false).unwrap();
         assert_eq!((dt2, sh2, off2), (5, vec![3, 2], 16));
         assert_eq!(&le[off2..], &payload);
+    }
+
+    #[test]
+    fn test_jpeg_luma_qtable_fill_bytes() {
+        // JPEG SOI + multiple 0xFF fill bytes before DQT (0xDB) with 64-byte 8-bit luma table
+        let mut blob = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xDB];
+        let seg_len: u16 = 2 + 1 + 64;
+        blob.extend_from_slice(&seg_len.to_be_bytes());
+        blob.push(0x00); // pq=0 (8-bit), tq=0 (luma)
+        for i in 1u8..=64u8 {
+            blob.push(i);
+        }
+        blob.extend_from_slice(&[0xFF, 0xD9]);
+        let qt = jpeg_luma_qtable(&blob).expect("should parse DQT after 0xFF fill bytes");
+        assert_eq!(qt[0], 1);
+        assert_eq!(qt[63], 64);
+    }
+
+    #[test]
+    fn test_jpeg_decompression_bomb_rejected() {
+        // Minimal SOF0 header claiming 65535 x 65535 pixels (> MAX_JPEG_DECODE_PIXELS)
+        let mut blob = vec![0xFF, 0xD8, 0xFF, 0xC0];
+        let sof_body: [u8; 17] = [
+            0, 17, // length = 17
+            8,  // precision = 8
+            0xFF, 0xFF, // height = 65535
+            0xFF, 0xFF, // width = 65535
+            3,    // components = 3
+            1, 0x11, 0, // Y
+            2, 0x11, 1, // Cb
+            3, 0x11, 1, // Cr
+        ];
+        blob.extend_from_slice(&sof_body);
+        blob.extend_from_slice(&[0xFF, 0xD9]);
+        let err = decode_jpeg_to_chw(&blob).unwrap_err();
+        assert!(
+            err.contains("pixel limit") || err.contains("header"),
+            "unexpected error: {err}"
+        );
     }
 }

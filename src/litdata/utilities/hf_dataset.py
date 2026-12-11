@@ -132,7 +132,7 @@ def optimize_hf(
     storage_options: dict | None = None,
     **optimize_kwargs: Any,
 ) -> str:
-    """Convert a Hugging Face dataset into LitData chunks (``chunk-*.bin`` + ``index.json``).
+    """Convert a Hugging Face dataset into LitData chunks (LDV2 by default, or ``format="v1"``).
 
     1. Resolve Hub parquet (native layout or ``refs/convert/parquet``).
     2. Index once and persist ``index.json`` under ``{hf_cache}/hf-index/<hash>/``.
@@ -145,7 +145,7 @@ def optimize_hf(
        ``{bytes, path}`` media stays Arrow binary (no ``Image`` / ``Audio`` /
        ``Video`` wrap).
 
-    Later calls reuse ``output_dir`` when it already has ``index.json``
+    Later calls reuse ``output_dir`` when it already contains a complete LitData dataset
     (local path, ``s3://`` / ``gs://`` / ``r2://``, or lightning storage).
 
     Example::
@@ -165,7 +165,7 @@ def optimize_hf(
         fn: Optional picklable ``row dict -> sample``. Default writes the row as-is.
         num_workers: Optimize workers. Default is ``min(n_files, cpu count)``.
         columns: Optional parquet column projection.
-        overwrite: Rebuild even if ``output_dir/index.json`` exists.
+        overwrite: Rebuild even if ``output_dir`` already contains a completed dataset.
         cache_dir: Root for the persisted HF index and parquet files. Default is
             a sibling of the chunk cache (``/cache/hf-*`` on Studio, not ``/cache/chunks``).
         storage_options: Hub token / extras (or set ``HF_TOKEN``).

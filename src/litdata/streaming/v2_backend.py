@@ -274,6 +274,14 @@ class V2DatasetBackend(DatasetBackend):
             delegate=self._delegate,
         )
 
+    def _has_custom_getitem(self) -> bool:
+        from litdata.streaming.dataset import StreamingDataset
+
+        return type(self._ds).__getitem__ is not StreamingDataset.__getitem__
+
+    def release_open_handles(self) -> None:
+        self._delegate.close_readers()
+
     def read_item(self, index: ChunkedIndex | int | slice | str) -> Any:
         ds = self._ds
         serializers = getattr(ds, "serializers", None)
@@ -288,6 +296,7 @@ class V2DatasetBackend(DatasetBackend):
                 item = self._delegate.read_chunk_row(
                     int(index.chunk_index),
                     int(index.index),
+                    is_global=True,
                     serializers=serializers,
                     item_loader=item_loader,
                 )
@@ -310,6 +319,9 @@ class V2DatasetBackend(DatasetBackend):
     def next_item(self) -> Any:
         assert self._worker_iter is not None, "Call iter(dataset) before next(dataset)."
         try:
+            if self._has_custom_getitem():
+                chunk_idx, global_idx = self._worker_iter.next_chunked_index()
+                return self._ds[ChunkedIndex(index=global_idx, chunk_index=chunk_idx)]
             return self._worker_iter.__next__()
         except StopIteration:
             self._ds.current_epoch += 1
@@ -319,6 +331,19 @@ class V2DatasetBackend(DatasetBackend):
 
     def next_batch(self, batch_size: int, drop_last: bool) -> list[Any]:
         assert self._worker_iter is not None, "Call iter(dataset) before _next_batch()."
+        if self._has_custom_getitem():
+            batch: list[Any] = []
+            try:
+                for _ in range(batch_size):
+                    chunk_idx, global_idx = self._worker_iter.next_chunked_index()
+                    batch.append(self._ds[ChunkedIndex(index=global_idx, chunk_index=chunk_idx)])
+            except StopIteration:
+                if not batch or (drop_last and len(batch) < batch_size):
+                    self._ds.current_epoch += 1
+                    self._delegate.set_epoch(self._ds.current_epoch)
+                    self._ds.reset_state_dict()
+                    raise
+            return batch
         try:
             return self._worker_iter.next_batch(batch_size, drop_last)
         except StopIteration:
@@ -329,6 +354,8 @@ class V2DatasetBackend(DatasetBackend):
 
     def next_batch_into(self, slot: Any, batch_size: int, drop_last: bool) -> int:
         assert self._worker_iter is not None, "Call iter(dataset) before _next_batch_into()."
+        if self._has_custom_getitem():
+            return -1
         try:
             return self._worker_iter.next_batch_into(slot, batch_size, drop_last)
         except StopIteration:
@@ -338,6 +365,8 @@ class V2DatasetBackend(DatasetBackend):
             raise
 
     def can_direct_tensor(self) -> bool:
+        if self._has_custom_getitem():
+            return False
         return self._worker_iter is not None and self._worker_iter.can_direct_tensor()
 
     def next_batch_tensor(self, batch_size: int, drop_last: bool) -> Any:

@@ -217,11 +217,24 @@ class DatasetUpdate:
 
         rs = require_ldv2_rs()
         repo = self._v2_repo
+        repo._ensure_cas_verified()
         branch = repo.branch("main")
         ref_doc, ref_meta = branch.head_ref()
         snap = self._v2_snap
+        if ref_doc.get("snapshot_id") != snap.id:
+            from litdata.ldv2.exceptions import ConcurrentCommitConflictError
+
+            raise ConcurrentCommitConflictError(
+                f"Branch 'main' moved from snapshot {snap.id!r} to {ref_doc.get('snapshot_id')!r} "
+                "while dataset_update() was open."
+            )
         if snap._root.get("sidecar_layers"):
             raise NotImplementedError("dataset_update() does not yet support LDV2 datasets with sidecar layers.")
+        if snap._root.get("selection_views"):
+            raise NotImplementedError("dataset_update() does not yet support LDV2 datasets with selection views.")
+
+        enc_key_id = repo._default_key_id
+        enc_dek = repo._dek_map.get(enc_key_id) if enc_key_id is not None else None
 
         active_cols = snap._active_columns_by_name()
         res_map = snap._resolution_by_logical_id()
@@ -269,7 +282,24 @@ class DatasetUpdate:
                         bc = base_cols[sd["name"]]
                         b_tid = int(bc["logical_type_id"])
                         i_tid = int(sd["logical_type_id"])
-                        if {b_tid, i_tid} == {TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR} and int(bc["elem_dtype_id"]) == int(
+                        if (
+                            b_tid == TYPE_FIXED_TENSOR
+                            and i_tid == TYPE_FIXED_TENSOR
+                            and int(bc["elem_dtype_id"]) == int(sd["elem_dtype_id"])
+                            and list(bc.get("shape", [])) != list(sd.get("shape", []))
+                        ):
+                            b_shape = list(bc.get("shape", []))
+                            s_shape = list(sd.get("shape", []))
+                            if len(b_shape) != len(s_shape):
+                                raise ValueError(
+                                    f"Updated sample column {sd['name']!r} rank mismatch "
+                                    f"(expected ndim={len(b_shape)}, got {len(s_shape)})."
+                                )
+                            for rc in new_root["schema"]["columns"]:
+                                if rc["name"] == sd["name"]:
+                                    rc["logical_type_id"] = TYPE_VAR_TENSOR
+                                    rc["shape"] = [0] * len(b_shape)
+                        elif {b_tid, i_tid} == {TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR} and int(bc["elem_dtype_id"]) == int(
                             sd["elem_dtype_id"]
                         ):
                             if b_tid == TYPE_FIXED_TENSOR and i_tid == TYPE_VAR_TENSOR:
@@ -289,7 +319,9 @@ class DatasetUpdate:
 
                     new_uuid = uuid.uuid4().hex
                     w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": new_uuid}
-                    c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), None)
+                    if enc_key_id is not None:
+                        w_opts["key_id"] = enc_key_id
+                    c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), enc_dek)
                     store.put(f"chunks/{new_uuid[:2]}/{new_uuid}.ld2", c_bytes, False)
                     new_ent = json.loads(dir_json)
 
@@ -314,6 +346,7 @@ class DatasetUpdate:
                     lease=lease,
                     newly_written_ca_keys=new_ca_keys,
                     message="litdata.dataset_update",
+                    key_id=enc_key_id,
                 )
         finally:
             ds_reader.close_readers()

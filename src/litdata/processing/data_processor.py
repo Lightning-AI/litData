@@ -1513,9 +1513,20 @@ class DataChunkRecipe(DataRecipe):
         self.output_format: Literal["v1", "v2"] = output_format
         self.mode = mode
         # Multi-node runs share a deterministic staging namespace across independent node processes.
-        self._v2_run_id: str = (
-            os.getenv("LITDATA_V2_RUN_ID", "multinode") if _get_num_nodes() > 1 else uuid.uuid4().hex[:12]
-        )
+        if _get_num_nodes() > 1:
+            job_tag = (
+                os.getenv("LITDATA_V2_RUN_ID")
+                or os.getenv("SLURM_JOB_ID")
+                or os.getenv("LIGHTNING_CLOUD_JOB_ID")
+                or (
+                    f"{os.getenv('MASTER_ADDR')}-{os.getenv('MASTER_PORT', '0')}"
+                    if os.getenv("MASTER_ADDR")
+                    else "multinode"
+                )
+            )
+            self._v2_run_id: str = str(job_tag)
+        else:
+            self._v2_run_id = uuid.uuid4().hex[:12]
 
     @property
     def uses_direct_store_upload(self) -> bool:
@@ -1550,6 +1561,7 @@ class DataChunkRecipe(DataRecipe):
                 chunk_bytes=self.chunk_bytes,
                 compression=self.compression,
                 compression_level=self.compression_level,
+                compression_batch_size=self.compression_batch_size,
                 encryption=self.encryption,
                 storage_options=storage_options or self.storage_options,
                 mode=self.mode,
@@ -1614,15 +1626,21 @@ class DataChunkRecipe(DataRecipe):
 
             node_rank = _get_node_rank()
             if num_nodes > 1:
+                if num_nodes != node_rank + 1:
+                    self._merge_and_upload_keys(output_dir, cache_dir, num_nodes, node_rank)
+                    mark_v2_node_ready(
+                        output_dir=output_dir,
+                        node_rank=node_rank,
+                        run_id=self._v2_run_id,
+                        storage_options=self.storage_options,
+                    )
+                    return _Result(size=size)
                 mark_v2_node_ready(
                     output_dir=output_dir,
                     node_rank=node_rank,
                     run_id=self._v2_run_id,
                     storage_options=self.storage_options,
                 )
-                self._merge_and_upload_keys(output_dir, cache_dir, num_nodes, node_rank)
-                if num_nodes != node_rank + 1:
-                    return _Result(size=size)
                 wait_for_v2_nodes(
                     output_dir=output_dir,
                     num_nodes=num_nodes,
@@ -1638,8 +1656,7 @@ class DataChunkRecipe(DataRecipe):
                 encryption=self.encryption,
                 run_id=self._v2_run_id,
             )
-            if num_nodes <= 1:
-                self._merge_and_upload_keys(output_dir, cache_dir, num_nodes, node_rank)
+            self._merge_and_upload_keys(output_dir, cache_dir, num_nodes, node_rank)
             return _Result(
                 size=summary["size"],
                 num_bytes=summary["num_bytes"],
@@ -1717,6 +1734,13 @@ class DataChunkRecipe(DataRecipe):
         )
 
         def _enrich_if_index(dataset_dir: str) -> None:
+            if self.output_format == "v2" and output_dir.path:
+                from litdata.utilities.keys_index import _v2_chunk_layout_for_keys
+
+                v2_layout = _v2_chunk_layout_for_keys(output_dir.path)
+                if v2_layout is not None:
+                    enrich_keys_with_chunks(dataset_dir, v2_layout)
+                    return
             index_path = os.path.join(cache_dir, _INDEX_FILENAME)
             if os.path.isfile(index_path):
                 # Close before enrich: enrich rewrites index.json, and Windows cannot
@@ -2064,11 +2088,13 @@ class DataProcessor:
 
         self.random_seed = random_seed
         self.verbose = verbose
+        self._active_output_format: str = "v1"
 
     def run(self, data_recipe: DataRecipe) -> None:
         """Triggers the data recipe processing over your dataset."""
         if not isinstance(data_recipe, DataRecipe):
             raise ValueError("The provided value should be a data recipe.")
+        self._active_output_format = getattr(data_recipe, "output_format", "v1")
         if not self.use_checkpoint and isinstance(data_recipe, DataChunkRecipe):
             # clean up checkpoints if not using checkpoints
             self._cleanup_checkpoints()
@@ -2638,6 +2664,14 @@ class DataProcessor:
 
         obj = parse.urlparse(self.output_dir.url)
         if obj.scheme not in _SUPPORTED_PROVIDERS:
+            if self._active_output_format == "v2":
+                from litdata.ldv2.repo import DatasetRepo
+
+                store = DatasetRepo(self.output_dir, storage_options=self.storage_options)._get_store()
+                for entry in json.loads(store.list_prefix(".checkpoints/")):
+                    with suppress(OSError, FileNotFoundError):
+                        store.delete(entry["path"])
+                return
             not_supported_provider(self.output_dir.url)
 
         prefix = self.output_dir.url.rstrip("/") + "/"
@@ -2671,6 +2705,12 @@ class DataProcessor:
             obj = parse.urlparse(self.output_dir.url)
 
             if obj.scheme not in _SUPPORTED_PROVIDERS:
+                if self._active_output_format == "v2":
+                    from litdata.ldv2.repo import DatasetRepo
+
+                    store = DatasetRepo(self.output_dir, storage_options=self.storage_options)._get_store()
+                    store.put(".checkpoints/config.json", json.dumps(config).encode("utf-8"), False)
+                    return
                 not_supported_provider(self.output_dir.url)
             merged_storage_options = construct_storage_options(self.storage_options, self.output_dir)
             fs_provider = _get_fs_provider(self.output_dir.url, merged_storage_options)
@@ -2741,6 +2781,34 @@ class DataProcessor:
         obj = parse.urlparse(self.output_dir.url)
 
         if obj.scheme not in _SUPPORTED_PROVIDERS:
+            if self._active_output_format == "v2":
+                from litdata.ldv2.repo import DatasetRepo
+
+                store = DatasetRepo(self.output_dir, storage_options=self.storage_options)._get_store()
+                try:
+                    raw_cfg, _ = store.get(".checkpoints/config.json")
+                except FileNotFoundError:
+                    return
+                config = json.loads(raw_cfg.decode("utf-8"))
+                if config["num_workers"] != self.num_workers:
+                    raise ValueError(
+                        "The number of workers in the checkpoints doesn't match the current number of workers."
+                    )
+                if config["workers_user_items"] != workers_user_items:
+                    raise ValueError("Existing checkpoints are not compatible with the current configuration.")
+                for i in range(self.num_workers):
+                    try:
+                        raw_cp, _ = store.get(f".checkpoints/checkpoint-{i}.json")
+                    except FileNotFoundError:
+                        continue
+                    checkpoint = json.loads(raw_cp.decode("utf-8"))
+                    self.checkpoint_configs[i] = checkpoint.get("config")
+                    (
+                        self.checkpoint_chunks_info[i],
+                        self.checkpoint_next_index[i],
+                        self.checkpoint_next_chunk_index[i],
+                    ) = _resume_fields_from_checkpoint(checkpoint)
+                return
             not_supported_provider(self.output_dir.url)
 
         prefix = self.output_dir.url.rstrip("/") + "/" + ".checkpoints/"

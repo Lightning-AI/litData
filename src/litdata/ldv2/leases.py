@@ -309,8 +309,12 @@ class WriterLease:
                 if os.getpid() != self._owner_pid:
                     return
                 try:
-                    self._store_factory().put(self.hb_path, self._meta_bytes(), True)
+                    # Serialize heartbeat PUT against release() so a slow in-flight cloud PUT
+                    # can never recreate `.hb` after release() deleted `.hb` and `.born`!
                     with self._state_lock:
+                        if self._stop_evt.is_set() or not self._acquired or os.getpid() != self._owner_pid:
+                            return
+                        self._store_factory().put(self.hb_path, self._meta_bytes(), True)
                         self._last_hb_ack_mono = time.monotonic()
                     backoff = 1.0
                 except Exception:
@@ -322,22 +326,21 @@ class WriterLease:
     def release(self) -> None:
         """Releases writer lease in safe order: .hb BEFORE .born, then base reader lease."""
         self._stop_evt.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
         with self._state_lock:
             should_delete = self._acquired and os.getpid() == self._owner_pid
             if should_delete:
                 self._acquired = False
-        if should_delete:
-            # Always delete .hb BEFORE .born, and ONLY delete .born if .hb deletion succeeded
-            # so GC never observes an unexpired .hb without .born (which aborts fail-closed)!
-            hb_deleted = False
-            with contextlib.suppress(Exception):
-                self._store_factory().delete(self.hb_path)
-                hb_deleted = True
-            if hb_deleted:
+                # Always delete .hb BEFORE .born while holding _state_lock so no heartbeat PUT
+                # can interleave, and ONLY delete .born if .hb deletion succeeded!
+                hb_deleted = False
                 with contextlib.suppress(Exception):
-                    self._store_factory().delete(self.born_path)
+                    self._store_factory().delete(self.hb_path)
+                    hb_deleted = True
+                if hb_deleted:
+                    with contextlib.suppress(Exception):
+                        self._store_factory().delete(self.born_path)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
         if self._base_reader_lease is not None:
             self._base_reader_lease.release()
             self._base_reader_lease = None

@@ -1097,3 +1097,159 @@ fn test_phase0_and_phase1_security_wire_and_store_hardening() {
     known_chunks.insert([0x22; 16], 10u32);
     assert!(decode_ldsv_page(&ldsv_bytes, Some(&known_chunks)).is_err());
 }
+
+#[test]
+fn test_audit_regressions_rust_core_and_store() {
+    use crate::ldv2::cache::NodeCache;
+    use crate::ldv2::store::Ldv2Store;
+
+    // 1. ZonePredicate::Not MUST NOT prune chunks that contain NULLs or all-NULLs (SQL 3-valued logic)
+    let all_null_zm = ZoneMapStats {
+        flags: COL_FLAG_HAS_ZONE_MAP | COL_FLAG_ZONE_HAS_NULLS | COL_FLAG_ZONE_ALL_NULL,
+        min: [0u8; 8],
+        max: [0u8; 8],
+    };
+    let not_eq5 = ZonePredicate::Not(SimpleZoneOp::Eq(5.0));
+    assert!(
+        zone_map_can_prune(TYPE_I64, &all_null_zm, ZonePredicate::Eq(5.0)),
+        "Eq on all-null chunk can prune"
+    );
+    assert!(
+        !zone_map_can_prune(TYPE_I64, &all_null_zm, not_eq5),
+        "NOT(Eq) on all-null chunk must NOT prune"
+    );
+    let some_null_zm = ZoneMapStats {
+        flags: COL_FLAG_HAS_ZONE_MAP | COL_FLAG_ZONE_HAS_NULLS,
+        min: 5i64.to_le_bytes(),
+        max: 5i64.to_le_bytes(),
+    };
+    assert!(
+        !zone_map_can_prune(TYPE_I64, &some_null_zm, not_eq5),
+        "NOT(Eq(5)) on [5, NULL] chunk must NOT prune"
+    );
+    let no_null_zm = ZoneMapStats {
+        flags: COL_FLAG_HAS_ZONE_MAP,
+        min: 5i64.to_le_bytes(),
+        max: 5i64.to_le_bytes(),
+    };
+    assert!(
+        zone_map_can_prune(TYPE_I64, &no_null_zm, not_eq5),
+        "NOT(Eq(5)) on non-null [5, 5] chunk CAN prune"
+    );
+
+    // 2. Unframed CODEC_BITPACK on FixedTensor passes validate_all_regions + multi-tensor shape_off / 4
+    let t1_vals: Vec<u16> = (0..64).map(|i| (i % 16) as u16).collect();
+    let t1_bytes: Vec<u8> = t1_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let t2_vals: Vec<f32> = (0..48).map(|i| i as f32).collect();
+    let t2_bytes: Vec<u8> = t2_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let cols = vec![
+        ColumnInput {
+            column_id: 0,
+            name: "t1".into(),
+            payload: ColumnPayload::FixedTensor {
+                elem_dtype_id: TYPE_U16,
+                shape: vec![2, 4, 2], // 16 elems/row, 4 rows = 64 elems
+                data: t1_bytes,
+            },
+            validity: None,
+            codec_id: CODEC_BITPACK,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+        },
+        ColumnInput {
+            column_id: 1,
+            name: "t2".into(),
+            payload: ColumnPayload::FixedTensor {
+                elem_dtype_id: TYPE_F32,
+                shape: vec![3, 4], // 12 elems/row, 4 rows = 48 elems
+                data: t2_bytes,
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+        },
+    ];
+    let w = write_chunk_to_vec(4, cols, &ChunkWriteOptions::default()).unwrap();
+    let r = ChunkReaderV2::open_bytes(w.bytes, None).unwrap();
+    let descs = &r.columns;
+    assert_eq!(r.column_shape_slice(&descs[0]), &[2, 4, 2]);
+    assert_eq!(r.column_shape_slice(&descs[1]), &[3, 4]);
+
+    // 3. CloudObjectStore::list_prefix handles partial filename prefixes like "gc/tombstone-"
+    let uri = format!(
+        "memory://list-prefix-{}",
+        uuid_to_hex(&generate_uuid_v4().unwrap())
+    );
+    let mstore = Ldv2Store::open(&uri, &HashMap::new(), true, None).unwrap();
+    mstore
+        .put("gc/tombstone-aaa", b"1".to_vec(), false)
+        .unwrap();
+    mstore
+        .put("gc/tombstone-bbb", b"2".to_vec(), false)
+        .unwrap();
+    mstore.put("gc/lock", b"3".to_vec(), false).unwrap();
+    let tombs = mstore.list_prefix("gc/tombstone-").unwrap();
+    let paths: Vec<String> = tombs.into_iter().map(|s| s.path).collect();
+    assert_eq!(paths, vec!["gc/tombstone-aaa", "gc/tombstone-bbb"]);
+
+    // 4. LocalPosixStore unified ETag across put/head/get/list_prefix + symlink escape rejection
+    let root_dir = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    std::fs::write(outside_dir.path().join("secret.txt"), b"outside").unwrap();
+    let lstore = Ldv2Store::open(
+        root_dir.path().to_str().unwrap(),
+        &HashMap::new(),
+        true,
+        None,
+    )
+    .unwrap();
+    let put_meta = lstore.put("refs/main", b"hello".to_vec(), false).unwrap();
+    let head_meta = lstore.head("refs/main").unwrap();
+    let get_res = lstore.get("refs/main").unwrap();
+    let list_res = lstore.list_prefix("refs/").unwrap();
+    assert_eq!(put_meta.e_tag, head_meta.e_tag);
+    assert_eq!(put_meta.e_tag, get_res.meta.e_tag);
+    assert_eq!(put_meta.e_tag, list_res[0].e_tag);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside_dir.path(), root_dir.path().join("escape")).unwrap();
+        assert!(
+            lstore.get("escape/secret.txt").is_err(),
+            "LocalPosixStore must reject symlink escapes outside root"
+        );
+    }
+
+    // 5. NodeCache skips caching oversized entries (> max_bytes)
+    let cdir = tempfile::tempdir().unwrap();
+    let nc = NodeCache::open(cdir.path(), "memory://cache-test", 4096, 64).unwrap();
+    let big = nc
+        .get_or_fetch_exact("oversized", || Ok(vec![0xAB; 128]))
+        .unwrap();
+    assert_eq!(big.len(), 128);
+    assert_eq!(nc.stats.snapshot().cache_hit_bytes, 0);
+
+    // 6. read_chunk_columns_remote rejects corrupt remote chunk bytes and does not cache them
+    let bad_uri = format!(
+        "memory://corrupt-remote-{}",
+        uuid_to_hex(&generate_uuid_v4().unwrap())
+    );
+    let bstore = Ldv2Store::open(&bad_uri, &HashMap::new(), true, None).unwrap();
+    bstore
+        .put("chunks/aa/corrupt.ld2", vec![0xDE; 128], false)
+        .unwrap();
+    assert!(bstore
+        .read_chunk_columns_remote(
+            "chunks/aa/corrupt.ld2",
+            "corrupt-key",
+            128,
+            &[0],
+            &["x".to_string()],
+            None,
+            None,
+            false,
+        )
+        .is_err());
+}

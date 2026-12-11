@@ -112,7 +112,12 @@ def detect_dataset_format(
         if _get_rs() is not None:
             from litdata.ldv2.repo import DatasetRepo as _ProbeRepo
 
-            probe_target: Any = resolved_probe if (resolved_probe is not None and resolved_probe.url) else stripped
+            if resolved_probe is not None and resolved_probe.url:
+                probe_target: Any = resolved_probe
+            elif isinstance(input_dir, Dir) and getattr(input_dir, "data_connection_id", None):
+                probe_target = input_dir
+            else:
+                probe_target = stripped
             try:
                 probe_repo = _ProbeRepo(probe_target, storage_options=storage_options)
                 if probe_repo._get_store().head("refs/branches/main") is not None:
@@ -159,15 +164,29 @@ def is_complete_dataset_dir(
             dir_obj = Dir(path=None, url=stripped)
 
     if dir_obj is not None and dir_obj.url:
-        try:
-            from litdata.ldv2.repo import DatasetRepo
+        from litdata._rust import get_rust_module as _get_rs
 
-            repo = DatasetRepo(dir_obj, storage_options=storage_options)
-            store = repo._get_store()
-            if json.loads(store.list_prefix("refs/branches/")):
-                return True
-            store.head(_INDEX_FILENAME)
-            return True
+        if _get_rs() is not None:
+            try:
+                from litdata.ldv2.repo import DatasetRepo
+
+                repo = DatasetRepo(dir_obj, storage_options=storage_options)
+                store = repo._get_store()
+                if json.loads(store.list_prefix("refs/branches/")):
+                    return True
+                return store.head(_INDEX_FILENAME) is not None
+            except Exception as exc:
+                logger.debug("LDV2 completeness probe failed for %s (%s); falling back to v1", dir_obj.url, exc)
+
+        # Fallback to v1 fs_provider index.json probe when Rust is disabled or unavailable.
+        try:
+            from litdata.streaming.fs_provider import _get_fs_provider
+            from litdata.utilities.dataset_utilities import construct_storage_options
+
+            merged = construct_storage_options(storage_options, dir_obj)
+            fs = _get_fs_provider(dir_obj.url, merged)
+            index_url = dir_obj.url.rstrip("/") + "/" + _INDEX_FILENAME
+            return bool(fs.exists(index_url))
         except Exception:
             return False
     return False

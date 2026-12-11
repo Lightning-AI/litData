@@ -9,7 +9,7 @@ from typing import Any
 
 from litdata.ldv2._helpers import _ZERO_HASH, _uuid_list_to_hex
 from litdata.ldv2.exceptions import MergeConflictError
-from litdata.ldv2.types import COL_SCHEMA_FLAG_TOMBSTONED
+from litdata.ldv2.types import COL_SCHEMA_FLAG_NULLABLE, COL_SCHEMA_FLAG_TOMBSTONED
 
 
 def _compute_three_way_merge(
@@ -138,6 +138,8 @@ def _compute_three_way_merge(
     lca_cols = {_uuid_list_to_hex(c["column_uuid"]): c for c in lca["schema"]["columns"]}
     dst_cols = {_uuid_list_to_hex(c["column_uuid"]): c for c in merged["schema"]["columns"]}
     src_cols = {_uuid_list_to_hex(c["column_uuid"]): c for c in src["schema"]["columns"]}
+    lca_res_by_id = {int(r["logical_column_id"]): r for r in lca["resolution"]}
+    dst_res_by_id = {int(r["logical_column_id"]): r for r in merged["resolution"]}
     src_res_by_id = {int(r["logical_column_id"]): r for r in src["resolution"]}
 
     next_cid = max(int(dst["meta"]["next_column_id"]), int(src["meta"]["next_column_id"]))
@@ -172,14 +174,29 @@ def _compute_three_way_merge(
             dc = dst_cols[cu]
             lc = lca_cols.get(cu)
             if lc is not None:
-                # Check concurrent rename / drop / cast conflicts
+                # Check concurrent rename / drop / cast / replace conflicts
                 src_tomb = (int(sc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0
                 dst_tomb = (int(dc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0
                 lca_tomb = (int(lc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0
 
-                src_type = (int(sc["logical_type_id"]), int(sc.get("elem_dtype_id", 0)))
-                dst_type = (int(dc["logical_type_id"]), int(dc.get("elem_dtype_id", 0)))
-                lca_type = (int(lc["logical_type_id"]), int(lc.get("elem_dtype_id", 0)))
+                src_type = (
+                    int(sc["logical_type_id"]),
+                    int(sc.get("elem_dtype_id", 0)),
+                    int(sc.get("list_depth", 0)),
+                    tuple(sc.get("shape", [])),
+                )
+                dst_type = (
+                    int(dc["logical_type_id"]),
+                    int(dc.get("elem_dtype_id", 0)),
+                    int(dc.get("list_depth", 0)),
+                    tuple(dc.get("shape", [])),
+                )
+                lca_type = (
+                    int(lc["logical_type_id"]),
+                    int(lc.get("elem_dtype_id", 0)),
+                    int(lc.get("list_depth", 0)),
+                    tuple(lc.get("shape", [])),
+                )
 
                 if src_tomb != dst_tomb:
                     if dst_tomb == lca_tomb:
@@ -193,6 +210,9 @@ def _compute_three_way_merge(
                             raise MergeConflictError(f"Concurrent drop vs modify on column {dc['name']!r}")
                     else:
                         raise MergeConflictError(f"Concurrent drop conflict on column {dc['name']!r}")
+                # Propagate NULLABLE bit across branches (OR — once nullable on either side, stays nullable!)
+                dc["flags"] = int(dc["flags"]) | (int(sc["flags"]) & COL_SCHEMA_FLAG_NULLABLE)
+
                 # Rename merge
                 if sc["name"] != lc["name"] and dc["name"] == lc["name"]:
                     dc["name"] = sc["name"]
@@ -200,12 +220,27 @@ def _compute_three_way_merge(
                     raise MergeConflictError(
                         f"Conflicting renames on column_uuid {cu}: {dc['name']!r} vs {sc['name']!r}"
                     )
-                # Widening cast merge (including TYPE_FIXED_TENSOR elem_dtype_id!)
+                # Widening cast / shape / list_depth merge (including TYPE_FIXED_TENSOR & TYPE_VAR_TENSOR!)
                 if src_type != lca_type and dst_type == lca_type:
                     dc["logical_type_id"] = sc["logical_type_id"]
                     dc["elem_dtype_id"] = sc.get("elem_dtype_id", 0)
+                    dc["list_depth"] = sc.get("list_depth", 0)
+                    dc["shape"] = list(sc.get("shape", []))
                 elif src_type != lca_type and dst_type != lca_type and src_type != dst_type:
                     raise MergeConflictError(f"Conflicting dtype casts on column {dc['name']!r}")
+
+                # Propagate sidecar layer resolution updates (e.g., replace=True on src changed layer_id/flid)
+                lres = lca_res_by_id.get(int(lc["logical_column_id"]))
+                dres = dst_res_by_id.get(int(dc["logical_column_id"]))
+                sres = src_res_by_id.get(int(sc["logical_column_id"]))
+                if lres is not None and dres is not None and sres is not None:
+                    remapped_src_layer = src_layer_id_remap.get(int(sres["layer_id"]), int(sres["layer_id"]))
+                    src_res_sig = (remapped_src_layer, int(sres["file_local_column_id"]))
+                    dst_res_sig = (int(dres["layer_id"]), int(dres["file_local_column_id"]))
+                    lca_res_sig = (int(lres["layer_id"]), int(lres["file_local_column_id"]))
+                    if src_res_sig != lca_res_sig and dst_res_sig == lca_res_sig:
+                        dres["layer_id"] = remapped_src_layer
+                        dres["file_local_column_id"] = int(sres["file_local_column_id"])
 
     # Verify post-merge active column name uniqueness (catches rename vs add collisions!)
     seen_active_names: set[str] = set()

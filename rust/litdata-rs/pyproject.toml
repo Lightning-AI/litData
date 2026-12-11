@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "litdata-rs"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Optional GIL-free Rust acceleration layer for Lightning-AI/litData"
 readme = "README.md"
 requires-python = ">=3.10"

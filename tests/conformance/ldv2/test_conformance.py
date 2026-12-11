@@ -27,7 +27,6 @@ CHUNK_MAGIC = b"LDV2"
 TRAILER_MAGIC = b"2VDL"
 FILE_HEADER_FMT = "<4sHHHHI16sII20sI"  # 64 bytes
 FILE_TRAILER_FMT = "<III4s"  # 16 bytes
-FOOTER_HDR_FMT = "<IIQ"  # 16 bytes: tlv_count, reserved, ... wait check exact FooterHeader!
 
 # Contract 2 Rev 9 wire struct formats
 LDSM_MAGIC = b"LDSM"

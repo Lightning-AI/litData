@@ -16,7 +16,7 @@ use crate::ldv2::codecs::{bitpack_encoded_len, BitpackParam};
 use crate::ldv2::crypto::{compute_ldsm_auth_tag, verify_ldsm_auth_tag, KeyRing};
 use crate::ldv2::format::{
     align_up_usize, primitive_byte_width, uuid_to_hex, Ldv2Error, Ldv2Result, TlvRecordHeader,
-    CODEC_BITPACK, CODEC_NONE, COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN,
+    CODEC_BITPACK, CODEC_NONE, CODEC_ZSTD, COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN,
     COL_FLAG_ZONE_HAS_NULLS, ENC_BLOB_REF, ENC_FIXED_WIDTH, ENC_PACKED_GROUP_MEMBER,
     ENC_VIDEO_SEGMENT, FORMAT_MAJOR, FORMAT_MINOR, TLV_FLAG_REQUIRED, TYPE_BOOL, TYPE_FIXED_TENSOR,
 };
@@ -1818,6 +1818,14 @@ fn decode_sidecar_layers(data: &[u8], num_pages: usize) -> Ldv2Result<Vec<Sideca
         let layer_id = c.read_u32()?;
         let layer_name = c.read_str()?;
         let base_snapshot_id = c.read_str()?;
+        let req_bytes = num_pages
+            .checked_mul(16)
+            .ok_or_else(|| Ldv2Error::InvalidFormat("sidecar page count overflow".into()))?;
+        if req_bytes > c.data.len().saturating_sub(c.pos) {
+            return Err(Ldv2Error::InvalidFormat(
+                "truncated sidecar layer page hashes".into(),
+            ));
+        }
         let mut hashes = Vec::with_capacity(num_pages);
         for _ in 0..num_pages {
             hashes.push(c.read_bytes16()?);
@@ -1847,6 +1855,14 @@ fn decode_selection_views(data: &[u8], num_pages: usize) -> Ldv2Result<Vec<Selec
         let parent_view = c.read_str()?;
         let total_selected_rows = c.read_u64()?;
         let predicate_desc = c.read_str()?;
+        let req_bytes = num_pages
+            .checked_mul(16)
+            .ok_or_else(|| Ldv2Error::InvalidFormat("selection view page count overflow".into()))?;
+        if req_bytes > c.data.len().saturating_sub(c.pos) {
+            return Err(Ldv2Error::InvalidFormat(
+                "truncated selection view page hashes".into(),
+            ));
+        }
         let mut hashes = Vec::with_capacity(num_pages);
         for _ in 0..num_pages {
             hashes.push(c.read_bytes16()?);
@@ -2047,19 +2063,43 @@ fn read_dir_span_entry(buf: &[u8]) -> Ldv2Result<DirSpanEntry> {
             "non-zero reserved0 in DirSpanEntry".into(),
         ));
     }
+    let kind = buf[4];
+    if kind > 1 {
+        return Err(Ldv2Error::InvalidFormat(format!(
+            "invalid DirSpanEntry kind {kind}"
+        )));
+    }
+    let codec_id = buf[5];
+    if codec_id > CODEC_ZSTD {
+        return Err(Ldv2Error::InvalidFormat(format!(
+            "invalid DirSpanEntry codec_id {codec_id}"
+        )));
+    }
+    let region_off = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let region_len = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+    let data_rel_off = u64::from_le_bytes(buf[32..40].try_into().unwrap());
+    let frame_table_rel_off = u64::from_le_bytes(buf[40..48].try_into().unwrap());
+    region_off.checked_add(region_len).ok_or_else(|| {
+        Ldv2Error::InvalidFormat("DirSpanEntry region_off+region_len overflow".into())
+    })?;
+    if data_rel_off > region_len || frame_table_rel_off > region_len {
+        return Err(Ldv2Error::InvalidFormat(
+            "DirSpanEntry relative offset exceeds region_len".into(),
+        ));
+    }
     Ok(DirSpanEntry {
         id: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
-        kind: buf[4],
-        codec_id: buf[5],
+        kind,
+        codec_id,
         codec_param: buf[6],
         reserved0: buf[7],
         flags: u16::from_le_bytes(buf[8..10].try_into().unwrap()),
         physical_elem_dtype_id: u16::from_le_bytes(buf[10..12].try_into().unwrap()),
         row_stride: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
-        region_off: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
-        region_len: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
-        data_rel_off: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
-        frame_table_rel_off: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
+        region_off,
+        region_len,
+        data_rel_off,
+        frame_table_rel_off,
     })
 }
 

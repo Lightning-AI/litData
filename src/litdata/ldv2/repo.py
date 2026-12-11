@@ -127,7 +127,7 @@ class DatasetRepo:
             self._data_connection_id = dc_id
         return resolved_uri
 
-    def _build_store_options(self, *, force_refresh: bool = False) -> tuple[dict[str, str], float | None]:
+    def _build_store_options(self, *, force_refresh: bool = False) -> tuple[dict[str, str], float | None, float | None]:
         opts: dict[str, str] = {
             str(k): str(v) for k, v in self._storage_options.items() if k != "data_connection_id" and v is not None
         }
@@ -140,7 +140,6 @@ class DatasetRepo:
             creds, refresh_at, hard_expiry = get_lightning_bucket_credentials(
                 self._data_connection_id, force_refresh=eff_force
             )
-            self._store_creds_hard_expiry = hard_expiry
 
             opts.setdefault("aws_access_key_id", str(creds["accessKeyId"]))
             opts.setdefault("aws_secret_access_key", str(creds["secretAccessKey"]))
@@ -161,7 +160,7 @@ class DatasetRepo:
                         opts.setdefault("allow_http", "true")
                 if creds.get("region"):
                     opts.setdefault("region", str(creds["region"]))
-            return opts, refresh_at
+            return opts, refresh_at, hard_expiry
 
         if (
             self.uri.startswith(("s3://", "r2://"))
@@ -200,8 +199,7 @@ class DatasetRepo:
                             opts.setdefault("virtual_hosted_style_request", "false")
                         if ep_s.startswith("http://"):
                             opts.setdefault("allow_http", "true")
-        self._store_creds_hard_expiry = None
-        return opts, None
+        return opts, None, None
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -242,8 +240,8 @@ class DatasetRepo:
             if self._store is not None and not needs_refresh:
                 return self._store
             try:
-                store_opts, new_refresh_at = self._build_store_options(force_refresh=needs_refresh)
-                self._store = rs.Ldv2Store(
+                store_opts, new_refresh_at, new_hard_expiry = self._build_store_options(force_refresh=needs_refresh)
+                new_store = rs.Ldv2Store(
                     self.uri,
                     storage_options=store_opts or None,
                     allow_unsafe_local_fs=self._allow_unsafe_local_fs,
@@ -251,8 +249,12 @@ class DatasetRepo:
                     cache_block_size=self._cache_block_size,
                     cache_max_bytes=self._cache_max_bytes,
                 )
-                self._store_pid = pid
+                # Publish refresh timestamps BEFORE swapping `_store` so lock-free readers never see
+                # a newly built store paired with an expired refresh timestamp.
+                self._store_creds_hard_expiry = new_hard_expiry
                 self._store_creds_refresh_at = new_refresh_at
+                self._store_pid = pid
+                self._store = new_store
             except Exception as exc:
                 # Fall back to the existing store while its credentials are still valid if proactive refresh fails.
                 if self._store is not None and (
@@ -507,6 +509,7 @@ class DatasetRepo:
         return Tag(self, tname, json.loads(ref_bytes.decode("utf-8")))
 
     def delete_branch(self, name: str) -> None:
+        self._ensure_cas_verified()
         bname = validate_ref_name(name, kind="branch")
         default_branch = "main"
         try:
@@ -522,6 +525,7 @@ class DatasetRepo:
     def delete_tag(self, name: str, *, force: bool = False) -> None:
         if not force:
             raise ValueError("Tags are permanent GC roots; pass force=True to delete a tag")
+        self._ensure_cas_verified()
         tname = validate_ref_name(name, kind="tag")
         self._read_tag_ref(tname)
         self._get_store().delete(f"refs/tags/{tname}")
@@ -566,7 +570,6 @@ class DatasetRepo:
                 key_id=key_id,
             )
 
-        store = self._get_store()
         existing_ref: tuple[dict[str, Any], dict[str, Any]] | None = None
         try:
             existing_ref = self._read_branch_ref(bname)
@@ -587,7 +590,7 @@ class DatasetRepo:
                 columnar_batches=columnar_batches,
             )
             return self._finalize_initial_commit(
-                store=store,
+                store=self._get_store(),
                 lease=lease,
                 tx_id=tx_id,
                 bname=bname,
@@ -617,8 +620,9 @@ class DatasetRepo:
     ) -> Snapshot:
         """Commits `.ld2` shards already written to `chunks/{uuid[:2]}/{uuid}.ld2` into a Snapshot."""
         self._ensure_cas_verified()
+        if mode not in ("create", "overwrite"):
+            raise ValueError(f"mode must be 'create' or 'overwrite'; got {mode!r}")
         bname = validate_ref_name(branch, kind="branch")
-        store = self._get_store()
         existing_ref: tuple[dict[str, Any], dict[str, Any]] | None = None
         try:
             existing_ref = self._read_branch_ref(bname)
@@ -630,7 +634,7 @@ class DatasetRepo:
         tx_id = uuid.uuid4().hex
         with WriterLease(self._get_store, tx_id=tx_id) as lease:
             return self._finalize_initial_commit(
-                store=store,
+                store=self._get_store(),
                 lease=lease,
                 tx_id=tx_id,
                 bname=bname,
@@ -713,7 +717,7 @@ class DatasetRepo:
                 "created_at_unix_ms": _now_unix_ms(),
                 "total_rows": total_rows,
                 "total_chunks": len(dir_entries),
-                "next_column_id": len(logical_cols),
+                "next_column_id": max((int(c["logical_column_id"]) for c in logical_cols), default=-1) + 1,
             },
             "schema": {
                 "columns": logical_cols,
@@ -738,9 +742,11 @@ class DatasetRepo:
         enc_key_id = key_id if key_id is not None else self._default_key_id
         dek = self._dek_map[enc_key_id] if (enc_key_id and self._dek_map) else None
         ldsm_bytes = rs.ldv2_encode_ldsm(json.dumps(root_dict), enc_key_id, dek)
+        store = self._get_store()
         store.put(f"snapshots/{snap_id}.ldm", ldsm_bytes, False)
 
         lease.assert_and_renew_before_commit(new_ca_keys)
+        store = self._get_store()
         ref_bytes = _build_ref_json(
             "branch",
             bname,
@@ -892,6 +898,7 @@ class DatasetRepo:
         num_pages = len(snap._root["base_pages"]["page_hashes"])
         base_entries_by_page: list[list[dict[str, Any]]] = []
         for p_idx in range(num_pages):
+            store = self._get_store()
             h_hex = _uuid_list_to_hex(snap._root["base_pages"]["page_hashes"][p_idx])
             try:
                 raw, _ = store.get(f"pages/{h_hex}.ldm")
@@ -906,12 +913,13 @@ class DatasetRepo:
             base_entries_by_page.append(entries)
             rep.pages_checked += 1
             for ent in entries:
+                store = self._get_store()
                 cu = ent["chunk_uuid_hex"]
                 c_path = f"chunks/{cu[:2]}/{cu}.ld2"
                 try:
                     if deep:
                         c_bytes, _ = store.get(c_path)
-                        reader = rs.ChunkReaderV2.from_bytes(c_bytes, self._dek_map)
+                        reader = rs.ChunkReaderV2.from_bytes(c_bytes, self._dek_map, self._require_encryption)
                         reader.verify(True)
                     else:
                         store.head(c_path)
@@ -922,6 +930,7 @@ class DatasetRepo:
         for layer in snap._root.get("sidecar_layers", []):
             lname = layer["layer_name"]
             for p_idx, h_bytes in enumerate(layer["sidecar_page_hashes"]):
+                store = self._get_store()
                 h_hex = _uuid_list_to_hex(h_bytes)
                 if h_hex == _ZERO_HASH_HEX:
                     continue
@@ -951,12 +960,13 @@ class DatasetRepo:
                         raise VerificationError(
                             f"Sidecar {slot['sidecar_uuid_hex']} does not match base chunk {b_ent['chunk_uuid_hex']}"
                         )
+                    store = self._get_store()
                     su = slot["sidecar_uuid_hex"]
                     s_path = f"sidecars/{su[:2]}/{su}.col.ld2"
                     try:
                         if deep:
                             s_bytes, _ = store.get(s_path)
-                            rs.ChunkReaderV2.from_bytes(s_bytes, self._dek_map).verify(True)
+                            rs.ChunkReaderV2.from_bytes(s_bytes, self._dek_map, self._require_encryption).verify(True)
                         else:
                             store.head(s_path)
                     except FileNotFoundError as exc:
@@ -966,6 +976,7 @@ class DatasetRepo:
         for view in snap._root.get("selection_views", []):
             vname = view["view_name"]
             for p_idx, h_bytes in enumerate(view["view_page_hashes"]):
+                store = self._get_store()
                 h_hex = _uuid_list_to_hex(h_bytes)
                 if h_hex == _ZERO_HASH_HEX:
                     continue

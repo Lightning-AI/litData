@@ -264,8 +264,38 @@ def _read_remote_json(url: str, storage_options: dict[str, Any] | None) -> dict[
 
 
 def _resolve_remote_key_paths(dataset_url: str, storage_options: dict[str, Any] | None) -> tuple[list[str], int, str]:
-    """Resolve remote shard URIs using ``index.json``'s ``keys`` section."""
+    """Resolve remote shard URIs using ``index.json``'s ``keys`` section or LDV2 store listing."""
+    # For LDV2 repositories (no index.json), discover all keys/shard-*.parquet via Ldv2Store first.
+    from litdata._rust import get_rust_module as _get_rs
     from litdata.streaming.fs_provider import _get_fs_provider
+
+    if _get_rs() is not None:
+        try:
+            from litdata.ldv2.repo import DatasetRepo
+
+            repo = DatasetRepo(dataset_url, storage_options=storage_options)
+            store = repo._get_store()
+            listed = json.loads(store.list_prefix(f"{_KEYS_DIRNAME}/"))
+            shard_rels = sorted(
+                it["path"]
+                for it in listed
+                if it["path"].startswith(f"{_KEYS_DIRNAME}/shard-") and it["path"].endswith(".parquet")
+            )
+            if shard_rels:
+                base = dataset_url.rstrip("/")
+                paths = [f"{base}/{rel}" for rel in shard_rels]
+                num_shards = len(paths)
+                cfg = read_keys_config(dataset_url, storage_options)
+                sharding = (
+                    str(cfg.get("sharding", "hash" if num_shards > 1 else "none"))
+                    if cfg
+                    else ("hash" if num_shards > 1 else "none")
+                )
+                return paths, num_shards, sharding
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).debug("LDV2 key shard listing fallback for %s (%s)", dataset_url, exc)
 
     fs = _get_fs_provider(dataset_url, storage_options)
     shard0_url = shard_path(dataset_url, 0)
@@ -888,17 +918,18 @@ def build_keys_index(
 
     write_keys_store(dataset_dir, keys, indices=indices, num_shards=num_shards)
 
-    # Load+close before enrich: enrich rewrites index.json via write_keys_store, and
-    # Windows cannot os.replace a file that still has an open handle.
-    index_path = os.path.join(resolved.path, _INDEX_FILENAME)
-    if os.path.isfile(index_path):
-        with open(index_path, encoding="utf-8") as f:
-            index_json = json.load(f)
-        enrich_keys_with_chunks(dataset_dir, index_json)
+    # Check LDV2 layout before stale v1 index.json so overwritten v2 datasets use LDV2 chunks.
+    v2_layout = _v2_chunk_layout_for_keys(resolved.path)
+    if v2_layout is not None:
+        enrich_keys_with_chunks(dataset_dir, v2_layout)
     else:
-        v2_layout = _v2_chunk_layout_for_keys(resolved.path)
-        if v2_layout is not None:
-            enrich_keys_with_chunks(dataset_dir, v2_layout)
+        # Load+close before enrich: enrich rewrites index.json via write_keys_store, and
+        # Windows cannot os.replace a file that still has an open handle.
+        index_path = os.path.join(resolved.path, _INDEX_FILENAME)
+        if os.path.isfile(index_path):
+            with open(index_path, encoding="utf-8") as f:
+                index_json = json.load(f)
+            enrich_keys_with_chunks(dataset_dir, index_json)
     return out
 
 

@@ -86,12 +86,20 @@ jobs:
       - name: Build litdata-rs wheels (macOS / Windows)
         if: runner.os != 'Linux'
         shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
-          uv tool install maturin
+          uv tool install "maturin>=1.7,<2.0"
+          TARGET_ARGS=()
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            TARGET_ARGS=(--target "${{ matrix.target }}")
+          elif [ "${{ matrix.target }}" = "x64" ]; then
+            TARGET_ARGS=(--target x86_64-pc-windows-msvc)
+          fi
           for pyver in 3.10 3.11 3.12 3.13 3.14 3.14t; do
             uv python install "${pyver}"
             PY_EXE="$(uv python find "${pyver}")"
-            uv tool run maturin build --release -m rust/litdata-rs/Cargo.toml --interpreter "${PY_EXE}" -o rust/litdata-rs/dist
+            uv tool run "maturin>=1.7,<2.0" build --release -m rust/litdata-rs/Cargo.toml "${TARGET_ARGS[@]}" --interpreter "${PY_EXE}" -o rust/litdata-rs/dist
           done
 
       - name: Build litdata-rs sdist
@@ -168,4 +176,3 @@ jobs:
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
           packages-dir: dist-rs/
-          skip-existing: true
