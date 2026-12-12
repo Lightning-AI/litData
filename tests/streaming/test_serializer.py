@@ -284,6 +284,30 @@ def test_numpy_serializer():
             np.testing.assert_equal(tensor, deserialized_tensor)
 
 
+@pytest.mark.parametrize(
+    "array",
+    [
+        np.array(["a", "bc"], dtype=object),
+        np.array([["a", "b"], ["c", "d"]], dtype=object),
+        np.array(["ab", "c"]),
+        np.array([[b"ab", b"c"]]),
+        np.zeros(2, dtype="V4"),
+    ],
+    ids=["object-1d", "object-2d", "str", "bytes", "void"],
+)
+def test_numpy_serializers_skip_arrays_without_raw_layout(array):
+    assert not NumpySerializer().can_serialize(array)
+    assert not NoHeaderNumpySerializer().can_serialize(array)
+
+
+def test_numpy_serializers_accept_raw_dtypes():
+    for dtype in _NUMPY_DTYPES_MAPPING.values():
+        if dtype.kind not in "biufc":
+            continue
+        assert NoHeaderNumpySerializer().can_serialize(np.ones((3,), dtype=dtype))
+        assert NumpySerializer().can_serialize(np.ones((3, 2), dtype=dtype))
+
+
 def test_assert_bfloat16_tensor_serializer():
     serializer = TensorSerializer()
     tensor = torch.ones((10,), dtype=torch.bfloat16)
