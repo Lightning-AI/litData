@@ -628,3 +628,101 @@ def test_wave2_ldv2_snapshot_fill_missing_col_preserves_empty_string_default(tmp
     tag_col["default_value_bytes"] = []
     got = s_copy.take([0, 5, 10, 15], columns=["id", "tag"])
     assert got["tag"] == ["", "", "t10", "t15"]
+
+
+def test_wave3_bitpack_all_null_and_dataset_update_var_tensor_promotion(tmp_path: Path) -> None:
+    """Wave 3: CODEC_BITPACK stays valid across all-null chunks, value widening, and fixed->var tensor promotion."""
+    pytest.importorskip("polars")
+    from litdata.ldv2.types import CODEC_BITPACK
+    from litdata.streaming.dataset_update import dataset_update
+    from litdata.utilities.keys_index import write_keys_store
+
+    # 1. All-null chunk on a CODEC_BITPACK column must not fail Rust validate_column_codec.
+    all_null_dir = str(tmp_path / "bitpack_all_null")
+    DatasetRepo(all_null_dir).optimize(
+        None,
+        [{"x": None}, {"x": 7}],
+        chunk_size=1,
+        codecs={"x": (CODEC_BITPACK, 0)},
+    )
+    snap_null = DatasetRepo(all_null_dir).branch("main").snapshot()
+    assert snap_null.take([0, 1], columns=["x"])["x"] == [None, 7]
+
+    # 2. dataset_update() rewriting a BITPACK fixed-tensor chunk to var-tensor and widening scalar range.
+    ds_dir = str(tmp_path / "bitpack_upd")
+    rows = [
+        {"id": 1, "tok": np.arange(8, dtype=np.int32)},
+        {"id": 2, "tok": np.arange(8, 16, dtype=np.int32)},
+    ]
+    DatasetRepo(ds_dir).optimize(
+        None,
+        rows,
+        chunk_size=2,
+        codecs={"id": (CODEC_BITPACK, 8), "tok": (CODEC_BITPACK, 8)},
+    )
+    write_keys_store(ds_dir, ["k-0", "k-1"], num_shards=1)
+
+    with dataset_update(ds_dir) as upd:
+        # Widen id beyond 8-bit fixed bitpack AND change tok shape to trigger FIXED_TENSOR -> VAR_TENSOR.
+        upd["k-0"] = {"id": 100_000, "tok": np.arange(12, dtype=np.int32)}
+        upd.commit()
+
+    snap = DatasetRepo(ds_dir).branch("main").snapshot()
+    out = snap.take([0, 1], columns=["id", "tok"])
+    assert out["id"] == [100_000, 2]
+    assert np.array_equal(out["tok"][0], np.arange(12, dtype=np.int32))
+    assert np.array_equal(out["tok"][1], np.arange(8, 16, dtype=np.int32))
+
+
+def test_wave3_multinode_checkpoint_cleanup_and_save_config_exist_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 3: non-final nodes must not delete peer .checkpoints/, and _save_current_config tolerates existing dir."""
+    from litdata.processing.data_processor import DataChunkRecipe, DataProcessor
+
+    out_dir = tmp_path / "mn_cp"
+    cp_dir = out_dir / ".checkpoints"
+    cp_dir.mkdir(parents=True)
+    peer_cfg = cp_dir / "config-node-1.json"
+    peer_cfg.write_text('{"num_workers": 1, "workers_user_items": [[2]]}', encoding="utf-8")
+
+    # _save_current_config with pre-existing .checkpoints/ succeeds (exist_ok=True).
+    monkeypatch.setenv("DATA_OPTIMIZER_NUM_NODES", "2")
+    monkeypatch.setenv("DATA_OPTIMIZER_NODE_RANK", "0")
+    dp = DataProcessor(input_dir=str(tmp_path), output_dir=str(out_dir), num_workers=1, use_checkpoint=True)
+    dp._save_current_config([[1]])
+    assert (cp_dir / "config-node-0.json").exists()
+    assert peer_cfg.exists()
+
+    # Non-final node (rank 0 of 2) finishing run() must NOT delete peer checkpoints.
+    class _NoOpRecipe(DataChunkRecipe):
+        def prepare_structure(self, input_dir: Any) -> list[int]:
+            return [1, 2]
+
+        def prepare_item(self, item_metadata: Any) -> dict[str, int]:
+            return {"x": int(item_metadata)}
+
+        def _done(self, size: Any, delete_cached_files: Any, output_dir: Any) -> None:
+            return None
+
+    dp2 = DataProcessor(
+        input_dir=str(tmp_path), output_dir=str(out_dir), num_workers=1, use_checkpoint=True, weights=[1, 1]
+    )
+    monkeypatch.setattr(dp2, "_create_process_workers", lambda *a, **kw: None)
+    monkeypatch.setattr(dp2, "_start_chunk_writers", lambda *a, **kw: None)
+    monkeypatch.setattr(dp2, "_start_node_io_pools", lambda *a, **kw: None)
+    monkeypatch.setattr(dp2, "_start_node_work_queue", lambda *a, **kw: None)
+    dp2.run(_NoOpRecipe(chunk_size=1))
+    assert peer_cfg.exists(), "non-final node must not wipe peer .checkpoints/"
+
+    # Final coordinator node (rank 1 of 2) cleans up .checkpoints/ after _done().
+    monkeypatch.setenv("DATA_OPTIMIZER_NODE_RANK", "1")
+    dp3 = DataProcessor(
+        input_dir=str(tmp_path), output_dir=str(out_dir), num_workers=1, use_checkpoint=True, weights=[1, 1]
+    )
+    monkeypatch.setattr(dp3, "_create_process_workers", lambda *a, **kw: None)
+    monkeypatch.setattr(dp3, "_start_chunk_writers", lambda *a, **kw: None)
+    monkeypatch.setattr(dp3, "_start_node_io_pools", lambda *a, **kw: None)
+    monkeypatch.setattr(dp3, "_start_node_work_queue", lambda *a, **kw: None)
+    dp3.run(_NoOpRecipe(chunk_size=1))
+    assert not cp_dir.exists(), "final coordinator node should clean up .checkpoints/ after barrier"

@@ -245,12 +245,37 @@ class DatasetUpdate:
         from litdata.ldv2.pytree_codec import merge_pytree_specs, pack_samples_for_v2
         from litdata.ldv2.stream import Ldv2StreamingDataset
         from litdata.ldv2.types import (
+            CODEC_BITPACK,
+            CODEC_NONE,
             COL_SCHEMA_FLAG_NULLABLE,
             SAFE_WIDENINGS,
             TYPE_FIXED_TENSOR,
+            TYPE_I8,
+            TYPE_I16,
+            TYPE_I32,
+            TYPE_I64,
+            TYPE_TIMESTAMP_NS,
+            TYPE_TIMESTAMP_US,
+            TYPE_U8,
+            TYPE_U16,
+            TYPE_U32,
+            TYPE_U64,
             TYPE_VAR_TENSOR,
             infer_and_pack_columns,
         )
+
+        bitpack_dtypes = {
+            TYPE_I8,
+            TYPE_I16,
+            TYPE_I32,
+            TYPE_I64,
+            TYPE_U8,
+            TYPE_U16,
+            TYPE_U32,
+            TYPE_U64,
+            TYPE_TIMESTAMP_US,
+            TYPE_TIMESTAMP_NS,
+        }
 
         rs = require_ldv2_rs()
         repo = self._v2_repo
@@ -351,6 +376,20 @@ class DatasetUpdate:
                                 codecs.setdefault(cname, fallback_codec)
 
                     nrows, rust_cols, sdescs = infer_and_pack_columns(packed_batch, col_ids, codecs=codecs or None)
+                    for rc in rust_cols:
+                        if int(rc.get("codec_id", CODEC_NONE)) == CODEC_BITPACK:
+                            kind = rc.get("kind")
+                            dtype_id = (
+                                int(rc.get("elem_dtype_id", 0))
+                                if kind == "fixed_tensor"
+                                else int(rc.get("logical_type_id", 0))
+                            )
+                            if kind in ("scalar", "fixed_tensor") and dtype_id in bitpack_dtypes:
+                                # Use adaptive BITPACK so updated values with wider range stay encodable.
+                                rc["codec_param"] = 0
+                            else:
+                                rc["codec_id"] = CODEC_NONE
+                                rc["codec_param"] = 0
                     for sd in sdescs:
                         bc = base_cols[sd["name"]]
                         if not sd.get("_all_null"):

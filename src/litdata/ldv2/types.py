@@ -733,8 +733,8 @@ def infer_and_pack_columns(
                     "offsets": [0] * (num_rows + 1),
                     "data": b"",
                     "validity": _pack_validity_bitmap([False] * num_rows),
-                    "codec_id": codec_id,
-                    "codec_param": codec_param,
+                    "codec_id": CODEC_NONE,
+                    "codec_param": 0,
                 }
             )
             schema_descs.append(

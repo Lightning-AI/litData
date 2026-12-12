@@ -2162,8 +2162,9 @@ class DataProcessor:
             raise ValueError("The provided value should be a data recipe.")
         self._active_output_format = getattr(data_recipe, "output_format", "v1")
         if not self.use_checkpoint and isinstance(data_recipe, DataChunkRecipe):
-            # clean up checkpoints if not using checkpoints
-            self._cleanup_checkpoints()
+            # clean up checkpoints if not using checkpoints (node 0 only to avoid multi-node rmtree races)
+            if _get_node_rank() == 0:
+                self._cleanup_checkpoints()
             if self._active_output_format == "v2" and self.output_dir is not None:
                 from litdata.processing.writer_backend import cleanup_v2_staging
 
@@ -2416,8 +2417,12 @@ class DataProcessor:
 
         if self.verbose:
             print("Finished data processing!")
-        if self.use_checkpoint and isinstance(data_recipe, DataChunkRecipe):
-            # clean up checkpoints
+        if (
+            self.use_checkpoint
+            and isinstance(data_recipe, DataChunkRecipe)
+            and _get_node_rank() + 1 == _get_num_nodes()
+        ):
+            # Only the final coordinator node cleans up `.checkpoints/` after all peers finish.
             self._cleanup_checkpoints()
 
     def _drain_shared_queue(self) -> None:
@@ -2771,8 +2776,7 @@ class DataProcessor:
             if self.output_dir.url is None:
                 assert self.output_dir.path
 
-                if not os.path.exists(os.path.join(self.output_dir.path, ".checkpoints")):
-                    os.makedirs(os.path.join(self.output_dir.path, ".checkpoints"))
+                os.makedirs(os.path.join(self.output_dir.path, ".checkpoints"), exist_ok=True)
 
                 with open(os.path.join(self.output_dir.path, ".checkpoints", cfg_name), "w") as f:
                     json.dump(config, f)
