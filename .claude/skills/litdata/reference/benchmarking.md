@@ -20,6 +20,10 @@ Studio paths / free-threading → [lightning-studio.md](lightning-studio.md). Pr
 | `benchmarks/ADAPTIVE_CONCURRENCY.md`      | Adaptive concurrency / look-ahead design + Stage 1          |
 | `benchmarks/ffcv/`                        | Convert / write / stream with FFCV for format comparison    |
 | `benchmarks/ffcv/README.md`               | FFCV install + write/stream steps                           |
+| `benchmarks/RESULTS.md`                   | Complete published numerical tables behind root `README.md` charts |
+| `benchmarks/bench_rust_accel.py`          | `LITDATA_USE_RUST=0` vs `1` A/B benchmark suite (bundled Rust engine) |
+| `scripts/bench/bench_ldv2_e2e.py`         | LitData v2 vs Parquet vs v1 E2E benchmark (write, scan, projection, sidecars, AES-256-GCM, DataLoader) |
+| `scripts/bench/plot_ldv2_benchmarks.py`   | Regenerate README & Rust engine H200 benchmark charts under `docs/source/_static/images/benchmarks/` |
 
 Start from `benchmarks/litdata/README.md` for LitData-only runs; use `benchmarks/ffcv/` when comparing formats. All scripts are CLI-based (`--help`).
 

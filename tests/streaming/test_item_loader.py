@@ -112,6 +112,7 @@ def test_shuffled_jpeg_auto_batch_decodes_once(tmp_path, monkeypatch):
         output_dir=str(tmp_path / "jpeg-ds"),
         chunk_size=n,
         num_workers=1,
+        format="v1",
     )
     ds = StreamingDataset(str(tmp_path / "jpeg-ds"), shuffle=True, seed=42, item_shuffle_window=256)
     items = list(ds)
@@ -659,7 +660,9 @@ def test_nested_chunk_uses_arrow_footer(tmp_path):
     from litdata.streaming.item_loader import _ARROW_FOOTER_MAGIC, load_arrow_row_footer
 
     out = tmp_path / "nested"
-    optimize(fn=_nested_arrow_sample, inputs=list(range(32)), output_dir=str(out), chunk_size=32, num_workers=1)
+    optimize(
+        fn=_nested_arrow_sample, inputs=list(range(32)), output_dir=str(out), chunk_size=32, num_workers=1, format="v1"
+    )
     chunk = next(out.glob("*.bin"))
     raw = chunk.read_bytes()
     assert raw[-8:] == _ARROW_FOOTER_MAGIC
@@ -699,6 +702,7 @@ def test_nested_chunk_skips_file_zstd(tmp_path):
         chunk_size=32,
         num_workers=1,
         compression="zstd",
+        format="v1",
     )
     bins = list(out.glob("*.bin"))
     assert bins, "expected a chunk"
@@ -747,6 +751,7 @@ def test_nested_ipc_file_has_multiple_record_batches(tmp_path, compression):
         chunk_size=n,
         num_workers=1,
         compression=compression,
+        format="v1",
     )
     bins = list(out.glob("*.bin"))
     assert bins, "expected a chunk"
@@ -886,7 +891,9 @@ def test_flat_chunk_uses_arrow_footer(tmp_path):
     from litdata.streaming.item_loader import _ARROW_FOOTER_MAGIC, load_arrow_row_footer
 
     out = tmp_path / "flat"
-    optimize(fn=_flat_arrow_sample, inputs=list(range(16)), output_dir=str(out), chunk_size=16, num_workers=1)
+    optimize(
+        fn=_flat_arrow_sample, inputs=list(range(16)), output_dir=str(out), chunk_size=16, num_workers=1, format="v1"
+    )
     chunk = next(out.glob("*.bin"))
     raw = chunk.read_bytes()
     assert raw[-8:] == _ARROW_FOOTER_MAGIC
@@ -918,6 +925,7 @@ def test_flat_chunk_skips_file_zstd(tmp_path):
         chunk_size=32,
         num_workers=1,
         compression="zstd",
+        format="v1",
     )
     bins = list(out.glob("*.bin"))
     assert bins, "expected a chunk"
@@ -967,6 +975,7 @@ def test_zstd_batch_pytree_roundtrip_multiple_frames(tmp_path):
         chunk_size=n,
         num_workers=1,
         compression="zstd",
+        format="v1",
     )
     bins = [p for p in out.glob("*.bin") if ".zstd.bin" not in p.name]
     assert bins, "expected a .bin chunk"
@@ -1007,6 +1016,7 @@ def test_zstd_batch_tensor_and_bytes_roundtrip(tmp_path):
         num_workers=1,
         compression="zstd",
         compression_level="batch",
+        format="v1",
     )
     raw = next(tensor_dir.glob("chunk-*.bin")).read_bytes()
     header = parse_framed_header(raw)
@@ -1027,6 +1037,7 @@ def test_zstd_batch_tensor_and_bytes_roundtrip(tmp_path):
         compression="zstd",
         compression_level="batch",
         compression_batch_size=8,
+        format="v1",
     )
     header = parse_framed_header(next(bytes_dir.glob("chunk-*.bin")).read_bytes())
     assert header.frame_rows == 8

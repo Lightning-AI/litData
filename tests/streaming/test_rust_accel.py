@@ -593,8 +593,6 @@ def test_tar_ingest_roundtrip_readable_by_streaming_dataset(
         for name, payload in expected:
             ti = tarfile.TarInfo(name=name)
             ti.size = len(payload)
-            import io
-
             tf.addfile(ti, io.BytesIO(payload))
 
     if tar_kind == "plain":
@@ -605,7 +603,9 @@ def test_tar_ingest_roundtrip_readable_by_streaming_dataset(
             gz.write(plain_tar.read_bytes())
     else:
         src_tar = tmp_path / "src.tar.zst"
-        zstd_mod = importlib.import_module("compression.zstd" if sys.version_info >= (3, 14) else "zstd")
+        zstd_mod = (
+            importlib.import_module("compression.zstd") if sys.version_info >= (3, 14) else pytest.importorskip("zstd")
+        )
         src_tar.write_bytes(zstd_mod.compress(plain_tar.read_bytes()))
 
     # Direct parallel tar reader parity
@@ -701,8 +701,8 @@ def test_missing_rust_extension_import_error_and_fallback(monkeypatch: pytest.Mo
     orig_import = importlib.import_module
 
     def _fail_import(name: str, package: str | None = None) -> Any:
-        if name == "_litdata_rs":
-            raise ImportError("simulated missing _litdata_rs")
+        if name in ("litdata._litdata_rs", "_litdata_rs"):
+            raise ImportError(f"simulated missing {name}")
         return orig_import(name, package)
 
     monkeypatch.setattr(rust_mod, "_CACHED_MOD", rust_mod._UNSET)

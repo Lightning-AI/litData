@@ -24,9 +24,31 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Instant, UNIX_EPOCH};
+
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn monotonic_ms() -> u64 {
+    PROCESS_START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+#[inline]
+fn current_pid_fast() -> u32 {
+    std::process::id()
+}
+
+fn default_stat_revalidate_ms() -> u64 {
+    std::env::var("LITDATA_CHUNK_STAT_TTL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
 
 pub const FRAMED_MAGIC: &[u8; 8] = b"LDFZ01\0\0";
 pub const ARROW_IPC_MAGIC: &[u8; 8] = b"LDARW01\0";
@@ -150,6 +172,7 @@ pub struct CachedChunk {
     identity: FileIdentity,
     mmap: Mmap,
     header: RwLock<Option<Arc<ChunkHeader>>>,
+    last_stat_ms: AtomicU64,
 }
 
 impl CachedChunk {
@@ -371,6 +394,19 @@ pub fn decompress_zstd_exact(
             "requested decompressed size {expected_len} exceeds cap {MAX_DECOMPRESSED_BYTES}"
         )));
     }
+    if expected_len <= MAX_ZSTD_PREALLOC_BYTES {
+        let mut out = vec![0u8; expected_len];
+        if let Ok(written) = crate::ldv2::codecs::zstd_decompress_to_slice_tls(compressed, &mut out)
+        {
+            if written == expected_len {
+                return Ok(out);
+            }
+            return Err(ChunkError::Decompress(format!(
+                "zstd frame inflated to {written} bytes, expected {expected_len}"
+            )));
+        }
+        // Fall through to streaming decoder for multi-frame / non-single-frame inputs.
+    }
     let mut decoder = zstd::stream::read::Decoder::new(compressed)
         .map_err(|e| ChunkError::Decompress(format!("failed to create zstd decoder: {e}")))?;
     let mut out = Vec::with_capacity(expected_len.min(MAX_ZSTD_PREALLOC_BYTES));
@@ -389,6 +425,24 @@ pub fn decompress_zstd_exact(
 
 /// Inflate a sample-level zstd payload with a strict upper bound on output bytes.
 pub fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, ChunkError> {
+    if let Ok(Some(sz)) = zstd::zstd_safe::get_frame_content_size(compressed) {
+        let sz = sz as usize;
+        if sz > max_bytes {
+            return Err(ChunkError::Decompress(format!(
+                "zstd sample exceeded max decompressed cap ({max_bytes} bytes)"
+            )));
+        }
+        if sz <= MAX_ZSTD_PREALLOC_BYTES {
+            let mut out = vec![0u8; sz];
+            if let Ok(written) =
+                crate::ldv2::codecs::zstd_decompress_to_slice_tls(compressed, &mut out)
+            {
+                if written == sz {
+                    return Ok(out);
+                }
+            }
+        }
+    }
     let mut decoder = zstd::stream::read::Decoder::new(compressed)
         .map_err(|e| ChunkError::Decompress(format!("failed to create zstd decoder: {e}")))?;
     let mut out = Vec::new();
@@ -543,22 +597,34 @@ pub struct ChunkCache {
     pid: AtomicU32,
     chunks: RwLock<LruChunkMap>,
     frames: RwLock<LruFrameMap>,
+    stat_revalidate_ms: u64,
 }
 
 impl ChunkCache {
     pub fn new(max_chunks: usize, max_frame_entries: usize, max_frame_bytes: usize) -> Self {
+        Self::new_with_stat_ttl(max_chunks, max_frame_entries, max_frame_bytes, 0)
+    }
+
+    pub fn new_with_stat_ttl(
+        max_chunks: usize,
+        max_frame_entries: usize,
+        max_frame_bytes: usize,
+        stat_revalidate_ms: u64,
+    ) -> Self {
         Self {
-            pid: AtomicU32::new(std::process::id()),
+            pid: AtomicU32::new(current_pid_fast()),
             chunks: RwLock::new(LruChunkMap::new(max_chunks)),
             frames: RwLock::new(LruFrameMap::new(max_frame_entries, max_frame_bytes)),
+            stat_revalidate_ms,
         }
     }
 
     pub fn default_cache() -> Self {
-        Self::new(
+        Self::new_with_stat_ttl(
             DEFAULT_CHUNK_CACHE_CAP,
             DEFAULT_FRAME_CACHE_MAX_ENTRIES,
             DEFAULT_FRAME_CACHE_MAX_BYTES,
+            default_stat_revalidate_ms(),
         )
     }
 
@@ -566,7 +632,7 @@ impl ChunkCache {
     /// Acquire/Release locking.
     #[inline]
     fn check_fork(&self) {
-        let cur = std::process::id();
+        let cur = current_pid_fast();
         if self.pid.load(Ordering::Acquire) != cur {
             let mut c = self.chunks.write().unwrap_or_else(|p| p.into_inner());
             let mut f = self.frames.write().unwrap_or_else(|p| p.into_inner());
@@ -579,7 +645,7 @@ impl ChunkCache {
     }
 
     pub fn clear(&self) {
-        let cur = std::process::id();
+        let cur = current_pid_fast();
         let mut c = self.chunks.write().unwrap_or_else(|p| p.into_inner());
         let mut f = self.frames.write().unwrap_or_else(|p| p.into_inner());
         c.clear();
@@ -597,12 +663,30 @@ impl ChunkCache {
 
     pub fn get_or_open(&self, path: &str) -> Result<Arc<CachedChunk>, ChunkError> {
         self.check_fork();
+        let now_ms = if self.stat_revalidate_ms > 0 {
+            monotonic_ms()
+        } else {
+            0
+        };
+        // Fast path 1: within stat revalidation TTL, serve directly with ZERO stat() syscalls.
+        if self.stat_revalidate_ms > 0 {
+            let rd = self.chunks.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = rd.entries.get(path) {
+                let last = existing.last_stat_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last) < self.stat_revalidate_ms {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+        }
         let path_identity = stat_path_identity(Path::new(path))?;
-        // Fast path: read lock hit with matching file identity.
+        // Fast path 2: read lock hit with matching file identity.
         {
             let rd = self.chunks.read().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = rd.entries.get(path) {
                 if existing.identity == path_identity {
+                    if self.stat_revalidate_ms > 0 {
+                        existing.last_stat_ms.store(now_ms, Ordering::Relaxed);
+                    }
                     return Ok(Arc::clone(existing));
                 }
             }
@@ -638,6 +722,7 @@ impl ChunkCache {
             identity,
             mmap,
             header: RwLock::new(None),
+            last_stat_ms: AtomicU64::new(now_ms),
         });
 
         let prev_id = {
@@ -704,7 +789,8 @@ impl ChunkCache {
         };
 
         let inflated: Result<Vec<InflatedFrame>, ChunkError> = if misses.len() >= 2 {
-            misses.par_iter().map(|&fi| inflate_one(fi)).collect()
+            crate::ldv2::ldv2_rayon_pool()
+                .install(|| misses.par_iter().map(|&fi| inflate_one(fi)).collect())
         } else {
             misses.iter().map(|&fi| inflate_one(fi)).collect()
         };
@@ -771,14 +857,16 @@ impl ChunkCache {
                 if sample_zstd {
                     let raw = chunk.bytes();
                     let decoded: Result<Vec<Vec<u8>>, ChunkError> = if item_indices.len() >= 4 {
-                        item_indices
-                            .par_iter()
-                            .map(|&idx| {
-                                let lo = offsets[idx] as usize;
-                                let hi = offsets[idx + 1] as usize;
-                                decompress_zstd_bounded(&raw[lo..hi], MAX_DECOMPRESSED_BYTES)
-                            })
-                            .collect()
+                        crate::ldv2::ldv2_rayon_pool().install(|| {
+                            item_indices
+                                .par_iter()
+                                .map(|&idx| {
+                                    let lo = offsets[idx] as usize;
+                                    let hi = offsets[idx + 1] as usize;
+                                    decompress_zstd_bounded(&raw[lo..hi], MAX_DECOMPRESSED_BYTES)
+                                })
+                                .collect()
+                        })
                     } else {
                         item_indices
                             .iter()
@@ -1393,7 +1481,7 @@ pub mod py_bindings {
         RaggedNumpy(Vec<ParsedLeafEntry>),
     }
 
-    #[pyclass(name = "ChunkReader", module = "_litdata_rs")]
+    #[pyclass(name = "ChunkReader", module = "litdata._litdata_rs")]
     pub struct PyChunkReader {
         cache: Arc<ChunkCache>,
     }
@@ -1710,7 +1798,7 @@ pub mod py_bindings {
             }
         }
 
-        let mut pinned_bufs: Vec<WritablePyBuf> = Vec::with_capacity(num_fields);
+        let mut pinned_bufs: Vec<WritablePyBuf<'_>> = Vec::with_capacity(num_fields);
         let mut send_slices: Vec<SendMutSlice> = Vec::with_capacity(num_fields);
         for (f, buf_obj) in dst_buffers.iter().enumerate() {
             let wb = WritablePyBuf::acquire(buf_obj)?;
@@ -1725,6 +1813,16 @@ pub mod py_bindings {
             }
             send_slices.push(wb.as_send_slice());
             pinned_bufs.push(wb);
+        }
+        for (i, a) in send_slices.iter().enumerate() {
+            for b in &send_slices[i + 1..] {
+                if ranges_overlap(a.ptr, a.len, b.ptr, b.len) {
+                    drop(pinned_bufs);
+                    return Err(PyValueError::new_err(
+                        "destination buffers must not alias one another",
+                    ));
+                }
+            }
         }
 
         let cache_arc = Arc::clone(cache);
@@ -2608,6 +2706,7 @@ mod tests {
             assert!(rd.cur_bytes <= 256);
             assert!(rd.entries.is_empty());
         }
+        drop(cache);
 
         // Rewrite file in-place with different content and verify stale mmap/frames are invalidated.
         let cache2 = ChunkCache::new(4, 8, 64 * 1024);
@@ -2623,6 +2722,10 @@ mod tests {
             })
             .collect();
         let bytes2 = build_framed_zstd_chunk_bytes(&items2, 4, 1).unwrap();
+        // Windows forbids overwriting a file while an active memory-mapped section is open
+        // (`ERROR_USER_MAPPED_FILE` / os error 1224); clear cached mappings first on Windows.
+        #[cfg(windows)]
+        cache2.clear();
         std::fs::write(&path, &bytes2).unwrap();
         let b2 = cache2
             .fetch_raw_items(p_str, &[0, 7], false, true, Some(8))

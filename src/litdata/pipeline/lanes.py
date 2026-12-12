@@ -73,14 +73,7 @@ def _resolve_source_plan(
         source = StreamingDataset(input_dir=os.fspath(source), shuffle=shuffle, seed=seed, **kwargs)
 
     if isinstance(source, StreamingDataset):
-        if source.cache is None:
-            source.worker_env = _WorkerEnv.detect()
-            source.cache = source._create_cache(worker_env=source.worker_env)
-            source.shuffler = source._create_shuffler(source.cache)
-        source.on_demand_bytes = False
-        if getattr(source.cache, "_reader", None) is not None:
-            source.cache._reader.on_demand_bytes = False
-        intervals = source.cache.get_chunk_intervals()
+        intervals = source.chunk_intervals()
         plan = LogicalLanePlan(
             intervals,
             num_lanes=num_lanes,
@@ -246,7 +239,7 @@ class DatasetLaneSource:
     def acquire_lane_shared_locks(self, lane_id: int, all_node_lanes: Sequence[int]) -> None:
         """Eagerly acquire shared locks for chunks shared across lanes on this node."""
         self._node_lanes_for_locks = tuple(int(lid) for lid in all_node_lanes)
-        if not isinstance(self.dataset, StreamingDataset):
+        if not isinstance(self.dataset, StreamingDataset) or not self.dataset._supports_lane_shared_locks():
             return
         cursor = self._ensure_lane(lane_id)
         if cursor.exhausted:
@@ -409,7 +402,7 @@ class DatasetLaneSource:
                     first_read
                     and self._node_lanes_for_locks is not None
                     and isinstance(self.dataset, StreamingDataset)
-                    and (self.dataset.cache is None or not self.dataset.cache._reader._held_shared)
+                    and self.dataset._needs_lane_shared_locks()
                 ):
                     # Re-arm shared locks if a repeat policy advanced the epoch mid-run.
                     self.acquire_lane_shared_locks(lane_id, self._node_lanes_for_locks)

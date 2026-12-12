@@ -965,6 +965,7 @@ def test_dataset_for_text_tokens_distributed_num_workers_end_to_end(tmpdir, monk
         num_downloaders=1,
         item_loader=TokensLoader(),
         keep_data_ordered=True,
+        format="v1",
     )
 
     assert len([f for f in os.listdir(output_dir) if f.endswith(".bin")]) == 10
@@ -1243,6 +1244,7 @@ def test_dataset_resume_on_future_chunks(shuffle, tmpdir, monkeypatch):
         num_uploaders=1,
         item_loader=TokensLoader(block_size=10),
         keep_data_ordered=True,
+        format="v1",
     )
     assert set(os.listdir(data_dir)) == {
         "chunk-0-0.bin",
@@ -1619,6 +1621,7 @@ def test_subsample_streaming_dataset_with_token_loader(tmpdir, monkeypatch):
         num_downloaders=1,
         item_loader=TokensLoader(),
         keep_data_ordered=True,
+        format="v1",
     )
 
     assert len([f for f in os.listdir(output_dir) if f.endswith(".bin")]) == 10

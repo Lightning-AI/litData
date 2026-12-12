@@ -2,6 +2,7 @@
 
 This directory contains simple, ready-to-use scripts for benchmarking data loading and optimization with LitData and FFCV.
 
+- See [**`RESULTS.md`**](RESULTS.md) for the complete numerical benchmark tables (LitData v2 vs Parquet vs v1, NVMe pretrain streaming, Remote S3 Range projection, ImageNet-1.2M NVMe/R2/S3, threaded/Python 3.14t/`iceoryx2`, pinned ring + CUDA H2D + `FusedJPEGDecoder`, and bundled Rust serializers).
 - Use the `litdata/` folder for LitData-based optimization and streaming.
 - Use the `ffcv/` folder for FFCV-based dataset conversion and streaming.
 

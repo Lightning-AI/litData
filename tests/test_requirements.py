@@ -152,3 +152,40 @@ class TestLoadRequirements:
     def test_missing_file_raises(self, tmp_path):
         with pytest.raises(FileNotFoundError, match="missing file"):
             load_requirements(str(tmp_path), "nonexistent.txt")
+
+
+class TestPackagingMetadataSync:
+    def test_pyproject_matches_requirements_and_cargo_version(self):
+        from pathlib import Path
+
+        from packaging.requirements import Requirement
+
+        import litdata
+
+        repo_root = Path(__file__).resolve().parents[1]
+        pyproject_path = repo_root / "pyproject.toml"
+        cargo_path = repo_root / "rust" / "litdata-rs" / "Cargo.toml"
+        if not pyproject_path.exists() or not cargo_path.exists():
+            pytest.skip("Repository metadata files not present outside source checkout")
+
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib  # type: ignore[no-redef]
+
+        pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        cargo = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+        cargo_version = cargo["package"]["version"]
+        assert cargo_version == litdata.__version__, (
+            f"Cargo.toml version ({cargo_version}) must match litdata.__version__ ({litdata.__version__})"
+        )
+
+        def _norm(reqs: list[str]) -> set[str]:
+            return {str(Requirement(r)) for r in reqs}
+
+        req_base = [str(r) for r in _parse_requirements((repo_root / "requirements.txt").read_text(encoding="utf-8"))]
+        req_extras = [
+            str(r) for r in _parse_requirements((repo_root / "requirements" / "extras.txt").read_text(encoding="utf-8"))
+        ]
+        assert _norm(pyproject["project"]["dependencies"]) == _norm(req_base)
+        assert _norm(pyproject["project"]["optional-dependencies"]["extras"]) == _norm(req_extras)

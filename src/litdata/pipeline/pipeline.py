@@ -249,10 +249,11 @@ class _LaneExecutor:
             return
 
         prefix_ops = self.ops[: self._first_stateful]
+        suffix_ops = self.ops[self._first_stateful :]
         use_parallel = self._max_prefix_parallelism > 1 and self.stage_executor is not None
         has_batch_op = any(
             isinstance(op, TokenizeOp) or (isinstance(op, MapOp) and op.batch_input) for op in prefix_ops
-        )
+        ) or any(isinstance(op, PackOp) and op._rust_packer is not None for op in suffix_ops)
         if use_parallel:
             window_size = max(self._max_prefix_parallelism * 4, 32 if has_batch_op else 8)
         elif has_batch_op:
@@ -382,11 +383,35 @@ class _LaneExecutor:
             emitted.extend(downstream)
         return [r.payload for r in emitted]
 
+    def _feed_suffix_batch(self, records: list[PipelineRecord]) -> list[Any]:
+        """Push a contiguous run of ``PipelineRecord`` events through the stateful suffix,
+        exploiting vectorized ``PackOp.process_batch`` when present.
+        """
+        for rec in records:
+            if rec.source_cursor_after is not None:
+                self._committed_source_cursor = rec.source_cursor_after
+        suffix_ops = self.ops[self._first_stateful :]
+        current: list[PipelineRecord] = records
+        for op in suffix_ops:
+            if isinstance(op, PackOp) and op._rust_packer is not None and len(current) > 1:
+                current = op.process_batch(current)
+            else:
+                nxt: list[PipelineRecord] = []
+                for rec in current:
+                    nxt.extend(op.process(rec))
+                current = nxt
+            if not current:
+                break
+        return [r.payload for r in current]
+
     def pull_next(self, *, capture_snapshot: bool = False) -> tuple[bool, Any, dict[str, Any] | None]:
         """Pull the next output payload for this lane.
 
         Returns ``(has_item, payload, post_yield_state_snapshot)``.
         """
+        suffix_has_batch_pack = any(
+            isinstance(op, PackOp) and op._rust_packer is not None for op in self.ops[self._first_stateful :]
+        )
         while not self._ready_payloads:
             if self._exhausted:
                 return False, None, (self.snapshot_state() if capture_snapshot else None)
@@ -398,8 +423,18 @@ class _LaneExecutor:
                 if not self._lookahead:
                     self._exhausted = True
                     return False, None, (self.snapshot_state() if capture_snapshot else None)
-            ev = self._lookahead.popleft()
-            outputs = self._feed_suffix(ev)
+            if suffix_has_batch_pack and isinstance(self._lookahead[0], PipelineRecord):
+                batch_recs: list[PipelineRecord] = []
+                while self._lookahead and isinstance(self._lookahead[0], PipelineRecord):
+                    rec = self._lookahead.popleft()
+                    assert isinstance(rec, PipelineRecord)
+                    batch_recs.append(rec)
+                outputs = (
+                    self._feed_suffix_batch(batch_recs) if len(batch_recs) > 1 else self._feed_suffix(batch_recs[0])
+                )
+            else:
+                ev = self._lookahead.popleft()
+                outputs = self._feed_suffix(ev)
             if outputs:
                 self._ready_payloads.extend(outputs)
             elif self._source_ended and not self._ready_payloads:

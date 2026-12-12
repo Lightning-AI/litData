@@ -218,6 +218,25 @@ def _cached_temp_bucket_credentials(
         return fetched_at, dict(creds)
 
 
+def get_lightning_bucket_credentials(
+    data_connection_id: str,
+    *,
+    force_refresh: bool = False,
+) -> tuple[dict[str, Any], float, float | None]:
+    """Return ``(creds, refresh_at_monotonic, hard_expiry_monotonic)`` for a Lightning data connection."""
+    from time import monotonic
+
+    fetched_at, creds = _cached_temp_bucket_credentials(data_connection_id, force_refresh=force_refresh)
+    now_wall = time()
+    now_mono = monotonic()
+    expires_at = _credentials_expiry(creds)
+    interval = _refetch_interval_for(expires_at, fetched_at, _DEFAULT_REFETCH_INTERVAL)
+    remaining = max(0.0, (fetched_at + interval) - now_wall)
+    refresh_at = now_mono + remaining
+    hard_expiry = (now_mono + max(0.0, expires_at - now_wall)) if expires_at is not None else None
+    return creds, refresh_at, hard_expiry
+
+
 def _login_and_get_temp_bucket_credentials(data_connection_id: str, *, force_refresh: bool = False) -> dict[str, Any]:
     """Mint temporary bucket credentials for a data connection via the Lightning Cloud API.
 

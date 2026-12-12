@@ -11,8 +11,8 @@ pytest tests/streaming/test_dataset.py::test_name -v --capture=no
 # A whole file / dir
 pytest tests/streaming/ -v
 
-# How CI runs it (authoritative): the whole suite in one xdist run
-pytest tests -n 4 --cov=litdata --durations=0 --timeout=120 --capture=no --verbose
+# How CI runs it (authoritative): the whole suite in one xdist run (-n 2 on macOS)
+pytest tests -n 4 --cov=litdata --durations=25 --timeout=120 --timeout-method=thread --capture=no --verbose
 ```
 
 Tests are safe under `-n > 1`: the autouse `isolated_cache_dirs` fixture gives every test its own cache dirs, so parallel workers cannot delete each other's chunks.
@@ -22,13 +22,13 @@ The `Makefile test` target is stale (`--flake8` flag, points at `src`) — use t
 ### Pytest config gotchas (`pyproject.toml`)
 
 - `addopts` includes `--doctest-modules` → **docstrings in `src/` are collected as tests**; a malformed docstring example fails CI.
-- `--strict-markers` → only registered markers allowed. Sole custom marker: `cloud` (real integration tests, not in the standard matrix).
+- `--strict-markers` → only registered markers allowed: `asyncio` (coroutine tests), `cloud` (real cloud integration tests, not in the standard matrix), and `timeout` (per-test `pytest-timeout` override).
 - `filterwarnings = ["error::FutureWarning"]` → **FutureWarnings are hard errors.**
 - `xfail_strict = true` → an `xfail` that unexpectedly passes fails the suite.
 
 ## Test layout
 
-Tests mirror `src/litdata/`: `src/litdata/streaming/dataset.py` → `tests/streaming/test_dataset.py`. Directories: `tests/streaming/`, `tests/pipeline/`, `tests/processing/`, `tests/utilities/`, `tests/raw/`, plus top-level `tests/test_cli.py`, `test_debugger.py`, `test_helper.py`, `test_imports.py`, `test_requirements.py`. Key streaming/pipeline suites include `tests/pipeline/` (`Pipeline`, `PackOp`, `GroupRepeatOp`, `ReplayBuffer`, elastic checkpoints), `tests/streaming/test_threaded_dataloader.py`, `tests/streaming/test_weight_scheduler.py`, `tests/streaming/test_elastic_*.py`, and `tests/streaming/test_ipc_iceoryx2.py`. Every dir has `__init__.py`; cross-test helpers import as a package (`from tests.streaming.utils import filter_lock_files`).
+Tests mirror `src/litdata/`: `src/litdata/streaming/dataset.py` → `tests/streaming/test_dataset.py`. Directories: `tests/streaming/`, `tests/ldv2/`, `tests/conformance/ldv2/`, `tests/pipeline/`, `tests/processing/`, `tests/utilities/`, `tests/raw/`, plus top-level `tests/test_cli.py`, `test_debugger.py`, `test_helper.py`, `test_imports.py`, `test_requirements.py`. Key streaming/v2/pipeline suites include `tests/ldv2/` (Rust engine, versioning, branching, sidecars, GC, format="v2" parity), `tests/conformance/ldv2/` (independent pure-Python wire conformance), `tests/pipeline/` (`Pipeline`, `PackOp`, `GroupRepeatOp`, `ReplayBuffer`, elastic checkpoints), `tests/streaming/test_threaded_dataloader.py`, `tests/streaming/test_weight_scheduler.py`, `tests/streaming/test_elastic_*.py`, and `tests/streaming/test_ipc_iceoryx2.py`. Every dir has `__init__.py`; cross-test helpers import as a package (`from tests.streaming.utils import filter_lock_files`).
 
 Template (from `CONTRIBUTING.md`):
 

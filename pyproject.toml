@@ -13,7 +13,82 @@
 # limitations under the License.
 
 [build-system]
-requires = [ "setuptools", "wheel" ]
+requires = [ "maturin>=1.7,<2.0" ]
+build-backend = "maturin"
+
+[project]
+name = "litdata"
+dynamic = [ "version" ]
+description = "The Deep Learning framework to train, deploy, and ship AI products Lightning fast."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [ { name = "Lightning AI et al.", email = "pytorch@lightning.ai" } ]
+keywords = [ "deep learning", "pytorch", "AI", "streaming", "cloud", "data processing" ]
+classifiers = [
+  "Environment :: Console",
+  "Natural Language :: English",
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Image Recognition",
+  "Topic :: Scientific/Engineering :: Information Analysis",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Rust",
+]
+dependencies = [
+  "torch>=2.4.0",
+  "torchvision",
+  "lightning-utilities",
+  "filelock",
+  "numpy",
+  "boto3",
+  "requests",
+  "urllib3>=1.26",
+  "tifffile",
+  "obstore",
+]
+
+[project.optional-dependencies]
+extras = [
+  "pillow",
+  "viztracer",
+  "orjson",
+  "pyarrow",
+  "tqdm",
+  "lightning-sdk==2026.2.6",
+  "google-cloud-storage",
+  "polars",
+  "fsspec",
+  "uvloop; sys_platform != 'win32'",
+]
+
+[project.scripts]
+litdata = "litdata.__main__:app"
+
+[project.urls]
+Homepage = "https://github.com/Lightning-AI/litdata"
+"Bug Tracker" = "https://github.com/Lightning-AI/litdata/issues"
+Documentation = "https://lightning-ai.github.io/litdata/"
+"Source Code" = "https://github.com/Lightning-AI/litdata"
+
+[tool.maturin]
+python-source = "src"
+manifest-path = "rust/litdata-rs/Cargo.toml"
+module-name = "litdata._litdata_rs"
+features = [ "extension-module" ]
+include = [
+  { path = "requirements.txt", format = "sdist" },
+  { path = "requirements/*.txt", format = "sdist" },
+]
 
 [tool.ruff]
 target-version = "py310"
@@ -81,7 +156,6 @@ lint.per-file-ignores."scripts/bench/**" = [
   "S605",   # historic cache wipe via shell glob
   "SIM105",
 ]
-lint.per-file-ignores."setup.py" = [ "D100", "SIM115" ]
 lint.per-file-ignores."src/**" = [
   "D100", # Missing docstring in public module
   "D101", # todo: Missing docstring in public class
@@ -138,7 +212,6 @@ files = [ "src" ]
 # This section is for folders with "-" as they are not valid python modules
 exclude = [
   "src/litdata/debugger.py",
-  "src/litdata/imports.py",
   "src/litdata/imports.py",
   "src/litdata/processing/data_processor.py",
   "src/litdata/streaming/item_loader.py",

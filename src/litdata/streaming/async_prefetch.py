@@ -340,8 +340,6 @@ def close_thread_event_loop() -> None:
             if executor is not None:
                 with contextlib.suppress(Exception):
                     loop._default_executor = None
-                    for thread in getattr(executor, "_threads", set()):
-                        thread.daemon = True
                     # cancel_futures is 3.9+; litdata already requires newer Python.
                     executor.shutdown(wait=False, cancel_futures=True)
     finally:

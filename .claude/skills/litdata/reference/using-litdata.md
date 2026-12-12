@@ -160,9 +160,9 @@ loader = StreamingDataLoader(
 )
 ```
 
-- Runs GIL-free C++17 `libjpeg-turbo` ROI decode + power-of-two SIMD IDCT (`{1,2,4,8}/8`) + 2-row Q8 bilinear resize into preallocated buffers, scaling cleanly across threads even on standard GIL Python 3.10–3.13.
+- Runs GIL-free C++17 `libjpeg-turbo` ROI decode + power-of-two SIMD IDCT (`{1,2,4,8}/8`) + 2-row Q8 bilinear resize into preallocated buffers, scaling cleanly across threads even on standard GIL Python 3.10–3.13. On v2 datasets with `pinned_ring_size`, `decode_batch_ptrs_into` decodes directly from zero-copy Rust mmap pointers (`ChunkReaderV2.take_bytes_ptrs_and_i32_into`) across a C++17 thread pool (`LITDATA_FUSED_JPEG_THREADS`), reaching **33.4k img/s** on Py3.13 GIL and **36.9k img/s** on Py3.14t.
 - Resolves `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (no `<jpeglib.h>` build dependency) and falls back automatically to Pillow (`ImageOps.exif_transpose` + RGB) when unavailable or on rotated EXIF JPEGs (`dec.is_native_available`, `dec.backend_info`).
-- Also usable standalone (`dec(raw_jpeg_bytes)` or zero-alloc `dec.decode_into(raw_jpeg_bytes, dst_uint8_tensor)`). Env overrides: `LITDATA_FUSED_JPEG_DISABLE`, `LITDATA_LIBJPEG_PATH`, `LITDATA_NATIVE_CACHE_DIR`, `LITDATA_CXX`.
+- Also usable standalone (`dec(raw_jpeg_bytes)`, zero-alloc `dec.decode_into(raw_jpeg_bytes, dst_uint8_tensor)`, or batched `dec.decode_batch_into(...)` / `dec.decode_batch_ptrs_into(...)`). Env overrides: `LITDATA_FUSED_JPEG_THREADS`, `LITDATA_FUSED_JPEG_DISABLE`, `LITDATA_LIBJPEG_PATH`, `LITDATA_NATIVE_CACHE_DIR`, `LITDATA_CXX`.
 
 ______________________________________________________________________
 
@@ -241,6 +241,12 @@ ______________________________________________________________________
 | `item_shuffle_window`                 | `None` (`"auto"` → 256)     | In-chunk shuffle block size (`0` / `"full"` = full permutation)                                |
 | `window_direct_io`                    | `False`                     | Linux NFS `O_DIRECT` window reads (`read_window`/`aread_window` only)                          |
 | `allow_pickle`                        | `False` (kw-only)           | Opt in for trusted pickle-serialized datasets / pickle-backed graph metadata only              |
+| `branch` / `tag` / `snapshot` / `ref` | `None`                      | LDV2 ref selectors (activates LDV2 reader): branch name, release tag, snapshot ID, or ref str  |
+| `columns`                             | `None`                      | Optional column subset for LDV2 zero-copy column projection                                    |
+| `view`                                | `None`                      | Optional LDV2 Roaring selection view name to filter rows                                       |
+| `format`                              | `"auto"`                    | `"auto"` (detects LDV2 via `refs/branches/main`), `"v1"`, or `"v2"`                            |
+| `leases`                              | `"auto"`                    | LDV2 rank-0 reader lease mode (`"auto"`, `True`, or `False`)                                   |
+| `dek_map`                             | `None`                      | Optional `dict[int, bytes]` (`key_id -> 32-byte DEK`) for encrypted LDV2 datasets              |
 
 ______________________________________________________________________
 
@@ -348,6 +354,7 @@ ______________________________________________________________________
 | `input_dir`                         | `None`          | Background download of remote inputs                                                                        |
 | `weights`                           | `None`          | Balance workers by input weight/size                                                                        |
 | `chunk_bytes` / `chunk_size`        | one required    | Bytes (e.g. `"64MB"`) **or** item/token count; see chunk-size guidance above                                |
+| `format`                            | `"v2"`          | `"v2"` (default **LitData v2** columnar `.ld2` — see [ldv2.md](ldv2.md)) or `"v1"` (legacy `.bin` + `index.json`) |
 | `align_chunking`                    | `False`         | Single-worker chunk boundaries (needs `chunk_size`; uneven load)                                            |
 | `compression`                       | `None`          | `"zstd"`                                                                                                    |
 | `encryption`                        | `None`          | Fernet / RSA / custom; `level="sample"` or `"chunk"`                                                        |
@@ -537,10 +544,11 @@ Uniform schema; index schemes today: local / s3 / gs / hf (**not** r2/azure). Lo
 
 **Stream**
 
-| Source                    | Auto-index?                             | Auto `ParquetLoader`?       |
-| ------------------------- | --------------------------------------- | --------------------------- |
-| `hf://...`                | Yes (if no `index_path`)                | Yes                         |
-| local / `s3://` / `gs://` | No — call `index_parquet_dataset` first | No — pass `ParquetLoader()` |
+| Source             | Auto-index?                             | Auto `ParquetLoader`?                        |
+| ------------------ | --------------------------------------- | -------------------------------------------- |
+| `hf://...`         | Yes (if no `index_path`)                | Yes                                          |
+| local Parquet dir  | Yes (auto-generates `index.json`)       | Yes (from generated `index.json`)            |
+| `s3://` / `gs://`  | No — call `index_parquet_dataset` first | No — pass `ParquetLoader()` (unless indexed) |
 
 ```python
 # HF

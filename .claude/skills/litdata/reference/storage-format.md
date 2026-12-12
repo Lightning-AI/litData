@@ -1,6 +1,8 @@
 # Cache, BinaryWriter, BinaryReader, storage format, FsProvider, sampler
 
-Contributor deep dive for the **optimized** LitData binary format and the classes that own it. User-facing cache knobs → [cache-and-chunk-lifecycle.md](cache-and-chunk-lifecycle.md). Read-path shuffle → [streaming.md](streaming.md). Paths → [resolver.md](resolver.md).
+> **Default format note:** `optimize()` now defaults to **LitData v2** (`format="v2"`, `.ld2` columnar chunks + versioned manifests — see [ldv2.md](ldv2.md)). This page documents the **legacy v1** binary format (`format="v1"`, `.bin` + `index.json`), which `StreamingDataset` continues to auto-detect and read via `streaming/v1_backend.py`.
+
+Contributor deep dive for the legacy v1 LitData binary format and the classes that own it. User-facing cache knobs → [cache-and-chunk-lifecycle.md](cache-and-chunk-lifecycle.md). Read-path shuffle → [streaming.md](streaming.md). Paths → [resolver.md](resolver.md).
 
 ```
 optimize / CacheDataLoader (write)
