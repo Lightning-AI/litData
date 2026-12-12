@@ -160,9 +160,9 @@ loader = StreamingDataLoader(
 )
 ```
 
-- Runs GIL-free C++17 `libjpeg-turbo` ROI decode + power-of-two SIMD IDCT (`{1,2,4,8}/8`) + 2-row Q8 bilinear resize into preallocated buffers, scaling cleanly across threads even on standard GIL Python 3.10–3.13.
+- Runs GIL-free C++17 `libjpeg-turbo` ROI decode + power-of-two SIMD IDCT (`{1,2,4,8}/8`) + 2-row Q8 bilinear resize into preallocated buffers, scaling cleanly across threads even on standard GIL Python 3.10–3.13. On LDV2 datasets with `pinned_ring_size`, `decode_batch_ptrs_into` decodes directly from zero-copy Rust mmap pointers (`ChunkReaderV2.take_bytes_ptrs_and_i32_into`) across a C++17 thread pool (`LITDATA_FUSED_JPEG_THREADS`), reaching **33.4k img/s** on Py3.13 GIL and **36.9k img/s** on Py3.14t.
 - Resolves `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (no `<jpeglib.h>` build dependency) and falls back automatically to Pillow (`ImageOps.exif_transpose` + RGB) when unavailable or on rotated EXIF JPEGs (`dec.is_native_available`, `dec.backend_info`).
-- Also usable standalone (`dec(raw_jpeg_bytes)` or zero-alloc `dec.decode_into(raw_jpeg_bytes, dst_uint8_tensor)`). Env overrides: `LITDATA_FUSED_JPEG_DISABLE`, `LITDATA_LIBJPEG_PATH`, `LITDATA_NATIVE_CACHE_DIR`, `LITDATA_CXX`.
+- Also usable standalone (`dec(raw_jpeg_bytes)`, zero-alloc `dec.decode_into(raw_jpeg_bytes, dst_uint8_tensor)`, or batched `dec.decode_batch_into(...)` / `dec.decode_batch_ptrs_into(...)`). Env overrides: `LITDATA_FUSED_JPEG_THREADS`, `LITDATA_FUSED_JPEG_DISABLE`, `LITDATA_LIBJPEG_PATH`, `LITDATA_NATIVE_CACHE_DIR`, `LITDATA_CXX`.
 
 ______________________________________________________________________
 

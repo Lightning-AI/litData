@@ -531,7 +531,7 @@ For GPU-bound LLM, vision, and VLM training loops, `StreamingDataLoader` and `Fu
 
 - **`pinned_ring_size` (`PinnedBatchRing`):** allocates a fixed ring of page-locked (pinned) host batch buffers lazily on the first batch (reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). For local uncompressed `StreamingDataset` chunks under `backend="thread"` (with no custom `collate_fn` / `transform`), `TokensLoader` and `PyTreeLoader` decode samples **directly into pinned ring slots** (batched `load_batch_into` / `load_item_into`) with zero intermediate `torch.stack` allocation; remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` still use the pinned ring via slot copies (`copy_items_into_slot` / `copy_batch_into_slot`). Slots recycle safely via CUDA events (GPU) or alias checks (CPU, swapping in a freshly allocated buffer instead of overwriting retained tensors; Python 3.10–3.14t compatible, failing closed on PyTorch < 2.5 without `_storage_Use_Count`).
 - **`prefetch_device="cuda"` (`AsyncCUDAPrefetcher`):** overlaps non-blocking `H2D` copies (`device_prefetch_depth=2`) onto a dedicated CUDA transfer stream while the GPU runs forward/backward on the current step, calling `record_stream()` on every transferred tensor and preserving sample-exact `state_dict()` checkpoint parity.
-- **`FusedJPEGDecoder`:** drop-in `Serializer` and standalone decoder that fuses JPEG header parse → crop ROI (`mode="rrc" | "center" | "full" | "explicit"`) → power-of-two `libjpeg-turbo` SIMD IDCT (`{1,2,4,8}/8`) → 2-row fixed-point Q8 bilinear resize into a preallocated `uint8` buffer with the GIL released. Resolves system/wheel `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (zero `<jpeglib.h>` build dependency) and falls back automatically to Pillow (`ImageOps.exif_transpose` + RGB) when unavailable or on rotated EXIF JPEGs. Match the serializer key to how the dataset was written: `"jpeg"` matches `Jpeg(...)` / `PIL.JpegImageFile`, `"jpg"` (or `"image"`) matches `ld.Image(..., format="jpeg")` / `.jpg` files, and `"bytes"` matches raw JPEG byte leaves (e.g. `serializers={"jpeg": dec, "jpg": dec}`).
+- **`FusedJPEGDecoder`:** drop-in `Serializer` and standalone decoder that fuses JPEG header parse → crop ROI (`mode="rrc" | "center" | "full" | "explicit"`) → power-of-two `libjpeg-turbo` SIMD IDCT (`{1,2,4,8}/8`) → 2-row fixed-point Q8 bilinear resize into a preallocated `uint8` buffer with the GIL released. Resolves system/wheel `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (zero `<jpeglib.h>` build dependency) and falls back automatically to Pillow (`ImageOps.exif_transpose` + RGB) when unavailable or on rotated EXIF JPEGs. On LDV2 datasets, `FusedJPEGDecoder.decode_batch_ptrs_into` decodes directly from zero-copy Rust mmap pointers (`ChunkReaderV2.take_bytes_ptrs_and_i32_into`) across a C++17 thread pool (`LITDATA_FUSED_JPEG_THREADS`), reaching **33.4k img/s** on Py3.13 GIL and **36.9k img/s** on Py3.14t. Match the serializer key to how the dataset was written: `"jpeg"` matches `Jpeg(...)` / `PIL.JpegImageFile`, `"jpg"` (or `"image"`) matches `ld.Image(..., format="jpeg")` / `.jpg` files, and `"bytes"` matches raw JPEG byte leaves (e.g. `serializers={"jpeg": dec, "jpg": dec}`).
 
 ```python
 from litdata import FusedJPEGDecoder, StreamingDataLoader, StreamingDataset, TokensLoader
@@ -2945,24 +2945,25 @@ Env overrides: `LITDATA_LOG_FILE`, `LITDATA_TRACE_LEVEL`, `LITDATA_TRACE_CATEGOR
 
 Sustained throughput across the **LDV2** columnar storage engine (default format), local/free-threaded execution, multi-node cloud streaming, raw files, and dataset optimization ([reproduce the S3 benchmark](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries)).
 
-## LDV2 storage engine (default format) <a id="ldv2-storage-engine-default-format"></a>
+## LDV2 storage engine (default format, Rev 10) <a id="ldv2-storage-engine-default-format"></a>
 
-`optimize()` writes **LDV2** (`.ld2` columnar chunks + `LDSM` versioned manifests + `.col.ld2` zero-rewrite sidecars + Contract 3 HTTP Range remote column projection) by default, backed by the GIL-free Rust engine [`litdata-rs`](rust/litdata-rs/README.md). `StreamingDataset` detects both v1 and v2 automatically.
+`optimize()` writes **LDV2** (Rev 10 `.ld2` columnar chunks + BLAKE3-256 `LDSM`/`LDPG`/`LDSV` versioned manifests + `.col.ld2` zero-rewrite sidecars + 2026 AI/sub-byte dtypes `bf16`/`fp8`/`fp4`/`int4`/`uint4` + `CODEC_ADAPTIVE` + Contract 3 zero-Footer 1-RTT/2-RTT HTTP Range remote column projection + per-stripe CRC32C sparse `take()`) by default, backed by the GIL-free Rust engine [`litdata-rs`](rust/litdata-rs/README.md). `StreamingDataset` detects both v1 and v2 automatically, and `ld.DatasetRepo`, `ld.col`, and the `litdata repo` CLI provide Git-like versioning (branches, tags, 3-way DAG merge, rollback, Roaring views, and two-phase GC).
 
-All Local NVMe, Storage Format, Cold OS I/O, and Rust Serializer benchmarks below were run cleanly and sequentially on an idle 8× NVIDIA H200 host (`PyTorch 2.15.0+cu132`, Python 3.13 & free-threaded 3.14t `PYTHON_GIL=0`, pure NVMe, zero FUSE).
+All Local NVMe, Storage Format, Cold OS I/O, ImageNet-1.2M, and Rust Serializer benchmarks below were run cleanly and sequentially on an idle 8× NVIDIA H200 host (`PyTorch 2.15.0+cu132`, Python 3.13 & free-threaded 3.14t `PYTHON_GIL=0`, pure NVMe, zero FUSE).
 
-### Pretrain streaming: LDV2 vs LitData v1 (4.0 GiB NVMe)
+### Pretrain streaming: LDV2 vs LitData v1 (8 GiB `text_4096` & 7 GiB `vlm_mammoth` NVMe)
 
 ![LDV2 vs LitData v1 Local NVMe Pretrain Streaming on H200](docs/source/_static/images/benchmarks/ldv2_pretrain_throughput.png)
 
-| Workload | Runtime / Backend / DOP | LDV2 Throughput | v1 Throughput | Speedup | TTFB / Peak RSS (LDV2 vs v1) |
+| Workload | Runtime / Backend / DOP | LDV2 Throughput | v1 Throughput | Speedup | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
-| `text_4096` (4 GiB, `TokensLoader(4096)`) | Py3.14t `GIL=0`, `thread`, DOP=1 | **466,688** samp/s (`7,292 MiB/s`, `1.91 BTok/s`) | 147,512 samp/s (`2,305 MiB/s`) | **3.16×** | **8.4 ms / 749 MB** vs 19.1 ms / 4,801 MB (**6.4× less RAM**) |
-| `text_4096` (4 GiB, `TokensLoader(4096)`) | Py3.14t `GIL=0`, `thread`, DOP=4 | **1,256,447** samp/s (`19,632 MiB/s`, `5.15 BTok/s`) | 461,883 samp/s (`7,217 MiB/s`) | **2.72×** | **8.5 ms / 992 MB** vs 18.2 ms / 4,951 MB (**5.0× less RAM**) |
-| `vlm_mammoth` (4 GiB, `216 KiB/samp`) | Py3.14t `GIL=0`, `thread`, DOP=1 | **1,170,204** samp/s (`246.9 GiB/s` zero-copy) | 30,996 samp/s (`6.54 GiB/s`) | **37.8×** | **6.4 ms / 672 MB** vs 39.9 ms / 1,043 MB |
-| `vlm_mammoth` (4 GiB, `216 KiB/samp`) | Py3.14t `GIL=0`, `thread`, DOP=4 | **1,838,009** samp/s (`387.9 GiB/s` zero-copy) | 85,976 samp/s (`18.14 GiB/s`) | **21.4×** | **7.6 ms / 671 MB** vs 41.6 ms / 1,926 MB (**2.9× less RAM**) |
-| `text_4096` (4 GiB) | Py3.13 `GIL=True`, `process`, DOP=1 / 4 / 16 | **135.8k / 149.5k / 199.7k** samp/s | 100.6k / 130.1k / 196.1k samp/s | **1.35× / 1.15× / 1.02×** | 688–1,111 MB (IPC-pipe bound at DOP=16) |
-| `vlm_mammoth` (4 GiB) | Py3.13 `GIL=True`, `process`, DOP=1 / 4 | **938.3k** (zero-copy) / **11.9k** (IPC) samp/s | 14.3k / 12.6k samp/s | **65.8×** (DOP=1) | **5.9 ms / 606 MB** at DOP=1 |
+| `text_4096` (8 GiB, `bs=64`) | Py3.14t `GIL=0`, `thread`, DOP=1 | **411,208** samp/s (`6,425 MiB/s`, `1.68 BTok/s`) | 144,459 samp/s (`2,257 MiB/s`) | **2.85×** | 43.9 ms TTFB |
+| `text_4096` (8 GiB, `bs=64`) | Py3.14t `GIL=0`, `thread`, DOP=4 | **1,444,534** samp/s (`22,571 MiB/s`, `5.92 BTok/s`) | 509,502 samp/s (`7,961 MiB/s`) | **2.84×** | 20.3 ms TTFB |
+| `text_4096` (8 GiB, `bs=64`) | Py3.14t `GIL=0`, `thread`, DOP=16 | **1,493,915** samp/s (`23,342 MiB/s`, **`6.12 BTok/s`**) | 1,330,578 samp/s (`20,790 MiB/s`) | **1.12×** | **+8.6%** over v1 peak (`1,375k` at DOP=32) |
+| `text_4096` (8 GiB, `bs=64`) | Py3.13 `GIL=True`, `thread`, DOP=4 / 16 / 64 | **648.7k / 540.1k / 491.6k** samp/s | 72.9k / 67.7k / 52.7k samp/s | **8.90× / 7.98× / 9.33×** | GIL-free Rust engine scales on standard Py3.13 |
+| `vlm_mammoth` (7 GiB, `bs=16`) | Py3.14t `GIL=0`, `thread`, DOP=1 | **518,759** samp/s (**`107.3 GiB/s`** zero-copy) | 24,672 samp/s (`5.10 GiB/s`) | **21.0×** | 20.5 ms TTFB |
+| `vlm_mammoth` (7 GiB, `bs=16`) | Py3.14t `GIL=0`, `thread`, DOP=4 / 16 / 64 | **406.5k / 399.4k / 346.5k** samp/s | 88.6k / 226.5k / 172.9k samp/s | **4.59× / 1.76× / 2.00×** | **2.0× less RSS** at DOP=64 (`4.5` vs `9.1 GB`) |
+| `vlm_mammoth` (7 GiB, `bs=16`) | Py3.13 `GIL=True`, `thread`, DOP=1 / 4 / 16 | **253.9k / 262.5k / 194.9k** samp/s | 18.3k / 20.0k / 19.2k samp/s | **13.9× / 13.1× / 10.1×** | Up to **`54.3 GiB/s`** on standard Py3.13 |
 
 ### Storage format comparison: LDV2 vs Parquet vs LitData v1
 
@@ -2970,22 +2971,27 @@ All Local NVMe, Storage Format, Cold OS I/O, and Rust Serializer benchmarks belo
 
 Measured via `scripts/bench/bench_ldv2_e2e.py` (100k rows × 17 heterogeneous columns, 30.9 MiB logical, 5k rows/chunk, Py3.14t `GIL=0`):
 
-- **Sequential Write:** LDV2 (`BP+LZ4`) **`172.4 MiB/s`** (`29.8 MiB` on disk — **2.50× vs Parquet** `68.9 MiB/s`, **32.5× vs v1** `5.3 MiB/s`); LDV2 (`NONE`) `157.9 MiB/s`; LDV2 (`AES-256-GCM`) `126.4 MiB/s`.
-- **Full Scan Read:** LDV2 (`NONE`) **`1,599.3 MiB/s`** (`5.18M rows/s` — **3.63× vs Parquet** `440.0 MiB/s`, **98.0× vs v1** `16.3 MiB/s`); LDV2 (`BP+LZ4`) `1,424.5 MiB/s`; **AES-256-GCM + HKDF-SHA256** **`1,189.4 MiB/s`** (**2.70× faster than unencrypted Parquet**).
-- **1/17 Column Projection:** LDV2 mmap **`29.10M rows/s` (`3.4 ms`, 552.5× vs v1)** vs Parquet `30.97M rows/s` (`3.2 ms`) and v1 `52.7k rows/s`.
-- **Zero-Rewrite `.col.ld2` Sidecar:** `add_columns` at **`2.30M rows/s` (`43.5 ms`)** writing `0.39 MiB` delta (**80.2× less write I/O**); joined base+sidecar read at **`22.06M rows/s` (`4.5 ms`)**.
-- **Roaring `LDSV` Views + ZoneMaps:** 5% monotonic slice skips `19/20` chunks (`1.72M rows/s`, `2.9 ms`); 25% random view scans at `3.74M rows/s` (`6.7 ms`).
+- **Sequential Write:** LDV2 (`NONE`) **`1,622.4 MiB/s`** (**23.5× vs Parquet** `68.9 MiB/s`, **306× vs v1** `5.3 MiB/s`); LDV2 (`BP+LZ4`) **`1,356.9 MiB/s`** (**19.7× vs Parquet**); **LDV2 (`AES-256-GCM`) `2,009.5 MiB/s`** (**29.2× vs Parquet**).
+- **Full Scan Read:** LDV2 (`NONE`) **`1,814.7 MiB/s`** (**3.39× vs Parquet** `535.7 MiB/s`, **111.1× vs v1** `16.3 MiB/s`); **AES-256-GCM + HKDF-SHA256** **`1,497.1 MiB/s`** (`1.21×` vs plaintext, **2.79× faster than unencrypted Parquet**); LDV2 (`BP+LZ4`) **`1,469.9 MiB/s`**.
+- **1/17 Column Projection:** LDV2 mmap **`33.23M rows/s` (`3.01 ms`, 626.5× vs v1)** — **beats Parquet** (`29.36M rows/s`, `3.41 ms`) and v1 (`53k rows/s`).
+- **Per-Stripe CRC32C Sparse `take()`:** On a 64 MiB chunk (256 × 256 KiB stripes, cold reader), `k=1` takes **`0.023 ms` (1,750× faster** than 40.4 ms full read), `k=16` takes `0.374 ms` (**103×**), and `1%` (`k=655`) takes `7.27 ms` (**5.3×**).
+- **Zero-Rewrite `.col.ld2` Sidecar:** `add_columns` at **`6.72M rows/s` (`14.89 ms`)** writing `0.39 MiB` delta (**80.3× less write I/O**); joined base+sidecar read at **`20.87M rows/s` (`4.79 ms`)**.
+- **Roaring `LDSV` Views + ZoneMaps:** 5% monotonic slice skips `19/20` chunks (`1.60M rows/s`, `3.12 ms`); 25% random view scans at `3.11M rows/s` (`8.05 ms`).
+- **Rich Multimodal (20k rows, nested PyTree + tensors + text):** `NONE` **`640.2k rows/s`**, `ZSTD` **`620.1k rows/s`** (**5.76× compression**).
 
 ### Remote S3 Range projection, cold OS I/O & ImageNet-1.2M
 
 ![LDV2 Remote S3 Egress, Cold NVMe OS I/O & ImageNet-1.2M Efficiency](docs/source/_static/images/benchmarks/ldv2_cloud_io_reduction.png)
 
-- **Direct Remote S3 `DatasetRepo`** (16,384 rows, 64 chunks, `278.2 MB` + `.col.ld2` sidecars, real SigV4 CAS + Contract 3 HTTP/2 Range GETs + NVMe `NodeCache`):
+- **Direct Remote S3 `DatasetRepo`** (16,384 rows, 64 chunks, `278.2 MB` + `.col.ld2` sidecars, real SigV4 CAS + Contract 3 zero-Footer HTTP/2 Range GETs + NVMe `NodeCache`):
   - Full-row cold stream: `0.918 s` (`278.43 MB` fetched) → warm `NodeCache`: **`0.258 s`** (**3.55×**, `0 B` remote).
   - **Projected `["id", "score", "quality_f32"]` cold stream:** `0.795 s` fetching **`0.993 MB` — 280.4× less S3 egress** → warm `NodeCache`: **`0.049 s` (`335.6k rows/s`, 16.3× faster, `0 B` remote)**.
   - Dual S3 CAS probe (`If-None-Match` + `If-Match`): `27.95 ms` · Remote `optimize()`: `1.706 s` (`163.1 MB/s`) · Remote Git (`branch` → `rename_columns` → `merge` → `tag`): `120.3 ms`.
 - **Linux `MADV_RANDOM` Cold OS I/O** (`/proc/self/io` `read_bytes` after `os.sync()` + `POSIX_FADV_DONTNEED`, 64 chunks = `265.17 MiB`, projecting `["id", "score"]`): **`0.75 MiB` read (`353.6×` OS disk I/O reduction)** in **`12.25 ms` (`1.34M rows/s`)**.
-- **ImageNet-1.2M (1,281,167 JPEGs, 146.9 GB, H200 `cuda:0`, Py3.14t `GIL=0`):** **`17,088.4 img/s`** (+35.1% over v1's `12,646 img/s`); `columns=["label"]` scan in **`0.873 s`** (`1.47M rows/s`); ingest peak RSS **`7.85 GB`** (**19.2× lower** than v1's `150.99 GB`).
+- **ImageNet-1.2M (1,281,167 JPEGs, 146.9 GB → H200 `cuda:0`, `bs=256`, `64w`):**
+  - **Py3.14t (`GIL=0`, `r=128`, `uint8`):** **`36,895 img/s` (`34.5 s`/epoch — 1.77× over v1 peak `20,848 img/s`)**; at `r=32`: **`34,028 img/s`** (**2.69×** over v1 `12,646 img/s`).
+  - **Py3.13 (`GIL=True`, `r=32`, `fp32`):** **`33,396 img/s` (`38.1 s`/epoch — 4.39× over v1 `7,601 img/s`)** via `FusedJPEGDecoder.decode_batch_ptrs_into` C++17 batch pointer decode.
+  - **Rev 10 Ingest & Projection:** full train ingest in **`03:35 min` (`5,956 img/s`, 2.0× faster** than v1 `litdata.optimize()` `07:03 min`); `val` (50k) in `11.76 s` (`12.19 s` AES-256-GCM, +3.7% overhead); `columns=["label"]` scan in **`0.873 s`** (`1.47M rows/s`).
 
 ### High-ROI Rust serializers (`LITDATA_USE_RUST=1` vs `0`)
 
@@ -3064,7 +3070,9 @@ With the **modern LitData stack** (`backend="thread"` + `FusedJPEGDecoder` nativ
 | **Cloudflare R2** — Fast Stack GPU (`float32` / `float16` / `uint8`) | Py3.13 | 32 (`r=32`) | 4,368 / 4,602 / 4,225 img/s | 6,518 / 6,439 / 6,798 img/s | `fp32` / `fp16` / `uint8` (H200) |
 | **Cloudflare R2** — Fast Stack GPU (`float32` / `float16` / `uint8`) | Py3.14t `GIL=0` | 32 (`r=64`) | 3,937 / 4,562 / 4,227 img/s | **11,982** / **12,670** / **12,754** img/s | `fp32` / `fp16` / `uint8` (H200) |
 | **Cloudflare R2** — Fast Stack GPU (cold R2 sweet spot / warm peak) | Py3.14t `GIL=0` | 16 (`r=32`) / 64 (`r=128`) | **4,609** img/s (16w) | **21,602** img/s (64w, `59.3s`/epoch) | `fp32` (H200) |
-| **Local NVMe** (`posix_fast`) — Fast Stack GPU (`float32` / `float16` / `uint8`) | Py3.14t `GIL=0` | 64 (`r=128`) | — | **21,199** / **20,539** / **20,848** img/s | `fp32` / `fp16` / `uint8` (H200) |
+| **Local NVMe** (LDV2 Rev 10) — Fast Stack GPU (`uint8`, `r=128` / `r=32`) | Py3.14t `GIL=0` | 64 (`r=128` / `r=32`) | — | **36,895** (`34.5s`) / **34,028** (`37.4s`) img/s | `uint8` (H200) |
+| **Local NVMe** (LDV2 Rev 10) — Fast Stack GPU (`float32`, `r=32`) | Py3.13 (GIL) | 64 (`r=32`) | — | **33,396** img/s (`38.1s`/epoch) | `fp32` (H200) |
+| **Local NVMe** (v1 `posix_fast`) — Fast Stack GPU (`float32` / `float16` / `uint8`) | Py3.14t `GIL=0` | 64 (`r=128`) | — | **21,199** / **20,539** / **20,848** img/s | `fp32` / `fp16` / `uint8` (H200) |
 | **Local NVMe** (`posix_fast`) — Fast Stack Pure-CPU (`float32`, no GPU) | Py3.14t `GIL=0` | 64 | — | **9,495** img/s | `fp32` (CPU) |
 
 > **Notes:** Cloudflare R2 cold 1st-epoch throughput was measured over `fuse.litfs` via `local:` (`LocalDownloaderWithCache` into local NVMe `cache_dir`), where host FUSE read bandwidth peaks at ~774 MB/s (~6.7k img/s wire ceiling) at 16 concurrent readers. On free-threaded Python 3.14t (`PYTHON_GIL=0`), size `pinned_ring_size >= 2 * num_workers` (e.g., `128` for 64 workers) to avoid ring-slot starvation (+67% over `ring=32`). GPU arms transfer decoded `uint8` batches via `PinnedBatchRing` + `AsyncCUDAPrefetcher` and perform `RandomHorizontalFlip`, permute, and `float32`/`float16` scaling on H200; pure-CPU rows are included for direct CPU-tensor comparison.
@@ -3093,8 +3101,9 @@ Converting 1.28 million full-resolution ImageNet images into 64 MiB streaming sh
 
 | Framework / Mode | Train conversion (1.28M) | Val conversion (50K) | Dataset size | Files |
 | --- | ---: | ---: | ---: | ---: |
-| **LitData (`litdata-rs` `ingest_files_to_chunks`, streaming, 192 threads)**\* | **02:05 min** (`10,237 img/s`, 4.1 GB RSS) | **00:04 min** (`12,725 img/s`, 2.2 GB RSS) | **146.9 GB** (`136.8 GiB`) | 2,194 |
-| **LitData (`litdata.optimize()`, 128 workers, `max_quality=None`)** | **07:03 min** (`3,030 img/s`, 3.8 GB RSS) | **00:14 min** (`3,675 img/s`) | **146.9 GB** (`136.8 GiB`) | 2,320 |
+| **LitData (`litdata-rs` `ingest_files_to_chunks`, v1 streaming, 192 threads)**\* | **02:05 min** (`10,237 img/s`, 4.1 GB RSS) | **00:04 min** (`12,725 img/s`, 2.2 GB RSS) | **146.9 GB** (`136.8 GiB`) | 2,194 |
+| **LitData (LDV2 Rev 10 `.ld2` ingest, 48 workers)** | **03:35 min** (`5,956 img/s`) | **00:12 min** (`4,252 img/s`; AES-256-GCM `12.2 s`) | **146.9 GB** (`136.8 GiB`) | 2,194 |
+| **LitData (`litdata.optimize()` v1, 128 workers, `max_quality=None`)** | **07:03 min** (`3,030 img/s`, 3.8 GB RSS) | **00:14 min** (`3,675 img/s`) | **146.9 GB** (`136.8 GiB`) | 2,320 |
 | LitData (legacy README) | 10:05 min | 00:30 min | 143.1 GB | 2,339 |
 | WebDataset (legacy README) | 32:36 min | 01:22 min | 147.8 GB | 1,144 |
 | MosaicML (legacy README) | 49:49 min | 01:04 min | 143.1 GB | 2,298 |

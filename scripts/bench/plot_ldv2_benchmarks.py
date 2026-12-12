@@ -1,4 +1,4 @@
-"""Generate publication-grade LDV2 & litdata-rs H200 benchmark charts.
+"""Generate publication-grade LDV2 (Rev 10 + S-Tier) & litdata-rs H200 benchmark charts.
 
 Outputs PNG charts into `docs/source/_static/images/benchmarks/` for use in
 README.md, rust/litdata-rs/README.md, and PR summaries.
@@ -71,7 +71,7 @@ def _badge(
     y: float,
     text: str,
     color: str = EMERALD,
-    fontsize: float = 9.0,
+    fontsize: float = 8.6,
     ha: str = "center",
 ) -> None:
     ax.text(
@@ -83,134 +83,138 @@ def _badge(
         fontsize=fontsize,
         fontweight="bold",
         color="#041511" if color == EMERALD else "#FFFFFF",
-        bbox={"boxstyle": "round,pad=0.28,rounding_size=0.35", "facecolor": color, "edgecolor": "none"},
+        bbox={"boxstyle": "round,pad=0.25,rounding_size=0.32", "facecolor": color, "edgecolor": "none"},
         zorder=10,
     )
 
 
 def chart_pretrain_throughput() -> Path:
-    """Chart 1: Local NVMe Pretrain Streaming — LDV2 vs LitData v1 (Py3.14t GIL=0, thread)."""
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 5.2), gridspec_kw={"width_ratios": [1.15, 1.15, 0.95]})
-    fig.subplots_adjust(left=0.06, right=0.98, top=0.80, bottom=0.17, wspace=0.28)
+    """Chart 1: Local NVMe Pretrain Streaming — LDV2 Rev 10 vs LitData v1 across DOP & Py3.13/Py3.14t."""
+    fig, axes = plt.subplots(1, 3, figsize=(15.8, 5.2), gridspec_kw={"width_ratios": [1.15, 1.15, 1.0]})
+    fig.subplots_adjust(left=0.055, right=0.985, top=0.79, bottom=0.16, wspace=0.25)
 
     fig.suptitle(
-        "LDV2 vs LitData v1 — Local NVMe Pretrain Streaming (NVIDIA H200, Py3.14t GIL=0, thread)",
-        fontsize=14,
+        "LDV2 (Rev 10) vs LitData v1 — Local NVMe Pretrain Streaming (NVIDIA H200, backend='thread')",
+        fontsize=13.8,
         fontweight="bold",
         color=TEXT_PRIMARY,
         y=0.95,
     )
     fig.text(
         0.5,
-        0.885,
-        "4.0 GiB datasets on pure NVMe (zero FUSE)  ·  text_4096: TokensLoader(4096), int32  ·  "
-        "vlm_mammoth: 216 KiB/sample, zero-copy mmap",
+        0.88,
+        "Pure NVMe (zero FUSE)  ·  text_4096: 8 GiB, TokensLoader(4096), bs=64  ·  "
+        "vlm_mammoth: 7 GiB, 216 KiB/sample, bs=16  ·  Py3.14t GIL=0 & Py3.13 GIL",
         ha="center",
-        fontsize=9.5,
+        fontsize=9.3,
         color=TEXT_SECONDARY,
     )
 
-    # Panel A: text_4096 Throughput (k samp/s)
+    # Panel A: text_4096 Py3.14t GIL=0 scaling across DOP=1, 4, 16, 32
     ax = axes[0]
     _style_ax(ax, grid_axis="y")
-    labels = ["DOP = 1\n(1 thread)", "DOP = 4\n(4 threads)"]
-    v2_vals = [466.7, 1256.4]
-    v1_vals = [147.5, 461.9]
+    labels = ["DOP=1", "DOP=4", "DOP=16", "DOP=32"]
+    v2_vals = [411.2, 1444.5, 1493.9, 1407.3]
+    v1_vals = [144.5, 509.5, 1330.6, 1375.3]
     x = np.arange(len(labels))
-    w = 0.34
-    b1 = ax.bar(x - w / 2, v2_vals, w, label="LDV2 (default)", color=PURPLE, zorder=3, edgecolor="none")
-    b2 = ax.bar(x + w / 2, v1_vals, w, label="LitData v1", color=SLATE_BAR, zorder=3, edgecolor="none")
-    ax.set_title("text_4096 Throughput (k samples/s)", fontsize=11, pad=12)
+    w = 0.36
+    b1 = ax.bar(x - w / 2, v2_vals, w, label="LDV2 (Py3.14t)", color=PURPLE, zorder=3)
+    b2 = ax.bar(x + w / 2, v1_vals, w, label="LitData v1 (Py3.14t)", color=SLATE_BAR, zorder=3)
+    ax.set_title("text_4096 — Py3.14t GIL=0 (k samp/s)", fontsize=10.8, pad=12)
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=9.5)
-    ax.set_ylabel("Thousand samples / sec (higher is better)", fontsize=9.2, color=TEXT_SECONDARY)
-    ax.set_ylim(0, 1580)
-    ax.legend(frameon=False, loc="upper left", fontsize=8.8)
+    ax.set_xticklabels(labels, fontsize=9.2)
+    ax.set_ylabel("Thousand samples / sec (higher is better)", fontsize=9.0, color=TEXT_SECONDARY)
+    ax.set_ylim(0, 1960)
+    ax.legend(frameon=False, loc="upper left", fontsize=8.5)
 
-    notes_v2 = ["466.7k\n(1.91 BTok/s)", "1,256.4k\n(5.15 BTok/s\n19.6 GiB/s)"]
-    for bar, txt in zip(b1, notes_v2):
+    notes_v2 = ["411k\n1.68 BTok/s", "1,445k\n5.92 BTok/s", "1,494k\n6.12 BTok/s", "1,407k\n5.76 BTok/s"]
+    for idx_b, (bar, txt) in enumerate(zip(b1, notes_v2)):
         ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 28,
+            bar.get_x() + bar.get_width() / 2 - (0.04 if idx_b == 3 else 0.0),
+            bar.get_height() + (55 if idx_b == 3 else 26),
             txt,
             ha="center",
             va="bottom",
-            fontsize=8.3,
+            fontsize=7.5,
             fontweight="bold",
             color=PURPLE_LIGHT,
         )
-    for bar, val in zip(b2, v1_vals):
+    for idx_b, (bar, val) in enumerate(zip(b2, v1_vals)):
         ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 28,
-            f"{val:.1f}k",
+            bar.get_x() + bar.get_width() / 2 + (0.06 if idx_b == 3 else 0.0),
+            bar.get_height() + 24,
+            f"{val:,.0f}k",
             ha="center",
             va="bottom",
-            fontsize=8.3,
+            fontsize=7.5,
             color=TEXT_SECONDARY,
         )
-    _badge(ax, 0 - w / 2, 466.7 * 0.50, "3.16×", EMERALD, fontsize=8.8)
-    _badge(ax, 1 - w / 2, 1256.4 * 0.50, "2.72×", EMERALD, fontsize=8.8)
+    _badge(ax, 0 - w / 2, 205, "2.85×", EMERALD, fontsize=8.0)
+    _badge(ax, 1 - w / 2, 720, "2.84×", EMERALD, fontsize=8.0)
+    _badge(ax, 2 - w / 2, 740, "1.12×", EMERALD, fontsize=8.0)
 
-    # Panel B: vlm_mammoth Throughput (k samp/s)
+    # Panel B: vlm_mammoth Py3.14t GIL=0 scaling across DOP=1, 4, 16, 64
     ax = axes[1]
     _style_ax(ax, grid_axis="y")
-    v2_vlm = [1170.2, 1838.0]
-    v1_vlm = [31.0, 86.0]
+    labels_vlm = ["DOP=1", "DOP=4", "DOP=16", "DOP=64"]
+    v2_vlm = [518.8, 406.5, 399.4, 346.5]
+    v1_vlm = [24.7, 88.6, 226.5, 172.9]
     b1 = ax.bar(x - w / 2, v2_vlm, w, label="LDV2 zero-copy mmap", color=CYAN, zorder=3)
     b2 = ax.bar(x + w / 2, v1_vlm, w, label="LitData v1", color=SLATE_BAR, zorder=3)
-    ax.set_title("vlm_mammoth Throughput (k samples/s)", fontsize=11, pad=12)
+    ax.set_title("vlm_mammoth — Py3.14t GIL=0 (k samp/s)", fontsize=10.8, pad=12)
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=9.5)
-    ax.set_ylim(0, 2260)
-    ax.legend(frameon=False, loc="upper left", fontsize=8.8)
+    ax.set_xticklabels(labels_vlm, fontsize=9.2)
+    ax.set_ylim(0, 650)
+    ax.legend(frameon=False, loc="upper right", fontsize=8.5)
 
-    vlm_notes = ["1,170.2k\n(246.9 GiB/s\nTTFB 6.4 ms)", "1,838.0k\n(387.9 GiB/s\nTTFB 7.6 ms)"]
+    vlm_notes = ["518.8k\n107 GiB/s", "406.5k\n84 GiB/s", "399.4k\n83 GiB/s", "346.5k\n72 GiB/s"]
     for bar, txt in zip(b1, vlm_notes):
         ax.text(
             bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 36,
+            bar.get_height() + 10,
             txt,
             ha="center",
             va="bottom",
-            fontsize=8.2,
+            fontsize=7.6,
             fontweight="bold",
             color="#67E8F9",
         )
     for bar, val in zip(b2, v1_vlm):
         ax.text(
             bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 36,
-            f"{val:.1f}k",
+            bar.get_height() + 10,
+            f"{val:.0f}k",
             ha="center",
             va="bottom",
-            fontsize=8.3,
+            fontsize=7.6,
             color=TEXT_SECONDARY,
         )
-    _badge(ax, 0 - w / 2, 1170.2 * 0.50, "37.8×", EMERALD, fontsize=8.8)
-    _badge(ax, 1 - w / 2, 1838.0 * 0.50, "21.4×", EMERALD, fontsize=8.8)
+    _badge(ax, 0 - w / 2, 260, "21.0×", EMERALD, fontsize=8.0)
+    _badge(ax, 1 - w / 2, 205, "4.59×", EMERALD, fontsize=8.0)
+    _badge(ax, 2 - w / 2, 200, "1.76×", EMERALD, fontsize=8.0)
+    _badge(ax, 3 - w / 2, 175, "2.00×", EMERALD, fontsize=8.0)
 
-    # Panel C: Peak RSS Memory (MB, lower is better)
+    # Panel C: Standard Python 3.13 (GIL=True, thread) — GIL-free Rust engine dominance
     ax = axes[2]
     _style_ax(ax, grid_axis="x")
-    mem_labels = ["vlm DOP=4", "vlm DOP=1", "text DOP=4", "text DOP=1"]
-    mem_v2 = [671, 672, 992, 749]
-    mem_v1 = [1926, 1043, 4951, 4801]
-    y = np.arange(len(mem_labels))
-    h = 0.35
-    ax.barh(y + h / 2, mem_v2, h, label="LDV2", color=EMERALD, zorder=3)
-    ax.barh(y - h / 2, mem_v1, h, label="LitData v1", color=SLATE_BAR, zorder=3)
-    ax.set_title("Peak RSS Memory (MB, lower is better)", fontsize=11, pad=12)
+    p313_labels = ["vlm DOP=16", "vlm DOP=4", "text DOP=16", "text DOP=4"]
+    p313_v2 = [194.9, 262.5, 540.1, 648.7]
+    p313_v1 = [19.2, 20.0, 67.7, 72.9]
+    y = np.arange(len(p313_labels))
+    h = 0.36
+    ax.barh(y + h / 2, p313_v2, h, label="LDV2 (Py3.13 GIL)", color=EMERALD, zorder=3)
+    ax.barh(y - h / 2, p313_v1, h, label="LitData v1 (Py3.13)", color=SLATE_BAR, zorder=3)
+    ax.set_title("Standard Py3.13 GIL — thread (k samp/s)", fontsize=10.8, pad=12)
     ax.set_yticks(y)
-    ax.set_yticklabels(mem_labels, fontsize=9.2)
-    ax.set_xlabel("Peak RSS (MB)", fontsize=9.2, color=TEXT_SECONDARY)
-    ax.set_xlim(0, 6200)
-    ax.legend(frameon=False, loc="lower right", fontsize=8.6)
+    ax.set_yticklabels(p313_labels, fontsize=9.0)
+    ax.set_xlabel("Thousand samples / sec (higher is better)", fontsize=9.0, color=TEXT_SECONDARY)
+    ax.set_xlim(0, 940)
+    ax.legend(frameon=False, loc="lower right", fontsize=8.3)
 
-    ratios = ["2.9× less", "1.6× less", "5.0× less", "6.4× less"]
-    for i, (m2, m1, r) in enumerate(zip(mem_v2, mem_v1, ratios)):
-        ax.text(m2 + 90, i + h / 2, f"{m2:,} MB ({r})", va="center", fontsize=8.2, fontweight="bold", color=EMERALD)
-        ax.text(m1 + 90, i - h / 2, f"{m1:,} MB", va="center", fontsize=8.0, color=TEXT_SECONDARY)
+    ratios = ["10.1×", "13.1×", "8.0×", "8.9×"]
+    for i, (m2, m1, r) in enumerate(zip(p313_v2, p313_v1, ratios)):
+        ax.text(m2 + 12, i + h / 2, f"{m2:.1f}k ({r})", va="center", fontsize=8.1, fontweight="bold", color=EMERALD)
+        ax.text(m1 + 12, i - h / 2, f"{m1:.1f}k", va="center", fontsize=7.9, color=TEXT_SECONDARY)
 
     out = OUT_DIR / "ldv2_pretrain_throughput.png"
     fig.savefig(out, dpi=220, facecolor=BG_FIG)
@@ -219,13 +223,13 @@ def chart_pretrain_throughput() -> Path:
 
 
 def chart_format_comparison() -> Path:
-    """Chart 2: Storage Format Benchmarks — LDV2 vs Parquet vs LitData v1."""
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.9))
-    fig.subplots_adjust(left=0.125, right=0.97, top=0.79, bottom=0.16, wspace=0.45)
+    """Chart 2: Storage Format Benchmarks — LDV2 Rev 10 vs Parquet vs LitData v1."""
+    fig, axes = plt.subplots(1, 3, figsize=(15.8, 4.9))
+    fig.subplots_adjust(left=0.12, right=0.975, top=0.79, bottom=0.16, wspace=0.45)
 
     fig.suptitle(
-        "Storage Format Benchmarks — LDV2 vs Parquet vs LitData v1 (NVIDIA H200 NVMe, Py3.14t GIL=0)",
-        fontsize=13.8,
+        "Storage Format Benchmarks — LDV2 (Rev 10) vs Parquet vs LitData v1 (H200 NVMe, Py3.14t GIL=0)",
+        fontsize=13.6,
         fontweight="bold",
         color=TEXT_PRIMARY,
         y=0.95,
@@ -236,30 +240,36 @@ def chart_format_comparison() -> Path:
         "scripts/bench/bench_ldv2_e2e.py  ·  100k rows × 17 heterogeneous columns "
         "(30.9 MiB logical, 5k rows/chunk)  ·  higher is better",
         ha="center",
-        fontsize=9.4,
+        fontsize=9.3,
         color=TEXT_SECONDARY,
     )
 
     # Panel 1: Sequential Write (MiB/s)
     ax = axes[0]
     _style_ax(ax, grid_axis="x")
-    names = ["LitData v1", "Parquet", "LDV2\n(AES-256-GCM)", "LDV2\n(NONE)", "LDV2\n(BP+LZ4)"]
-    vals = [5.3, 68.9, 126.4, 157.9, 172.4]
-    colors = [SLATE_BAR, AMBER, EMERALD, CYAN, PURPLE]
+    names = ["LitData v1", "Parquet", "LDV2\n(BP+LZ4)", "LDV2\n(NONE)", "LDV2\n(AES-256-GCM)"]
+    vals = [5.3, 68.9, 1356.9, 1622.4, 2009.5]
+    colors = [SLATE_BAR, AMBER, CYAN, PURPLE, EMERALD]
     y = np.arange(len(names))
     bars = ax.barh(y, vals, height=0.60, color=colors, zorder=3)
     ax.set_yticks(y)
     ax.set_yticklabels(names, fontsize=9.0)
     ax.set_title("Sequential Write (MiB/s)", fontsize=11, pad=10)
-    ax.set_xlim(0, 315)
-    for bar, val, i in zip(bars, vals, range(len(vals))):
-        lbl = f"{val:.1f}" + ("  (2.50× Parquet)" if i == 4 else "")
+    ax.set_xlim(0, 3650)
+    notes_w = [
+        "5.3",
+        "68.9",
+        "1,356.9  (19.7× Parquet)",
+        "1,622.4  (23.5× Parquet)",
+        "2,009.5  (29.2× Parquet*)",
+    ]
+    for bar, txt, i in zip(bars, notes_w, range(len(vals))):
         ax.text(
-            val + 4,
+            vals[i] + 35,
             bar.get_y() + bar.get_height() / 2,
-            lbl,
+            txt,
             va="center",
-            fontsize=8.3,
+            fontsize=8.0,
             fontweight="bold" if i >= 2 else "normal",
             color=TEXT_PRIMARY if i >= 2 else TEXT_SECONDARY,
         )
@@ -267,21 +277,21 @@ def chart_format_comparison() -> Path:
     # Panel 2: Full Scan Read (MiB/s)
     ax = axes[1]
     _style_ax(ax, grid_axis="x")
-    names2 = ["LitData v1", "Parquet", "LDV2\n(AES-256-GCM)", "LDV2\n(BP+LZ4)", "LDV2\n(NONE)"]
-    vals2 = [16.3, 440.0, 1189.4, 1424.5, 1599.3]
-    colors2 = [SLATE_BAR, AMBER, EMERALD, CYAN, PURPLE]
+    names2 = ["LitData v1", "Parquet", "LDV2\n(BP+LZ4)", "LDV2\n(AES-256-GCM)", "LDV2\n(NONE)"]
+    vals2 = [16.3, 535.7, 1469.9, 1497.1, 1814.7]
+    colors2 = [SLATE_BAR, AMBER, CYAN, EMERALD, PURPLE]
     y2 = np.arange(len(names2))
     bars2 = ax.barh(y2, vals2, height=0.60, color=colors2, zorder=3)
     ax.set_yticks(y2)
     ax.set_yticklabels(names2, fontsize=9.0)
     ax.set_title("Full Scan Read (MiB/s)", fontsize=11, pad=10)
-    ax.set_xlim(0, 2950)
+    ax.set_xlim(0, 3400)
     notes2 = [
         "16.3",
-        "440.0",
-        "1,189.4  (2.70× Parquet*)",
-        "1,424.5",
-        "1,599.3  (3.63× Parquet)",
+        "535.7",
+        "1,469.9",
+        "1,497.1  (2.79× Parquet*)",
+        "1,814.7  (3.39× Parquet)",
     ]
     for bar, txt, i in zip(bars2, notes2, range(len(vals2))):
         ax.text(
@@ -289,7 +299,7 @@ def chart_format_comparison() -> Path:
             bar.get_y() + bar.get_height() / 2,
             txt,
             va="center",
-            fontsize=8.2,
+            fontsize=8.1,
             fontweight="bold" if i >= 2 else "normal",
             color=TEXT_PRIMARY if i >= 2 else TEXT_SECONDARY,
         )
@@ -300,30 +310,30 @@ def chart_format_comparison() -> Path:
     # Panel 3: Column Projection (1/17 cols) & Sidecar Join (M rows/s)
     ax = axes[2]
     _style_ax(ax, grid_axis="x")
-    names3 = ["LitData v1\n(full row)", "LDV2 Base +\n.col.ld2 Sidecar", "LDV2 mmap\n(1/17 col)", "Parquet\n(1/17 col)"]
-    vals3 = [0.053, 22.06, 29.10, 30.97]
-    colors3 = [SLATE_BAR, CYAN, PURPLE, AMBER]
+    names3 = ["LitData v1\n(full row)", "LDV2 Base +\n.col.ld2 Sidecar", "Parquet\n(1/17 col)", "LDV2 mmap\n(1/17 col)"]
+    vals3 = [0.053, 20.87, 29.36, 33.23]
+    colors3 = [SLATE_BAR, CYAN, AMBER, PURPLE]
     y3 = np.arange(len(names3))
     bars3 = ax.barh(y3, vals3, height=0.58, color=colors3, zorder=3)
     ax.set_yticks(y3)
     ax.set_yticklabels(names3, fontsize=9.0)
     ax.set_title("1/17 Column Projection (M rows/s)", fontsize=11, pad=10)
-    ax.set_xlim(0, 56)
+    ax.set_xlim(0, 62)
     notes3 = [
-        "0.053M  (52.7k)",
-        "22.06M  (80× less write I/O)",
-        "29.10M  (552.5× vs v1)",
-        "30.97M",
+        "0.053M  (53k)",
+        "20.87M  (80.3× less write)",
+        "29.36M  (3.41 ms)",
+        "33.23M  (626.5× vs v1)",
     ]
     for bar, txt, i in zip(bars3, notes3, range(len(vals3))):
         ax.text(
-            vals3[i] + 0.7,
+            vals3[i] + 0.8,
             bar.get_y() + bar.get_height() / 2,
             txt,
             va="center",
-            fontsize=8.2,
-            fontweight="bold" if i in (1, 2) else "normal",
-            color=TEXT_PRIMARY if i in (1, 2) else TEXT_SECONDARY,
+            fontsize=8.1,
+            fontweight="bold" if i in (1, 3) else "normal",
+            color=TEXT_PRIMARY if i in (1, 3) else TEXT_SECONDARY,
         )
 
     out = OUT_DIR / "ldv2_format_comparison.png"
@@ -333,13 +343,13 @@ def chart_format_comparison() -> Path:
 
 
 def chart_cloud_and_io_reduction() -> Path:
-    """Chart 3: Contract 3 S3 Range Projection, Cold OS I/O Reduction & ImageNet-1.2M."""
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.8))
+    """Chart 3: Contract 3 S3 Range Projection, Cold OS I/O Reduction & ImageNet-1.2M (Rev 10 + S-Tier)."""
+    fig, axes = plt.subplots(1, 3, figsize=(15.8, 4.9))
     fig.subplots_adjust(left=0.06, right=0.98, top=0.79, bottom=0.17, wspace=0.30)
 
     fig.suptitle(
-        "LDV2 I/O & Memory Efficiency — Cloud Range Projection, Cold OS I/O & ImageNet-1.2M (8×H200)",
-        fontsize=13.8,
+        "LDV2 I/O & Vision Efficiency — Cloud Range Projection, Cold OS I/O & ImageNet-1.2M (8×H200)",
+        fontsize=13.6,
         fontweight="bold",
         color=TEXT_PRIMARY,
         y=0.95,
@@ -348,9 +358,9 @@ def chart_cloud_and_io_reduction() -> Path:
         0.5,
         0.88,
         "Contract 3 HTTP/2 Range Coalescing + NVMe NodeCache  ·  "
-        "Linux MADV_RANDOM cold /proc/self/io  ·  1.28M JPEGs (146.9 GB)",
+        "Linux MADV_RANDOM cold /proc/self/io  ·  1.28M JPEGs (146.9 GB -> H200 cuda:0)",
         ha="center",
-        fontsize=9.3,
+        fontsize=9.2,
         color=TEXT_SECONDARY,
     )
 
@@ -419,31 +429,32 @@ def chart_cloud_and_io_reduction() -> Path:
     )
     _badge(ax, 1, 45, "353.6× less\nOS disk I/O", EMERALD, fontsize=8.8)
 
-    # Panel 3: ImageNet-1.2M (146.9 GB) Streaming & Ingest RSS
+    # Panel 3: ImageNet-1.2M (146.9 GB) Streaming to H200 cuda:0 (Py3.13 & Py3.14t)
     ax = axes[2]
-    _style_ax(ax, grid_axis="y")
     ax.set_visible(False)
     gs_sub = axes[2].get_subplotspec().subgridspec(2, 1, hspace=0.58)
     ax_top = fig.add_subplot(gs_sub[0])
     ax_bot = fig.add_subplot(gs_sub[1])
 
     _style_ax(ax_top, grid_axis="x")
-    ax_top.barh([0, 1], [12646, 17088], height=0.58, color=[SLATE_BAR, PURPLE], zorder=3)
+    ax_top.barh([0, 1], [20848, 36895], height=0.58, color=[SLATE_BAR, PURPLE], zorder=3)
     ax_top.set_yticks([0, 1])
-    ax_top.set_yticklabels(["LitData v1", "LDV2"], fontsize=9.0)
-    ax_top.set_xlim(0, 28500)
-    ax_top.set_title("ImageNet-1.2M H200 Stream (img/s, ↑)", fontsize=10.0, pad=6)
-    ax_top.text(12646 + 350, 0, "12,646 img/s", va="center", fontsize=8.2, color=TEXT_SECONDARY)
-    ax_top.text(17088 + 350, 1, "17,088  (+35.1%)", va="center", fontsize=8.4, fontweight="bold", color=PURPLE_LIGHT)
+    ax_top.set_yticklabels(["LitData v1", "LDV2 Rev 10"], fontsize=8.8)
+    ax_top.set_xlim(0, 62500)
+    ax_top.set_title("ImageNet-1.2M Py3.14t r=128 (img/s, ↑)", fontsize=9.8, pad=6)
+    ax_top.text(20848 + 700, 0, "20,848 img/s", va="center", fontsize=8.0, color=TEXT_SECONDARY)
+    ax_top.text(
+        36895 + 700, 1, "36,895  (1.77×, 34.5s)", va="center", fontsize=8.0, fontweight="bold", color=PURPLE_LIGHT
+    )
 
     _style_ax(ax_bot, grid_axis="x")
-    ax_bot.barh([0, 1], [150.99, 7.85], height=0.58, color=[SLATE_BAR, EMERALD], zorder=3)
+    ax_bot.barh([0, 1], [7601, 33396], height=0.58, color=[SLATE_BAR, EMERALD], zorder=3)
     ax_bot.set_yticks([0, 1])
-    ax_bot.set_yticklabels(["LitData v1", "LDV2"], fontsize=9.0)
-    ax_bot.set_xlim(0, 205)
-    ax_bot.set_title("ImageNet-1.2M Ingest Peak RSS (GB, ↓)", fontsize=10.0, pad=6)
-    ax_bot.text(150.99 + 3, 0, "151.0 GB", va="center", fontsize=8.2, color=TEXT_SECONDARY)
-    ax_bot.text(7.85 + 3, 1, "7.85 GB  (19.2× less RAM)", va="center", fontsize=8.5, fontweight="bold", color=EMERALD)
+    ax_bot.set_yticklabels(["LitData v1", "LDV2 Rev 10"], fontsize=8.8)
+    ax_bot.set_xlim(0, 62500)
+    ax_bot.set_title("ImageNet-1.2M Py3.13 GIL r=32 (img/s, ↑)", fontsize=9.8, pad=6)
+    ax_bot.text(7601 + 700, 0, "7,601 img/s", va="center", fontsize=8.0, color=TEXT_SECONDARY)
+    ax_bot.text(33396 + 700, 1, "33,396  (4.39×, 38.1s)", va="center", fontsize=8.0, fontweight="bold", color=EMERALD)
 
     out = OUT_DIR / "ldv2_cloud_io_reduction.png"
     fig.savefig(out, dpi=220, facecolor=BG_FIG)
