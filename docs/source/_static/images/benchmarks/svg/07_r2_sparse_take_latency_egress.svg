@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 348" width="980" height="348" role="img">
+  <title>Live Cloudflare R2 Sparse Random take(10) Latency &amp; Egress</title>
+  <rect x="0" y="0" width="980" height="348" rx="12" fill="#16161d" stroke="#2a2a3a" stroke-width="1"/>
+  <text x="32" y="42" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="700">Live Cloudflare R2 Sparse Random take(10) Latency &amp; Egress</text>
+  <text x="32" y="65" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13">10 random rows from 50 MiB fp32[256] embedding column on live Cloudflare R2 (median ms &amp; network RX)</text>
+  <line x1="32" y1="80" x2="948" y2="80" stroke="#2a2a3a" stroke-width="1"/>
+  <text x="32" y="330" fill="#71717a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Source: benchmarks/results/8xh200/deep_anyblob_r2.json (Before vs After, live Cloudflare R2)</text>
+  <rect x="824" y="22" width="124" height="24" rx="12" fill="#1d1d27" stroke="#2a2a3a" stroke-width="1"/>
+  <text x="886" y="38" text-anchor="middle" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Lower is better</text>
+  <line x1="245.0" y1="98" x2="245.0" y2="276" stroke="#262636" stroke-width="1"/>
+  <text x="245.0" y="294" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">0</text>
+  <line x1="380.0" y1="98" x2="380.0" y2="276" stroke="#262636" stroke-width="1"/>
+  <text x="380.0" y="294" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">500</text>
+  <line x1="515.0" y1="98" x2="515.0" y2="276" stroke="#262636" stroke-width="1"/>
+  <text x="515.0" y="294" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">1,000</text>
+  <line x1="650.0" y1="98" x2="650.0" y2="276" stroke="#262636" stroke-width="1"/>
+  <text x="650.0" y="294" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">1,500</text>
+  <line x1="785.0" y1="98" x2="785.0" y2="276" stroke="#262636" stroke-width="1"/>
+  <text x="785.0" y="294" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">2,000</text>
+  <text x="515.0" y="312" text-anchor="middle" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Median Cold Request Latency (ms)</text>
+  <text x="233" y="125.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Lance v2 (open handle)</text>
+  <rect x="245.0" y="111.0" width="66.0" height="20" rx="4" fill="#06b6d4"/>
+  <text x="319.0" y="125.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">244 ms (16 KiB RX)</text>
+  <rect x="24" y="139" width="932" height="32" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
+  <text x="233" y="159.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 1-RTT After P0-1</text>
+  <rect x="245.0" y="145.0" width="103.2" height="20" rx="4" fill="#8b5cf6"/>
+  <text x="356.2" y="159.0" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">382 ms (2.60 MiB RX)</text>
+  <text x="233" y="193.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Vortex 0.97 (cold R2)</text>
+  <rect x="245.0" y="179.0" width="155.3" height="20" rx="4" fill="#f97316"/>
+  <text x="408.3" y="193.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">575 ms (8.95 MiB RX)</text>
+  <rect x="24" y="207" width="932" height="32" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
+  <text x="233" y="227.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 Before P0-1 (50M)</text>
+  <rect x="245.0" y="213.0" width="117.6" height="20" rx="4" fill="#475569"/>
+  <text x="370.6" y="227.0" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">436 ms (49.1 MiB RX)</text>
+  <text x="233" y="261.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Parquet PyArrow (rg0 R2)</text>
+  <rect x="245.0" y="247.0" width="486.2" height="20" rx="4" fill="#64748b"/>
+  <text x="739.2" y="261.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1,801 ms (49.9 MiB RX)</text>
+</svg>

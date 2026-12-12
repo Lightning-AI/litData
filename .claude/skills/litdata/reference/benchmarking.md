@@ -8,22 +8,30 @@ Studio paths / free-threading → [lightning-studio.md](lightning-studio.md). Pr
 
 ## Repo layout (`benchmarks/`)
 
-| Path                                      | Role                                                        |
-| ----------------------------------------- | ----------------------------------------------------------- |
-| `benchmarks/README.md`                    | Index: LitData vs FFCV folders                              |
-| `benchmarks/litdata/`                     | Optimize + stream ImageNet with LitData                     |
-| `benchmarks/litdata/README.md`            | CLI flags (`--write_mode jpeg`, `--quality`, `--resize`, …) |
-| `benchmarks/litdata/optimize_imagenet.py` | `optimize` ImageNet (JPEG/PIL write modes)                  |
-| `benchmarks/litdata/stream_imagenet.py`   | Epoch throughput for an optimized dataset                   |
-| `benchmarks/stream_raw_imagenet.py`       | `StreamingRawDataset` baseline (no optimize)                |
-| `benchmarks/bench_raw_before_vs_after.py` | Stage 0 A/B harness for raw cloud download changes          |
-| `benchmarks/ADAPTIVE_CONCURRENCY.md`      | Adaptive concurrency / look-ahead design + Stage 1          |
-| `benchmarks/ffcv/`                        | Convert / write / stream with FFCV for format comparison    |
-| `benchmarks/ffcv/README.md`               | FFCV install + write/stream steps                           |
-| `benchmarks/RESULTS.md`                   | Complete published numerical tables behind root `README.md` charts |
-| `benchmarks/bench_rust_accel.py`          | `LITDATA_USE_RUST=0` vs `1` A/B benchmark suite (bundled Rust engine) |
-| `scripts/bench/bench_ldv2_e2e.py`         | LitData v2 vs Parquet vs v1 E2E benchmark (write, scan, projection, sidecars, AES-256-GCM, DataLoader) |
-| `scripts/bench/plot_ldv2_benchmarks.py`   | Regenerate README & Rust engine H200 benchmark charts under `docs/source/_static/images/benchmarks/` |
+| Path                                             | Role                                                                                                    |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| `benchmarks/README.md`                           | Index of all canonical suites, CLI commands, and chart generation                                       |
+| `benchmarks/RESULTS.md`                          | Complete published numerical tables behind root `README.md` & standalone SVG charts                     |
+| `benchmarks/results/<sku>/`                      | Persisted per-SKU benchmark JSONs (`1xh200`, `2xh200`, `4xh200`, `8xh200`) + `index.json` catalog       |
+| `benchmarks/suites/bench_resource_scaling.py`    | Multi-SKU (`1×/2×/4×/8× H200`) resource auto-tuner sweep & real multi-rank DDP H2D verifier             |
+| `benchmarks/suites/bench_litdata_vs_world.py`    | Suites 1–4: 15 storage formats on real ext4 NVMe, H200 DLPack, ML loaders, and live Cloudflare R2       |
+| `benchmarks/suites/bench_vortex_anyblob_deep.py` | Deep BtrBlocks/Vortex 0.97 8-distribution codec arena & live R2 AnyBlob concurrency / 1-RTT `take`      |
+| `benchmarks/suites/bench_zephon.py`              | DatologyAI Zephon 0.3.0 head-to-head vs LitData v2 / v1 (LLM tokens, VLM JPEGs, checkpointing)          |
+| `benchmarks/suites/stage_imagenet1m_r2.py`       | Stage full ImageNet-1K (1.28M imgs, 136.83 GiB) into all formats (incl. LitData v2 NONE/ZSTD/LZ4) on R2 |
+| `benchmarks/suites/bench_r2_image_streaming.py`  | Full ImageNet-1K live Cloudflare R2 streaming across 8 ML libraries (raw + 224×224 decode)              |
+| `benchmarks/suites/bench_hf_hub.py`              | HuggingFace Hub throughput (`optimize_hf(..., format="v2")` vs Parquet `hf://` vs HF streaming)         |
+| `benchmarks/charts/generate_svgs.py`             | Generate standalone dark-canvas SVG charts (1 chart per `.svg`) from verified benchmark JSONs           |
+| `benchmarks/litdata/`                            | Optimize + stream ImageNet with LitData (`optimize_imagenet.py`, `stream_imagenet.py`)                  |
+| `benchmarks/ffcv/`                               | Convert / write / stream with FFCV for format comparison                                                |
+| `benchmarks/stream_raw_imagenet.py`              | `StreamingRawDataset` baseline (no optimize)                                                            |
+| `benchmarks/bench_raw_before_vs_after.py`        | Stage 0 A/B harness for raw cloud download changes                                                      |
+| `benchmarks/ADAPTIVE_CONCURRENCY.md`             | Adaptive concurrency / look-ahead design + Stage 1                                                      |
+| `benchmarks/bench_rust_accel.py`                 | `LITDATA_USE_RUST=0` vs `1` A/B benchmark suite (bundled Rust engine)                                   |
+| `benchmarks/e2e_catalog_and_cache_state.py`      | Multi-rank DDP `ShardCatalog` + `CacheSharedState` memory & crash-reclamation benchmark                 |
+| `scripts/bench/bench_ldv2_e2e.py`                | LitData v2 vs Parquet vs v1 E2E benchmark (write, scan, projection, sidecars, AES-256-GCM)              |
+| `scripts/bench/bench_hf_hub_suite.py`            | Full 15-split HuggingFace Hub throughput suite                                                          |
+| `scripts/bench/bench_node_queue.py`              | Multi-node `optimize()` queue & I/O matrix benchmark                                                    |
+| `scripts/bench/plot_ldv2_benchmarks.py`          | Legacy matplotlib PNG chart generator under `docs/source/_static/images/benchmarks/`                    |
 
 Start from `benchmarks/litdata/README.md` for LitData-only runs; use `benchmarks/ffcv/` when comparing formats. All scripts are CLI-based (`--help`).
 

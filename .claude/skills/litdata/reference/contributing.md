@@ -75,7 +75,7 @@ pytest tests/path/test_x.py::test_name -v --capture=no  # see testing.md
 - FFmpeg installed for video tests; `UV_TORCH_BACKEND=cpu`.
 - `testing-guardian` job is the required gate — fails the PR if any leg fails.
 
-**`ci-rust.yml`** — Rust engine & cross-platform wheel suite (path-triggered on `rust/litdata-rs/**`, LDV2/streaming/CLI modules, `pyproject.toml`, and requirements):
+**`ci-rust.yml`** — Rust engine & cross-platform wheel suite (path-triggered on `rust/litdata-rs/**`, v2/streaming/CLI modules, `pyproject.toml`, and requirements):
 
 - `rust-checks`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (pure Rust and `--features python`), and `cargo test`.
 - `build-linux-wheels` / `test-linux-wheels` / `test-linux-aarch64-wheels`: manylinux `2_28` wheels across `x86_64` and `aarch64` for CPython `3.10–3.14` and free-threaded `3.14t`, plus full Rust parity & v2 pytest suites (`LITDATA_USE_RUST=1` and `LITDATA_USE_RUST=0`).

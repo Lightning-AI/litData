@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 546" width="980" height="546" role="img">
+  <title>LitData v2 Expected Performance by Hardware SKU (Zero Manual Flags)</title>
+  <rect x="0" y="0" width="980" height="546" rx="12" fill="#16161d" stroke="#2a2a3a" stroke-width="1"/>
+  <text x="32" y="42" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="700">LitData v2 Expected Performance by Hardware SKU (Zero Manual Flags)</text>
+  <text x="32" y="65" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13">Measured live Cloudflare R2 + Warm NVMe + real multi-GPU DDP CUDA H2D · auto-tuned out of the box</text>
+  <line x1="32" y1="80" x2="948" y2="80" stroke="#2a2a3a" stroke-width="1"/>
+  <text x="32" y="528" fill="#71717a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Source: benchmarks/results/{1xh200,2xh200,4xh200,8xh200}/resource_verify.json</text>
+  <rect x="824" y="22" width="124" height="24" rx="12" fill="#1d1d27" stroke="#2a2a3a" stroke-width="1"/>
+  <text x="886" y="38" text-anchor="middle" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Higher is better</text>
+  <rect x="32" y="90" width="12" height="12" rx="3" fill="#22c55e"/>
+  <text x="50" y="100" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500">Warm NVMe Snapshot</text>
+  <rect x="193.20000000000002" y="90" width="12" height="12" rx="3" fill="#8b5cf6"/>
+  <text x="211.20000000000002" y="100" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500">DDP H2D Py3.14t (Warm)</text>
+  <rect x="384.0" y="90" width="12" height="12" rx="3" fill="#a78bfa"/>
+  <text x="402.0" y="100" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500">DDP H2D Py3.13 (Warm)</text>
+  <rect x="567.4" y="90" width="12" height="12" rx="3" fill="#38bdf8"/>
+  <text x="585.4" y="100" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500">Cold R2 Snapshot</text>
+  <rect x="713.8" y="90" width="12" height="12" rx="3" fill="#f59e0b"/>
+  <text x="731.8" y="100" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500">DDP H2D Py3.13 (Cold R2)</text>
+  <line x1="225.0" y1="116" x2="225.0" y2="478" stroke="#262636" stroke-width="1"/>
+  <text x="225.0" y="496" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">0</text>
+  <line x1="334.0" y1="116" x2="334.0" y2="478" stroke="#262636" stroke-width="1"/>
+  <text x="334.0" y="496" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">5,000</text>
+  <line x1="443.0" y1="116" x2="443.0" y2="478" stroke="#262636" stroke-width="1"/>
+  <text x="443.0" y="496" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">10,000</text>
+  <line x1="552.0" y1="116" x2="552.0" y2="478" stroke="#262636" stroke-width="1"/>
+  <text x="552.0" y="496" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">15,000</text>
+  <line x1="661.0" y1="116" x2="661.0" y2="478" stroke="#262636" stroke-width="1"/>
+  <text x="661.0" y="496" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">20,000</text>
+  <line x1="770.0" y1="116" x2="770.0" y2="478" stroke="#262636" stroke-width="1"/>
+  <text x="770.0" y="496" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">25,000</text>
+  <text x="497.5" y="514" text-anchor="middle" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Sustained Throughput (images / sec, aggregate across all GPUs on node)</text>
+  <text x="213" y="167.5" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">1× H200 (24 vCPU · 108 GiB)</text>
+  <rect x="225.0" y="126.0" width="221.3" height="11" rx="3.5" fill="#22c55e"/>
+  <text x="453.3" y="134.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">10,150 img/s (Warm NVMe)</text>
+  <rect x="225.0" y="141.0" width="86.9" height="11" rx="3.5" fill="#8b5cf6"/>
+  <text x="318.9" y="149.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">3,988 img/s (4.6 GiB RSS)</text>
+  <rect x="225.0" y="156.0" width="76.5" height="11" rx="3.5" fill="#a78bfa"/>
+  <text x="308.5" y="164.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">3,508 img/s (148 thr)</text>
+  <rect x="225.0" y="171.0" width="84.5" height="11" rx="3.5" fill="#38bdf8"/>
+  <text x="316.5" y="179.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">3,876 img/s (Cold R2)</text>
+  <rect x="225.0" y="186.0" width="42.5" height="11" rx="3.5" fill="#f59e0b"/>
+  <text x="274.5" y="194.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">1,952 img/s (DDP Cold R2)</text>
+  <line x1="28" y1="208" x2="952" y2="208" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="213" y="256.5" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">2× H200 (48 vCPU · 216 GiB)</text>
+  <rect x="225.0" y="215.0" width="304.9" height="11" rx="3.5" fill="#22c55e"/>
+  <text x="536.9" y="223.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">13,986 img/s (Warm NVMe)</text>
+  <rect x="225.0" y="230.0" width="152.6" height="11" rx="3.5" fill="#8b5cf6"/>
+  <text x="384.6" y="238.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">7,001 img/s (8.1 GiB RSS)</text>
+  <rect x="225.0" y="245.0" width="148.9" height="11" rx="3.5" fill="#a78bfa"/>
+  <text x="380.9" y="253.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">6,832 img/s (276 thr)</text>
+  <rect x="225.0" y="260.0" width="94.0" height="11" rx="3.5" fill="#38bdf8"/>
+  <text x="326.0" y="268.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">4,314 img/s (Cold R2)</text>
+  <rect x="225.0" y="275.0" width="77.7" height="11" rx="3.5" fill="#f59e0b"/>
+  <text x="309.7" y="283.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">3,565 img/s (DDP Cold R2)</text>
+  <line x1="28" y1="297" x2="952" y2="297" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="213" y="345.5" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">4× H200 (96 vCPU · 432 GiB)</text>
+  <rect x="225.0" y="304.0" width="268.4" height="11" rx="3.5" fill="#22c55e"/>
+  <text x="500.4" y="312.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">12,314 img/s (Warm NVMe)</text>
+  <rect x="225.0" y="319.0" width="232.1" height="11" rx="3.5" fill="#8b5cf6"/>
+  <text x="464.1" y="327.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">10,645 img/s (15.2 GiB RSS)</text>
+  <rect x="225.0" y="334.0" width="206.2" height="11" rx="3.5" fill="#a78bfa"/>
+  <text x="438.2" y="342.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">9,458 img/s (516 thr)</text>
+  <rect x="225.0" y="349.0" width="95.7" height="11" rx="3.5" fill="#38bdf8"/>
+  <text x="327.7" y="357.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">4,388 img/s (Cold R2)</text>
+  <rect x="225.0" y="364.0" width="85.4" height="11" rx="3.5" fill="#f59e0b"/>
+  <text x="317.4" y="372.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">3,917 img/s (DDP Cold R2)</text>
+  <line x1="28" y1="386" x2="952" y2="386" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="213" y="434.5" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">8× H200 (192 vCPU · 866 GiB)</text>
+  <rect x="225.0" y="393.0" width="253.4" height="11" rx="3.5" fill="#22c55e"/>
+  <text x="485.4" y="401.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">11,623 img/s (Warm NVMe)</text>
+  <rect x="225.0" y="408.0" width="453.4" height="11" rx="3.5" fill="#8b5cf6"/>
+  <text x="685.4" y="416.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">20,800 img/s (28.2 GiB RSS)</text>
+  <rect x="225.0" y="423.0" width="309.7" height="11" rx="3.5" fill="#a78bfa"/>
+  <text x="541.7" y="431.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">14,206 img/s (964 thr)</text>
+  <rect x="225.0" y="438.0" width="65.1" height="11" rx="3.5" fill="#38bdf8"/>
+  <text x="297.1" y="446.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">2,985 img/s (Cold R2)</text>
+  <rect x="225.0" y="453.0" width="143.9" height="11" rx="3.5" fill="#f59e0b"/>
+  <text x="375.9" y="461.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">6,601 img/s (DDP Cold R2)</text>
+</svg>

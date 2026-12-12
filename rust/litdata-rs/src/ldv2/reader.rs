@@ -2348,6 +2348,40 @@ impl ChunkReaderV2 {
         let mut out = Vec::with_capacity(names.len());
         let num_rows = self.header.num_rows as usize;
 
+        #[cfg(unix)]
+        if num_rows > 0 {
+            if let Backing::Mmap(ref mmap) = self.backing {
+                // Issue non-blocking MADV_WILLNEED on ONLY the exact requested column/group
+                // byte regions so Linux streams them with large NVMe readahead IOs instead of
+                // 4 KiB MADV_RANDOM page faults, with zero unprojected-column read amplification.
+                let mut advised_groups = 0u64;
+                for &name in names {
+                    if let Some(&idx) = self.name_to_index.get(name) {
+                        let desc = &self.columns[idx];
+                        let (off, len) = if desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
+                            if let Ok(gi) = self.group_index_for_id(desc.group_id) {
+                                if gi < 64 && (advised_groups & (1u64 << gi)) != 0 {
+                                    continue;
+                                }
+                                if gi < 64 {
+                                    advised_groups |= 1u64 << gi;
+                                }
+                                let g = &self.groups[gi];
+                                (g.region_off as usize, g.region_len as usize)
+                            } else {
+                                (0, 0)
+                            }
+                        } else {
+                            (desc.region_off as usize, desc.region_len as usize)
+                        };
+                        if len >= 16 * 1024 && off.saturating_add(len) <= mmap.len() {
+                            let _ = mmap.advise_range(memmap2::Advice::WillNeed, off, len);
+                        }
+                    }
+                }
+            }
+        }
+
         for &name in names {
             let &idx = self
                 .name_to_index
@@ -2444,27 +2478,36 @@ impl ChunkReaderV2 {
                                 buf.extend_from_slice(slice);
                             }
                         }
-                        Err(_)
-                            if matches!(self.backing, Backing::Sparse(_))
-                                && !g.has_stripe_crcs() =>
-                        {
-                            // Sparse 1-RTT/2-RTT path: only touched per-row slices are resident.
+                        Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
+                            // Sparse 1-RTT/2-RTT path: only touched stripes / per-row slices are resident.
                             for &r in row_indices {
-                                let row_off = g
-                                    .data_off
-                                    .checked_add((r as u64).checked_mul(stride as u64).ok_or_else(
-                                        || {
-                                            Ldv2Error::InvalidFormat(
-                                                "packed group row offset overflow".into(),
-                                            )
-                                        },
-                                    )?)
+                                let rel_off = (r as u64)
+                                    .checked_mul(stride as u64)
                                     .and_then(|v| v.checked_add(field_off as u64))
                                     .ok_or_else(|| {
                                         Ldv2Error::InvalidFormat(
                                             "packed group field offset overflow".into(),
                                         )
                                     })?;
+                                let rel_end =
+                                    rel_off.checked_add(width as u64).ok_or_else(|| {
+                                        Ldv2Error::InvalidFormat(
+                                            "packed group row end overflow".into(),
+                                        )
+                                    })?;
+                                if rel_end > g.data_len {
+                                    return Err(Ldv2Error::InvalidFormat(
+                                        "packed group row exceeds data_len".into(),
+                                    ));
+                                }
+                                self.verify_sparse_group_stripes_for_range(
+                                    gi, g, rel_off, rel_end,
+                                )?;
+                                let row_off = g.data_off.checked_add(rel_off).ok_or_else(|| {
+                                    Ldv2Error::InvalidFormat(
+                                        "packed group abs offset overflow".into(),
+                                    )
+                                })?;
                                 let slice = self.slice_range(row_off, width as u64)?;
                                 if is_bool {
                                     validate_bool_bytes(slice)?;
@@ -2845,26 +2888,29 @@ impl ChunkReaderV2 {
                             out.extend_from_slice(slice);
                         }
                     }
-                    Err(_)
-                        if matches!(self.backing, Backing::Sparse(_)) && !g.has_stripe_crcs() =>
-                    {
-                        // Sparse 1-RTT/2-RTT path: only touched per-row slices are resident.
+                    Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
+                        // Sparse 1-RTT/2-RTT path: only touched stripes / per-row slices are resident.
                         for &r in row_indices {
-                            let row_off = g
-                                .data_off
-                                .checked_add((r as u64).checked_mul(stride as u64).ok_or_else(
-                                    || {
-                                        Ldv2Error::InvalidFormat(
-                                            "packed group row offset overflow".into(),
-                                        )
-                                    },
-                                )?)
+                            let rel_off = (r as u64)
+                                .checked_mul(stride as u64)
                                 .and_then(|v| v.checked_add(field_off as u64))
                                 .ok_or_else(|| {
                                     Ldv2Error::InvalidFormat(
                                         "packed group field offset overflow".into(),
                                     )
                                 })?;
+                            let rel_end = rel_off.checked_add(width as u64).ok_or_else(|| {
+                                Ldv2Error::InvalidFormat("packed group row end overflow".into())
+                            })?;
+                            if rel_end > g.data_len {
+                                return Err(Ldv2Error::InvalidFormat(
+                                    "packed group row exceeds data_len".into(),
+                                ));
+                            }
+                            self.verify_sparse_group_stripes_for_range(gi, g, rel_off, rel_end)?;
+                            let row_off = g.data_off.checked_add(rel_off).ok_or_else(|| {
+                                Ldv2Error::InvalidFormat("packed group abs offset overflow".into())
+                            })?;
                             let slice = self.slice_range(row_off, width as u64)?;
                             if is_bool {
                                 validate_bool_bytes(slice)?;
@@ -2967,13 +3013,22 @@ impl ChunkReaderV2 {
                             out.push((raw[byte_idx] >> ((r as usize) & 7)) & 1);
                         }
                     }
-                    Err(_)
-                        if matches!(self.backing, Backing::Sparse(_))
-                            && !desc.has_stripe_crcs() =>
-                    {
+                    Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
                         for &r in row_indices {
+                            let byte_rel = (r as u64) >> 3;
+                            if byte_rel >= desc.data_len {
+                                return Err(Ldv2Error::InvalidFormat(
+                                    "BOOL row exceeds data_len".into(),
+                                ));
+                            }
+                            self.verify_sparse_col_stripes_for_range(
+                                idx,
+                                desc,
+                                byte_rel,
+                                byte_rel + 1,
+                            )?;
                             let byte_off =
-                                desc.data_off.checked_add((r as u64) >> 3).ok_or_else(|| {
+                                desc.data_off.checked_add(byte_rel).ok_or_else(|| {
                                     Ldv2Error::InvalidFormat("BOOL row offset overflow".into())
                                 })?;
                             let b = self.slice_range(byte_off, 1)?[0];
@@ -3026,16 +3081,23 @@ impl ChunkReaderV2 {
                         out.extend_from_slice(slice);
                     }
                 }
-                Err(_) if matches!(self.backing, Backing::Sparse(_)) && !desc.has_stripe_crcs() => {
+                Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
                     for &r in row_indices {
-                        let row_off = desc
-                            .data_off
-                            .checked_add((r as u64).checked_mul(width as u64).ok_or_else(|| {
-                                Ldv2Error::InvalidFormat("FIXED_WIDTH row offset overflow".into())
-                            })?)
-                            .ok_or_else(|| {
-                                Ldv2Error::InvalidFormat("FIXED_WIDTH row offset overflow".into())
-                            })?;
+                        let rel_off = (r as u64).checked_mul(width as u64).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("FIXED_WIDTH row offset overflow".into())
+                        })?;
+                        let rel_end = rel_off.checked_add(width as u64).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("FIXED_WIDTH row end overflow".into())
+                        })?;
+                        if rel_end > desc.data_len {
+                            return Err(Ldv2Error::InvalidFormat(
+                                "FIXED_WIDTH row exceeds data_len".into(),
+                            ));
+                        }
+                        self.verify_sparse_col_stripes_for_range(idx, desc, rel_off, rel_end)?;
+                        let row_off = desc.data_off.checked_add(rel_off).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("FIXED_WIDTH row offset overflow".into())
+                        })?;
                         let slice = self.slice_range(row_off, width as u64)?;
                         if check_bool {
                             validate_bool_bytes(slice)?;
@@ -3106,23 +3168,25 @@ impl ChunkReaderV2 {
                             )?;
                         }
                     }
-                    Err(_)
-                        if matches!(self.backing, Backing::Sparse(_))
-                            && !desc.has_stripe_crcs() =>
-                    {
+                    Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
                         for (i, &r) in row_indices.iter().enumerate() {
-                            let row_off = desc
-                                .data_off
-                                .checked_add((r as u64).checked_mul(packed_row as u64).ok_or_else(
-                                    || {
-                                        Ldv2Error::InvalidFormat(
-                                            "BITPACK row offset overflow".into(),
-                                        )
-                                    },
-                                )?)
-                                .ok_or_else(|| {
+                            let rel_off =
+                                (r as u64).checked_mul(packed_row as u64).ok_or_else(|| {
                                     Ldv2Error::InvalidFormat("BITPACK row offset overflow".into())
                                 })?;
+                            let rel_end =
+                                rel_off.checked_add(packed_row as u64).ok_or_else(|| {
+                                    Ldv2Error::InvalidFormat("BITPACK row end overflow".into())
+                                })?;
+                            if rel_end > desc.data_len {
+                                return Err(Ldv2Error::InvalidFormat(
+                                    "BITPACK row exceeds data_len".into(),
+                                ));
+                            }
+                            self.verify_sparse_col_stripes_for_range(idx, desc, rel_off, rel_end)?;
+                            let row_off = desc.data_off.checked_add(rel_off).ok_or_else(|| {
+                                Ldv2Error::InvalidFormat("BITPACK row offset overflow".into())
+                            })?;
                             let slice = self.slice_range(row_off, packed_row as u64)?;
                             bitpack_decode_into(
                                 dtype,
@@ -3180,14 +3244,14 @@ impl ChunkReaderV2 {
                         )?);
                     }
                 }
-                Err(_) if matches!(self.backing, Backing::Sparse(_)) && !desc.has_stripe_crcs() => {
+                Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
                     for &r in row_indices {
-                        let row_off = desc
-                            .data_off
-                            .checked_add((r as u64) * (BLOB_REF_ROW_SIZE as u64))
-                            .ok_or_else(|| {
-                                Ldv2Error::InvalidFormat("BLOB_REF row offset overflow".into())
-                            })?;
+                        let rel_off = (r as u64) * (BLOB_REF_ROW_SIZE as u64);
+                        let rel_end = rel_off + (BLOB_REF_ROW_SIZE as u64);
+                        self.verify_sparse_col_stripes_for_range(idx, desc, rel_off, rel_end)?;
+                        let row_off = desc.data_off.checked_add(rel_off).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("BLOB_REF row offset overflow".into())
+                        })?;
                         let slice = self.slice_range(row_off, BLOB_REF_ROW_SIZE as u64)?;
                         rows.push(BlobRefRow::from_le_bytes_ver(slice, strict)?);
                     }
@@ -3234,14 +3298,14 @@ impl ChunkReaderV2 {
                         )?);
                     }
                 }
-                Err(_) if matches!(self.backing, Backing::Sparse(_)) && !desc.has_stripe_crcs() => {
+                Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
                     for &r in row_indices {
-                        let row_off = desc
-                            .data_off
-                            .checked_add((r as u64) * (VIDEO_SEGMENT_ROW_SIZE as u64))
-                            .ok_or_else(|| {
-                                Ldv2Error::InvalidFormat("VIDEO_SEGMENT row offset overflow".into())
-                            })?;
+                        let rel_off = (r as u64) * (VIDEO_SEGMENT_ROW_SIZE as u64);
+                        let rel_end = rel_off + (VIDEO_SEGMENT_ROW_SIZE as u64);
+                        self.verify_sparse_col_stripes_for_range(idx, desc, rel_off, rel_end)?;
+                        let row_off = desc.data_off.checked_add(rel_off).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("VIDEO_SEGMENT row offset overflow".into())
+                        })?;
                         let slice = self.slice_range(row_off, VIDEO_SEGMENT_ROW_SIZE as u64)?;
                         rows.push(VideoSegmentRow::from_le_bytes_ver(slice, strict)?);
                     }
@@ -4674,6 +4738,132 @@ impl ChunkReaderV2 {
             desc.frame_count,
             desc.frame_table_crc32c,
             data,
+            byte_start,
+            byte_end,
+            "column",
+        )
+    }
+
+    /// Sparse-backing counterpart of `verify_stripes_for_byte_range`: verifies only the
+    /// `2^stripe_shift` stripes covering `[byte_start..byte_end)` using `Backing::Sparse`
+    /// stripe slices + the stripe CRC32C table at `frame_table_off`, caching verified stripes
+    /// in `StripeVerifyState` so each stripe is hashed at most once.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_sparse_stripes_for_byte_range(
+        &self,
+        state: &StripeVerifyState,
+        has_stripe_crcs: bool,
+        stripe_shift: u8,
+        data_off: u64,
+        data_len: u64,
+        frame_table_off: u64,
+        frame_count: u32,
+        frame_table_crc32c: u32,
+        byte_start: u64,
+        byte_end: u64,
+        label: &str,
+    ) -> Ldv2Result<()> {
+        if !has_stripe_crcs
+            || data_len == 0
+            || byte_end <= byte_start
+            || state.all_verified.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if stripe_shift == STRIPE_SHIFT_INLINE {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "{label} inline whole-region stripe CRC requires full data span"
+            )));
+        }
+        let stripe_size = stripe_size_for_shift(stripe_shift).ok_or_else(|| {
+            Ldv2Error::InvalidFormat(format!("invalid stripe_shift {stripe_shift}"))
+        })? as u64;
+        let expected_count = data_len.div_ceil(stripe_size);
+        if (frame_count as u64) != expected_count {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "{label} stripe CRC count {frame_count} != expected {expected_count} (shift={stripe_shift})"
+            )));
+        }
+        let clamped_end = byte_end.min(data_len);
+        if byte_start >= clamped_end {
+            return Ok(());
+        }
+        let first_st = (byte_start >> stripe_shift) as usize;
+        let last_st = ((clamped_end - 1) >> stripe_shift) as usize;
+        if (first_st..=last_st).all(|st| state.is_stripe_verified(st)) {
+            return Ok(());
+        }
+        let tbl_len = (frame_count as u64)
+            .checked_mul(4)
+            .ok_or_else(|| Ldv2Error::InvalidFormat("stripe table byte length overflow".into()))?;
+        let sb = self.slice_range(frame_table_off, tbl_len)?;
+        if crc32c::crc32c(sb) != frame_table_crc32c {
+            return Err(Ldv2Error::Corruption(format!(
+                "{label} stripe table CRC32C mismatch"
+            )));
+        }
+        for st in first_st..=last_st {
+            if state.is_stripe_verified(st) {
+                continue;
+            }
+            let st_off = (st as u64) << stripe_shift;
+            let st_end = st_off.saturating_add(stripe_size).min(data_len);
+            let abs_st_off = data_off
+                .checked_add(st_off)
+                .ok_or_else(|| Ldv2Error::InvalidFormat("stripe abs offset overflow".into()))?;
+            let st_bytes = self.slice_range(abs_st_off, st_end - st_off)?;
+            let stored = u32::from_le_bytes(sb[st * 4..(st + 1) * 4].try_into().unwrap());
+            let computed = crc32c::crc32c(st_bytes);
+            if computed != stored {
+                return Err(Ldv2Error::Corruption(format!(
+                    "{label} stripe {st} CRC32C mismatch: stored={stored:#010x}, computed={computed:#010x}"
+                )));
+            }
+            state.mark_stripe_verified(st);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn verify_sparse_group_stripes_for_range(
+        &self,
+        gi: usize,
+        g: &ColumnGroupDescriptor,
+        byte_start: u64,
+        byte_end: u64,
+    ) -> Ldv2Result<()> {
+        self.verify_sparse_stripes_for_byte_range(
+            &self.verified_group_stripes[gi],
+            g.has_stripe_crcs(),
+            g.stripe_shift,
+            g.data_off,
+            g.data_len,
+            g.frame_table_off,
+            g.frame_count,
+            g.frame_table_crc32c,
+            byte_start,
+            byte_end,
+            "group",
+        )
+    }
+
+    #[inline]
+    fn verify_sparse_col_stripes_for_range(
+        &self,
+        col_idx: usize,
+        desc: &ColumnDescriptor,
+        byte_start: u64,
+        byte_end: u64,
+    ) -> Ldv2Result<()> {
+        self.verify_sparse_stripes_for_byte_range(
+            &self.verified_col_stripes[col_idx],
+            desc.has_stripe_crcs(),
+            desc.stripe_shift,
+            desc.data_off,
+            desc.data_len,
+            desc.frame_table_off,
+            desc.frame_count,
+            desc.frame_table_crc32c,
             byte_start,
             byte_end,
             "column",

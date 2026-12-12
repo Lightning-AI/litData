@@ -84,8 +84,11 @@ def _resolve_v2_compression_codec(
         return (3, max(1, min(22, level)))  # CODEC_ZSTD = 3
     if name == "lz4":
         return (2, 0)  # CODEC_LZ4 = 2
+    if name == "adaptive":
+        return (255, 0)  # CODEC_ADAPTIVE = 255
     raise ValueError(
-        f"Unsupported compression {compression!r} for format='v2'. Expected None, 'zstd[:level]', 'lz4', or 'gzip'."
+        f"Unsupported compression {compression!r} for format='v2'. "
+        "Expected None, 'zstd[:level]', 'lz4', 'adaptive', or 'gzip'."
     )
 
 

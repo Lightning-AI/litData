@@ -16,6 +16,7 @@ pub mod format;
 pub mod manifest;
 pub mod planner;
 pub mod reader;
+pub mod resources;
 pub mod store;
 pub mod writer;
 
@@ -57,9 +58,11 @@ pub(crate) fn ldv2_rayon_pool() -> &'static rayon::ThreadPool {
     }
 
     // First init or forked child: deliberately never drop an inherited parent pool.
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 32))
-        .unwrap_or(4);
+    let threads = std::env::var("LITDATA_LDV2_RAYON_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or_else(|| resources::ResourceBudget::detect().default_rayon_threads());
     let built = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("ldv2-worker-{i}"))

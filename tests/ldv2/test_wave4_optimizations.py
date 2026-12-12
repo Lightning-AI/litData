@@ -352,3 +352,66 @@ def test_nested_dumps_tls_scratch_reuse_and_large_shrink() -> None:
     b2 = rs.nested_dumps(small)
     assert b2 == b1
     assert rs.nested_loads(b2) == small
+
+
+def test_repo_build_store_options_normalizes_boto3_aliases() -> None:
+    """DatasetRepo translates boto3 storage_options keys (endpoint_url, region_name, client_kwargs) for object_store."""
+    repo = DatasetRepo(
+        "s3://example-bucket/prefix",
+        storage_options={
+            "endpoint_url": "https://acct.r2.cloudflarestorage.com",
+            "region_name": "auto",
+            "aws_access_key_id": "test-secret-ak",
+            "aws_secret_access_key": "test-secret-sk",
+            "config": object(),
+            "verify": True,
+            "data_connection_id": None,
+        },
+    )
+    opts, _, _ = repo._build_store_options()
+    assert opts["endpoint"] == "https://acct.r2.cloudflarestorage.com"
+    assert opts["region"] == "auto"
+    assert opts["virtual_hosted_style_request"] == "false"
+    assert "endpoint_url" not in opts
+    assert "region_name" not in opts
+    assert "config" not in opts
+    assert "verify" not in opts
+
+    # Also verify fsspec-style client_kwargs unwrapping and http:// allow_http
+    repo_http = DatasetRepo(
+        "s3://local-bucket/prefix",
+        storage_options={
+            "client_kwargs": {"endpoint_url": "http://127.0.0.1:9000", "region_name": "us-east-1"},
+            "aws_access_key_id": "test-secret-ak",
+            "aws_secret_access_key": "test-secret-sk",
+        },
+    )
+    opts_http, _, _ = repo_http._build_store_options()
+    assert opts_http["endpoint"] == "http://127.0.0.1:9000"
+    assert opts_http["region"] == "us-east-1"
+    assert opts_http["allow_http"] == "true"
+    assert opts_http["virtual_hosted_style_request"] == "false"
+    assert "client_kwargs" not in opts_http
+
+
+def test_iter_batches_slow_start_preserves_exact_order(tmp_path) -> None:
+    """Progressive slow-start prefetch in Snapshot.iter_batches yields all chunks in exact manifest order."""
+    repo = DatasetRepo(str(tmp_path / "slow_start_ds"))
+    rows = [{"id": np.int64(i)} for i in range(1200)]
+    repo.optimize(None, rows, chunk_size=100)
+
+    snap = repo.ref("main")
+    got: list[int] = []
+    for batch in snap.iter_batches(columns=["id"], prefetch=8):
+        got.extend(batch["id"].tolist())
+    assert got == list(range(1200))
+
+
+def test_v2_compression_codec_adaptive_mapping() -> None:
+    """_resolve_v2_compression_codec maps 'adaptive' to CODEC_ADAPTIVE (255, 0)."""
+    from litdata.processing.writer_backend import _resolve_v2_compression_codec
+
+    assert _resolve_v2_compression_codec(None) is None
+    assert _resolve_v2_compression_codec("lz4") == (2, 0)
+    assert _resolve_v2_compression_codec("zstd:5") == (3, 5)
+    assert _resolve_v2_compression_codec("adaptive") == (255, 0)

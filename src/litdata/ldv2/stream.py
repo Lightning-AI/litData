@@ -1811,9 +1811,20 @@ class Ldv2FastWorkerIter:
                         if int(res_by_id.get(int(c["logical_column_id"]), {}).get("layer_id", -1)) == 0
                     )
                     if not meta["has_sidecars"] and (total_base_cols == 0 or len(plan.col_names) >= total_base_cols):
+                        from litdata.utilities.resources import default_ldv2_prefetcher_inflight
+
+                        snap = meta["snap"]
+                        avg_cb = (
+                            int(snap.total_bytes // snap.total_chunks)
+                            if snap.total_chunks > 0 and snap.total_bytes > 0
+                            else 64 * 1024 * 1024
+                        )
+                        pf_inflight = default_ldv2_prefetcher_inflight(
+                            num_workers=self._num_workers, avg_chunk_bytes=avg_cb
+                        )
                         self._prefetcher = rs.Ldv2Prefetcher(
                             store,
-                            max_inflight=3,
+                            max_inflight=pf_inflight,
                             dek_map=plan.dek_map,
                             require_encryption=plan.require_encryption,
                         )

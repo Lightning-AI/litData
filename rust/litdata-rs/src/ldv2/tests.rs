@@ -4055,3 +4055,150 @@ fn test_temporal_array_strict_descriptor_and_all_nan_zone_map() {
         ZonePredicate::Ne(ZoneValue::F64(0.0))
     ));
 }
+
+#[test]
+fn test_p0_1_stripe_granular_1rtt_remote_take_and_corruption_detection() {
+    use crate::ldv2::manifest::build_base_chunk_dir_entry;
+    use crate::ldv2::reader::{DirChunkMeta, DirColumnSpec};
+    use crate::ldv2::store::Ldv2Store;
+
+    // Build a 4 MiB unframed striped f32[64] embedding column (16,384 rows x 256 B = 4 MiB, 16 stripes @ 256 KiB)
+    let nrows = 16_384u32;
+    let dim = 64usize;
+    let mut emb = Vec::with_capacity((nrows as usize) * dim * 4);
+    for r in 0..nrows {
+        for d in 0..dim {
+            let v = (r as f32) * 100.0 + (d as f32);
+            emb.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let cols = vec![ColumnInput {
+        column_id: 0,
+        name: "emb".into(),
+        payload: ColumnPayload::FixedTensor {
+            elem_dtype_id: TYPE_F32,
+            shape: vec![dim as u32],
+            data: emb,
+        },
+        validity: None,
+        codec_id: CODEC_NONE,
+        codec_param: 0,
+        explicit_group_id: None,
+        force_standalone: true,
+        align_4k: false,
+    }];
+    let mut opts = ChunkWriteOptions::default();
+    opts.enable_stripe_crcs = true;
+    opts.stripe_shift = Some(18); // 256 KiB stripes -> 16 stripes across 4 MiB
+    let w = write_chunk_to_vec(nrows, cols, &opts).unwrap();
+    assert!(w.columns[0].has_stripe_crcs());
+    assert_eq!(w.columns[0].stripe_shift, 18);
+    assert_eq!(w.columns[0].frame_count, 16);
+
+    let entry = build_base_chunk_dir_entry(&w).unwrap();
+    let specs = vec![DirColumnSpec {
+        file_local_column_id: 0,
+        name: "emb".into(),
+        logical_type_id: TYPE_FIXED_TENSOR,
+        elem_dtype_id: TYPE_F32,
+        list_depth: 0,
+        shape: vec![dim as u32],
+        group_id: None,
+        group_field_off: 0,
+        byte_width: (dim * 4) as u32,
+    }];
+
+    // Upload to in-memory cloud store (zero-footer 1-RTT path)
+    let store = Ldv2Store::open("memory://p0-1-stripe-take", &HashMap::new(), false, None).unwrap();
+    store.put("chunks/c0.ld2", w.bytes.clone(), false).unwrap();
+    let meta = DirChunkMeta::from(&entry.header);
+
+    // Target row 5000 (inside stripe 4 of 16) -> must fetch ONLY 1 stripe (256 KiB) + 64B stripe table, NOT 4 MiB!
+    let target_row = 5000u32;
+    let (decoded, bytes_fetched, http_reqs) = store
+        .read_chunk_columns_zero_footer(
+            "chunks/c0.ld2",
+            "c0",
+            &meta,
+            &entry.spans,
+            &specs,
+            Some(&[target_row]),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(
+        bytes_fetched <= 300 * 1024,
+        "expected 1-stripe fetch (~256 KiB), got {bytes_fetched} bytes (full column is 4 MiB!)"
+    );
+    assert!(
+        http_reqs <= 2,
+        "expected 1 RTT (<=2 ranges), got {http_reqs}"
+    );
+    match &decoded[0].values {
+        DecodedValues::Fixed { data, .. } => {
+            assert_eq!(data.len(), dim * 4);
+            let first_val = f32::from_le_bytes(data[0..4].try_into().unwrap());
+            let last_val = f32::from_le_bytes(data[(dim - 1) * 4..dim * 4].try_into().unwrap());
+            assert_eq!(first_val, (target_row as f32) * 100.0);
+            assert_eq!(last_val, (target_row as f32) * 100.0 + ((dim - 1) as f32));
+        }
+        other => panic!("expected Fixed tensor, got {other:?}"),
+    }
+
+    // Flip 1 byte in stripe 4 (the touched stripe) -> MUST fail with Corruption!
+    let mut bad_bytes = w.bytes.clone();
+    let corrupt_off = (w.columns[0].data_off as usize) + (target_row as usize) * dim * 4 + 7;
+    bad_bytes[corrupt_off] ^= 0xFF;
+    store.put("chunks/c0_bad.ld2", bad_bytes, false).unwrap();
+    let err = store
+        .read_chunk_columns_zero_footer(
+            "chunks/c0_bad.ld2",
+            "c0_bad",
+            &meta,
+            &entry.spans,
+            &specs,
+            Some(&[target_row]),
+            None,
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Ldv2Error::Corruption(_)),
+        "expected Corruption on tampered stripe, got {err:?}"
+    );
+}
+
+#[test]
+fn test_p0_3_wide_schema_avoids_column_group_read_amp() {
+    let nrows = 64u32;
+    // Narrow 2-column schema (12 B/row <= 24 B, <= 3 cols) -> still auto-packs into ColumnGroup 0!
+    let narrow = vec![
+        ColumnInput::scalar(0, "id", TYPE_I64, vec![0u8; (nrows as usize) * 8]),
+        ColumnInput::scalar(1, "score", TYPE_F32, vec![0u8; (nrows as usize) * 4]),
+    ];
+    let w_narrow = write_chunk_to_vec(nrows, narrow, &ChunkWriteOptions::default()).unwrap();
+    assert_eq!(w_narrow.groups.len(), 1);
+    assert_eq!(w_narrow.columns[0].encoding_id, ENC_PACKED_GROUP_MEMBER);
+    assert_eq!(w_narrow.columns[1].encoding_id, ENC_PACKED_GROUP_MEMBER);
+
+    // Wide 10-column scalar schema (80 B/row > 24 B) -> stays standalone to avoid 10x projection read amp!
+    let wide: Vec<ColumnInput> = (0..10u32)
+        .map(|i| {
+            ColumnInput::scalar(
+                i,
+                format!("f{i}"),
+                TYPE_F64,
+                vec![0u8; (nrows as usize) * 8],
+            )
+        })
+        .collect();
+    let w_wide = write_chunk_to_vec(nrows, wide, &ChunkWriteOptions::default()).unwrap();
+    assert!(
+        w_wide.groups.is_empty(),
+        "wide schema should not auto-pack into ColumnGroup 0"
+    );
+    for c in &w_wide.columns {
+        assert_eq!(c.encoding_id, ENC_FIXED_WIDTH);
+    }
+}

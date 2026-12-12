@@ -113,6 +113,21 @@ def _dump_cprofile(profiler: cProfile.Profile, stem: str) -> None:
     print(f"[litdata] cProfile wrote {prof_path} and {txt_path}", flush=True)
 
 
+class _LitDataProcessWorkerInit:
+    """Picklable worker init wrapper that propagates ``LITDATA_DATALOADER_WORKERS`` into
+    forked/spawned worker processes so Rust Tokio/Rayon pools & cloud semaphores auto-scale.
+    """
+
+    def __init__(self, num_workers: int, user_init_fn: Callable[[int], None] | None = None) -> None:
+        self._num_workers = max(1, int(num_workers))
+        self._user_init_fn = user_init_fn
+
+    def __call__(self, worker_id: int) -> None:
+        os.environ["LITDATA_DATALOADER_WORKERS"] = str(self._num_workers)
+        if self._user_init_fn is not None:
+            self._user_init_fn(worker_id)
+
+
 def _equal_items(data_1: Any, data_2: Any) -> bool:
     data_1_flattened, _ = tree_flatten(data_1)
     data_2_flattened, _ = tree_flatten(data_2)
@@ -2038,7 +2053,7 @@ class StreamingDataLoader(DataLoader):
         shuffle: bool | None = None,
         drop_last: bool | None = None,
         collate_fn: Callable | None = None,
-        backend: Literal["process", "thread", "auto"] = "process",
+        backend: Literal["process", "thread", "auto"] = "auto",
         shm_coalesce: bool | str = "auto",
         shm_coalesce_threshold_bytes: int = DEFAULT_SHM_COALESCE_THRESHOLD_BYTES,
         ipc_backend: Literal["auto", "shm", "iceoryx2", "pickle"] = "auto",
@@ -2255,6 +2270,8 @@ class StreamingDataLoader(DataLoader):
         super_kwargs = dict(kwargs)
         if self._pinned_ring_size > 0 and (resolved_backend != "thread" or num_workers == 0):
             super_kwargs["pin_memory"] = False
+        if resolved_backend == "process" and num_workers > 0:
+            super_kwargs["worker_init_fn"] = _LitDataProcessWorkerInit(num_workers, super_kwargs.get("worker_init_fn"))
 
         super().__init__(
             dataset,

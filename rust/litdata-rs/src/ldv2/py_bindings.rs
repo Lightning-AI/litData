@@ -1318,6 +1318,25 @@ impl PyChunkReaderV2 {
             .collect()
     }
 
+    /// Zero-copy Arrow buffer export: returns `VarLen` columns as `(offsets_buf, data_buf)`
+    /// (`PyLdv2OwnedBuffer` PEP 3118 views, zero per-row Python `str`/`bytes` allocations) and
+    /// `Fixed` columns as zero-copy `data` buffers for O(1) `pyarrow.Array.from_buffers(...)`.
+    pub fn read_columns_arrow_buffers<'py>(
+        &self,
+        py: Python<'py>,
+        names: Vec<String>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let cols = py
+            .detach(|| {
+                let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                self.inner.read_columns(&refs)
+            })
+            .map_err(to_py_err)?;
+        cols.into_iter()
+            .map(|c| decoded_column_to_arrow_bufs(py, c))
+            .collect()
+    }
+
     pub fn take_column_rows<'py>(
         &self,
         py: Python<'py>,
@@ -2235,6 +2254,63 @@ fn decoded_column_to_py(py: Python<'_>, col: DecodedColumn) -> PyResult<Py<PyAny
     decoded_column_to_py_ex(py, col, false)
 }
 
+fn pack_arrow_validity_bitmap(validity: &[u8]) -> (Vec<u8>, usize) {
+    let n = validity.len();
+    let mut out = vec![0u8; n.div_ceil(8)];
+    let mut nulls = 0usize;
+    for (i, &v) in validity.iter().enumerate() {
+        if v != 0 {
+            out[i >> 3] |= 1u8 << (i & 7);
+        } else {
+            nulls += 1;
+        }
+    }
+    (out, nulls)
+}
+
+fn decoded_column_to_arrow_bufs(py: Python<'_>, col: DecodedColumn) -> PyResult<Py<PyAny>> {
+    if let DecodedValues::VarLen {
+        is_utf8,
+        offsets,
+        data,
+    } = col.values
+    {
+        let d = PyDict::new(py);
+        d.set_item("column_id", col.column_id)?;
+        d.set_item("name", col.name)?;
+        d.set_item("logical_type_id", col.logical_type_id)?;
+        d.set_item("elem_dtype_id", col.elem_dtype_id)?;
+        d.set_item("num_rows", col.num_rows)?;
+        d.set_item("kind", "varlen_buf")?;
+        d.set_item("is_utf8", is_utf8)?;
+        if let Some(ref v) = col.validity {
+            let (bm, null_count) = pack_arrow_validity_bitmap(v);
+            d.set_item(
+                "validity_bitmap",
+                Bound::new(py, PyLdv2OwnedBuffer::from_vec(bm))?,
+            )?;
+            d.set_item("null_count", null_count)?;
+        } else {
+            d.set_item("validity_bitmap", py.None())?;
+            d.set_item("null_count", 0usize)?;
+        }
+        let mut offs_bytes = Vec::with_capacity(offsets.len() * 8);
+        for &o in &offsets {
+            offs_bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        d.set_item(
+            "offsets_buf",
+            Bound::new(py, PyLdv2OwnedBuffer::from_vec(offs_bytes))?,
+        )?;
+        d.set_item(
+            "data_buf",
+            Bound::new(py, PyLdv2OwnedBuffer::from_vec(data))?,
+        )?;
+        return Ok(d.into_any().unbind());
+    }
+    decoded_column_to_py_ex(py, col, false)
+}
+
 fn decoded_column_to_py_ex(
     py: Python<'_>,
     col: DecodedColumn,
@@ -3012,6 +3088,8 @@ impl PyLdv2Store {
                 }
                 if async_upload {
                     self.uploader.submit(rel, written.bytes, false)?;
+                } else if !opts.sync_file && self.inner.is_local() {
+                    self.inner.put_nosync(&rel, written.bytes, false)?;
                 } else {
                     self.inner.put(&rel, written.bytes, false)?;
                 }
@@ -3019,6 +3097,13 @@ impl PyLdv2Store {
             })
             .map_err(to_py_err)?;
         serde_json::to_string(&dir_entry).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Parallel local durability barrier: fsyncs all written files and their unique parent
+    /// directories before manifest/ref publication (no-op on cloud stores).
+    pub fn sync_paths(&self, py: Python<'_>, rel_paths: Vec<String>) -> PyResult<()> {
+        py.detach(|| self.inner.sync_local_paths(&rel_paths))
+            .map_err(to_py_err)
     }
 
     pub fn flush_uploads(&self, py: Python<'_>) -> PyResult<()> {

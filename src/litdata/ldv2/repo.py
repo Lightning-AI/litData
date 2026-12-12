@@ -129,9 +129,32 @@ class DatasetRepo:
         return resolved_uri
 
     def _build_store_options(self, *, force_refresh: bool = False) -> tuple[dict[str, str], float | None, float | None]:
-        opts: dict[str, str] = {
-            str(k): str(v) for k, v in self._storage_options.items() if k != "data_connection_id" and v is not None
-        }
+        raw_opts = dict(self._storage_options)
+        # Unwrap boto3/fsspec-style `client_kwargs` and translate boto3 keys
+        # (`endpoint_url`, `region_name`) into `object_store` keys so the same
+        # `storage_options` dict works identically for LitData v1 and LDV2.
+        client_kwargs = raw_opts.pop("client_kwargs", None)
+        if isinstance(client_kwargs, dict):
+            for ck, cv in client_kwargs.items():
+                raw_opts.setdefault(ck, cv)
+        if "endpoint_url" in raw_opts:
+            ep_val = raw_opts.pop("endpoint_url")
+            if ep_val is not None:
+                raw_opts.setdefault("endpoint", ep_val)
+        if "region_name" in raw_opts:
+            reg_val = raw_opts.pop("region_name")
+            if reg_val is not None:
+                raw_opts.setdefault("region", reg_val)
+        for boto_only in ("config", "verify", "use_ssl", "api_version", "profile_name", "data_connection_id"):
+            raw_opts.pop(boto_only, None)
+
+        opts: dict[str, str] = {str(k): str(v) for k, v in raw_opts.items() if v is not None}
+        if "endpoint" in opts:
+            ep_s = opts["endpoint"]
+            if "amazonaws.com" not in ep_s:
+                opts.setdefault("virtual_hosted_style_request", "false")
+            if ep_s.startswith("http://"):
+                opts.setdefault("allow_http", "true")
         if self._data_connection_id:
             from litdata.streaming.client import get_lightning_bucket_credentials
 
@@ -1259,6 +1282,9 @@ class DatasetRepo:
                         batch_or_rows = padded_cols
             return batch_or_rows, dict(inferred_col_ids)
 
+        written_local_rels: list[str] = []
+        written_local_lock = threading.Lock()
+
         def _encode_and_put(
             batch_or_rows: Any, col_ids_snap: dict[str, int]
         ) -> tuple[int, list[dict[str, Any]], dict[str, Any]]:
@@ -1271,10 +1297,17 @@ class DatasetRepo:
                 w_opts["key_id"] = enc_key_id
             chunk_rel = f"chunks/{chunk_uuid[:2]}/{chunk_uuid}.ld2"
             cur_store = _track_store(self._get_store())
+            is_local = cur_store.is_local()
             if hasattr(cur_store, "write_and_put_chunk"):
+                if is_local and hasattr(cur_store, "sync_paths"):
+                    # Defer per-chunk fsync to one parallel durability barrier before manifest commit.
+                    w_opts["sync_file"] = False
                 dir_json = cur_store.write_and_put_chunk(
-                    chunk_rel, rust_cols, json.dumps(w_opts), dek, async_upload=not cur_store.is_local()
+                    chunk_rel, rust_cols, json.dumps(w_opts), dek, async_upload=not is_local
                 )
+                if is_local and hasattr(cur_store, "sync_paths"):
+                    with written_local_lock:
+                        written_local_rels.append(chunk_rel)
             else:
                 c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
                 cur_store.put(chunk_rel, c_bytes, False)
@@ -1359,6 +1392,15 @@ class DatasetRepo:
                     except Exception as exc:
                         if flush_err is None:
                             flush_err = exc
+            if not had_error and flush_err is None and written_local_rels:
+                for st in used_stores:
+                    if st.is_local() and hasattr(st, "sync_paths"):
+                        try:
+                            st.sync_paths(written_local_rels)
+                        except Exception as exc:
+                            if flush_err is None:
+                                flush_err = exc
+                        break
             if not had_error and flush_err is not None:
                 raise flush_err
 

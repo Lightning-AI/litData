@@ -219,34 +219,34 @@ ______________________________________________________________________
 
 ## 6. StreamingDataset arguments
 
-| Arg                                   | Default                     | Notes                                                                                          |
-| ------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------- |
-| `input_dir`                           | required                    | Path, URL, `Dir`, or parquet path with basename wildcards                                      |
-| `cache_dir`                           | env / `~/.lightning/chunks` | Local chunk store. Unused for POSIX-fast in-place reads.                                       |
-| `max_cache_size`                      | `None`                      | Eviction budget. Default 75% of free disk (leave ≥50GB). `"100G"` / `0.90` / `MAX_CACHE_SIZE`. |
-| `item_loader`                         | from index / `PyTreeLoader` | `TokensLoader`, `ParquetLoader`, …                                                             |
-| `shuffle`                             | `False`                     | See §5                                                                                         |
-| `drop_last`                           | DDP-aware                   | See §5                                                                                         |
-| `seed`                                | `42`                        | Shuffle + subsample RNG                                                                        |
-| `serializers`                         | built-ins                   | See §3                                                                                         |
-| `max_pre_download`                    | `2`                         | Prefetch depth; peak disk ≈ workers × this × chunk                                             |
-| `subsample`                           | `1.0`                       | Fraction or >1 to upsample                                                                     |
-| `encryption`                          | `None`                      | `FernetEncryption` / `RSAEncryption` / custom                                                  |
-| `storage_options` / `session_options` | `{}`                        | Cloud creds / boto3 session                                                                    |
-| `index_path`                          | `None`                      | Parquet/HF index file or directory                                                             |
-| `force_override_state_dict`           | `False`                     | Local args win for seed/shuffle/paths/`drop_last`                                              |
-| `num_canonical_nodes`                 | `None`                      | Frozen first-run `world_size` in checkpoints                                                   |
-| `transform`                           | `None`                      | Callable or list applied per sample                                                            |
-| `batch_decode`                        | `"auto"`                    | Items decoded together (`"auto"` / `0` / `N` / `"all"`). Pairs with `item_shuffle_window`      |
-| `item_shuffle_window`                 | `None` (`"auto"` → 256)     | In-chunk shuffle block size (`0` / `"full"` = full permutation)                                |
-| `window_direct_io`                    | `False`                     | Linux NFS `O_DIRECT` window reads (`read_window`/`aread_window` only)                          |
-| `allow_pickle`                        | `False` (kw-only)           | Opt in for trusted pickle-serialized datasets / pickle-backed graph metadata only              |
-| `branch` / `tag` / `snapshot` / `ref` | `None`                      | LDV2 ref selectors (activates LDV2 reader): branch name, release tag, snapshot ID, or ref str  |
-| `columns`                             | `None`                      | Optional column subset for LDV2 zero-copy column projection                                    |
-| `view`                                | `None`                      | Optional LDV2 Roaring selection view name to filter rows                                       |
-| `format`                              | `"auto"`                    | `"auto"` (detects LDV2 via `refs/branches/main`), `"v1"`, or `"v2"`                            |
-| `leases`                              | `"auto"`                    | LDV2 rank-0 reader lease mode (`"auto"`, `True`, or `False`)                                   |
-| `dek_map`                             | `None`                      | Optional `dict[int, bytes]` (`key_id -> 32-byte DEK`) for encrypted LDV2 datasets              |
+| Arg                                   | Default                     | Notes                                                                                             |
+| ------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------- |
+| `input_dir`                           | required                    | Path, URL, `Dir`, or parquet path with basename wildcards                                         |
+| `cache_dir`                           | env / `~/.lightning/chunks` | Local chunk store. Unused for POSIX-fast in-place reads.                                          |
+| `max_cache_size`                      | `None`                      | Eviction budget. Default 75% of free disk (leave ≥50GB). `"100G"` / `0.90` / `MAX_CACHE_SIZE`.    |
+| `item_loader`                         | from index / `PyTreeLoader` | `TokensLoader`, `ParquetLoader`, …                                                                |
+| `shuffle`                             | `False`                     | See §5                                                                                            |
+| `drop_last`                           | DDP-aware                   | See §5                                                                                            |
+| `seed`                                | `42`                        | Shuffle + subsample RNG                                                                           |
+| `serializers`                         | built-ins                   | See §3                                                                                            |
+| `max_pre_download`                    | `2`                         | Prefetch depth; peak disk ≈ workers × this × chunk                                                |
+| `subsample`                           | `1.0`                       | Fraction or >1 to upsample                                                                        |
+| `encryption`                          | `None`                      | `FernetEncryption` / `RSAEncryption` / custom                                                     |
+| `storage_options` / `session_options` | `{}`                        | Cloud creds / boto3 session                                                                       |
+| `index_path`                          | `None`                      | Parquet/HF index file or directory                                                                |
+| `force_override_state_dict`           | `False`                     | Local args win for seed/shuffle/paths/`drop_last`                                                 |
+| `num_canonical_nodes`                 | `None`                      | Frozen first-run `world_size` in checkpoints                                                      |
+| `transform`                           | `None`                      | Callable or list applied per sample                                                               |
+| `batch_decode`                        | `"auto"`                    | Items decoded together (`"auto"` / `0` / `N` / `"all"`). Pairs with `item_shuffle_window`         |
+| `item_shuffle_window`                 | `None` (`"auto"` → 256)     | In-chunk shuffle block size (`0` / `"full"` = full permutation)                                   |
+| `window_direct_io`                    | `False`                     | Linux NFS `O_DIRECT` window reads (`read_window`/`aread_window` only)                             |
+| `allow_pickle`                        | `False` (kw-only)           | Opt in for trusted pickle-serialized datasets / pickle-backed graph metadata only                 |
+| `branch` / `tag` / `snapshot` / `ref` | `None`                      | LitData v2 ref selectors (activates v2 reader): branch name, release tag, snapshot ID, or ref str |
+| `columns`                             | `None`                      | Optional column subset for LitData v2 zero-copy column projection                                 |
+| `view`                                | `None`                      | Optional LitData v2 Roaring selection view name to filter rows                                    |
+| `format`                              | `"auto"`                    | `"auto"` (detects LitData v2 via `refs/branches/main`), `"v1"`, or `"v2"`                         |
+| `leases`                              | `"auto"`                    | LitData v2 rank-0 reader lease mode (`"auto"`, `True`, or `False`)                                |
+| `dek_map`                             | `None`                      | Optional `dict[int, bytes]` (`key_id -> 32-byte DEK`) for encrypted LitData v2 datasets           |
 
 ______________________________________________________________________
 
@@ -254,16 +254,16 @@ ______________________________________________________________________
 
 Torch `DataLoader` args plus:
 
-| Arg                       | Default     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `shuffle` / `drop_last`   | `None`      | Forwarded onto the streaming dataset                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `backend`                 | `"process"` | `"process"`, `"thread"` (shared mmaps, zero pickling, fork-free Parquet), or `"auto"` (`"thread"` on Python 3.13t/3.14t)                                                                                                                                                                                                                                                                                                                                          |
-| `shm_coalesce`            | `"auto"`    | Process mode: pack large multi-leaf batches into one `/dev/shm` segment (`shm_coalesce_threshold_bytes=64 KiB`)                                                                                                                                                                                                                                                                                                                                                   |
-| `ipc_backend`             | `"auto"`    | `"auto"`, `"shm"`, `"iceoryx2"` (`pip install iceoryx2 msgpack`, optional `iceoryx2_zero_copy=True`), or `"pickle"`                                                                                                                                                                                                                                                                                                                                               |
-| `pinned_ring_size`        | `0`         | Pinned host batch ring slots (`0` = off; recommend `>= 2 * num_workers`, e.g. `32`), allocated lazily on the first batch (reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). Direct-into-slot decode for local uncompressed `StreamingDataset` chunks under `backend="thread"` (no custom `collate_fn`/`transform`); remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` use slot copies |
-| `prefetch_device`         | `None`      | Target CUDA device (`"cuda"`, `"cuda:0"`, `torch.device("cuda")`) for overlapped non-blocking H2D copies on a dedicated CUDA stream                                                                                                                                                                                                                                                                                                                               |
-| `device_prefetch_depth`   | `2`         | Number of batches prefetched ahead onto `prefetch_device` (when `prefetch_device` is set)                                                                                                                                                                                                                                                                                                                                                                         |
-| `multiprocessing_context` | `None`      | **Required `'spawn'` (or `'forkserver'`)** with `ParquetLoader` + `num_workers>0` under `backend="process"` on Linux                                                                                                                                                                                                                                                                                                                                              |
+| Arg                       | Default  | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shuffle` / `drop_last`   | `None`   | Forwarded onto the streaming dataset                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `backend`                 | `"auto"` | `"auto"` (default — `"thread"` on free-threaded Python 3.13t/3.14t, SHM-coalesced `"process"` with GIL), `"process"`, or `"thread"` (shared mmaps, zero pickling, fork-free Parquet)                                                                                                                                                                                                                                                                              |
+| `shm_coalesce`            | `"auto"` | Process mode: pack large multi-leaf batches into one `/dev/shm` segment (`shm_coalesce_threshold_bytes=64 KiB`)                                                                                                                                                                                                                                                                                                                                                   |
+| `ipc_backend`             | `"auto"` | `"auto"`, `"shm"`, `"iceoryx2"` (`pip install iceoryx2 msgpack`, optional `iceoryx2_zero_copy=True`), or `"pickle"`                                                                                                                                                                                                                                                                                                                                               |
+| `pinned_ring_size`        | `0`      | Pinned host batch ring slots (`0` = off; recommend `>= 2 * num_workers`, e.g. `32`), allocated lazily on the first batch (reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). Direct-into-slot decode for local uncompressed `StreamingDataset` chunks under `backend="thread"` (no custom `collate_fn`/`transform`); remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` use slot copies |
+| `prefetch_device`         | `None`   | Target CUDA device (`"cuda"`, `"cuda:0"`, `torch.device("cuda")`) for overlapped non-blocking H2D copies on a dedicated CUDA stream                                                                                                                                                                                                                                                                                                                               |
+| `device_prefetch_depth`   | `2`      | Number of batches prefetched ahead onto `prefetch_device` (when `prefetch_device` is set)                                                                                                                                                                                                                                                                                                                                                                         |
+| `multiprocessing_context` | `None`   | **Required `'spawn'` (or `'forkserver'`)** with `ParquetLoader` + `num_workers>0` under `backend="process"` on Linux                                                                                                                                                                                                                                                                                                                                              |
 
 Use `StreamingDataLoader` (not plain `DataLoader`) for optimized / combined / parallel datasets so batch metadata and `state_dict` work. When `pinned_ring_size > 0` and `prefetch_device="cuda"`, `StreamingDataLoader` automatically synchronizes slot reuse with CUDA events, calls `record_stream()` on transferred tensors, and preserves sample-exact `state_dict()` parity.
 
@@ -347,32 +347,32 @@ ______________________________________________________________________
 
 ### `optimize`
 
-| Arg                                 | Default         | Use                                                                                                         |
-| ----------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------- |
-| `fn` / `inputs` / `output_dir`      | —               | Core recipe                                                                                                 |
-| `queue`                             | `None`          | Live inputs; one `ALL_DONE` sentinel (`from litdata.processing.data_processor import ALL_DONE`)             |
-| `input_dir`                         | `None`          | Background download of remote inputs                                                                        |
-| `weights`                           | `None`          | Balance workers by input weight/size                                                                        |
-| `chunk_bytes` / `chunk_size`        | one required    | Bytes (e.g. `"64MB"`) **or** item/token count; see chunk-size guidance above                                |
+| Arg                                 | Default         | Use                                                                                                               |
+| ----------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `fn` / `inputs` / `output_dir`      | —               | Core recipe                                                                                                       |
+| `queue`                             | `None`          | Live inputs; one `ALL_DONE` sentinel (`from litdata.processing.data_processor import ALL_DONE`)                   |
+| `input_dir`                         | `None`          | Background download of remote inputs                                                                              |
+| `weights`                           | `None`          | Balance workers by input weight/size                                                                              |
+| `chunk_bytes` / `chunk_size`        | one required    | Bytes (e.g. `"64MB"`) **or** item/token count; see chunk-size guidance above                                      |
 | `format`                            | `"v2"`          | `"v2"` (default **LitData v2** columnar `.ld2` — see [ldv2.md](ldv2.md)) or `"v1"` (legacy `.bin` + `index.json`) |
-| `align_chunking`                    | `False`         | Single-worker chunk boundaries (needs `chunk_size`; uneven load)                                            |
-| `compression`                       | `None`          | `"zstd"`                                                                                                    |
-| `encryption`                        | `None`          | Fernet / RSA / custom; `level="sample"` or `"chunk"`                                                        |
-| `num_workers`                       | CPUs            | Local parallelism                                                                                           |
-| `fast_dev_run`                      | `False`         | Smoke subset                                                                                                |
-| `num_nodes` / `machine`             | `None`          | **Studio-only multi-node job** (see below) — not local MP                                                   |
-| `num_downloaders` / `num_uploaders` | auto            | I/O concurrency                                                                                             |
-| `reorder_files`                     | `True`          | Size packing; `False` preserves order                                                                       |
-| `reader` / `batch_size`             | —               | Custom reader; group inputs                                                                                 |
-| `mode`                              | `None`          | `"append"` \| `"overwrite"` (else immutable)                                                                |
-| `use_checkpoint`                    | `False`         | Resume interrupted job                                                                                      |
-| `item_loader`                       | `None`          | e.g. `TokensLoader()`                                                                                       |
-| `start_method` / `optimize_dns`     | spawn† / `None` | MP start; DNS tweak                                                                                         |
-| `storage_options`                   | `{}`            | Cloud creds                                                                                                 |
-| `keep_data_ordered`                 | `False`         | Shared per-node work queue (#880). `True` = static per-worker slice. Forced `True` with checkpoint / align. |
-| `broadcast_paths`                   | `False`         | Auto-on for `{%strftime}` paths                                                                             |
-| `key_fn`                            | `None`          | `sample -> str\|int` key; writes `keys/` for `ds["id"]` / `dataset_update`                                  |
-| `verbose`                           | `True`          | Progress                                                                                                    |
+| `align_chunking`                    | `False`         | Single-worker chunk boundaries (needs `chunk_size`; uneven load)                                                  |
+| `compression`                       | `None`          | `"zstd"`                                                                                                          |
+| `encryption`                        | `None`          | Fernet / RSA / custom; `level="sample"` or `"chunk"`                                                              |
+| `num_workers`                       | CPUs            | Local parallelism                                                                                                 |
+| `fast_dev_run`                      | `False`         | Smoke subset                                                                                                      |
+| `num_nodes` / `machine`             | `None`          | **Studio-only multi-node job** (see below) — not local MP                                                         |
+| `num_downloaders` / `num_uploaders` | auto            | I/O concurrency                                                                                                   |
+| `reorder_files`                     | `True`          | Size packing; `False` preserves order                                                                             |
+| `reader` / `batch_size`             | —               | Custom reader; group inputs                                                                                       |
+| `mode`                              | `None`          | `"append"` \| `"overwrite"` (else immutable)                                                                      |
+| `use_checkpoint`                    | `False`         | Resume interrupted job                                                                                            |
+| `item_loader`                       | `None`          | e.g. `TokensLoader()`                                                                                             |
+| `start_method` / `optimize_dns`     | spawn† / `None` | MP start; DNS tweak                                                                                               |
+| `storage_options`                   | `{}`            | Cloud creds                                                                                                       |
+| `keep_data_ordered`                 | `False`         | Shared per-node work queue (#880). `True` = static per-worker slice. Forced `True` with checkpoint / align.       |
+| `broadcast_paths`                   | `False`         | Auto-on for `{%strftime}` paths                                                                                   |
+| `key_fn`                            | `None`          | `sample -> str\|int` key; writes `keys/` for `ds["id"]` / `dataset_update`                                        |
+| `verbose`                           | `True`          | Progress                                                                                                          |
 
 **`mode` vs `use_checkpoint`:** `append` continues chunk numbering from existing `index.json`. `use_checkpoint` resumes input work from `.checkpoints/`. They are not interchangeable; checkpoint resume is fragile for generators / multi-sample `fn` — [processing.md](processing.md).
 
@@ -544,11 +544,11 @@ Uniform schema; index schemes today: local / s3 / gs / hf (**not** r2/azure). Lo
 
 **Stream**
 
-| Source             | Auto-index?                             | Auto `ParquetLoader`?                        |
-| ------------------ | --------------------------------------- | -------------------------------------------- |
-| `hf://...`         | Yes (if no `index_path`)                | Yes                                          |
-| local Parquet dir  | Yes (auto-generates `index.json`)       | Yes (from generated `index.json`)            |
-| `s3://` / `gs://`  | No — call `index_parquet_dataset` first | No — pass `ParquetLoader()` (unless indexed) |
+| Source            | Auto-index?                             | Auto `ParquetLoader`?                        |
+| ----------------- | --------------------------------------- | -------------------------------------------- |
+| `hf://...`        | Yes (if no `index_path`)                | Yes                                          |
+| local Parquet dir | Yes (auto-generates `index.json`)       | Yes (from generated `index.json`)            |
+| `s3://` / `gs://` | No — call `index_parquet_dataset` first | No — pass `ParquetLoader()` (unless indexed) |
 
 ```python
 # HF
