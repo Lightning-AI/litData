@@ -33,7 +33,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from multiprocessing import Process, Queue
 from pathlib import Path
-from queue import Empty
+from queue import Empty, Full
 from queue import Queue as ThreadQueue
 from threading import Thread
 from time import sleep, time
@@ -983,7 +983,8 @@ class BaseWorker:
         except Exception:
             traceback_format = traceback.format_exc()
             self.error_queue.put(traceback_format)
-        self.msg_queue.put_nowait(f"Worker {str(_get_node_rank() * self.num_workers + self.worker_index)} is done.")
+        with suppress(Full):
+            self.msg_queue.put_nowait(f"Worker {str(_get_node_rank() * self.num_workers + self.worker_index)} is done.")
 
     def _setup(self) -> None:
         self._set_environ_variables()
@@ -1045,9 +1046,10 @@ class BaseWorker:
                     or combined_data == ALL_DONE
                     or (self.keep_data_ordered and num_downloader_finished == self.num_downloaders)
                 ):
-                    self.msg_queue.put_nowait(
-                        f"Worker {str(_get_node_rank() * self.num_workers + self.worker_index)} is terminating."
-                    )
+                    with suppress(Full):
+                        self.msg_queue.put_nowait(
+                            f"Worker {str(_get_node_rank() * self.num_workers + self.worker_index)} is terminating."
+                        )
 
                     if isinstance(self.data_recipe, DataChunkRecipe):
                         self._handle_data_chunk_recipe_end()
