@@ -56,6 +56,9 @@ from litdata.streaming.item_loader import TokensLoader
 _rs = get_rust_module()
 pytestmark = pytest.mark.skipif(_rs is None, reason="_litdata_rs extension not installed")
 _TORCH_FROM_DLPACK_SUPPORTS_COPY = "copy" in inspect.signature(torch.from_dlpack).parameters
+_NUMPY_DLPACK_WRITABLE = tuple(int(p) for p in np.__version__.split(".")[:2]) >= (2, 2)
+_TORCH_SUPPORTS_FP8_DLPACK = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2]) >= (2, 5)
+_FP8_TYPE_IDS = frozenset({TYPE_FP8_E4M3FN, TYPE_FP8_E5M2, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0})
 
 
 def _make_owned_buffer(raw: bytes, dtype_id: int = TYPE_U8, shape: list[int] | None = None) -> Any:
@@ -128,17 +131,23 @@ def test_owned_buffer_untyped_dlpack_zero_copy_numpy_and_torch() -> None:
     arr = np.from_dlpack(buf)
     assert arr.dtype == np.uint8
     assert arr.shape == (32,)
-    assert arr.flags.writeable
+    if _NUMPY_DLPACK_WRITABLE:
+        assert arr.flags.writeable
     assert arr.ctypes.data == base_ptr
     np.testing.assert_array_equal(arr, np.arange(32, dtype=np.uint8))
 
-    # Mutating through the zero-copy NumPy DLPack view updates the underlying buffer in place.
-    arr[3] = 250
     t = torch.from_dlpack(buf)
     assert t.dtype == torch.uint8
     assert tuple(t.shape) == (32,)
     assert t.data_ptr() == base_ptr
-    assert int(t[3].item()) == 250
+
+    # Mutating through a zero-copy DLPack view updates the underlying buffer in place.
+    if _NUMPY_DLPACK_WRITABLE:
+        arr[3] = 250
+        assert int(t[3].item()) == 250
+    else:
+        t[3] = 250
+        assert int(arr[3]) == 250
 
     # While writable DLPack views are live, tobytes() refuses to form an aliased &[u8].
     with pytest.raises(BufferError):
@@ -197,7 +206,8 @@ def test_numpy_from_dlpack_typed_zero_copy_all_dtypes(
     arr = np.from_dlpack(view)
     assert arr.dtype == np.dtype(np_dtype)
     assert arr.shape == shape
-    assert arr.flags.writeable
+    if _NUMPY_DLPACK_WRITABLE:
+        assert arr.flags.writeable
     assert arr.ctypes.data == base_ptr
     np.testing.assert_array_equal(arr, src)
 
@@ -232,6 +242,8 @@ def test_torch_from_dlpack_typed_zero_copy_including_bf16_and_fp8(
     dtype_id: int,
     torch_dtype: torch.dtype,
 ) -> None:
+    if dtype_id in _FP8_TYPE_IDS and not _TORCH_SUPPORTS_FP8_DLPACK:
+        pytest.skip("PyTorch < 2.5 does not support DLPack v1.0 FP8 type codes")
     shape = (2, 3)
     fp8_e8m0 = getattr(torch, "float8_e8m0fnu", None)
     if torch_dtype == torch.bool:
@@ -419,7 +431,8 @@ def test_dlpack_kwargs_copy_versions_device_and_stream_validation() -> None:
     a_ro_cp = np.from_dlpack(ro_view, copy=True)
     assert a_ro_cp.ctypes.data != base_ptr
     assert a_ro_cp.ctypes.data % 64 == 0
-    assert a_ro_cp.flags.writeable is True
+    if _NUMPY_DLPACK_WRITABLE:
+        assert a_ro_cp.flags.writeable is True
     np.testing.assert_array_equal(a_ro_cp, src)
 
     if _TORCH_FROM_DLPACK_SUPPORTS_COPY:
@@ -503,7 +516,8 @@ def test_readonly_view_and_buffer_slice_dlpack_flags(tmp_path: Path) -> None:
 
     # Copy works even for legacy v0.8 on Ldv2BufferSlice
     arr_cp = np.from_dlpack(sl, copy=True)
-    assert arr_cp.flags.writeable is True
+    if _NUMPY_DLPACK_WRITABLE:
+        assert arr_cp.flags.writeable is True
     assert arr_cp.ctypes.data != sl_ptr
     assert bytes(arr_cp.tolist()) == raw_row
 
@@ -568,11 +582,15 @@ def test_python_helpers_and_streaming_dataset_dlpack_end_to_end(tmp_path: Path) 
 
     raw_fp8 = reader.read_column("fp8")
     fp8_ptr = _buffer_base_ptr(raw_fp8["data"])
-    t_fp8 = torch.from_dlpack(decode_dlpack_view(raw_fp8))
-    assert t_fp8.dtype == torch.float8_e4m3fn
-    assert tuple(t_fp8.shape) == (4, 4)
-    assert t_fp8.data_ptr() == fp8_ptr
-    assert torch.equal(t_fp8.view(torch.uint8), fp8_rows.view(torch.uint8))
+    fp8_view = decode_dlpack_view(raw_fp8)
+    assert fp8_view.dtype_id == TYPE_FP8_E4M3FN
+    assert fp8_view.shape == (4, 4)
+    if _TORCH_SUPPORTS_FP8_DLPACK:
+        t_fp8 = torch.from_dlpack(fp8_view)
+        assert t_fp8.dtype == torch.float8_e4m3fn
+        assert tuple(t_fp8.shape) == (4, 4)
+        assert t_fp8.data_ptr() == fp8_ptr
+        assert torch.equal(t_fp8.view(torch.uint8), fp8_rows.view(torch.uint8))
 
     # to_dlpack_view with inferred 1-D shape
     raw_id = reader.read_column("id")
@@ -588,7 +606,8 @@ def test_python_helpers_and_streaming_dataset_dlpack_end_to_end(tmp_path: Path) 
     ds = Ldv2StreamingDataset(repo)
     views = ds.read_chunk_columns_dlpack(0, ["bf16", "fp8", "f32", "id"])
     assert torch.equal(torch.from_dlpack(views["bf16"]), bf16_rows)
-    assert torch.equal(torch.from_dlpack(views["fp8"]).view(torch.uint8), fp8_rows.view(torch.uint8))
+    if _TORCH_SUPPORTS_FP8_DLPACK:
+        assert torch.equal(torch.from_dlpack(views["fp8"]).view(torch.uint8), fp8_rows.view(torch.uint8))
     np.testing.assert_array_equal(np.from_dlpack(views["f32"]), f32_rows)
     np.testing.assert_array_equal(np.from_dlpack(views["id"]), i64_col)
 
