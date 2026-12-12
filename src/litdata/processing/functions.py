@@ -1017,6 +1017,10 @@ def _merge_v2_datasets(
     total_deleted_rows = 0
     ref_col_ids: dict[str, int] | None = None
 
+    import inspect
+
+    supports_deleted_rows = "total_deleted_rows" in inspect.signature(out_repo.commit_prewritten_chunks).parameters
+
     for in_dir in resolved_input_dirs:
         in_repo = DatasetRepo(in_dir, storage_options=opts)
         if not in_repo.is_initialized():
@@ -1027,6 +1031,10 @@ def _merge_v2_datasets(
         if snap._root.get("selection_views"):
             raise NotImplementedError("merge_datasets() does not yet support LDV2 datasets with selection views.")
         total_deleted_rows += int(snap._root.get("meta", {}).get("total_deleted_rows", 0))
+        if total_deleted_rows > 0 and not supports_deleted_rows:
+            raise NotImplementedError(
+                "merge_datasets() requires LDV2 delete-vector commit support for datasets with deleted rows."
+            )
         res_map = snap._resolution_by_logical_id()
         sdescs: list[dict[str, Any]] = []
         col_id_map: dict[str, int] = {}
@@ -1094,14 +1102,7 @@ def _merge_v2_datasets(
         "pytree_spec_json": merged_pytree,
     }
     if total_deleted_rows > 0:
-        import inspect
-
-        if "total_deleted_rows" in inspect.signature(out_repo.commit_prewritten_chunks).parameters:
-            commit_kwargs["total_deleted_rows"] = total_deleted_rows
-        else:
-            raise NotImplementedError(
-                "merge_datasets() requires LDV2 delete-vector commit support for datasets with deleted rows."
-            )
+        commit_kwargs["total_deleted_rows"] = total_deleted_rows
     out_repo.commit_prewritten_chunks(
         all_entries,
         merged_schemas or [],

@@ -13,7 +13,7 @@ import numpy as np
 
 from litdata._rust import require_ldv2_rs
 from litdata.ldv2.exceptions import SchemaEvolutionError, VerificationError
-from litdata.ldv2.types import SNAPSHOT_ID_RE, TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR
+from litdata.ldv2.types import SNAPSHOT_ID_RE, TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_VAR_TENSOR
 
 
 class _LazyLdv2Rs:
@@ -80,9 +80,15 @@ def _merge_schema_descs(
             cur["list_depth"] = sd["list_depth"]
             cur["shape"] = list(sd.get("shape", []))
             cur.pop("_all_null", None)
+            if sd.get("_empty_list"):
+                cur["_empty_list"] = True
+            else:
+                cur.pop("_empty_list", None)
             continue
         if inc_all_null:
             continue
+        cur_empty_list = bool(cur.get("_empty_list"))
+        inc_empty_list = bool(sd.get("_empty_list"))
         cur_tid = int(cur["logical_type_id"])
         inc_tid = int(sd["logical_type_id"])
         cur_ed = int(cur["elem_dtype_id"])
@@ -91,6 +97,34 @@ def _merge_schema_descs(
         inc_ld = int(sd.get("list_depth", 0))
         cur_shape = list(cur.get("shape", []))
         inc_shape = list(sd.get("shape", []))
+        # All-empty list chunks can only match/upgrade against TYPE_LIST with matching list_depth.
+        if cur_empty_list and not inc_empty_list:
+            if inc_tid == TYPE_LIST and cur_ld == inc_ld:
+                cur["elem_dtype_id"] = inc_ed
+                cur["shape"] = inc_shape
+                cur.pop("_empty_list", None)
+                continue
+            raise SchemaEvolutionError(
+                f"Incompatible column schema across chunks for {sd['name']!r}: "
+                f"(type={cur_tid}, elem={cur_ed}, list_depth={cur_ld}, shape={cur_shape}) vs "
+                f"(type={inc_tid}, elem={inc_ed}, list_depth={inc_ld}, shape={inc_shape})"
+            )
+        if inc_empty_list and not cur_empty_list:
+            if cur_tid == TYPE_LIST and cur_ld == inc_ld:
+                continue
+            raise SchemaEvolutionError(
+                f"Incompatible column schema across chunks for {sd['name']!r}: "
+                f"(type={cur_tid}, elem={cur_ed}, list_depth={cur_ld}, shape={cur_shape}) vs "
+                f"(type={inc_tid}, elem={inc_ed}, list_depth={inc_ld}, shape={inc_shape})"
+            )
+        if cur_empty_list and inc_empty_list:
+            if cur_tid == TYPE_LIST and inc_tid == TYPE_LIST and cur_ld == inc_ld:
+                continue
+            raise SchemaEvolutionError(
+                f"Incompatible column schema across chunks for {sd['name']!r}: "
+                f"(type={cur_tid}, elem={cur_ed}, list_depth={cur_ld}, shape={cur_shape}) vs "
+                f"(type={inc_tid}, elem={inc_ed}, list_depth={inc_ld}, shape={inc_shape})"
+            )
         if cur_tid != inc_tid or cur_ed != inc_ed or cur_ld != inc_ld or cur_shape != inc_shape:
             # Allow FIXED_TENSOR with different shapes of the same rank + elem_dtype to promote to VAR_TENSOR,
             # and allow VAR_TENSOR + FIXED_TENSOR of same rank + elem_dtype to stay VAR_TENSOR.

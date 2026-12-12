@@ -28,7 +28,7 @@ def extract_v2_dek_map(encryption: Any) -> tuple[dict[int, bytes] | None, int | 
     return {1: dek}, 1
 
 
-# Contract 1 logical_type_id constants (exact 1:1 match with format.rs)
+# Wire logical_type_id constants (exact 1:1 match with format.rs)
 TYPE_BOOL = 1
 TYPE_I8 = 2
 TYPE_I16 = 3
@@ -55,7 +55,7 @@ TYPE_BLOB_REF = 23
 TYPE_VIDEO_SEGMENT = 24
 TYPE_TEMPORAL_ARRAY = 25
 TYPE_ARROW_PASSTHROUGH = 26
-# Rev 10 (M5): 2026+ AI / scientific numeric dtypes
+# Extended AI / scientific numeric dtypes
 TYPE_FP8_E4M3FNUZ = 27
 TYPE_FP8_E5M2FNUZ = 28
 TYPE_FP8_E8M0 = 29
@@ -65,7 +65,7 @@ TYPE_UINT4 = 32
 TYPE_COMPLEX64 = 33
 TYPE_COMPLEX128 = 34
 
-# Contract 1 codec_id constants
+# Wire codec_id constants
 CODEC_NONE = 0
 CODEC_BITPACK = 1
 CODEC_LZ4 = 2
@@ -77,10 +77,10 @@ COL_SCHEMA_FLAG_NULLABLE = 1 << 0
 COL_SCHEMA_FLAG_TOMBSTONED = 1 << 1
 COL_SCHEMA_FLAG_HAS_DEFAULT = 1 << 2
 
-# ColumnResolution.flags (Contract 2 §4.1)
+# ColumnResolution.flags bitmask constants
 COL_RES_FLAG_FALLBACK_TO_BASE = 1 << 0
 
-# LDSV weights_codec constants (Rev 10 M8)
+# LDSV weights_codec constants
 LDSV_WEIGHTS_F32 = 0
 LDSV_WEIGHTS_F16 = 1
 LDSV_WEIGHTS_UNIFORM_F32 = 2
@@ -180,7 +180,29 @@ TYPE_ID_TO_NP_DTYPE: dict[int, np.dtype] = {
     TYPE_TIMESTAMP_NS: np.dtype("<i8"),
 }
 
-# Canonical physical byte width per Contract 1 fixed-width primitive logical_type_id.
+TYPE_ID_TO_TORCH_DTYPE: dict[int, str] = {
+    TYPE_BOOL: "bool",
+    TYPE_I8: "int8",
+    TYPE_I16: "int16",
+    TYPE_I32: "int32",
+    TYPE_I64: "int64",
+    TYPE_U8: "uint8",
+    TYPE_U16: "uint16",
+    TYPE_U32: "uint32",
+    TYPE_U64: "uint64",
+    TYPE_F16: "float16",
+    TYPE_BF16: "bfloat16",
+    TYPE_F32: "float32",
+    TYPE_F64: "float64",
+    TYPE_FP8_E4M3FN: "float8_e4m3fn",
+    TYPE_FP8_E5M2: "float8_e5m2",
+    TYPE_FP8_E4M3FNUZ: "float8_e4m3fnuz",
+    TYPE_FP8_E5M2FNUZ: "float8_e5m2fnuz",
+    TYPE_COMPLEX64: "complex64",
+    TYPE_COMPLEX128: "complex128",
+}
+
+# Canonical physical byte width per fixed-width primitive logical_type_id.
 PRIM_BYTE_WIDTH: dict[int, int] = {
     TYPE_BOOL: 1,
     TYPE_I8: 1,
@@ -225,7 +247,7 @@ _SNAPSHOT_ID_RE = SNAPSHOT_ID_RE
 
 
 def validate_ref_name(name: str, kind: str = "ref") -> str:
-    """Enforces Contract 2 §1 slug rules (no /, .., ~, ^, .lock, HEAD, or snapshot-ID pattern)."""
+    """Enforces LDV2 ref/slug naming rules (no /, .., ~, ^, .lock, HEAD, or snapshot-ID pattern)."""
     if not isinstance(name, str) or not _REF_NAME_RE.match(name):
         raise ValueError(f"Invalid {kind} name {name!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$")
     if ".." in name or name.endswith(".lock") or name == "HEAD" or _SNAPSHOT_ID_RE.match(name):
@@ -916,7 +938,9 @@ def infer_and_pack_columns(
                     f"{sorted({int(v.elem_dtype_id) for v in non_null})}"
                 )
             shapes = [v.shape for v in non_null]
-            if len(set(shapes)) == 1 and all(d > 0 for d in shapes[0]):
+            if any(len(s) == 0 for s in shapes):
+                raise ValueError(f"RawTypedTensor column {name!r} requires at least 1-D shapes (got 0-D shape)")
+            if len(set(shapes)) == 1 and bool(shapes[0]) and all(d > 0 for d in shapes[0]):
                 fixed_shape = [int(d) for d in shapes[0]]
                 row_nbytes = len(sample.raw_bytes)
                 if any(len(v.raw_bytes) != row_nbytes for v in non_null):
@@ -1334,8 +1358,8 @@ def infer_and_pack_columns(
                     "shape": [],
                 }
                 if not non_none_elems:
-                    # All rows had empty lists `[]` — allow subsequent chunks to lock the real element type.
-                    sd_entry["_all_null"] = True
+                    # All rows had empty lists `[]` — allow subsequent list chunks to lock the real element type.
+                    sd_entry["_empty_list"] = True
                 schema_descs.append(sd_entry)
             else:
                 raise ValueError(
@@ -1378,7 +1402,7 @@ def infer_and_pack_columns(
 
 
 def _decode_fixed_array(type_id: int, data: Any) -> np.ndarray:
-    """Decode raw bytes or writable Rust owned buffer for any Contract 1 primitive type (including BF16 & FP8 views)."""
+    """Decode raw bytes or writable Rust buffer for any fixed-width primitive type (including BF16 & FP8 views)."""
     is_ro_bytes = isinstance(data, bytes)
     if type_id == TYPE_BOOL:
         arr = np.frombuffer(data, dtype=np.bool_)
@@ -1395,7 +1419,7 @@ def _decode_fixed_array(type_id: int, data: Any) -> np.ndarray:
 
 
 def decode_default_value_bytes(col_meta: dict[str, Any], num_rows: int) -> Any:
-    """Materialize ``num_rows`` copies of a column's ``default_value_bytes`` (Contract 2 §4.1 / D8)."""
+    """Materialize ``num_rows`` copies of a column's ``default_value_bytes``."""
     raw = bytes(col_meta.get("default_value_bytes") or b"")
     ltype = int(col_meta["logical_type_id"])
     if not raw and ltype not in (TYPE_UTF8, TYPE_BINARY):
@@ -1431,6 +1455,22 @@ def decode_default_value_bytes(col_meta: dict[str, Any], num_rows: int) -> Any:
     return [None] * num_rows
 
 
+def _default_float_is_nan(ltype: int, raw: bytes) -> bool:
+    if ltype == TYPE_F16:
+        return bool(np.isnan(np.frombuffer(raw, dtype="<f2")[0]))
+    if ltype == TYPE_BF16:
+        return (int.from_bytes(raw, "little") & 0x7FFF) > 0x7F80
+    if ltype == TYPE_F32:
+        return bool(np.isnan(np.frombuffer(raw, dtype="<f4")[0]))
+    if ltype == TYPE_F64:
+        return bool(np.isnan(np.frombuffer(raw, dtype="<f8")[0]))
+    if ltype == TYPE_FP8_E4M3FN:
+        return (raw[0] & 0x7F) == 0x7F
+    if ltype == TYPE_FP8_E5M2:
+        return (raw[0] & 0x7F) > 0x7C
+    return False
+
+
 def default_value_to_zone_map(col_meta: dict[str, Any]) -> dict[str, Any] | None:
     """Build a synthetic constant ZoneMap ``[default, default]`` for pruning missing sidecar columns with defaults."""
     if (int(col_meta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0:
@@ -1457,7 +1497,9 @@ def default_value_to_zone_map(col_meta: dict[str, Any]) -> dict[str, Any] | None
         TYPE_TIMESTAMP_NS,
     ):
         return None
-    if not raw or len(raw) > 8:
+    if ltype not in PRIM_BYTE_WIDTH or len(raw) != PRIM_BYTE_WIDTH[ltype]:
+        return None
+    if _default_float_is_nan(ltype, raw):
         return None
     padded = raw.ljust(8, b"\x00")
     return {

@@ -1772,11 +1772,17 @@ pub fn compute_scalar_zone_map(
         flags |= COL_FLAG_ZONE_HAS_NAN;
     }
     if valid_value_count == 0 {
-        // Non-null rows exist, all NaN.
+        // Non-null rows exist, all NaN: write canonical quiet-NaN bytes so float zone-map
+        // readers decode min/max as NaN rather than 0.0.
+        let nan_bytes = if has_nan {
+            canonical_float_nan_bytes(logical_type_id)
+        } else {
+            [0; 8]
+        };
         return Ok(ZoneMapStats {
             flags,
-            min: [0; 8],
-            max: [0; 8],
+            min: nan_bytes,
+            max: nan_bytes,
         });
     }
 
@@ -1799,6 +1805,23 @@ pub fn compute_scalar_zone_map(
     };
 
     Ok(ZoneMapStats { flags, min, max })
+}
+
+/// Returns canonical quiet-NaN LE bytes (zero-padded to 8 B) for a floating-point `logical_type_id`.
+fn canonical_float_nan_bytes(logical_type_id: u16) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    match logical_type_id {
+        TYPE_F16 => out[..2].copy_from_slice(&0x7E00u16.to_le_bytes()),
+        TYPE_BF16 => out[..2].copy_from_slice(&0x7FC0u16.to_le_bytes()),
+        TYPE_F32 => out[..4].copy_from_slice(&0x7FC0_0000u32.to_le_bytes()),
+        TYPE_F64 => out.copy_from_slice(&0x7FF8_0000_0000_0000u64.to_le_bytes()),
+        TYPE_FP8_E4M3FN => out[0] = 0x7F,
+        TYPE_FP8_E5M2 => out[0] = 0x7E,
+        TYPE_FP8_E4M3FNUZ | TYPE_FP8_E5M2FNUZ => out[0] = 0x80,
+        TYPE_FP8_E8M0 => out[0] = 0xFF,
+        _ => {}
+    }
+    out
 }
 
 /// Decodes IEEE-754 F16 / BF16 / F32 / F64 and OCP FP8 variants to `f64`.

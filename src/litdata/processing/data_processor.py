@@ -36,7 +36,7 @@ from pathlib import Path
 from queue import Empty, Full
 from queue import Queue as ThreadQueue
 from threading import Thread
-from time import sleep, time
+from time import monotonic, sleep, time
 from typing import Any, Literal, TypeVar
 from urllib import parse
 
@@ -248,6 +248,13 @@ def _get_num_nodes() -> int:
 def _get_node_rank() -> int:
     """Returns the current node rank of the instance."""
     return int(os.getenv("DATA_OPTIMIZER_NODE_RANK", 0))
+
+
+def _checkpoint_config_filename() -> str:
+    """Return the per-node checkpoint config filename to avoid multi-node collisions."""
+    if _get_num_nodes() <= 1:
+        return "config.json"
+    return f"config-node-{_get_node_rank()}.json"
 
 
 def _get_fast_dev_run() -> int:
@@ -1831,7 +1838,7 @@ class DataChunkRecipe(DataRecipe):
                     from litdata.processing.writer_backend import _resolve_node_wait_timeout_s
 
                     eff_timeout = _resolve_node_wait_timeout_s(None)
-                    deadline = (time() + eff_timeout) if eff_timeout > 0 else None
+                    deadline = (monotonic() + eff_timeout) if eff_timeout > 0 else None
                     while True:
                         try:
                             raw_keys, _ = v2_store.get(name)
@@ -1839,7 +1846,7 @@ class DataChunkRecipe(DataRecipe):
                                 f.write(raw_keys)
                             break
                         except FileNotFoundError:
-                            if deadline is not None and time() >= deadline:
+                            if deadline is not None and monotonic() >= deadline:
                                 raise TimeoutError(
                                     f"Timed out after {eff_timeout:.1f}s waiting for peer node keys {name!r}."
                                 ) from None
@@ -2157,7 +2164,7 @@ class DataProcessor:
         if not self.use_checkpoint and isinstance(data_recipe, DataChunkRecipe):
             # clean up checkpoints if not using checkpoints
             self._cleanup_checkpoints()
-            if self._active_output_format == "v2" and _get_node_rank() == 0 and self.output_dir is not None:
+            if self._active_output_format == "v2" and self.output_dir is not None:
                 from litdata.processing.writer_backend import cleanup_v2_staging
 
                 cleanup_v2_staging(
@@ -2165,6 +2172,7 @@ class DataProcessor:
                     cache_dir=_chunks_dir(self.output_dir),
                     run_id=data_recipe._v2_run_id,
                     storage_options=self.storage_options,
+                    node_rank=_get_node_rank(),
                 )
 
         t0 = time()
@@ -2752,7 +2760,8 @@ class DataProcessor:
         if not self.use_checkpoint:
             return
 
-        # save the current configuration in the config.json file
+        cfg_name = _checkpoint_config_filename()
+        # save the current configuration in the checkpoint config file
         config = {
             "num_workers": self.num_workers,
             "workers_user_items": workers_user_items,
@@ -2765,7 +2774,7 @@ class DataProcessor:
                 if not os.path.exists(os.path.join(self.output_dir.path, ".checkpoints")):
                     os.makedirs(os.path.join(self.output_dir.path, ".checkpoints"))
 
-                with open(os.path.join(self.output_dir.path, ".checkpoints", "config.json"), "w") as f:
+                with open(os.path.join(self.output_dir.path, ".checkpoints", cfg_name), "w") as f:
                     json.dump(config, f)
 
                 return
@@ -2777,7 +2786,7 @@ class DataProcessor:
                     from litdata.ldv2.repo import DatasetRepo
 
                     store = DatasetRepo(self.output_dir, storage_options=self.storage_options)._get_store()
-                    store.put(".checkpoints/config.json", json.dumps(config).encode("utf-8"), False)
+                    store.put(f".checkpoints/{cfg_name}", json.dumps(config).encode("utf-8"), False)
                     return
                 not_supported_provider(self.output_dir.url)
             merged_storage_options = construct_storage_options(self.storage_options, self.output_dir)
@@ -2785,17 +2794,17 @@ class DataProcessor:
 
             prefix = self.output_dir.url.rstrip("/") + "/" + ".checkpoints/"
 
-            # write config.json file to temp directory and upload it to the cloud provider
+            # write checkpoint config file to temp directory and upload it to the cloud provider
             with tempfile.TemporaryDirectory() as temp_dir:
-                temp_file_name = os.path.join(temp_dir, "config.json")
+                temp_file_name = os.path.join(temp_dir, cfg_name)
                 with open(temp_file_name, "w") as f:
                     json.dump(config, f)
                 fs_provider.upload_file(
                     temp_file_name,
-                    os.path.join(prefix, "config.json"),
+                    os.path.join(prefix, cfg_name),
                 )
         except Exception:
-            logger.exception("Failed to persist optimize checkpoint config.json")
+            logger.exception("Failed to persist optimize checkpoint %s", cfg_name)
             raise
 
     def _load_checkpoint_config(self, workers_user_items: list[list[Any]]) -> None:
@@ -2810,6 +2819,7 @@ class DataProcessor:
         self.checkpoint_configs = [None for _ in range(self.num_workers)]
 
         node_rank = _get_node_rank()
+        cfg_name = _checkpoint_config_filename()
 
         if self.output_dir.url is None:
             assert self.output_dir.path
@@ -2817,11 +2827,12 @@ class DataProcessor:
             if not os.path.exists(os.path.join(self.output_dir.path, ".checkpoints")):
                 return
 
-            if not os.path.exists(os.path.join(self.output_dir.path, ".checkpoints", "config.json")):
-                # if the config.json file doesn't exist, we don't have any checkpoint saved
+            cfg_path = os.path.join(self.output_dir.path, ".checkpoints", cfg_name)
+            if not os.path.exists(cfg_path):
+                # if the checkpoint config file doesn't exist, we don't have any checkpoint saved
                 return
 
-            with open(os.path.join(self.output_dir.path, ".checkpoints", "config.json")) as f:
+            with open(cfg_path) as f:
                 config = json.load(f)
 
             if config["num_workers"] != self.num_workers:
@@ -2858,7 +2869,7 @@ class DataProcessor:
 
                 store = DatasetRepo(self.output_dir, storage_options=self.storage_options)._get_store()
                 try:
-                    raw_cfg, _ = store.get(".checkpoints/config.json")
+                    raw_cfg, _ = store.get(f".checkpoints/{cfg_name}")
                 except FileNotFoundError:
                     return
                 config = json.loads(raw_cfg.decode("utf-8"))
@@ -2894,12 +2905,13 @@ class DataProcessor:
             fs_provider = _get_fs_provider(self.output_dir.url, merged_storage_options)
             saved_file_dir = fs_provider.download_directory(prefix, temp_dir)
 
-            if not os.path.exists(os.path.join(saved_file_dir, "config.json")):
-                # if the config.json file doesn't exist, we don't have any checkpoint saved
+            saved_cfg_path = os.path.join(saved_file_dir, cfg_name)
+            if not os.path.exists(saved_cfg_path):
+                # if the checkpoint config file doesn't exist, we don't have any checkpoint saved
                 return
 
-            # read the config.json file
-            with open(os.path.join(saved_file_dir, "config.json")) as f:
+            # read the checkpoint config file
+            with open(saved_cfg_path) as f:
                 config = json.load(f)
 
             if config["num_workers"] != self.num_workers:

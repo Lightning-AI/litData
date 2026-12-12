@@ -87,10 +87,10 @@ pub fn jpeg_has_exif_app1_bytes(data: &[u8]) -> bool {
             return false;
         }
         let marker = data[idx + 1];
-        if marker == 0xDA {
+        if marker == 0xDA || marker == 0xD9 {
             return false;
         }
-        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
+        if marker == 0x00 || marker == 0x01 || marker == 0xD8 || (0xD0..=0xD7).contains(&marker) {
             idx += 2;
             continue;
         }
@@ -127,10 +127,10 @@ pub fn jpeg_exif_orientation_bytes(data: &[u8]) -> u8 {
             return 1;
         }
         let marker = data[idx + 1];
-        if marker == 0xDA {
+        if marker == 0xDA || marker == 0xD9 {
             return 1;
         }
-        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
+        if marker == 0x00 || marker == 0x01 || marker == 0xD8 || (0xD0..=0xD7).contains(&marker) {
             idx += 2;
             continue;
         }

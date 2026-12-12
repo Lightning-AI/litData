@@ -412,6 +412,18 @@ def _polars_cloud_paths_and_options(
             opts.update(creds)
         paths = ["s3://" + p[len("r2://") :] for p in paths]
 
+    # Normalize URI scheme aliases to object_store / Polars canonical schemes.
+    normalized_paths: list[str] = []
+    for p in paths:
+        low = p.lower()
+        if low.startswith("gcs://"):
+            normalized_paths.append("gs://" + p[len("gcs://") :])
+        elif low.startswith("azure://"):
+            normalized_paths.append("az://" + p[len("azure://") :])
+        else:
+            normalized_paths.append(p)
+    paths = normalized_paths
+
     # Normalize endpoint key for object_store / Polars.
     if "endpoint_url" in opts and "aws_endpoint_url" not in opts:
         opts["aws_endpoint_url"] = opts.pop("endpoint_url")

@@ -519,8 +519,8 @@ pub(crate) fn validate_column_type_encoding_combo(c: &ColumnDescriptor) -> Ldv2R
         }
         ENC_TEMPORAL_ARRAY => {
             if c.logical_type_id != TYPE_TEMPORAL_ARRAY
-                || !is_valid_list_elem_dtype(c.elem_dtype_id)
-                || c.list_depth > 1
+                || c.elem_dtype_id != TYPE_BINARY
+                || c.list_depth != 1
                 || c.shape_ndim != 0
             {
                 return Err(Ldv2Error::InvalidFormat(format!(

@@ -1385,8 +1385,8 @@ fn test_wave2_parallel_frame_encode_decode_plain_and_encrypted() {
                 data: lbl_a,
             },
             validity: None,
-            codec_id: CODEC_ZSTD,
-            codec_param: 1,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
             explicit_group_id: Some(0),
             force_standalone: false,
             align_4k: false,
@@ -1399,8 +1399,8 @@ fn test_wave2_parallel_frame_encode_decode_plain_and_encrypted() {
                 data: lbl_b,
             },
             validity: None,
-            codec_id: CODEC_ZSTD,
-            codec_param: 1,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
             explicit_group_id: Some(0),
             force_standalone: false,
             align_4k: false,
@@ -1410,6 +1410,7 @@ fn test_wave2_parallel_frame_encode_decode_plain_and_encrypted() {
         let mut opts = ChunkWriteOptions::default();
         opts.max_frame_rows = 512;
         opts.max_frame_uncompressed_bytes = 32 * 1024;
+        opts.group_codecs = vec![(0, CODEC_ZSTD, 1)];
         opts.encryption = if encrypted { Some((7, dek)) } else { None };
         let written = write_chunk_to_vec(n, cols, &opts).unwrap();
         let kr = if encrypted {
@@ -2470,7 +2471,7 @@ fn test_rev10_ldsv_weights_codecs_and_forged_weight_sum_rejection() {
         assert!((dec.header.total_weight_sum - expected_sum).abs() <= 1e-2);
     }
 
-    // Tamper total_weight_sum in header (offset 48..56) with valid recomputed CRC32C -> MUST REJECT!
+    // Tamper total_weight_sum in header (offset 32..40) with valid recomputed header + page CRC32C -> MUST REJECT!
     let (mut forged, _) = encode_ldsv_page_with_codec(
         &[ChunkSelectionInput {
             chunk_uuid: [0x33; 16],
@@ -2481,13 +2482,16 @@ fn test_rev10_ldsv_weights_codecs_and_forged_weight_sum_rejection() {
         LDSV_WEIGHTS_F32,
     )
     .unwrap();
-    forged[48..56].copy_from_slice(&9999.0f64.to_le_bytes());
+    forged[32..40].copy_from_slice(&9999.0f64.to_le_bytes());
+    let hdr_crc = crc32c::crc32c(&forged[..60]);
+    forged[60..64].copy_from_slice(&hdr_crc.to_le_bytes());
     let len = forged.len();
     let new_crc = crc32c::crc32c(&forged[..len - 4]);
     forged[len - 4..].copy_from_slice(&new_crc.to_le_bytes());
+    let err = decode_ldsv_page(&forged, None).unwrap_err();
     assert!(
-        decode_ldsv_page(&forged, None).is_err(),
-        "forged LDSV total_weight_sum must be rejected"
+        matches!(err, Ldv2Error::Corruption(ref msg) if msg.contains("total_weight_sum")),
+        "expected Corruption mentioning total_weight_sum, got {err:?}"
     );
 
     // Also verify HTTP Date RFC 7231 parser (D10)!
@@ -2502,7 +2506,7 @@ fn test_rev10_ldsv_weights_codecs_and_forged_weight_sum_rejection() {
 
 #[test]
 fn test_s_tier_per_stripe_verify_direct_decode_and_cache_self_heal() {
-    // 1. S2: Per-stripe CRC32C verification on sparse take() + full-read corruption detection.
+    // 1. Per-stripe CRC32C verification on sparse take() + full-read corruption detection.
     // Build a 1 MiB standalone fixed-width column (>= 8 stripes at 128 KiB) + varlen column.
     let n_rows = 131_072usize;
     let mut fixed_bytes = Vec::with_capacity(n_rows * 8);
@@ -2591,7 +2595,7 @@ fn test_s_tier_per_stripe_verify_direct_decode_and_cache_self_heal() {
         "corrupted stripe must fail full column read"
     );
 
-    // 2. S4a: Direct-write parallel Rayon frame decode for multi-frame encrypted + compressed codecs.
+    // 2. Direct-write parallel Rayon frame decode for multi-frame encrypted + compressed codecs.
     let dek = [0x42u8; 32];
     let mut key_ring = KeyRing::new();
     key_ring.insert(7u32, dek).unwrap();
@@ -2781,7 +2785,7 @@ fn test_s_tier_per_stripe_verify_direct_decode_and_cache_self_heal() {
 }
 
 #[test]
-fn test_wave1_parse_hex_hash32_non_ascii_utf8_no_panic() {
+fn test_parse_hex_hash32_non_ascii_utf8_no_panic() {
     let valid = "ab".repeat(32);
     assert_eq!(parse_hex_hash32(&valid).unwrap(), [0xAB; 32]);
     assert_eq!(hex_hash32(&[0xAB; 32]), valid);
@@ -2812,7 +2816,7 @@ fn test_wave1_parse_hex_hash32_non_ascii_utf8_no_panic() {
 }
 
 #[test]
-fn test_wave1_ldsv_uniform_f32_oom_bomb_rejected() {
+fn test_ldsv_uniform_f32_oom_bomb_rejected() {
     // Craft a valid-CRC LDSV page whose chunk_surviving_rows * 4 exceeds MAX_LDSV_PAGE_BYTES
     // while keeping the on-wire page small (~2 MiB) via RoaringBitmap + LDSV_WEIGHTS_UNIFORM_F32.
     let nrows = (MAX_LDSV_PAGE_BYTES / 4) as u32 + 1;
@@ -2868,7 +2872,7 @@ fn test_wave1_ldsv_uniform_f32_oom_bomb_rejected() {
 }
 
 #[test]
-fn test_wave1_open_from_dir_spans_encryption_mismatch_rejected() {
+fn test_open_from_dir_spans_encryption_mismatch_rejected() {
     use crate::ldv2::reader::{DirChunkMeta, DirColumnSpec};
 
     let data: Vec<u8> = (0i64..4).flat_map(|v| v.to_le_bytes()).collect();
@@ -2965,7 +2969,7 @@ fn test_wave1_open_from_dir_spans_encryption_mismatch_rejected() {
 }
 
 #[test]
-fn test_wave1_empty_decoded_values_fixed_width_row_byte_width() {
+fn test_empty_decoded_values_fixed_width_row_byte_width() {
     let make_cols = |n: usize| {
         vec![
             ColumnInput::scalar(0, "i32_col", TYPE_I32, i32s_to_bytes(&vec![7i32; n])).standalone(),
@@ -3021,7 +3025,7 @@ fn test_wave1_empty_decoded_values_fixed_width_row_byte_width() {
 }
 
 #[test]
-fn test_wave1_chunk_write_options_debug_redacts_key() {
+fn test_chunk_write_options_debug_redacts_key() {
     let mut opts = ChunkWriteOptions::default();
     opts.encryption = Some((42, [0xA5u8; 32]));
     let dbg = format!("{opts:?}");
@@ -3043,7 +3047,7 @@ fn test_wave1_chunk_write_options_debug_redacts_key() {
 }
 
 #[test]
-fn test_wave1_sparse_random_rows_all_unframed_unstriped_encodings() {
+fn test_sparse_random_rows_all_unframed_unstriped_encodings() {
     use crate::ldv2::reader::{DirChunkMeta, DirColumnSpec};
 
     let nrows = 32usize;
@@ -3350,4 +3354,704 @@ fn test_wave1_sparse_random_rows_all_unframed_unstriped_encodings() {
         let full_one = full_reader.take_column_rows(cname, &pick).unwrap();
         assert_eq!(sparse_one, full_one, "sparse mismatch on column {cname}");
     }
+}
+
+#[test]
+fn test_open_from_dir_spans_aead_and_framing_downgrade_rejected() {
+    use crate::ldv2::reader::{DirChunkMeta, DirColumnSpec};
+
+    let dek = [0x61u8; 32];
+    let mut kr = KeyRing::new();
+    kr.insert(9, dek).unwrap();
+
+    let data: Vec<u8> = (0i64..8).flat_map(|v| v.to_le_bytes()).collect();
+
+    // 1. Encrypted chunk with both a packed group and a standalone column.
+    let mut enc_opts = ChunkWriteOptions::default();
+    enc_opts.encryption = Some((9, dek));
+    let w_enc = write_chunk_to_vec(
+        8,
+        vec![
+            ColumnInput::scalar(0, "grp_id", TYPE_I64, data.clone()),
+            ColumnInput::scalar(1, "solo_id", TYPE_I64, data.clone()).standalone(),
+        ],
+        &enc_opts,
+    )
+    .unwrap();
+    let entry_enc = build_base_chunk_dir_entry(&w_enc).unwrap();
+    let meta_enc = DirChunkMeta::from(&entry_enc.header);
+    let specs_enc = vec![
+        DirColumnSpec {
+            file_local_column_id: 0,
+            name: "grp_id".into(),
+            logical_type_id: TYPE_I64,
+            elem_dtype_id: 0,
+            list_depth: 0,
+            shape: vec![],
+            group_id: Some(w_enc.columns[0].group_id),
+            group_field_off: w_enc.columns[0].group_field_off,
+            byte_width: 8,
+        },
+        DirColumnSpec {
+            file_local_column_id: 1,
+            name: "solo_id".into(),
+            logical_type_id: TYPE_I64,
+            elem_dtype_id: 0,
+            list_depth: 0,
+            shape: vec![],
+            group_id: None,
+            group_field_off: 0,
+            byte_width: 8,
+        },
+    ];
+
+    let grp_pos = entry_enc
+        .spans
+        .iter()
+        .position(|s| s.kind == SPAN_KIND_GROUP)
+        .unwrap();
+    let col_pos = entry_enc
+        .spans
+        .iter()
+        .position(|s| s.kind == SPAN_KIND_COLUMN && s.id == 1)
+        .unwrap();
+
+    // Case A: Encrypted standalone column missing DIR_SPAN_HAS_FRAME_TABLE -> must reject.
+    let mut spans_a = entry_enc.spans.clone();
+    spans_a[col_pos].flags &= !DIR_SPAN_HAS_FRAME_TABLE;
+    spans_a[col_pos].frame_count = 0;
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(
+            &meta_enc,
+            &spans_a,
+            &specs_enc,
+            vec![],
+            Some(&kr),
+            true
+        ),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // Case B: Encrypted standalone column keeps DIR_SPAN_HAS_FRAME_TABLE but sets frame_count == 0 -> must reject.
+    let mut spans_b = entry_enc.spans.clone();
+    spans_b[col_pos].frame_count = 0;
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(
+            &meta_enc,
+            &spans_b,
+            &specs_enc,
+            vec![],
+            Some(&kr),
+            true
+        ),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // Case C: Encrypted group missing DIR_SPAN_HAS_FRAME_TABLE -> must reject.
+    let mut spans_c = entry_enc.spans.clone();
+    spans_c[grp_pos].flags &= !DIR_SPAN_HAS_FRAME_TABLE;
+    spans_c[grp_pos].frame_count = 0;
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(
+            &meta_enc,
+            &spans_c,
+            &specs_enc,
+            vec![],
+            Some(&kr),
+            true
+        ),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // Case D: Encrypted group keeps DIR_SPAN_HAS_FRAME_TABLE but sets frame_count == 0 -> must reject.
+    let mut spans_d = entry_enc.spans.clone();
+    spans_d[grp_pos].frame_count = 0;
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(
+            &meta_enc,
+            &spans_d,
+            &specs_enc,
+            vec![],
+            Some(&kr),
+            true
+        ),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // Case E: Unencrypted ZSTD column + ARROW_PASSTHROUGH column missing frame table -> must reject.
+    let mut zstd_col = ColumnInput::scalar(0, "z", TYPE_I64, data).standalone();
+    zstd_col.codec_id = CODEC_ZSTD;
+    zstd_col.codec_param = 1;
+    let arrow_col = ColumnInput {
+        column_id: 1,
+        name: "arr".into(),
+        payload: ColumnPayload::ArrowPassthrough {
+            frames: vec![(8, b"ARROW_FAKE_IPC".to_vec())],
+        },
+        validity: None,
+        codec_id: CODEC_NONE,
+        codec_param: 0,
+        force_standalone: true,
+        explicit_group_id: None,
+        align_4k: false,
+    };
+    let w_comp =
+        write_chunk_to_vec(8, vec![zstd_col, arrow_col], &ChunkWriteOptions::default()).unwrap();
+    let entry_comp = build_base_chunk_dir_entry(&w_comp).unwrap();
+    let meta_comp = DirChunkMeta::from(&entry_comp.header);
+    let specs_comp = vec![
+        DirColumnSpec {
+            file_local_column_id: 0,
+            name: "z".into(),
+            logical_type_id: TYPE_I64,
+            elem_dtype_id: 0,
+            list_depth: 0,
+            shape: vec![],
+            group_id: None,
+            group_field_off: 0,
+            byte_width: 8,
+        },
+        DirColumnSpec {
+            file_local_column_id: 1,
+            name: "arr".into(),
+            logical_type_id: TYPE_ARROW_PASSTHROUGH,
+            elem_dtype_id: 0,
+            list_depth: 0,
+            shape: vec![],
+            group_id: None,
+            group_field_off: 0,
+            byte_width: 0,
+        },
+    ];
+    for idx in 0..entry_comp.spans.len() {
+        let mut downgraded = entry_comp.spans.clone();
+        downgraded[idx].flags &= !DIR_SPAN_HAS_FRAME_TABLE;
+        downgraded[idx].frame_count = 0;
+        assert!(matches!(
+            ChunkReaderV2::open_from_dir_spans(
+                &meta_comp,
+                &downgraded,
+                &specs_comp,
+                vec![],
+                None,
+                false
+            ),
+            Err(Ldv2Error::InvalidFormat(_))
+        ));
+    }
+}
+
+#[test]
+fn test_ldsv_multi_chunk_cumulative_oom_rejected() {
+    // Each chunk individually decodes to ~21.3 MiB (< MAX_LDSV_PAGE_BYTES = 64 MiB),
+    // but 4 chunks cumulatively demand ~85.3 MiB (> MAX_LDSV_PAGE_BYTES).
+    let per_chunk_rows = (MAX_LDSV_PAGE_BYTES / 12) as u32;
+    assert!(per_chunk_rows as usize * 4 < MAX_LDSV_PAGE_BYTES);
+    assert!((per_chunk_rows as usize * 4) * 4 > MAX_LDSV_PAGE_BYTES);
+
+    let mut bm = RoaringBitmap::new();
+    bm.insert_range(0..per_chunk_rows);
+    let n_chunks = 4usize;
+    let inputs: Vec<ChunkSelectionInput> = (0..n_chunks)
+        .map(|i| ChunkSelectionInput {
+            chunk_uuid: [0xA0 + i as u8; 16],
+            bitmap: bm.clone(),
+            weights: None,
+        })
+        .collect();
+
+    let (mut bytes, _) = encode_ldsv_page_with_codec(&inputs, false, LDSV_WEIGHTS_F32).unwrap();
+    // Strip trailing page CRC, align to 4 B, and append one 4-byte uniform weight per chunk.
+    bytes.truncate(bytes.len() - 4);
+    let mut weight_offs = Vec::with_capacity(n_chunks);
+    for _ in 0..n_chunks {
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        weight_offs.push(bytes.len() as u64);
+        bytes.extend_from_slice(&1.0f32.to_le_bytes());
+    }
+
+    let chunk_sum = per_chunk_rows as f64;
+    let total_sum = chunk_sum * (n_chunks as f64);
+    bytes[10..12].copy_from_slice(&LDSV_FLAG_HAS_WEIGHTS.to_le_bytes());
+    bytes[32..40].copy_from_slice(&total_sum.to_le_bytes());
+    bytes[48] = LDSV_WEIGHTS_UNIFORM_F32;
+    let hdr_crc = crc32c::crc32c(&bytes[0..60]);
+    bytes[60..64].copy_from_slice(&hdr_crc.to_le_bytes());
+
+    for (i, &w_off) in weight_offs.iter().enumerate() {
+        let base = LDSV_HEADER_SIZE + i * CHUNK_SEL_ENTRY_SIZE;
+        bytes[base + 24..base + 32].copy_from_slice(&chunk_sum.to_le_bytes());
+        bytes[base + 40..base + 48].copy_from_slice(&w_off.to_le_bytes());
+        bytes[base + 48..base + 52].copy_from_slice(&4u32.to_le_bytes());
+    }
+
+    let page_crc = crc32c::crc32c(&bytes);
+    bytes.extend_from_slice(&page_crc.to_le_bytes());
+    assert!(bytes.len() <= MAX_LDSV_PAGE_BYTES);
+
+    let err = decode_ldsv_page(&bytes, None).unwrap_err();
+    assert!(
+        matches!(err, Ldv2Error::InvalidFormat(_)),
+        "expected InvalidFormat for multi-chunk cumulative LDSV OOM, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("cumulative"),
+        "expected cumulative cap error message, got: {err}"
+    );
+}
+
+#[test]
+fn test_open_from_dir_spans_unframed_striped_bitpack_roundtrip() {
+    use crate::ldv2::reader::{DirChunkMeta, DirColumnSpec};
+
+    let bp_param = BitpackParam {
+        bit_width: 6,
+        zigzag: false,
+        for_mode: false,
+    }
+    .to_wire();
+
+    // Test both inline stripe CRC (small payload) and multi-stripe table (stripe_shift = 16, > 64 KiB).
+    for (nrows, stripe_shift) in [(32usize, None), (16_384usize, Some(16u8))] {
+        let raw_bytes: Vec<u8> = (0..nrows)
+            .flat_map(|r| (0..8).map(move |k| ((r * 8 + k) % 63) as u16))
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let col = ColumnInput {
+            column_id: 0,
+            name: "bp".into(),
+            payload: ColumnPayload::FixedTensor {
+                elem_dtype_id: TYPE_U16,
+                shape: vec![8],
+                data: raw_bytes,
+            },
+            validity: None,
+            codec_id: CODEC_BITPACK,
+            codec_param: bp_param,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: false,
+        };
+        let mut opts = ChunkWriteOptions::default();
+        opts.enable_stripe_crcs = true;
+        opts.stripe_shift = stripe_shift;
+        let w = write_chunk_to_vec(nrows as u32, vec![col], &opts).unwrap();
+        let desc = &w.columns[0];
+        assert!(!desc.is_framed(), "expected unframed BITPACK");
+        assert!(desc.has_stripe_crcs(), "expected stripe CRCs on BITPACK");
+        if stripe_shift.is_some() {
+            assert!(
+                desc.frame_count >= 2,
+                "expected >= 2 stripes, got {}",
+                desc.frame_count
+            );
+        }
+
+        let entry = build_base_chunk_dir_entry(&w).unwrap();
+        let meta = DirChunkMeta::from(&entry.header);
+        let specs = vec![DirColumnSpec {
+            file_local_column_id: 0,
+            name: "bp".into(),
+            logical_type_id: TYPE_FIXED_TENSOR,
+            elem_dtype_id: TYPE_U16,
+            list_depth: 0,
+            shape: vec![8],
+            group_id: None,
+            group_field_off: 0,
+            byte_width: 16,
+        }];
+        let segs = vec![(
+            desc.region_off,
+            bytes::Bytes::copy_from_slice(
+                &w.bytes[desc.region_off as usize..(desc.region_off + desc.region_len) as usize],
+            ),
+        )];
+        let dir_reader =
+            ChunkReaderV2::open_from_dir_spans(&meta, &entry.spans, &specs, segs, None, false)
+                .unwrap();
+        let full_reader = ChunkReaderV2::open_bytes(w.bytes.clone(), None).unwrap();
+
+        assert_eq!(
+            dir_reader.read_column("bp").unwrap(),
+            full_reader.read_column("bp").unwrap()
+        );
+        let pick = [0u32, (nrows / 2) as u32, (nrows - 1) as u32];
+        assert_eq!(
+            dir_reader.take_column_rows("bp", &pick).unwrap(),
+            full_reader.take_column_rows("bp", &pick).unwrap()
+        );
+
+        // Corrupt a payload byte -> must be caught via stripe CRC32C.
+        let mut bad_region = w.bytes
+            [desc.region_off as usize..(desc.region_off + desc.region_len) as usize]
+            .to_vec();
+        bad_region[(desc.data_off - desc.region_off) as usize] ^= 0xFF;
+        let bad_reader = ChunkReaderV2::open_from_dir_spans(
+            &meta,
+            &entry.spans,
+            &specs,
+            vec![(desc.region_off, bytes::Bytes::from(bad_region))],
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_reader.take_column_rows("bp", &[0]),
+            Err(Ldv2Error::Corruption(_))
+        ));
+
+        // Adaptive bit_width == 0 without FOR must be rejected on unframed striped BITPACK.
+        let mut bad_param_spans = entry.spans.clone();
+        bad_param_spans[0].codec_param = 0;
+        assert!(matches!(
+            ChunkReaderV2::open_from_dir_spans(
+                &meta,
+                &bad_param_spans,
+                &specs,
+                vec![],
+                None,
+                false
+            ),
+            Err(Ldv2Error::InvalidFormat(_))
+        ));
+
+        // elems_per_row < 8 must be rejected on unframed striped BITPACK once matched with spec.
+        let mut bad_shape_specs = specs.clone();
+        bad_shape_specs[0].shape = vec![4];
+        bad_shape_specs[0].byte_width = 8;
+        assert!(matches!(
+            ChunkReaderV2::open_from_dir_spans(
+                &meta,
+                &entry.spans,
+                &bad_shape_specs,
+                vec![],
+                None,
+                false
+            ),
+            Err(Ldv2Error::InvalidFormat(_))
+        ));
+    }
+}
+
+#[test]
+fn test_verify_fast_fixed_row_catches_stripe_corruption() {
+    // 20,000 rows * 8 B = 160 KiB standalone + 20,000 * 16 B = 320 KiB packed group -> multiple 64 KiB stripes.
+    let nrows = 20_000usize;
+    let solo_data: Vec<u8> = (0..nrows as i64).flat_map(|v| v.to_le_bytes()).collect();
+    let grp_a: Vec<u8> = (0..nrows as i64)
+        .flat_map(|v| (v * 3).to_le_bytes())
+        .collect();
+    let grp_b: Vec<u8> = (0..nrows as i64)
+        .flat_map(|v| (v * 5).to_le_bytes())
+        .collect();
+
+    let mut opts = ChunkWriteOptions::default();
+    opts.enable_stripe_crcs = true;
+    opts.stripe_shift = Some(16); // 64 KiB stripes
+    let w = write_chunk_to_vec(
+        nrows as u32,
+        vec![
+            ColumnInput::scalar(0, "grp_a", TYPE_I64, grp_a),
+            ColumnInput::scalar(1, "grp_b", TYPE_I64, grp_b),
+            ColumnInput::scalar(2, "solo", TYPE_I64, solo_data).standalone(),
+        ],
+        &opts,
+    )
+    .unwrap();
+
+    let grp = &w.groups[0];
+    let solo = &w.columns[2];
+    assert!(grp.has_stripe_crcs() && grp.frame_count >= 2);
+    assert!(solo.has_stripe_crcs() && solo.frame_count >= 2);
+
+    // Flip 1 byte in stripe 1 (offset 65536 + 16) of both the packed group and standalone column.
+    let mut corrupted = w.bytes.clone();
+    corrupted[grp.data_off as usize + 65_536 + 16] ^= 0x5A;
+    corrupted[solo.data_off as usize + 65_536 + 16] ^= 0x5A;
+
+    let reader = ChunkReaderV2::open_bytes(corrupted, None).unwrap();
+    let grp_layout = reader.fast_fixed_layout("grp_b").unwrap().unwrap();
+    let solo_layout = reader.fast_fixed_layout("solo").unwrap().unwrap();
+
+    // Row 0 sits in intact stripe 0 -> Ok.
+    reader.verify_fast_fixed_row(&grp_layout, 0).unwrap();
+    reader.verify_fast_fixed_row(&solo_layout, 0).unwrap();
+
+    // Row inside stripe 1 (4096 * 16 = 65536 for group; 8192 * 8 = 65536 for solo) -> Corruption.
+    assert!(matches!(
+        reader.verify_fast_fixed_row(&grp_layout, 4096),
+        Err(Ldv2Error::Corruption(_))
+    ));
+    assert!(matches!(
+        reader.verify_fast_fixed_row(&solo_layout, 8192),
+        Err(Ldv2Error::Corruption(_))
+    ));
+
+    // Out-of-bounds row index -> InvalidArgument.
+    assert!(matches!(
+        reader.verify_fast_fixed_row(&solo_layout, nrows),
+        Err(Ldv2Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn test_open_from_dir_spans_invariants_duplicates_bitset_oom_and_zero_dim() {
+    use crate::ldv2::reader::{DirChunkMeta, DirColumnSpec};
+
+    let nrows = 8usize;
+    let a: Vec<u8> = (0..nrows as i64).flat_map(|v| v.to_le_bytes()).collect();
+    let b: Vec<u8> = (0..nrows as i64)
+        .flat_map(|v| (v * 2).to_le_bytes())
+        .collect();
+    let ft: Vec<u8> = vec![0u8; nrows * 2 * 3 * 4];
+    let w = write_chunk_to_vec(
+        nrows as u32,
+        vec![
+            ColumnInput::scalar(0, "p0", TYPE_I64, a.clone()),
+            ColumnInput::scalar(1, "s1", TYPE_I64, b).standalone(),
+            ColumnInput {
+                column_id: 2,
+                name: "ft".into(),
+                payload: ColumnPayload::FixedTensor {
+                    elem_dtype_id: TYPE_F32,
+                    shape: vec![2, 3],
+                    data: ft,
+                },
+                validity: None,
+                codec_id: CODEC_NONE,
+                codec_param: 0,
+                force_standalone: true,
+                explicit_group_id: None,
+                align_4k: false,
+            },
+        ],
+        &ChunkWriteOptions::default(),
+    )
+    .unwrap();
+    let entry = build_base_chunk_dir_entry(&w).unwrap();
+    let meta = DirChunkMeta::from(&entry.header);
+    let base_specs = vec![
+        DirColumnSpec {
+            file_local_column_id: 0,
+            name: "p0".into(),
+            logical_type_id: TYPE_I64,
+            elem_dtype_id: 0,
+            list_depth: 0,
+            shape: vec![],
+            group_id: Some(w.columns[0].group_id),
+            group_field_off: w.columns[0].group_field_off,
+            byte_width: 8,
+        },
+        DirColumnSpec {
+            file_local_column_id: 1,
+            name: "s1".into(),
+            logical_type_id: TYPE_I64,
+            elem_dtype_id: 0,
+            list_depth: 0,
+            shape: vec![],
+            group_id: None,
+            group_field_off: 0,
+            byte_width: 8,
+        },
+        DirColumnSpec {
+            file_local_column_id: 2,
+            name: "ft".into(),
+            logical_type_id: TYPE_FIXED_TENSOR,
+            elem_dtype_id: TYPE_F32,
+            list_depth: 0,
+            shape: vec![2, 3],
+            group_id: None,
+            group_field_off: 0,
+            byte_width: 24,
+        },
+    ];
+
+    // 1. Duplicate column name rejected.
+    let mut dup_name = base_specs.clone();
+    dup_name[1].name = "p0".into();
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(&meta, &entry.spans, &dup_name, vec![], None, false),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // 2. Duplicate file_local_column_id rejected.
+    let mut dup_id = base_specs.clone();
+    dup_id[1].file_local_column_id = 0;
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(&meta, &entry.spans, &dup_id, vec![], None, false),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // 3. Duplicate (SPAN_KIND_COLUMN, id) rejected.
+    let mut dup_col_span = entry.spans.clone();
+    let col_span_clone = *dup_col_span
+        .iter()
+        .find(|s| s.kind == SPAN_KIND_COLUMN && s.id == 1)
+        .unwrap();
+    dup_col_span.push(col_span_clone);
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(&meta, &dup_col_span, &base_specs, vec![], None, false),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // 4. Bitset OOM bomb: striped span claiming frame_count > MAX_FRAME_COUNT rejected before allocation.
+    let mut oom_meta = meta.clone();
+    oom_meta.chunk_bytes = u64::MAX / 2;
+    let mut oom_spans = entry.spans.clone();
+    let s1_pos = oom_spans
+        .iter()
+        .position(|s| s.kind == SPAN_KIND_COLUMN && s.id == 1)
+        .unwrap();
+    oom_spans[s1_pos].flags |= DIR_SPAN_HAS_STRIPE_CRCS;
+    oom_spans[s1_pos].stripe_shift = 16;
+    oom_spans[s1_pos].frame_count = MAX_FRAME_COUNT + 1;
+    oom_spans[s1_pos].data_len = (MAX_FRAME_COUNT as u64 + 1) * 65_536;
+    oom_spans[s1_pos].frame_table_rel_off =
+        oom_spans[s1_pos].data_rel_off + oom_spans[s1_pos].data_len;
+    oom_spans[s1_pos].region_len =
+        oom_spans[s1_pos].frame_table_rel_off + (oom_spans[s1_pos].frame_count as u64) * 4;
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(&oom_meta, &oom_spans, &base_specs, vec![], None, false),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // 5. Zero dimension in TYPE_FIXED_TENSOR shape rejected.
+    let mut zero_dim_specs = base_specs.clone();
+    zero_dim_specs[2].shape = vec![0, 3];
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(
+            &meta,
+            &entry.spans,
+            &zero_dim_specs,
+            vec![],
+            None,
+            false
+        ),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // 6. Mismatched byte_width on PACKED_GROUP_MEMBER rejected.
+    let mut bad_width_specs = base_specs.clone();
+    bad_width_specs[0].byte_width = 4; // TYPE_I64 expects 8
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(
+            &meta,
+            &entry.spans,
+            &bad_width_specs,
+            vec![],
+            None,
+            false
+        ),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // 7. Truncated unframed data_len rejected (prevents slice-bounds panic).
+    let mut trunc_spans = entry.spans.clone();
+    trunc_spans[s1_pos].flags &= !DIR_SPAN_HAS_STRIPE_CRCS;
+    trunc_spans[s1_pos].stripe_shift = 0;
+    trunc_spans[s1_pos].frame_count = 0;
+    trunc_spans[s1_pos].data_len = 4; // < 8 rows * 8 B
+    assert!(matches!(
+        ChunkReaderV2::open_from_dir_spans(&meta, &trunc_spans, &base_specs, vec![], None, false),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // 8. Writer rejects explicit_group_id + non-CODEC_NONE column codec_id.
+    let bad_col = ColumnInput {
+        column_id: 0,
+        name: "g".into(),
+        payload: ColumnPayload::Scalar {
+            logical_type_id: TYPE_I64,
+            data: a,
+        },
+        validity: None,
+        codec_id: CODEC_ZSTD,
+        codec_param: 1,
+        explicit_group_id: Some(0),
+        force_standalone: false,
+        align_4k: false,
+    };
+    let err =
+        write_chunk_to_vec(nrows as u32, vec![bad_col], &ChunkWriteOptions::default()).unwrap_err();
+    assert!(
+        matches!(err, Ldv2Error::InvalidArgument(ref msg) if msg.contains("group_codecs")),
+        "expected InvalidArgument directing to group_codecs, got {err:?}"
+    );
+}
+
+#[test]
+fn test_temporal_array_strict_descriptor_and_all_nan_zone_map() {
+    use crate::ldv2::codecs::compute_scalar_zone_map;
+
+    // ENC_TEMPORAL_ARRAY requires elem_dtype_id == TYPE_BINARY && list_depth == 1.
+    let mut desc = ColumnDescriptor {
+        column_id: 0,
+        name_str_off: 0,
+        name_str_len: 0,
+        encoding_id: ENC_TEMPORAL_ARRAY,
+        logical_type_id: TYPE_TEMPORAL_ARRAY,
+        elem_dtype_id: TYPE_BINARY,
+        codec_id: CODEC_NONE,
+        codec_param: 0,
+        flags: 0,
+        list_depth: 1,
+        shape_ndim: 0,
+        shape_off: 0,
+        group_id: u32::MAX,
+        group_field_off: 0,
+        region_off: 0,
+        region_len: 0,
+        validity_off: 0,
+        validity_len: 0,
+        offsets_off: 0,
+        offsets_len: 0,
+        data_off: 0,
+        data_len: 0,
+        frame_table_off: 0,
+        frame_count: 0,
+        validity_crc32c: 0,
+        offsets_crc32c: 0,
+        frame_table_crc32c: 0,
+        null_count: 0,
+        zone_min: [0u8; 8],
+        zone_max: [0u8; 8],
+        total_elements: 0,
+        uncompressed_bytes: 0,
+        stripe_shift: 0,
+        reserved: [0u8; 15],
+    };
+    assert!(validate_column_type_encoding_combo(&desc).is_ok());
+    desc.list_depth = 0;
+    assert!(matches!(
+        validate_column_type_encoding_combo(&desc),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+    desc.list_depth = 1;
+    desc.elem_dtype_id = TYPE_I32;
+    assert!(matches!(
+        validate_column_type_encoding_combo(&desc),
+        Err(Ldv2Error::InvalidFormat(_))
+    ));
+
+    // All-NaN float column produces canonical NaN zone-map min/max bytes so pruning works accurately.
+    let all_nan_f32: Vec<u8> = [f32::NAN, f32::NAN]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let zm = compute_scalar_zone_map(TYPE_F32, 2, &all_nan_f32, None, false).unwrap();
+    assert_ne!(zm.flags & COL_FLAG_ZONE_HAS_NAN, 0);
+    assert!(f32::from_le_bytes(zm.min[..4].try_into().unwrap()).is_nan());
+    assert!(f32::from_le_bytes(zm.max[..4].try_into().unwrap()).is_nan());
+    assert!(zone_map_can_prune(
+        TYPE_F32,
+        &zm,
+        ZonePredicate::Eq(ZoneValue::F64(0.0))
+    ));
+    assert!(!zone_map_can_prune(
+        TYPE_F32,
+        &zm,
+        ZonePredicate::Ne(ZoneValue::F64(0.0))
+    ));
 }

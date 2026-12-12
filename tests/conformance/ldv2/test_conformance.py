@@ -23,7 +23,15 @@ from litdata._rust import get_rust_module
 
 rs = get_rust_module()
 if rs is None:
-    pytest.skip("litdata._litdata_rs extension is not available", allow_module_level=True)
+    if os.environ.get("LITDATA_USE_RUST", "").strip().lower() in ("0", "false", "no", "off"):
+        pytest.skip(
+            "LDV2 conformance tests skipped because LITDATA_USE_RUST explicitly disables litdata._litdata_rs",
+            allow_module_level=True,
+        )
+    raise RuntimeError(
+        "litdata._litdata_rs extension is not available; LDV2 conformance tests require the compiled Rust extension "
+        "(set LITDATA_USE_RUST=0 to explicitly skip LDV2 conformance tests)."
+    )
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
 

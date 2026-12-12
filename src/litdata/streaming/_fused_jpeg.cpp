@@ -489,24 +489,41 @@ inline void compute_rrc(
     for (int attempt = 0; attempt < 10; ++attempt) {
         double target_area = area * rng.uniform(scale_min, scale_max);
         double aspect = std::exp(rng.uniform(log_rmin, log_rmax));
-        int w = static_cast<int>(std::llround(std::sqrt(target_area * aspect)));
-        int h = static_cast<int>(std::llround(std::sqrt(target_area / aspect)));
-        if (w > 0 && w <= orig_w && h > 0 && h <= orig_h) {
-            cx = rng.randint(0, orig_w - w);
-            cy = rng.randint(0, orig_h - h);
-            cw = w;
-            ch = h;
-            return;
+        double wf = std::sqrt(target_area * aspect);
+        double hf = std::sqrt(target_area / aspect);
+        if (std::isfinite(wf) && wf >= 0.5 && wf <= static_cast<double>(orig_w) + 0.5 &&
+            std::isfinite(hf) && hf >= 0.5 && hf <= static_cast<double>(orig_h) + 0.5) {
+            int w = static_cast<int>(std::llround(wf));
+            int h = static_cast<int>(std::llround(hf));
+            if (w > 0 && w <= orig_w && h > 0 && h <= orig_h) {
+                cx = rng.randint(0, orig_w - w);
+                cy = rng.randint(0, orig_h - h);
+                cw = w;
+                ch = h;
+                return;
+            }
         }
     }
     // Center crop fallback matching torchvision.
     double in_ratio = static_cast<double>(orig_w) / static_cast<double>(orig_h);
     if (in_ratio < ratio_min) {
         cw = orig_w;
-        ch = std::max(1, static_cast<int>(std::llround(cw / ratio_min)));
+        double hf = static_cast<double>(cw) / ratio_min;
+        if (!std::isfinite(hf)) {
+            ch = orig_h;
+        } else {
+            double clamped_h = std::max(1.0, std::min(hf, static_cast<double>(orig_h)));
+            ch = std::max(1, static_cast<int>(std::llround(clamped_h)));
+        }
     } else if (in_ratio > ratio_max) {
         ch = orig_h;
-        cw = std::max(1, static_cast<int>(std::llround(ch * ratio_max)));
+        double wf = static_cast<double>(ch) * ratio_max;
+        if (!std::isfinite(wf)) {
+            cw = orig_w;
+        } else {
+            double clamped_w = std::max(1.0, std::min(wf, static_cast<double>(orig_w)));
+            cw = std::max(1, static_cast<int>(std::llround(clamped_w)));
+        }
     } else {
         cw = orig_w;
         ch = orig_h;
@@ -1328,6 +1345,18 @@ int decode_jpeg_batch_mt(
     if (!g_api_ready.load(std::memory_order_acquire) || count < 0 ||
         (count > 0 && (!jpeg_ptrs || !jpeg_lens || !out_base || !seeds || !rc_out))) {
         return -1;
+    }
+    if (count > 0) {
+        if (out_h <= 0 || out_w <= 0 || out_h > 65535 || out_w > 65535 ||
+            static_cast<uint64_t>(out_h) * static_cast<uint64_t>(out_w) > kMaxImagePixels) {
+            return -1;
+        }
+        const size_t h = static_cast<size_t>(out_h);
+        const size_t w = static_cast<size_t>(out_w);
+        if (count > 1 &&
+            (h > SIZE_MAX / w || h * w > SIZE_MAX / 3 || out_stride < h * w * 3)) {
+            return -1;
+        }
     }
     if (num_threads <= 1 || count <= 4) {
         return decode_jpeg_batch(

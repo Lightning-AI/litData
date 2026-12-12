@@ -356,13 +356,13 @@ pub fn write_chunk_to_vec(
         None => generate_uuid_v4()?,
     };
     let (encrypted, key_id, chunk_keys) = match opts.encryption {
-        Some((kid, dek)) => {
+        Some((kid, ref dek)) => {
             if kid == 0 {
                 return Err(Ldv2Error::InvalidArgument(
                     "encryption key_id must be non-zero".into(),
                 ));
             }
-            (true, kid, Some(ChunkKeys::derive(&dek, chunk_uuid)?))
+            (true, kid, Some(ChunkKeys::derive(dek, chunk_uuid)?))
         }
         None => (false, 0, None),
     };
@@ -386,6 +386,12 @@ pub fn write_chunk_to_vec(
             if col.validity.is_some() {
                 return Err(Ldv2Error::InvalidArgument(format!(
                     "nullable column '{}' cannot be in a ColumnGroup",
+                    col.name
+                )));
+            }
+            if col.codec_id != CODEC_NONE {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "column '{}' in explicit ColumnGroup {explicit} must use codec_id == CODEC_NONE; configure group compression via opts.group_codecs",
                     col.name
                 )));
             }
@@ -2190,14 +2196,14 @@ fn build_column_raw_frames<'a>(
             while first < n {
                 let mut end = first + 1;
                 while end < n && (end - first) < max_rows as usize {
-                    let est = estimate_list_frame_bytes_slices(&levels, first, end + 1, 1);
+                    let est = estimate_list_frame_bytes(&levels, first, end + 1, 1);
                     if est > max_bytes {
                         break;
                     }
                     end += 1;
                 }
                 let rc = end - first;
-                let buf = encode_list_frame_slices(&levels, data, first, end, 1)?;
+                let buf = encode_list_frame(&levels, data, first, end, 1)?;
                 frames.push((first as u32, rc as u32, Cow::Owned(buf)));
                 first = end;
             }
@@ -2266,7 +2272,7 @@ fn build_column_raw_frames<'a>(
 }
 
 fn estimate_list_frame_bytes(
-    levels: &[Vec<u64>],
+    levels: &[impl AsRef<[u64]>],
     start: usize,
     end: usize,
     elem_w: usize,
@@ -2275,23 +2281,7 @@ fn estimate_list_frame_bytes(
     let mut hi = end;
     let mut hdr_u32s = 0usize;
     for lvl in levels {
-        hdr_u32s += (hi - lo) + 1;
-        lo = lvl[lo] as usize;
-        hi = lvl[hi] as usize;
-    }
-    align_up_usize(hdr_u32s * 4, 8).unwrap() + (hi - lo) * elem_w
-}
-
-fn estimate_list_frame_bytes_slices(
-    levels: &[&[u64]],
-    start: usize,
-    end: usize,
-    elem_w: usize,
-) -> usize {
-    let mut lo = start;
-    let mut hi = end;
-    let mut hdr_u32s = 0usize;
-    for lvl in levels {
+        let lvl = lvl.as_ref();
         hdr_u32s += (hi - lo) + 1;
         lo = lvl[lo] as usize;
         hi = lvl[hi] as usize;
@@ -2300,7 +2290,7 @@ fn estimate_list_frame_bytes_slices(
 }
 
 fn encode_list_frame(
-    levels: &[Vec<u64>],
+    levels: &[impl AsRef<[u64]>],
     data: &[u8],
     start: usize,
     end: usize,
@@ -2310,31 +2300,7 @@ fn encode_list_frame(
     let mut hi = end;
     let mut buf = Vec::new();
     for lvl in levels {
-        let base = lvl[lo];
-        for &v in &lvl[lo..=hi] {
-            let rel = u32::try_from(v - base)
-                .map_err(|_| Ldv2Error::InvalidArgument("framed list offset exceeds u32".into()))?;
-            buf.extend_from_slice(&rel.to_le_bytes());
-        }
-        lo = lvl[lo] as usize;
-        hi = lvl[hi] as usize;
-    }
-    pad_to(&mut buf, 8);
-    buf.extend_from_slice(&data[lo * elem_w..hi * elem_w]);
-    Ok(buf)
-}
-
-fn encode_list_frame_slices(
-    levels: &[&[u64]],
-    data: &[u8],
-    start: usize,
-    end: usize,
-    elem_w: usize,
-) -> Ldv2Result<Vec<u8>> {
-    let mut lo = start;
-    let mut hi = end;
-    let mut buf = Vec::new();
-    for lvl in levels {
+        let lvl = lvl.as_ref();
         let base = lvl[lo];
         for &v in &lvl[lo..=hi] {
             let rel = u32::try_from(v - base)

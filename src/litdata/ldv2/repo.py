@@ -765,7 +765,7 @@ class DatasetRepo:
                 store.put_if_not_exists(f"refs/branches/{bname}", ref_bytes, True)
             except rs.Ldv2CasConflictError as exc:
                 raise BranchExistsError(f"Branch {bname!r} was created concurrently") from exc
-            # Write HEAD marker AFTER refs/branches/main (Contract 2 §1!)
+            # Write HEAD marker AFTER refs/branches/main so main is the atomic activation marker
             if bname == "main":
                 head_bytes = json.dumps({"format": "ldv2", "format_version": 1, "default_branch": "main"}).encode(
                     "utf-8"
@@ -900,13 +900,29 @@ class DatasetRepo:
 
         if steps == 0:
             if qualifier == "branch":
-                ref_doc, _ = self._read_branch_ref(base)
-                snap_id = str(ref_doc["snapshot_id"])
-                expected_crc32c = ref_doc.get("snapshot_crc32c")
+                validate_ref_name(base, kind="branch")
+                try:
+                    ref_doc, _ = self._read_branch_ref(base)
+                    if not isinstance(ref_doc, dict) or "snapshot_id" not in ref_doc:
+                        raise VerificationError(f"Corrupt branch ref refs/branches/{base}: missing snapshot_id")
+                    snap_id = str(ref_doc["snapshot_id"])
+                    expected_crc32c = ref_doc.get("snapshot_crc32c")
+                except (BranchNotFoundError, VerificationError):
+                    raise
+                except Exception as exc:
+                    raise VerificationError(f"Corrupt branch ref refs/branches/{base}: {exc}") from exc
             elif qualifier == "tag":
-                ref_doc, _ = self._read_tag_ref(base)
-                snap_id = str(ref_doc["snapshot_id"])
-                expected_crc32c = ref_doc.get("snapshot_crc32c")
+                validate_ref_name(base, kind="tag")
+                try:
+                    ref_doc, _ = self._read_tag_ref(base)
+                    if not isinstance(ref_doc, dict) or "snapshot_id" not in ref_doc:
+                        raise VerificationError(f"Corrupt tag ref refs/tags/{base}: missing snapshot_id")
+                    snap_id = str(ref_doc["snapshot_id"])
+                    expected_crc32c = ref_doc.get("snapshot_crc32c")
+                except (TagNotFoundError, VerificationError):
+                    raise
+                except Exception as exc:
+                    raise VerificationError(f"Corrupt tag ref refs/tags/{base}: {exc}") from exc
             elif qualifier == "snapshot" or SNAPSHOT_ID_RE.match(base):
                 snap_id = base
             else:
@@ -1147,7 +1163,7 @@ class DatasetRepo:
         dry_run: bool = False,
         cooldown_secs: float = 900.0,
     ) -> GcReport:
-        """Runs Contract 2 §3 two-phase server-timestamp GC with strict-order Peterson barrier."""
+        """Runs two-phase server-timestamp GC with a strict-order Peterson barrier."""
         return run_gc(
             self._get_store,
             retention_hours=retention_hours,
@@ -1282,8 +1298,8 @@ class DatasetRepo:
             if isinstance(batch_or_rows, dict):
                 if not batch_or_rows:
                     return
-                first_col = next(iter(batch_or_rows.values()))
-                if hasattr(first_col, "__len__") and len(first_col) == 0:
+                vals = list(batch_or_rows.values())
+                if all(hasattr(v, "__len__") and getattr(v, "ndim", None) != 0 and len(v) == 0 for v in vals):
                     return
             elif not batch_or_rows:
                 return
@@ -1335,13 +1351,16 @@ class DatasetRepo:
         finally:
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
+            flush_err: Exception | None = None
             for st in used_stores:
                 if hasattr(st, "flush_uploads"):
-                    if had_error:
-                        with contextlib.suppress(Exception):
-                            st.flush_uploads()
-                    else:
+                    try:
                         st.flush_uploads()
+                    except Exception as exc:
+                        if flush_err is None:
+                            flush_err = exc
+            if not had_error and flush_err is not None:
+                raise flush_err
 
         return dir_entries, schema_descs, total_rows, []
 
@@ -1351,7 +1370,7 @@ class DatasetRepo:
         if not dir_entries:
             return [], [], [], []
         store = self._get_store()
-        # Estimate entry bytes using Contract 2 §4.2 Rev 10 exact sizes: 104 + 112*spans + 24*zone_maps
+        # Estimate directory entry bytes using exact wire sizes: 104 + 112*spans + 24*zone_maps
         sample = dir_entries[0]
         max_spans = max((len(e.get("spans", [])) for e in dir_entries), default=0)
         omit_spans = max_spans > 64

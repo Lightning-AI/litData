@@ -1053,7 +1053,9 @@ impl PyLdv2OwnedBuffer {
         flags: c_int,
     ) -> PyResult<()> {
         if view.is_null() {
-            return Ok(());
+            return Err(pyo3::exceptions::PyBufferError::new_err(
+                "Py_buffer view is null",
+            ));
         }
         let this = slf.borrow();
         let mut cur = this.state.load(std::sync::atomic::Ordering::Acquire);
@@ -1096,9 +1098,22 @@ impl PyLdv2OwnedBuffer {
     }
 
     #[allow(unsafe_code)]
-    unsafe fn __releasebuffer__(&self, _view: *mut pyo3::ffi::Py_buffer) {
-        self.state
-            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    unsafe fn __releasebuffer__(&self, view: *mut pyo3::ffi::Py_buffer) {
+        if view.is_null() {
+            return;
+        }
+        let mut cur = self.state.load(std::sync::atomic::Ordering::Acquire);
+        while (cur & OWNED_BUF_EXPORT_MASK) > 0 {
+            match self.state.compare_exchange_weak(
+                cur,
+                cur - 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
@@ -1632,6 +1647,9 @@ impl PyChunkReaderV2 {
                 return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
             }
             let (off, len) = self.inner.fast_varlen_span(&bl, r).map_err(to_py_err)?;
+            self.inner
+                .verify_fast_fixed_row(&il, r)
+                .map_err(to_py_err)?;
             slices.push(PyLdv2BufferSlice {
                 backing: backing.clone(),
                 offset: off,
@@ -1717,6 +1735,9 @@ impl PyChunkReaderV2 {
                 return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
             }
             let (off, len) = self.inner.fast_varlen_span(&bl, r).map_err(to_py_err)?;
+            self.inner
+                .verify_fast_fixed_row(&il, r)
+                .map_err(to_py_err)?;
             let lo = il.base_off + r * il.row_stride;
             let lbl = i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap());
             staged.push((off, len, lbl));
@@ -1880,6 +1901,7 @@ impl PyChunkReaderV2 {
                     return Err(Ldv2Error::InvalidArgument(format!("row {r} >= {num_rows}")));
                 }
                 let (off, len) = inner.fast_varlen_span(&bl, r)?;
+                inner.verify_fast_fixed_row(&il, r)?;
                 let lo = il.base_off + r * il.row_stride;
                 let lbl = i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap());
                 staged.push((off, len, lbl));
@@ -2052,6 +2074,9 @@ impl PyChunkReaderV2 {
             if r >= num_rows {
                 return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
             }
+            self.inner
+                .verify_fast_fixed_row(&idl, r)
+                .map_err(to_py_err)?;
             let io = idl.base_off + r * idl.row_stride;
             let id_val = i64::from_le_bytes(raw[io..io + 8].try_into().unwrap());
             let (toff, tlen) = self.inner.fast_varlen_span(&tl, r).map_err(to_py_err)?;
@@ -2189,6 +2214,7 @@ impl PyChunkReaderV2 {
                 d.set_item(k, PyString::new(py, s))?;
             }
             for (k, il) in &ilayouts {
+                self.inner.verify_fast_fixed_row(il, r).map_err(to_py_err)?;
                 let off = il.base_off + r * il.row_stride;
                 let v = i64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
                 d.set_item(k, v)?;

@@ -43,6 +43,60 @@ fn cache_key_hash16(bytes: &[u8]) -> [u8; 16] {
     out
 }
 
+/// Atomically renames `tmp` onto `dst`, retrying transient Windows sharing/access conflicts
+/// (`ERROR_ACCESS_DENIED`=5, `ERROR_SHARING_VIOLATION`=32, `ERROR_LOCK_VIOLATION`=33) and
+/// `AlreadyExists` replace races within a single bounded retry loop.
+pub(crate) fn atomic_rename_replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let is_transient = |e: &std::io::Error| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
+            ) || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+        };
+        let mut last_err = None;
+        for attempt in 0..8u32 {
+            match fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match fs::remove_file(dst) {
+                        Ok(()) => {}
+                        Err(re) if re.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(re) if is_transient(&re) => {
+                            last_err = Some(re);
+                            std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+                            continue;
+                        }
+                        Err(re) => return Err(re),
+                    }
+                    match fs::rename(tmp, dst) {
+                        Ok(()) => return Ok(()),
+                        Err(re)
+                            if re.kind() == std::io::ErrorKind::AlreadyExists
+                                || is_transient(&re) =>
+                        {
+                            last_err = Some(re);
+                            std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+                        }
+                        Err(re) => return Err(re),
+                    }
+                }
+                Err(e) if is_transient(&e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, dst)
+    }
+}
+
 pub const CACHE_FOOTER_MAGIC: [u8; 4] = *b"LDCB";
 pub const CACHE_FOOTER_VER_FLAGS: u32 = 1;
 pub const CACHE_FOOTER_SIZE: usize = 16;
@@ -375,41 +429,7 @@ impl NodeCache {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
-        let rename_res = {
-            #[cfg(windows)]
-            {
-                let mut last_err = None;
-                let mut ok = false;
-                for attempt in 0..8u32 {
-                    match fs::rename(&tmp_path, path) {
-                        Ok(()) => {
-                            ok = true;
-                            break;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                            last_err = Some(e);
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                10 * (attempt as u64 + 1),
-                            ));
-                        }
-                        Err(e) => {
-                            last_err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    Ok(())
-                } else {
-                    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                fs::rename(&tmp_path, path)
-            }
-        };
-        if let Err(e) = rename_res {
+        if let Err(e) = atomic_rename_replace(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }

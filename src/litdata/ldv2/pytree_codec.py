@@ -595,11 +595,23 @@ def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
             )
     out = dict(da)
     out["col_codecs"] = merged_codecs
+    if da.get("col_codecs_by_uuid") or db.get("col_codecs_by_uuid"):
+        merged_by_uuid = dict(da.get("col_codecs_by_uuid") or {})
+        for cu, codec in (db.get("col_codecs_by_uuid") or {}).items():
+            existing = merged_by_uuid.get(cu)
+            if existing is None:
+                merged_by_uuid[cu] = codec
+            elif existing != codec:
+                raise ValueError(
+                    "The config isn't consistent between chunks: "
+                    f"Incompatible column codec for column_uuid {cu!r} across workers: {existing!r} vs {codec!r}"
+                )
+        out["col_codecs_by_uuid"] = merged_by_uuid
     return json.dumps(out, separators=(",", ":"), sort_keys=True)
 
 
 def bind_pytree_spec_column_uuids(pytree_spec_json: str | None, columns: list[dict[str, Any]]) -> str:
-    """Attach immutable ``column_uuid`` bindings to ``pytree_spec_json`` (Contract 2 §4.1 / D4)
+    """Attach immutable ``column_uuid`` bindings to ``pytree_spec_json``
     so ``rename_columns()`` never breaks PyTree / torch codec lookups.
     """
     if not pytree_spec_json or pytree_spec_json == "{}":

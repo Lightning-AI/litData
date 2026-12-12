@@ -27,7 +27,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ldv2::cache::NodeCache;
+use crate::ldv2::cache::{atomic_rename_replace, NodeCache};
 use crate::ldv2::crypto::KeyRing;
 use crate::ldv2::format::{
     generate_uuid_v4, uuid_to_hex, FileTrailer, Ldv2Error, Ldv2Result, FILE_HEADER_SIZE,
@@ -503,41 +503,7 @@ impl LocalPosixStore {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        let rename_res = {
-            #[cfg(windows)]
-            {
-                let mut last_err = None;
-                let mut ok = false;
-                for attempt in 0..8u32 {
-                    match fs::rename(&tmp, &dest) {
-                        Ok(()) => {
-                            ok = true;
-                            break;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                            last_err = Some(e);
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                10 * (attempt as u64 + 1),
-                            ));
-                        }
-                        Err(e) => {
-                            last_err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    Ok(())
-                } else {
-                    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                fs::rename(&tmp, &dest)
-            }
-        };
-        if let Err(e) = rename_res {
+        if let Err(e) = atomic_rename_replace(&tmp, &dest) {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
@@ -681,11 +647,7 @@ impl LocalPosixStore {
         } else {
             let p = self.root.join(clean_prefix);
             self.verify_containment(&p)?;
-            if p.is_dir() {
-                p
-            } else {
-                p.parent().unwrap_or(&self.root).to_path_buf()
-            }
+            p.parent().unwrap_or(&self.root).to_path_buf()
         };
         self.verify_containment(&search_root)?;
         if !search_root.is_dir() {
@@ -746,6 +708,19 @@ impl LocalPosixStore {
 // =============================================================================
 // Cloud ObjectStore Implementation (Apache Arrow object_store crate)
 // =============================================================================
+
+#[cfg(feature = "cloud")]
+fn non_empty_env(vars: &[&str]) -> Option<String> {
+    for &name in vars {
+        if let Ok(val) = std::env::var(name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
 
 #[cfg(feature = "cloud")]
 fn shared_memory_store(bucket: &str) -> Arc<object_store::memory::InMemory> {
@@ -902,17 +877,9 @@ impl CloudObjectStore {
             normalized_uri = format!("s3://{rest}");
             opts.entry("region".into()).or_insert_with(|| "auto".into());
             if !opts.contains_key("endpoint") && !opts.contains_key("aws_endpoint") {
-                if let Some(ep) = std::env::var("R2_ENDPOINT_URL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(ep) = non_empty_env(&["R2_ENDPOINT_URL"]) {
                     opts.insert("endpoint".into(), ep);
-                } else if let Some(acc) = std::env::var("CLOUDFLARE_ACCOUNT_ID")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
+                } else if let Some(acc) = non_empty_env(&["CLOUDFLARE_ACCOUNT_ID"]) {
                     opts.insert(
                         "endpoint".into(),
                         format!("https://{acc}.r2.cloudflarestorage.com"),
@@ -928,17 +895,13 @@ impl CloudObjectStore {
                     .or_insert_with(|| "true".into());
             }
             if !opts.contains_key("aws_access_key_id") {
-                if let Ok(k) = std::env::var("R2_ACCESS_KEY_ID").map(|s| s.trim().to_string()) {
-                    if !k.is_empty() {
-                        opts.insert("aws_access_key_id".into(), k);
-                    }
+                if let Some(k) = non_empty_env(&["R2_ACCESS_KEY_ID"]) {
+                    opts.insert("aws_access_key_id".into(), k);
                 }
             }
             if !opts.contains_key("aws_secret_access_key") {
-                if let Ok(s) = std::env::var("R2_SECRET_ACCESS_KEY").map(|s| s.trim().to_string()) {
-                    if !s.is_empty() {
-                        opts.insert("aws_secret_access_key".into(), s);
-                    }
+                if let Some(s) = non_empty_env(&["R2_SECRET_ACCESS_KEY"]) {
+                    opts.insert("aws_secret_access_key".into(), s);
                 }
             }
             // R2 natively supports S3 conditional PutObject (`If-None-Match` / `If-Match`)
@@ -947,32 +910,23 @@ impl CloudObjectStore {
         } else if normalized_uri.starts_with("s3://") {
             // Forward standard & Lightning Studio S3/R2 endpoint env vars when not explicitly passed.
             if !opts.contains_key("endpoint") && !opts.contains_key("aws_endpoint") {
-                if let Ok(ep) = std::env::var("S3_ENDPOINT")
-                    .or_else(|_| std::env::var("AWS_ENDPOINT_URL_S3"))
-                    .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
+                if let Some(ep) =
+                    non_empty_env(&["S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"])
                 {
-                    let ep = ep.trim().to_string();
-                    if !ep.is_empty() {
-                        if ep.starts_with("http://") {
-                            opts.entry("allow_http".into())
-                                .or_insert_with(|| "true".into());
-                        }
-                        if !ep.contains("amazonaws.com") {
-                            opts.entry("virtual_hosted_style_request".into())
-                                .or_insert_with(|| "false".into());
-                        }
-                        opts.insert("endpoint".into(), ep);
+                    if ep.starts_with("http://") {
+                        opts.entry("allow_http".into())
+                            .or_insert_with(|| "true".into());
                     }
+                    if !ep.contains("amazonaws.com") {
+                        opts.entry("virtual_hosted_style_request".into())
+                            .or_insert_with(|| "false".into());
+                    }
+                    opts.insert("endpoint".into(), ep);
                 }
             }
             if !opts.contains_key("region") && !opts.contains_key("aws_region") {
-                if let Ok(reg) =
-                    std::env::var("AWS_REGION").or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-                {
-                    let reg = reg.trim().to_string();
-                    if !reg.is_empty() {
-                        opts.insert("region".into(), reg);
-                    }
+                if let Some(reg) = non_empty_env(&["AWS_REGION", "AWS_DEFAULT_REGION"]) {
+                    opts.insert("region".into(), reg);
                 } else if opts
                     .get("endpoint")
                     .or_else(|| opts.get("aws_endpoint"))
@@ -1449,19 +1403,22 @@ impl CloudObjectStore {
                 }
             }
         }
-        if let Ok(ep) = std::env::var("AWS_ENDPOINT_URL") {
-            if ep.starts_with("http://") || ep.starts_with("https://") {
-                return Some(ep);
-            }
-        }
         if self.normalized_uri.starts_with("s3://") || self.normalized_uri.starts_with("s3a://") {
+            if let Some(ep) =
+                non_empty_env(&["S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"])
+            {
+                if ep.starts_with("http://") || ep.starts_with("https://") {
+                    return Some(ep);
+                }
+            }
             let region = self
                 .opts
                 .get("region")
                 .or_else(|| self.opts.get("aws_region"))
-                .cloned()
-                .or_else(|| std::env::var("AWS_REGION").ok())
-                .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| non_empty_env(&["AWS_REGION", "AWS_DEFAULT_REGION"]))
                 .unwrap_or_else(|| "us-east-1".to_string());
             return Some(format!("https://s3.{region}.amazonaws.com/"));
         }
@@ -1476,8 +1433,10 @@ impl CloudObjectStore {
                 .opts
                 .get("account_name")
                 .or_else(|| self.opts.get("azure_storage_account_name"))
-                .cloned()
-                .or_else(|| std::env::var("AZURE_STORAGE_ACCOUNT_NAME").ok())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| non_empty_env(&["AZURE_STORAGE_ACCOUNT_NAME"]))
             {
                 return Some(format!("https://{acct}.blob.core.windows.net/"));
             }
@@ -1760,6 +1719,10 @@ impl Ldv2Store {
         key_ring: Option<&KeyRing>,
         require_encryption: bool,
     ) -> Ldv2Result<Option<ChunkReaderV2>> {
+        let should_evict = |err: &Ldv2Error| {
+            matches!(err, Ldv2Error::Corruption(_) | Ldv2Error::InvalidFormat(_))
+                || (key_ring.is_some() && matches!(err, Ldv2Error::Crypto(_)))
+        };
         if let Some((mmap, payload_len)) = cache.try_mmap_verified_entry(cache_key)? {
             match ChunkReaderV2::open_mmap_slice_with_options(
                 mmap,
@@ -1768,8 +1731,8 @@ impl Ldv2Store {
                 require_encryption,
             ) {
                 Ok(reader) => return Ok(Some(reader)),
-                Err(Ldv2Error::Corruption(_)) | Err(Ldv2Error::InvalidFormat(_)) => {
-                    // Corrupt cached file detected by Header/Footer CRC -> evict & fall back to remote.
+                Err(ref e) if should_evict(e) => {
+                    // Corrupt cached file detected by Header/Footer CRC or HMAC -> evict & fall back to remote.
                     cache.remove_exact(cache_key);
                     return Ok(None);
                 }
@@ -1777,9 +1740,14 @@ impl Ldv2Store {
             }
         }
         if let Some(full) = cache.try_get_exact(cache_key)? {
-            let reader =
-                ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption)?;
-            return Ok(Some(reader));
+            match ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption) {
+                Ok(reader) => return Ok(Some(reader)),
+                Err(ref e) if should_evict(e) => {
+                    cache.remove_exact(cache_key);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(None)
     }
@@ -2152,95 +2120,155 @@ impl Ldv2Store {
         let mut bytes_fetched: u64 = prior_bytes_fetched;
         let mut http_reqs: usize = prior_http_reqs;
 
-        let cached_hdr = match &self.cache {
-            Some(cache) => cache.try_get_exact(&hdr_cache_key)?,
-            None => None,
+        let (hdr_bytes, tail_off, tail_bytes, header_reader) = {
+            let mut use_hdr_cache = true;
+            loop {
+                let mut hdr_from_cache = false;
+                let mut hdr_fetched_from_remote = false;
+                let cached_hdr = if use_hdr_cache {
+                    match &self.cache {
+                        Some(cache) => cache.try_get_exact(&hdr_cache_key)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let (hdr_bytes, mut tail_off, mut tail_bytes) = match cached_hdr {
+                    Some(packed) if packed.len() >= FILE_HEADER_SIZE + 8 => {
+                        let t_off = u64::from_le_bytes(
+                            packed[FILE_HEADER_SIZE..FILE_HEADER_SIZE + 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let tail_len = (packed.len() - FILE_HEADER_SIZE - 8) as u64;
+                        if t_off.checked_add(tail_len) == Some(chunk_bytes) {
+                            let pb = Bytes::from(packed);
+                            hdr_from_cache = true;
+                            (
+                                pb.slice(..FILE_HEADER_SIZE),
+                                t_off,
+                                pb.slice(FILE_HEADER_SIZE + 8..),
+                            )
+                        } else {
+                            if let Some(cache) = &self.cache {
+                                cache.remove_exact(&hdr_cache_key);
+                            }
+                            let fetched =
+                                self.fetch_header_and_tail(rel, tail_start, chunk_bytes)?;
+                            bytes_fetched += fetched.bytes_fetched;
+                            http_reqs += fetched.http_reqs;
+                            hdr_fetched_from_remote = true;
+                            (fetched.hdr_bytes, fetched.tail_off, fetched.tail_bytes)
+                        }
+                    }
+                    Some(_) => {
+                        if let Some(cache) = &self.cache {
+                            cache.remove_exact(&hdr_cache_key);
+                        }
+                        let fetched = self.fetch_header_and_tail(rel, tail_start, chunk_bytes)?;
+                        bytes_fetched += fetched.bytes_fetched;
+                        http_reqs += fetched.http_reqs;
+                        hdr_fetched_from_remote = true;
+                        (fetched.hdr_bytes, fetched.tail_off, fetched.tail_bytes)
+                    }
+                    None => {
+                        let fetched = self.fetch_header_and_tail(rel, tail_start, chunk_bytes)?;
+                        bytes_fetched += fetched.bytes_fetched;
+                        http_reqs += fetched.http_reqs;
+                        hdr_fetched_from_remote = true;
+                        (fetched.hdr_bytes, fetched.tail_off, fetched.tail_bytes)
+                    }
+                };
+
+                let open_res: Ldv2Result<ChunkReaderV2> = (|| {
+                    if hdr_bytes.len() != FILE_HEADER_SIZE {
+                        return Err(Ldv2Error::InvalidFormat(format!(
+                            "short chunk header: got {} bytes, expected {FILE_HEADER_SIZE}",
+                            hdr_bytes.len()
+                        )));
+                    }
+
+                    // Ensure complete footer is inside `tail_bytes` (only triggers when footer > TAIL_PROBE).
+                    if tail_bytes.len() >= FILE_TRAILER_SIZE {
+                        let trailer = FileTrailer::from_le_bytes(
+                            &tail_bytes[tail_bytes.len() - FILE_TRAILER_SIZE..],
+                        )?;
+                        let tail_overhead = if trailer.has_auth_tag() {
+                            (FILE_TRAILER_SIZE + FOOTER_AUTH_TAG_SIZE) as u64
+                        } else {
+                            FILE_TRAILER_SIZE as u64
+                        };
+                        let footer_len = trailer.footer_len as u64;
+                        if footer_len > MAX_FOOTER_BYTES {
+                            return Err(Ldv2Error::InvalidFormat(format!(
+                                "chunk footer_len {footer_len} exceeds safety cap {MAX_FOOTER_BYTES}"
+                            )));
+                        }
+                        let needed_footer_off = chunk_bytes
+                            .checked_sub(tail_overhead)
+                            .and_then(|v| v.checked_sub(footer_len))
+                            .ok_or_else(|| {
+                                Ldv2Error::InvalidFormat(
+                                    "chunk trailer footer_len exceeds chunk_bytes".into(),
+                                )
+                            })?;
+                        if needed_footer_off < FILE_HEADER_SIZE as u64 {
+                            return Err(Ldv2Error::InvalidFormat(
+                                "chunk footer overlaps 64-byte FileHeader".into(),
+                            ));
+                        }
+                        if needed_footer_off < tail_off {
+                            let extra = self.get_range(rel, needed_footer_off, tail_off)?;
+                            bytes_fetched += extra.len() as u64;
+                            http_reqs += 1;
+                            hdr_fetched_from_remote = true;
+                            let mut combined = Vec::with_capacity(extra.len() + tail_bytes.len());
+                            combined.extend_from_slice(&extra);
+                            combined.extend_from_slice(&tail_bytes);
+                            tail_off = needed_footer_off;
+                            tail_bytes = Bytes::from(combined);
+                        }
+                    }
+
+                    // Validate FileHeader + FileTrailer + Footer CRC32C / HMAC-SHA256 + require_encryption
+                    // BEFORE persisting `hdr:{cache_key}` in NodeCache (prevents remote cache poisoning!).
+                    ChunkReaderV2::open_sparse_bytes_with_options(
+                        chunk_bytes,
+                        vec![(0, hdr_bytes.clone()), (tail_off, tail_bytes.clone())],
+                        key_ring,
+                        require_encryption,
+                    )
+                })();
+
+                match open_res {
+                    Ok(header_reader) => {
+                        if hdr_fetched_from_remote {
+                            if let Some(cache) = &self.cache {
+                                let mut packed =
+                                    Vec::with_capacity(FILE_HEADER_SIZE + 8 + tail_bytes.len());
+                                packed.extend_from_slice(&hdr_bytes);
+                                packed.extend_from_slice(&tail_off.to_le_bytes());
+                                packed.extend_from_slice(&tail_bytes);
+                                let _ = cache.put_verified_exact(&hdr_cache_key, &packed);
+                            }
+                        }
+                        break (hdr_bytes, tail_off, tail_bytes, header_reader);
+                    }
+                    Err(
+                        Ldv2Error::Corruption(_)
+                        | Ldv2Error::Crypto(_)
+                        | Ldv2Error::InvalidFormat(_),
+                    ) if hdr_from_cache => {
+                        if let Some(cache) = &self.cache {
+                            cache.remove_exact(&hdr_cache_key);
+                        }
+                        use_hdr_cache = false;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         };
-        let (hdr_bytes, mut tail_off, mut tail_bytes) = match cached_hdr {
-            Some(packed) if packed.len() >= FILE_HEADER_SIZE + 8 => {
-                let t_off = u64::from_le_bytes(
-                    packed[FILE_HEADER_SIZE..FILE_HEADER_SIZE + 8]
-                        .try_into()
-                        .unwrap(),
-                );
-                let pb = Bytes::from(packed);
-                (
-                    pb.slice(..FILE_HEADER_SIZE),
-                    t_off,
-                    pb.slice(FILE_HEADER_SIZE + 8..),
-                )
-            }
-            _ => {
-                let fetched = self.fetch_header_and_tail(rel, tail_start, chunk_bytes)?;
-                bytes_fetched += fetched.bytes_fetched;
-                http_reqs += fetched.http_reqs;
-                (fetched.hdr_bytes, fetched.tail_off, fetched.tail_bytes)
-            }
-        };
-
-        if hdr_bytes.len() != FILE_HEADER_SIZE {
-            return Err(Ldv2Error::InvalidFormat(format!(
-                "short chunk header: got {} bytes, expected {FILE_HEADER_SIZE}",
-                hdr_bytes.len()
-            )));
-        }
-
-        // Ensure complete footer is inside `tail_bytes` (only triggers when footer > TAIL_PROBE).
-        if tail_bytes.len() >= FILE_TRAILER_SIZE {
-            let trailer =
-                FileTrailer::from_le_bytes(&tail_bytes[tail_bytes.len() - FILE_TRAILER_SIZE..])?;
-            let tail_overhead = if trailer.has_auth_tag() {
-                (FILE_TRAILER_SIZE + FOOTER_AUTH_TAG_SIZE) as u64
-            } else {
-                FILE_TRAILER_SIZE as u64
-            };
-            let footer_len = trailer.footer_len as u64;
-            if footer_len > MAX_FOOTER_BYTES {
-                return Err(Ldv2Error::InvalidFormat(format!(
-                    "chunk footer_len {footer_len} exceeds safety cap {MAX_FOOTER_BYTES}"
-                )));
-            }
-            let needed_footer_off = chunk_bytes
-                .checked_sub(tail_overhead)
-                .and_then(|v| v.checked_sub(footer_len))
-                .ok_or_else(|| {
-                    Ldv2Error::InvalidFormat("chunk trailer footer_len exceeds chunk_bytes".into())
-                })?;
-            if needed_footer_off < FILE_HEADER_SIZE as u64 {
-                return Err(Ldv2Error::InvalidFormat(
-                    "chunk footer overlaps 64-byte FileHeader".into(),
-                ));
-            }
-            if needed_footer_off < tail_off {
-                let extra = self.get_range(rel, needed_footer_off, tail_off)?;
-                bytes_fetched += extra.len() as u64;
-                http_reqs += 1;
-                let mut combined = Vec::with_capacity(extra.len() + tail_bytes.len());
-                combined.extend_from_slice(&extra);
-                combined.extend_from_slice(&tail_bytes);
-                tail_off = needed_footer_off;
-                tail_bytes = Bytes::from(combined);
-            }
-        }
-
-        // Validate FileHeader + FileTrailer + Footer CRC32C / HMAC-SHA256 + require_encryption
-        // BEFORE persisting `hdr:{cache_key}` in NodeCache (prevents remote cache poisoning!).
-        let header_reader = ChunkReaderV2::open_sparse_bytes_with_options(
-            chunk_bytes,
-            vec![(0, hdr_bytes.clone()), (tail_off, tail_bytes.clone())],
-            key_ring,
-            require_encryption,
-        )?;
-
-        if bytes_fetched > 0 {
-            if let Some(cache) = &self.cache {
-                let mut packed = Vec::with_capacity(FILE_HEADER_SIZE + 8 + tail_bytes.len());
-                packed.extend_from_slice(&hdr_bytes);
-                packed.extend_from_slice(&tail_off.to_le_bytes());
-                packed.extend_from_slice(&tail_bytes);
-                let _ = cache.put_verified_exact(&hdr_cache_key, &packed);
-            }
-        }
 
         // Resolve requested column indices against the parsed footer schema by column_id (flid) or name.
         let mut resolved_indices = Vec::with_capacity(col_flids.len());
@@ -2275,56 +2303,82 @@ impl Ldv2Store {
         }
 
         // Sparse column projection -> fetch ONLY coalesced needed byte ranges (zero-copy Bytes)!
-        let mut segments = Vec::with_capacity(2 + plan.ranges.len());
-        segments.push((0u64, hdr_bytes));
-        segments.push((tail_off, tail_bytes));
-        let mut unverified_spans: Vec<(String, Bytes)> = Vec::new();
+        let mut use_span_cache = true;
+        loop {
+            let mut segments = Vec::with_capacity(2 + plan.ranges.len());
+            segments.push((0u64, hdr_bytes.clone()));
+            segments.push((tail_off, tail_bytes.clone()));
+            let mut unverified_spans: Vec<(String, Bytes)> = Vec::new();
+            let mut cached_span_keys: Vec<String> = Vec::new();
 
-        if let Some(cache) = &self.cache {
-            let mut misses: Vec<ByteRange> = Vec::new();
-            let mut hit_segs: Vec<(u64, Bytes)> = Vec::new();
-            for r in &plan.ranges {
-                let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
-                if let Some(hit) = cache.try_get_exact(&sk)? {
-                    hit_segs.push((r.start, Bytes::from(hit)));
-                } else {
+            if let Some(cache) = &self.cache {
+                let mut misses: Vec<ByteRange> = Vec::new();
+                let mut hit_segs: Vec<(u64, Bytes)> = Vec::new();
+                for r in &plan.ranges {
+                    let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
+                    if use_span_cache {
+                        if let Some(hit) = cache.try_get_exact(&sk)? {
+                            if hit.len() as u64 == r.end.saturating_sub(r.start) {
+                                cached_span_keys.push(sk);
+                                hit_segs.push((r.start, Bytes::from(hit)));
+                                continue;
+                            }
+                            cache.remove_exact(&sk);
+                        }
+                    }
                     misses.push(*r);
                 }
-            }
-            segments.extend(hit_segs);
-            if !misses.is_empty() {
-                let fetched_bufs = self.get_ranges_bytes(rel, &misses)?;
-                http_reqs += misses.len();
-                for (r, buf) in misses.into_iter().zip(fetched_bufs) {
+                segments.extend(hit_segs);
+                if !misses.is_empty() {
+                    let fetched_bufs = self.get_ranges_bytes(rel, &misses)?;
+                    http_reqs += misses.len();
+                    for (r, buf) in misses.into_iter().zip(fetched_bufs) {
+                        bytes_fetched += buf.len() as u64;
+                        let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
+                        unverified_spans.push((sk, buf.clone()));
+                        segments.push((r.start, buf));
+                    }
+                }
+            } else {
+                let fetched_bufs = self.get_ranges_bytes(rel, &plan.ranges)?;
+                http_reqs += plan.ranges.len();
+                for (r, buf) in plan.ranges.iter().zip(fetched_bufs) {
                     bytes_fetched += buf.len() as u64;
-                    let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
-                    unverified_spans.push((sk, buf.clone()));
                     segments.push((r.start, buf));
                 }
             }
-        } else {
-            let fetched_bufs = self.get_ranges_bytes(rel, &plan.ranges)?;
-            http_reqs += plan.ranges.len();
-            for (r, buf) in plan.ranges.into_iter().zip(fetched_bufs) {
-                bytes_fetched += buf.len() as u64;
-                segments.push((r.start, buf));
-            }
-        }
 
-        let sparse_reader = ChunkReaderV2::open_sparse_bytes_with_options(
-            chunk_bytes,
-            segments,
-            key_ring,
-            require_encryption,
-        )?;
-        // Decode & verify ALL stripe/frame CRCs and AES-GCM tags BEFORE persisting spans into NodeCache!
-        let cols = decode_from_reader(&sparse_reader)?;
-        if let Some(cache) = &self.cache {
-            for (sk, buf) in unverified_spans {
-                let _ = cache.put_verified_exact(&sk, &buf);
+            // Decode & verify ALL stripe/frame CRCs and AES-GCM tags BEFORE persisting spans into NodeCache!
+            let decode_res = ChunkReaderV2::open_sparse_bytes_with_options(
+                chunk_bytes,
+                segments,
+                key_ring,
+                require_encryption,
+            )
+            .and_then(|sparse_reader| decode_from_reader(&sparse_reader));
+
+            match decode_res {
+                Ok(cols) => {
+                    if let Some(cache) = &self.cache {
+                        for (sk, buf) in unverified_spans {
+                            let _ = cache.put_verified_exact(&sk, &buf);
+                        }
+                    }
+                    return Ok((cols, bytes_fetched, http_reqs));
+                }
+                Err(
+                    Ldv2Error::Corruption(_) | Ldv2Error::Crypto(_) | Ldv2Error::InvalidFormat(_),
+                ) if use_span_cache && !cached_span_keys.is_empty() => {
+                    if let Some(cache) = &self.cache {
+                        for sk in &cached_span_keys {
+                            cache.remove_exact(sk);
+                        }
+                    }
+                    use_span_cache = false;
+                }
+                Err(e) => return Err(e),
             }
         }
-        Ok((cols, bytes_fetched, http_reqs))
     }
 
     /// Contract 3 §1.2 TRUE Zero-Footer 1-RTT/2-RTT Remote Column Projection (Rev 10 M2/D5):
@@ -3153,7 +3207,7 @@ impl Ldv2AsyncUploader {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     guard.reserved = guard.reserved.saturating_sub(1);
-                    self.uploader.slot_cv.notify_one();
+                    self.uploader.slot_cv.notify_all();
                 }
             }
         }
@@ -3204,7 +3258,7 @@ impl Ldv2AsyncUploader {
         guard.reserved = guard.reserved.saturating_sub(1);
         reserve.armed = false;
         guard.handles.push_back(handle);
-        self.slot_cv.notify_one();
+        self.slot_cv.notify_all();
         Ok(())
     }
 
@@ -3230,17 +3284,25 @@ impl Ldv2AsyncUploader {
         if std::process::id() != self.owner_pid {
             return Ok(());
         }
-        let handles: Vec<UploadHandle> = {
-            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            let drained = guard.handles.drain(..).collect();
-            self.slot_cv.notify_all();
-            drained
-        };
         let mut first_err: Option<Ldv2Error> = None;
-        for h in handles {
-            if let Err(e) = Self::join_one(h) {
-                if first_err.is_none() {
-                    first_err = Some(e);
+        loop {
+            let handles: Vec<UploadHandle> = {
+                let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.handles.is_empty() && guard.reserved > 0 {
+                    guard = self.slot_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if guard.handles.is_empty() && guard.reserved == 0 {
+                    break;
+                }
+                let drained = guard.handles.drain(..).collect();
+                self.slot_cv.notify_all();
+                drained
+            };
+            for h in handles {
+                if let Err(e) = Self::join_one(h) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }

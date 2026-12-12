@@ -298,7 +298,7 @@ class V2ChunkSink:
 
         chunk_uuid = uuid.uuid4().hex
         w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": chunk_uuid}
-        dek = self._dek_map[self._key_id] if (self._key_id and self._dek_map) else None
+        dek = self._dek_map[self._key_id] if (self._key_id is not None and self._dek_map) else None
         if self._key_id is not None:
             w_opts["key_id"] = self._key_id
         if self._pytree_spec_json and self._pytree_spec_json != "{}":
@@ -563,8 +563,14 @@ def cleanup_v2_staging(
     cache_dir: str | None = None,
     run_id: str,
     storage_options: dict[str, Any] | None = None,
+    node_rank: int | None = None,
 ) -> None:
-    """Clear stale LDV2 staging artifacts under ``staging/<run_id>/`` before a fresh run starts."""
+    """Clear stale LDV2 staging artifacts under ``staging/<run_id>/`` before a fresh run starts.
+
+    When ``node_rank`` is set, only removes artifacts owned by that node
+    (``staging/<run_id>/node-{node_rank:04d}-*`` and ``staging/<run_id>/node-{node_rank:04d}.ready``)
+    so concurrent peer nodes in multi-node runs never wipe each other's files.
+    """
     from litdata.ldv2.repo import DatasetRepo
 
     target_dir = _resolve_v2_target(output_dir, cache_dir)
@@ -576,6 +582,11 @@ def cleanup_v2_staging(
     except FileNotFoundError:
         return
     keys = [str(it["path"]) for it in listed if it.get("path")]
+    if node_rank is not None:
+        nr = int(node_rank)
+        node_worker_prefix = f"{prefix}node-{nr:04d}-"
+        node_ready_key = f"{prefix}node-{nr:04d}.ready"
+        keys = [k for k in keys if k.startswith(node_worker_prefix) or k == node_ready_key]
     if not keys:
         return
     if len(keys) > 1 and hasattr(store, "delete_many"):
@@ -585,7 +596,7 @@ def cleanup_v2_staging(
         for rel_key in keys:
             with contextlib.suppress(OSError, FileNotFoundError):
                 store.delete(rel_key)
-    if store.is_local() and target_dir.path:
+    if node_rank is None and store.is_local() and target_dir.path:
         with contextlib.suppress(OSError):
             os.rmdir(os.path.join(target_dir.path, prefix.rstrip("/")))
 

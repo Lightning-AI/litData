@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import atexit
+import collections
 import contextlib
 import ctypes
 import errno
@@ -75,14 +76,29 @@ _NATIVE_LIB: ctypes.CDLL | None = None
 _NATIVE_INFO: dict[str, Any] = dict(_EMPTY_BACKEND_INFO)
 
 _FORK_GEN = 0
+_FORK_RESET_LOCK = threading.Lock()
+_LIVE_DECODERS_LOCK = threading.Lock()
+_LIVE_DECODERS: weakref.WeakSet[FusedJPEGDecoder] = weakref.WeakSet()
 
 
 def _on_fork_child() -> None:
-    global _FORK_GEN, _NATIVE_LOCK
+    global _FORK_GEN, _NATIVE_LOCK, _FORK_RESET_LOCK, _LIVE_DECODERS_LOCK
     _FORK_GEN += 1
     _NATIVE_LOCK = threading.Lock()
+    _FORK_RESET_LOCK = threading.Lock()
+    _LIVE_DECODERS_LOCK = threading.Lock()
     if "FusedJPEGDecoder" in globals():
         FusedJPEGDecoder._CLONE_LOCK = threading.Lock()
+    cur_pid = os.getpid()
+    for dec in list(_LIVE_DECODERS):
+        dec._counter_lock = threading.Lock()
+        dec._pid = cur_pid
+        dec._thread_seq = 0
+        dec._thread_counters = weakref.WeakKeyDictionary()
+        dec._retired_counters = collections.deque()
+        dec._retired_counter = 0
+        dec._worker_mixed = False
+        dec._fork_reseed_pending = True
 
 
 def _retire_thread_counter(
@@ -93,10 +109,9 @@ def _retire_thread_counter(
     dec = decoder_ref()
     if dec is None or dec._pid != os.getpid():
         return
-    with dec._counter_lock:
-        if dec._reset_gen == reset_gen and cell[0]:
-            dec._retired_counter += cell[0]
-            cell[0] = 0
+    q = dec._retired_counters
+    if q is not None:
+        q.append((cell, reset_gen))
 
 
 if hasattr(os, "register_at_fork"):
@@ -872,11 +887,15 @@ class FusedJPEGDecoder(Serializer):
         self._counter_lock = threading.Lock()
         self._thread_state = threading.local()
         self._thread_counters: weakref.WeakKeyDictionary[threading.Thread, list[int]] = weakref.WeakKeyDictionary()
+        self._retired_counters: collections.deque[tuple[list[int], int]] = collections.deque()
         self._retired_counter = 0
         self._thread_seq = 0
         self._reset_gen = 0
         self._worker_mixed = False
+        self._fork_reseed_pending = False
         self._pid = os.getpid()
+        with _LIVE_DECODERS_LOCK:
+            _LIVE_DECODERS.add(self)
 
         self._lib = _load_native_lib()
         if self._lib is None:
@@ -915,47 +934,65 @@ class FusedJPEGDecoder(Serializer):
             return dict(_EMPTY_BACKEND_INFO)
         return dict(_NATIVE_INFO)
 
-    def _ensure_fork_safe_counter_lock(self) -> int:
+    def _ensure_fork_safe_counter_lock(self) -> tuple[int, threading.Lock]:
         cur_pid = os.getpid()
         if self._pid != cur_pid:
-            # Fork child: parent's lock may be held by another thread that vanished across fork.
-            # Recreate the lock BEFORE acquiring it so the child can never deadlock.
-            self._counter_lock = threading.Lock()
-        return cur_pid
+            with _FORK_RESET_LOCK:
+                if self._pid != cur_pid:
+                    # Fork child fallback: parent's lock may be held by a vanished thread.
+                    # Reset per-process lock and counter state atomically before returning.
+                    self._counter_lock = threading.Lock()
+                    self._thread_seq = 0
+                    self._thread_counters = weakref.WeakKeyDictionary()
+                    self._retired_counters = collections.deque()
+                    self._retired_counter = 0
+                    self._worker_mixed = False
+                    self._fork_reseed_pending = True
+                    self._pid = cur_pid
+        return cur_pid, self._counter_lock
+
+    def _drain_retired_counters_locked(self) -> None:
+        q = self._retired_counters
+        while True:
+            try:
+                cell, rgen = q.popleft()
+            except IndexError:
+                break
+            if rgen == self._reset_gen and cell[0]:
+                self._retired_counter += cell[0]
+                cell[0] = 0
 
     def _prune_dead_thread_counters_locked(self) -> None:
+        self._drain_retired_counters_locked()
         dead = [(th, cell) for th, cell in list(self._thread_counters.items()) if not th.is_alive()]
         for th, cell in dead:
             self._thread_counters.pop(th, None)
             if cell[0]:
                 self._retired_counter += cell[0]
                 cell[0] = 0
+        self._drain_retired_counters_locked()
 
     @property
     def _counter(self) -> int:
-        cur_pid = self._ensure_fork_safe_counter_lock()
-        with self._counter_lock:
-            if self._pid != cur_pid:
-                self._pid = cur_pid
-                self._thread_seq = 0
-                self._thread_counters = weakref.WeakKeyDictionary()
-                self._retired_counter = 0
-                self._worker_mixed = False
-            else:
-                self._prune_dead_thread_counters_locked()
-            return self._retired_counter + sum(cell[0] for cell in self._thread_counters.values())
+        _, lock = self._ensure_fork_safe_counter_lock()
+        with lock:
+            self._prune_dead_thread_counters_locked()
+            items = list(self._thread_counters.items())
+            self._drain_retired_counters_locked()
+            return self._retired_counter + sum(cell[0] for _, cell in items)
 
     @_counter.setter
     def _counter(self, value: int) -> None:
-        cur_pid = self._ensure_fork_safe_counter_lock()
-        with self._counter_lock:
+        cur_pid, lock = self._ensure_fork_safe_counter_lock()
+        with lock:
             self._pid = cur_pid
+            self._reset_gen += 1
             for cell in list(self._thread_counters.values()):
                 cell[0] = 0
             self._thread_counters = weakref.WeakKeyDictionary()
+            self._retired_counters.clear()
             self._retired_counter = int(value)
             self._thread_seq = 0
-            self._reset_gen += 1
 
     def _get_thread_rng_state(self) -> Any:
         """Return lock-free per-thread ``(base_seed, counter)`` state, re-seeding cleanly on fork."""
@@ -963,18 +1000,11 @@ class FusedJPEGDecoder(Serializer):
         fgen = _FORK_GEN
         rgen = self._reset_gen
         if getattr(tl, "fork_gen", -1) != fgen or getattr(tl, "reset_gen", -1) != rgen:
-            cur_pid = self._ensure_fork_safe_counter_lock()
-            with self._counter_lock:
+            cur_pid, lock = self._ensure_fork_safe_counter_lock()
+            with lock:
                 rgen = self._reset_gen
-                pid_changed = self._pid != cur_pid
-                if pid_changed:
-                    self._pid = cur_pid
-                    self._thread_seq = 0
-                    self._thread_counters = weakref.WeakKeyDictionary()
-                    self._retired_counter = 0
-                    self._worker_mixed = False
-                else:
-                    self._prune_dead_thread_counters_locked()
+                fork_reseed = self._fork_reseed_pending
+                self._prune_dead_thread_counters_locked()
                 thread_idx = self._thread_seq
                 self._thread_seq += 1
                 base = self._base_seed
@@ -986,11 +1016,13 @@ class FusedJPEGDecoder(Serializer):
                     base = _splitmix64(base ^ worker_mix)
                     self._base_seed = base
                     self._worker_mixed = True
-                elif pid_changed:
+                    self._fork_reseed_pending = False
+                elif fork_reseed:
                     entropy = int.from_bytes(os.urandom(8), "little") if self._seed is None else cur_pid
                     base = _splitmix64(base ^ (entropy & _MASK64))
                     self._base_seed = base
                     self._worker_mixed = True
+                    self._fork_reseed_pending = False
                 if thread_idx > 0:
                     base = _splitmix64(base ^ ((thread_idx * 0x9E3779B97F4A7C15) & _MASK64))
                 cur_thread = threading.current_thread()
@@ -1130,6 +1162,8 @@ class FusedJPEGDecoder(Serializer):
         seeds = self._next_seeds_u64(count)
         rc_out = np.empty(count, dtype=np.int32)
         non_zero = self._dispatch_native_batch(lib, ptrs, lens, count, dst, seeds, rc_out, num_threads)
+        if non_zero < 0:
+            raise RuntimeError(f"Native JPEG batch decode failed (error code {non_zero}).")
 
         if non_zero > 0:
             for i in range(count):
@@ -1201,6 +1235,8 @@ class FusedJPEGDecoder(Serializer):
         rc_out = np.empty(count, dtype=np.int32)
         non_zero = self._dispatch_native_batch(lib, ptrs, lens, count, dst, seeds, rc_out, num_threads)
         del keepalive
+        if non_zero < 0:
+            raise RuntimeError(f"Native JPEG batch decode failed (error code {non_zero}).")
         if non_zero > 0:
             for i in range(count):
                 rc = int(rc_out[i])
@@ -1342,11 +1378,15 @@ class FusedJPEGDecoder(Serializer):
         clone._counter_lock = threading.Lock()
         clone._thread_state = threading.local()
         clone._thread_counters = weakref.WeakKeyDictionary()
+        clone._retired_counters = collections.deque()
         clone._retired_counter = 0
         clone._thread_seq = 0
         clone._reset_gen = 0
         clone._worker_mixed = False
+        clone._fork_reseed_pending = False
         clone._pid = os.getpid()
+        with _LIVE_DECODERS_LOCK:
+            _LIVE_DECODERS.add(clone)
         if self._seed is not None:
             with FusedJPEGDecoder._CLONE_LOCK:
                 FusedJPEGDecoder._CLONE_COUNTER += 1
@@ -1362,7 +1402,9 @@ class FusedJPEGDecoder(Serializer):
         state["_counter_lock"] = None
         state["_thread_state"] = None
         state["_thread_counters"] = None
+        state["_retired_counters"] = None
         state["_retired_counter"] = 0
+        state["_fork_reseed_pending"] = False
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -1370,11 +1412,15 @@ class FusedJPEGDecoder(Serializer):
         self._counter_lock = threading.Lock()
         self._thread_state = threading.local()
         self._thread_counters = weakref.WeakKeyDictionary()
+        self._retired_counters = collections.deque()
         self._retired_counter = 0
         self._thread_seq = 0
         self._reset_gen = 0
         self._worker_mixed = False
+        self._fork_reseed_pending = False
         self._pid = os.getpid()
+        with _LIVE_DECODERS_LOCK:
+            _LIVE_DECODERS.add(self)
         if getattr(self, "_seed", None) is None:
             self._base_seed = _splitmix64(self._base_seed ^ int.from_bytes(os.urandom(8), "little"))
         self._lib = _load_native_lib()

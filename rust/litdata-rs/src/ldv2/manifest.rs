@@ -1938,6 +1938,7 @@ pub fn decode_ldsv_page(
     let mut chunk_weight_sums = Vec::with_capacity(cc);
     let mut row_sum = 0u64;
     let mut total_weight_acc = 0.0f64;
+    let mut decoded_weight_bytes: usize = 0;
 
     for i in 0..cc {
         let base = LDSV_HEADER_SIZE + i * CHUNK_SEL_ENTRY_SIZE;
@@ -2014,6 +2015,33 @@ pub fn decode_ldsv_page(
             spans.push((e.weights_off, w_end));
             let wslice = &bytes[e.weights_off as usize..w_end as usize];
             let nrows = e.chunk_surviving_rows as usize;
+            let codec_name = match header.weights_codec {
+                LDSV_WEIGHTS_F32 => "F32",
+                LDSV_WEIGHTS_F16 => "F16",
+                LDSV_WEIGHTS_UNIFORM_F32 => "UNIFORM_F32",
+                LDSV_WEIGHTS_ZSTD_F32 => "ZSTD_F32",
+                other => {
+                    return Err(Ldv2Error::UnsupportedFeature(format!(
+                        "unsupported LDSV weights_codec {other}"
+                    )))
+                }
+            };
+            let entry_bytes = nrows.checked_mul(4).ok_or_else(|| {
+                Ldv2Error::InvalidFormat(format!("LDSV {codec_name} decoded weights size overflow"))
+            })?;
+            decoded_weight_bytes =
+                decoded_weight_bytes
+                    .checked_add(entry_bytes)
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat(format!(
+                            "LDSV {codec_name} cumulative decoded weights size overflow"
+                        ))
+                    })?;
+            if decoded_weight_bytes > MAX_LDSV_PAGE_BYTES {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "LDSV {codec_name} cumulative decoded weights ({decoded_weight_bytes} B) exceed MAX_LDSV_PAGE_BYTES ({MAX_LDSV_PAGE_BYTES} B)"
+                )));
+            }
             let ws: Vec<f32> = match header.weights_codec {
                 LDSV_WEIGHTS_F32 => {
                     if nrows.checked_mul(4) != Some(wslice.len()) {
@@ -2063,28 +2091,15 @@ pub fn decode_ldsv_page(
                             "LDSV uniform weight is non-finite or negative".into(),
                         ));
                     }
-                    if nrows.checked_mul(4).is_none_or(|n| n > MAX_LDSV_PAGE_BYTES) {
-                        return Err(Ldv2Error::InvalidFormat(
-                            "LDSV UNIFORM_F32 expanded weights exceed MAX_LDSV_PAGE_BYTES".into(),
-                        ));
-                    }
                     vec![v; nrows]
                 }
                 LDSV_WEIGHTS_ZSTD_F32 => {
-                    let expected_raw = nrows.checked_mul(4).ok_or_else(|| {
-                        Ldv2Error::InvalidFormat("LDSV ZSTD raw size overflow".into())
-                    })?;
-                    if expected_raw > MAX_LDSV_PAGE_BYTES {
-                        return Err(Ldv2Error::InvalidFormat(
-                            "LDSV ZSTD uncompressed weights exceed MAX_LDSV_PAGE_BYTES".into(),
-                        ));
-                    }
                     let raw = decompress_frame(
                         CODEC_ZSTD,
                         0,
                         None,
                         wslice,
-                        expected_raw,
+                        entry_bytes,
                         MAX_LDSV_PAGE_BYTES,
                     )?;
                     let mut out = Vec::with_capacity(nrows);
@@ -2099,11 +2114,7 @@ pub fn decode_ldsv_page(
                     }
                     out
                 }
-                other => {
-                    return Err(Ldv2Error::UnsupportedFeature(format!(
-                        "unsupported LDSV weights_codec {other}"
-                    )))
-                }
+                _ => unreachable!(),
             };
             let actual_chunk_sum: f64 = ws.iter().map(|&x| x as f64).sum();
             let tol = 1e-5 * actual_chunk_sum.max(1.0);

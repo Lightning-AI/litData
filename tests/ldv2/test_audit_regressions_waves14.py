@@ -7,10 +7,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import pickle
 import queue
+import struct
 import threading
 import uuid
+import weakref
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -19,19 +23,28 @@ from PIL import Image
 
 from litdata._rust import require_ldv2_rs
 from litdata.ldv2 import DatasetRepo, col
+from litdata.ldv2.exceptions import SchemaEvolutionError
 from litdata.ldv2.stream import Ldv2FastWorkerIter, _SharedReaderPool
 from litdata.ldv2.types import (
+    COL_SCHEMA_FLAG_HAS_DEFAULT,
     SAFE_WIDENINGS,
+    TYPE_F32,
+    TYPE_F64,
     TYPE_FP8_E4M3FN,
     TYPE_FP8_E5M2,
+    default_value_to_zone_map,
     infer_and_pack_columns,
 )
 from litdata.pipeline.packing import PackOp
 from litdata.pipeline.types import PipelineRecord
+from litdata.processing.data_processor import _checkpoint_config_filename
+from litdata.processing.writer_backend import V2ChunkSink, cleanup_v2_staging
 from litdata.streaming.dataset import StreamingDataset
-from litdata.streaming.decoders import FusedJPEGDecoder
+from litdata.streaming.decoders import FusedJPEGDecoder, _retire_thread_counter
 from litdata.streaming.item_loader import TokensLoader
 from litdata.streaming.pinned_ring import PinnedBatchRing, infer_spec_from_batch
+from litdata.streaming.resolver import Dir
+from litdata.utilities.keys_index import _polars_cloud_paths_and_options
 
 rs = require_ldv2_rs()
 
@@ -359,3 +372,259 @@ def test_misc_audit_fixes_negative_seed_crc32c_fp8_readonly_packop_and_nullable_
     snap = r_mem.ref("main")
     batch = list(snap.iter_batches(columns=["a"]))[0]
     assert batch["a"] == vals_a
+
+
+def test_wave2_decoders_lockfree_retire_fork_safety_and_negative_native_rc() -> None:
+    """Wave 2: lock-free _retire_thread_counter, race-free fork lock reset, and negative native rc error."""
+    dec = FusedJPEGDecoder(16, mode="rrc", layout="HWC", seed=42)
+    _ = dec._next_seed(None)
+    rgen = dec._reset_gen
+    cell = [7]
+
+    # Must NOT self-deadlock when weakref.finalize invokes _retire_thread_counter while _counter_lock is held.
+    with dec._counter_lock:
+        _retire_thread_counter(weakref.ref(dec), cell, rgen)
+    assert dec._counter == 8
+    assert cell[0] == 0
+
+    # Concurrent _ensure_fork_safe_counter_lock() after PID change must return one single shared lock.
+    dec_fork = FusedJPEGDecoder(16, mode="rrc", layout="HWC", seed=42)
+    dec_fork._pid = -1
+    barrier = threading.Barrier(4)
+    seen_locks: list[threading.Lock] = []
+    seen_mu = threading.Lock()
+
+    def _grab_lock() -> None:
+        barrier.wait()
+        _, lk = dec_fork._ensure_fork_safe_counter_lock()
+        with seen_mu:
+            seen_locks.append(lk)
+
+    threads = [threading.Thread(target=_grab_lock) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(seen_locks) == 4
+    assert all(lk is seen_locks[0] for lk in seen_locks)
+    assert dec_fork._pid == os.getpid()
+
+    # Native batch helper returning negative error code (-1) must raise RuntimeError in both batch methods.
+    class _FailingNativeLib:
+        def decode_jpeg_batch(self, *args: object) -> int:
+            return -1
+
+    dec_err = FusedJPEGDecoder(16, mode="center", layout="HWC", seed=42)
+    dec_err._lib = _FailingNativeLib()
+    dst = torch.zeros((2, 16, 16, 3), dtype=torch.uint8)
+    jpg = _make_jpeg_bytes(16, 16)
+    with pytest.raises(RuntimeError, match="error code -1"):
+        dec_err.decode_batch_into([jpg, jpg], dst)
+
+    arr = np.frombuffer(jpg, dtype=np.uint8)
+    ptrs = np.array([arr.ctypes.data, arr.ctypes.data], dtype=np.uintp)
+    lens = np.array([arr.size, arr.size], dtype=np.uintp)
+    with pytest.raises(RuntimeError, match="error code -1"):
+        dec_err.decode_batch_ptrs_into(ptrs, lens, 2, dst)
+
+
+def test_wave2_writer_backend_node_scoped_cleanup_and_key_id_zero(tmp_path: Path) -> None:
+    """Wave 2: node-scoped cleanup_v2_staging preserves peer node files; key_id == 0 resolves DEK."""
+    out_dir = Dir(path=str(tmp_path / "staged"))
+    store = DatasetRepo(out_dir)._get_store()
+    run_id = "run-multinode"
+    files = [
+        f"staging/{run_id}/node-0000-worker-000000.manifest.json",
+        f"staging/{run_id}/node-0000-worker-000001.checkpoint.json",
+        f"staging/{run_id}/node-0000.ready",
+        f"staging/{run_id}/node-0001-worker-000002.manifest.json",
+        f"staging/{run_id}/node-0001.ready",
+    ]
+    for rel in files:
+        store.put(rel, b"{}", False)
+
+    cleanup_v2_staging(output_dir=out_dir, run_id=run_id, node_rank=0)
+    listed = json.loads(store.list_prefix(f"staging/{run_id}/"))
+    remaining = {it["path"] for it in listed}
+    assert remaining == {
+        f"staging/{run_id}/node-0001-worker-000002.manifest.json",
+        f"staging/{run_id}/node-0001.ready",
+    }
+
+    # key_id == 0 is falsy in Python; V2ChunkSink must still resolve dek from self._dek_map.
+    captured: dict[str, Any] = {}
+
+    class _CaptureStore:
+        def is_local(self) -> bool:
+            return True
+
+        def write_and_put_chunk(
+            self, chunk_rel: str, rust_cols: Any, opts_json: str, dek: Any, *, async_upload: bool = False
+        ) -> str:
+            captured["opts"] = json.loads(opts_json)
+            captured["dek"] = dek
+            return json.dumps({"chunk_uuid_hex": captured["opts"]["chunk_uuid_hex"], "num_rows": 1})
+
+    fake_dek = b"\x22" * 32
+    enc_dir = tmp_path / "key0"
+    sink = V2ChunkSink(
+        cache_dir=str(enc_dir),
+        output_dir=Dir(path=str(enc_dir)),
+        rank=0,
+        chunk_size=1,
+        chunk_bytes=None,
+    )
+    sink._dek_map = {0: fake_dek}
+    sink._key_id = 0
+    sink._repo._get_store = lambda: _CaptureStore()  # type: ignore[method-assign]
+    sink[0] = {"x": 42}
+    sink._flush_chunk()
+    assert captured["opts"]["key_id"] == 0
+    assert captured["dek"] == fake_dek
+
+
+def test_wave2_checkpoint_config_filename_and_keys_index_scheme_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 2: per-node checkpoint config filename and Polars gcs:// / azure:// normalization."""
+    monkeypatch.setenv("DATA_OPTIMIZER_NUM_NODES", "1")
+    monkeypatch.setenv("DATA_OPTIMIZER_NODE_RANK", "0")
+    assert _checkpoint_config_filename() == "config.json"
+
+    monkeypatch.setenv("DATA_OPTIMIZER_NUM_NODES", "4")
+    monkeypatch.setenv("DATA_OPTIMIZER_NODE_RANK", "2")
+    assert _checkpoint_config_filename() == "config-node-2.json"
+
+    gs_paths, gs_opts = _polars_cloud_paths_and_options(
+        ["gcs://my-bucket/ds/keys/shard-00000.parquet"], {"google_service_account": "fake-sa"}
+    )
+    assert gs_paths == ["gs://my-bucket/ds/keys/shard-00000.parquet"]
+    assert gs_opts == {"google_service_account": "fake-sa"}
+
+    az_paths, az_opts = _polars_cloud_paths_and_options(
+        ["azure://my-container/ds/keys/shard-00000.parquet"], {"account_name": "acct"}
+    )
+    assert az_paths == ["az://my-container/ds/keys/shard-00000.parquet"]
+    assert az_opts == {"account_name": "acct"}
+
+
+def test_wave2_dataset_update_preserves_compression_codecs(tmp_path: Path) -> None:
+    """Wave 2: dataset_update() preserves per-column compression codecs when rewriting LDV2 chunks."""
+    pytest.importorskip("polars")
+    from litdata.streaming.dataset_update import dataset_update
+    from litdata.utilities.keys_index import write_keys_store
+
+    ds_dir = str(tmp_path / "compressed_upd")
+    repo = DatasetRepo(ds_dir)
+    rows = [{"id": i, "text": f"payload-{i}-" + ("abc" * 40)} for i in range(8)]
+    repo.optimize(None, rows, chunk_size=8, codecs={"id": (3, 3), "text": (3, 5)})
+    write_keys_store(ds_dir, [f"k-{i}" for i in range(8)], num_shards=1)
+
+    with dataset_update(ds_dir) as upd:
+        upd["k-2"] = {"id": 2, "text": "updated-" + ("xyz" * 40)}
+        upd.commit()
+
+    snap = DatasetRepo(ds_dir).branch("main").snapshot()
+    ent = snap._load_base_page(0)[0]
+    spans = ent.get("spans") or []
+    assert spans
+    codecs_found = {(int(sp["codec_id"]), int(sp["codec_param"])) for sp in spans}
+    assert (3, 5) in codecs_found
+
+
+def test_wave2_merge_v2_datasets_fails_before_copying_on_deleted_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 2: _merge_v2_datasets() validates deleted-row commit support BEFORE copying any chunks."""
+    from litdata.ldv2.branch import Branch
+    from litdata.processing.functions import _merge_v2_datasets
+
+    in_dir = tmp_path / "in_del"
+    out_dir = tmp_path / "out_del"
+    repo = DatasetRepo(str(in_dir))
+    repo.optimize(None, [{"x": i} for i in range(4)], chunk_size=4)
+
+    orig_snapshot = Branch.snapshot
+
+    def _snapshot_with_deleted(self: Any) -> Any:
+        snap = orig_snapshot(self)
+        snap._root["meta"]["total_deleted_rows"] = 1
+        return snap
+
+    def _no_deleted_rows_commit(
+        self: Any,
+        dir_entries: list[dict[str, Any]],
+        schema_descs: list[dict[str, Any]],
+        *,
+        branch: str = "main",
+        mode: str = "create",
+        message: str = "",
+        pytree_spec_json: str = "{}",
+    ) -> Any:
+        raise AssertionError("commit_prewritten_chunks should not be reached")
+
+    monkeypatch.setattr(Branch, "snapshot", _snapshot_with_deleted)
+    monkeypatch.setattr(DatasetRepo, "commit_prewritten_chunks", _no_deleted_rows_commit)
+    with pytest.raises(NotImplementedError, match="delete-vector commit support"):
+        _merge_v2_datasets([Dir(path=str(in_dir))], Dir(path=str(out_dir)), max_workers=1)
+
+    assert not (out_dir / "chunks").exists()
+    assert not (out_dir / "deletes").exists()
+
+
+def test_wave2_ldv2_empty_list_append_rejected(tmp_path: Path) -> None:
+    """Wave 2: empty list [] cannot append onto an int64 column."""
+    repo = DatasetRepo(str(tmp_path / "empty_list_append"))
+    repo.optimize(None, [{"x": 1}, {"x": 2}], chunk_size=2)
+    with pytest.raises(SchemaEvolutionError):
+        repo.branch("main").append([{"x": []}])
+
+
+def test_wave2_ldv2_nan_default_zone_map_not_falsely_pruned() -> None:
+    """Wave 2: default_value_to_zone_map NaN must NOT falsely prune ~(NaN > 0.0)."""
+    for ltype, fmt in ((TYPE_F32, "<f"), (TYPE_F64, "<d")):
+        nan_col_meta = {
+            "logical_column_id": 1,
+            "logical_type_id": ltype,
+            "flags": COL_SCHEMA_FLAG_HAS_DEFAULT,
+            "default_value_bytes": list(struct.pack(fmt, float("nan"))),
+        }
+        zm = default_value_to_zone_map(nan_col_meta)
+        zm_map = {"x": zm} if zm is not None else {}
+        assert (~(col("x") > 0.0)).zone_map_can_prune(zm_map, rs.ldv2_zone_map_can_prune) is False
+
+
+def test_wave2_ldv2_fast_worker_iter_pickle_at_shard_boundary(tmp_path: Path) -> None:
+    """Wave 2: Ldv2FastWorkerIter pickle at shard boundary preserves remaining buffered rows."""
+    repo = DatasetRepo(str(tmp_path / "pkl_boundary"))
+    repo.optimize(None, [{"id": i} for i in range(128)], chunk_size=64)
+    ds = StreamingDataset(str(tmp_path / "pkl_boundary"), shuffle=False)
+    try:
+        iter(ds)
+        wi = ds._backend._worker_iter
+        assert isinstance(wi, Ldv2FastWorkerIter)
+        # First __next__() fills _micro_buf with all 64 rows of shard 0 (_row_pos == _row_len == 64).
+        first = next(wi)
+        assert first["id"] == 0
+        assert wi._row_pos == wi._row_len
+        restored = pickle.loads(pickle.dumps(wi))  # noqa: S301
+        got_ids = [first["id"], *(r["id"] for r in restored)]
+        assert got_ids == list(range(128))
+    finally:
+        ds._backend.close()
+
+
+def test_wave2_ldv2_snapshot_fill_missing_col_preserves_empty_string_default(tmp_path: Path) -> None:
+    """Wave 2: Snapshot._fill_missing_col preserves empty string '' default (not None)."""
+    repo = DatasetRepo(str(tmp_path / "empty_str_default"))
+    repo.optimize(None, [{"id": i} for i in range(20)], chunk_size=10)
+    s_sc = repo.branch("main").add_columns(
+        lambda b: {"tag": [f"t{i}" for i in b["id"]]},
+        input_columns=["id"],
+        layer="tag_layer",
+        chunk_indices=[1],
+    )
+    s_copy = repo.snapshot(s_sc.id)
+    tag_col = next(c for c in s_copy._root["schema"]["columns"] if c["name"] == "tag")
+    tag_col["flags"] = int(tag_col["flags"]) | COL_SCHEMA_FLAG_HAS_DEFAULT
+    tag_col["default_value_bytes"] = []
+    got = s_copy.take([0, 5, 10, 15], columns=["id", "tag"])
+    assert got["tag"] == ["", "", "t10", "t15"]

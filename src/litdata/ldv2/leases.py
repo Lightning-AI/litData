@@ -1,6 +1,6 @@
 # Copyright The Lightning AI team.
 # Licensed under the Apache License, Version 2.0 (the "License");
-"""Contract 2 §2.3 & §3 Two-File Writer Leases, Zombie-Writer Fence, & Peterson Reader Leases."""
+"""Two-file writer leases, monotonic zombie-writer fence, and Peterson reader leases."""
 
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ def _list_tombstoned_keys(store: Any) -> set[str]:
 
 
 class ReaderLease:
-    """Invisible reader / ref-mutator lease implementing the Contract 2 §3 Peterson barrier.
+    """Invisible reader / ref-mutator lease implementing the Peterson GC barrier.
 
     Always writes `leases/readers/<snapshot_id>/<job_id>.json` FIRST, THEN checks
     `gc/tombstone-*` and `HEAD snapshots/<snapshot_id>.ldm`!
@@ -210,7 +210,7 @@ class ReaderLease:
 
 
 class WriterLease:
-    """Contract 2 §2.3 Two-File Writer Lease (`leases/writers/<tx_id>.born` + `.hb`).
+    """Two-file writer lease (``leases/writers/<tx_id>.born`` + ``.hb``).
 
     - `.born` is written ONCE via conditional create (`put_if_not_exists`) — immutable birth watermark!
     - `.hb` is renewed periodically (`2h` TTL) and fenced monotonically (`90 min` limit).
@@ -263,7 +263,7 @@ class WriterLease:
         # 2. Write initial .hb (clean up .born on failure so GC watermark isn't wedged)
         try:
             st.put(self.hb_path, payload, True)
-        except Exception:
+        except BaseException:
             with contextlib.suppress(Exception):
                 st.delete(self.born_path)
             raise
@@ -283,7 +283,7 @@ class WriterLease:
                     zombie_margin_secs=self.zombie_margin_secs,
                     background_heartbeat=self._background_heartbeat,
                 ).acquire()
-            except Exception:
+            except BaseException:
                 self.release()
                 raise
 
@@ -292,8 +292,8 @@ class WriterLease:
         return self
 
     def assert_and_renew_before_commit(self, newly_written_ca_keys: list[str] | None = None) -> None:
-        """Enforces the monotonic zombie-writer fence, renews `.hb`, and runs the
-        Contract 2 §2.3 content-addressed resurrection guard before flipping refs!
+        """Enforces the monotonic zombie-writer fence, renews ``.hb``, and runs the
+        content-addressed resurrection guard before flipping refs.
         """
         with self._state_lock:
             if not self._acquired:
@@ -314,7 +314,7 @@ class WriterLease:
         with self._state_lock:
             self._last_hb_ack_mono = time.monotonic()
 
-        # Content-addressed resurrection guard (Contract 2 §2.3 step 2):
+        # Content-addressed resurrection guard:
         # Check gc/tombstone-* AND HEAD-verify every newly written content-addressed key!
         if newly_written_ca_keys:
             tombstoned = _list_tombstoned_keys(st)

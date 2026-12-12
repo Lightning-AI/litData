@@ -672,41 +672,7 @@ impl StreamingChunkWriter {
         let mut metas = Vec::with_capacity(staged.len());
         let mut iter = staged.into_iter();
         while let Some((tmp_path, final_path, meta)) = iter.next() {
-            let rename_res = {
-                #[cfg(windows)]
-                {
-                    let mut last_err = None;
-                    let mut ok = false;
-                    for attempt in 0..8u32 {
-                        match fs::rename(&tmp_path, &final_path) {
-                            Ok(()) => {
-                                ok = true;
-                                break;
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                                last_err = Some(e);
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    10 * (attempt as u64 + 1),
-                                ));
-                            }
-                            Err(e) => {
-                                last_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        Ok(())
-                    } else {
-                        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    fs::rename(&tmp_path, &final_path)
-                }
-            };
-            if let Err(e) = rename_res {
+            if let Err(e) = crate::ldv2::cache::atomic_rename_replace(&tmp_path, &final_path) {
                 let _ = fs::remove_file(&tmp_path);
                 for (rem_tmp, _, _) in iter {
                     let _ = fs::remove_file(rem_tmp);

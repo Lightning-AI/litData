@@ -1,6 +1,6 @@
 # Copyright The Lightning AI team.
 # Licensed under the Apache License, Version 2.0 (the "License");
-"""Contract 2 §3 Strict-Order Peterson-Barrier Two-Phase Garbage Collector (`repo.gc()`)."""
+"""Strict-order Peterson-barrier two-phase garbage collector (``repo.gc()``)."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def _evaluate_paired_writer_leases(
     writer_ttl_ms: int = WRITER_HB_TTL_MS,
     store: Any = None,
 ) -> tuple[int | None, list[tuple[str, str | None, str | None]]]:
-    """Evaluates paired `(<tx>.born, <tx>.hb)` writer leases strictly per Contract 2 §3.
+    """Evaluates paired ``(<tx>.born, <tx>.hb)`` writer leases using server-clock TTLs.
 
     Returns:
       - `min_active_born_ms`: minimum server `LastModified` across all active writers (or `None`)
@@ -88,14 +88,24 @@ def _evaluate_paired_writer_leases(
         hb_ent = hbs.get(tx)
 
         eff_ttl_ms = writer_ttl_ms
+        hb_mtime_ms = int(hb_ent["last_modified_unix_ms"]) if hb_ent is not None else 0
+        born_mtime_ms = int(born_ent["last_modified_unix_ms"]) if born_ent is not None else 0
         if store is not None:
-            for meta_ent in (hb_ent, born_ent):
+            for kind, meta_ent in (("hb", hb_ent), ("born", born_ent)):
                 if meta_ent is None:
                     continue
                 try:
-                    raw, _ = store.get(meta_ent["path"])
+                    raw, meta_json = store.get(meta_ent["path"])
                     obj = json.loads(raw.decode("utf-8"))
-                    eff_ttl_ms = max(eff_ttl_ms, int(float(obj.get("hb_ttl_secs", 0)) * 1000))
+                    hb_ttl_secs = obj.get("hb_ttl_secs")
+                    if hb_ttl_secs is not None and float(hb_ttl_secs) > 0:
+                        eff_ttl_ms = max(eff_ttl_ms, int(float(hb_ttl_secs) * 1000) + READER_LEASE_GRACE_MS)
+                    if meta_json:
+                        get_mtime_ms = int(json.loads(meta_json).get("last_modified_unix_ms", 0))
+                        if kind == "hb":
+                            hb_mtime_ms = max(hb_mtime_ms, get_mtime_ms)
+                        else:
+                            born_mtime_ms = max(born_mtime_ms, get_mtime_ms)
                     break
                 except FileNotFoundError:
                     continue
@@ -104,10 +114,10 @@ def _evaluate_paired_writer_leases(
                         f"Fail-closed GC abort: unreadable writer lease {meta_ent['path']!r}: {exc}"
                     ) from exc
 
-        hb_unexpired = hb_ent is not None and (server_now_ms - hb_ent["last_modified_unix_ms"]) <= eff_ttl_ms
-        born_recent = born_ent is not None and (server_now_ms - born_ent["last_modified_unix_ms"]) <= eff_ttl_ms
+        hb_unexpired = hb_ent is not None and (server_now_ms - hb_mtime_ms) <= eff_ttl_ms
+        born_recent = born_ent is not None and (server_now_ms - born_mtime_ms) <= eff_ttl_ms
 
-        # CRITICAL FAIL-CLOSED INVARIANT (Contract 2 §3):
+        # CRITICAL FAIL-CLOSED INVARIANT:
         # An unexpired .hb without a matching .born means we lost the birth watermark -> ABORT!
         if hb_unexpired and born_ent is None:
             assert hb_ent is not None
@@ -198,7 +208,7 @@ def _compute_live_snapshots_and_keys(
     list[tuple[str, str | None, str | None]],  # expired_writer_pairs
     list[str],  # expired_reader_paths
 ]:
-    """Executes the MANDATORY Contract 2 §3 sequential scan order:
+    """Executes the mandatory Peterson sequential scan order:
     STEP A: list `leases/writers/*` and `leases/readers/*` FIRST
     STEP B: ONLY AFTER Step A completes, list `refs/branches/*` and `refs/tags/*`
     STEP C: Traverse snapshots & pages to compute the full live object key set!
@@ -448,7 +458,7 @@ def run_gc(
     writer_ttl_ms: int = WRITER_HB_TTL_MS,
     delete_batch_size: int = 256,
 ) -> GcReport:
-    """Executes Contract 2 §3 two-phase server-timestamp GC with Peterson barrier."""
+    """Executes two-phase server-timestamp GC with a strict-order Peterson barrier."""
     store_factory = store if callable(store) else (lambda: store)
     cur_store = store_factory()
     gc_tx = uuid.uuid4().hex

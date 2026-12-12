@@ -20,6 +20,7 @@ from litdata.ldv2.types import (
     COL_SCHEMA_FLAG_HAS_DEFAULT,
     COL_SCHEMA_FLAG_TOMBSTONED,
     PRIM_BYTE_WIDTH,
+    TYPE_BOOL,
     TYPE_FIXED_TENSOR,
     TYPE_LIST,
     TYPE_VAR_TENSOR,
@@ -48,6 +49,7 @@ class Snapshot:
             int(layer["layer_id"]): layer for layer in root.get("sidecar_layers", [])
         }
         self._cache_lock = threading.Lock()
+        self._cache_pid = os.getpid()
         self._base_page_cache: dict[int, list[dict[str, Any]]] = {}
         self._base_page_row_offsets_cache: dict[int, list[int]] = {}
         self._sidecar_page_cache: dict[tuple[str, int], list[dict[str, Any] | None]] = {}
@@ -58,11 +60,20 @@ class Snapshot:
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_cache_lock"] = None
+        state["_cache_pid"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._cache_lock = threading.Lock()
+        self._cache_pid = os.getpid()
+
+    def _lock(self) -> threading.Lock:
+        pid = os.getpid()
+        if getattr(self, "_cache_pid", None) != pid or self._cache_lock is None:
+            self._cache_lock = threading.Lock()
+            self._cache_pid = pid
+        return self._cache_lock
 
     @property
     def id(self) -> str:
@@ -94,8 +105,8 @@ class Snapshot:
 
     @property
     def total_bytes(self) -> int:
-        """O(1) total stored base + sidecar chunk bytes from LDSM Rev 10 metadata (zero page fetches)."""
-        with self._cache_lock:
+        """O(1) total stored base + sidecar chunk bytes from LDSM metadata (zero page fetches)."""
+        with self._lock():
             cached = self._total_bytes_cache
         if cached is not None:
             return int(cached)
@@ -103,7 +114,7 @@ class Snapshot:
         sidecar_sum = sum(int(layer.get("total_bytes", 0)) for layer in self._root.get("sidecar_layers", []))
         if meta_base > 0 or self.total_chunks == 0:
             total = meta_base + sidecar_sum
-            with self._cache_lock:
+            with self._lock():
                 self._total_bytes_cache = total
             return total
         # Fallback for snapshots whose total_base_bytes was not precomputed
@@ -117,7 +128,7 @@ class Snapshot:
                 for slot in self._load_sidecar_page(layer, p_idx):
                     if slot is not None:
                         total += int(slot.get("chunk_bytes", 0))
-        with self._cache_lock:
+        with self._lock():
             self._total_bytes_cache = total
         return total
 
@@ -166,7 +177,7 @@ class Snapshot:
         raise KeyError(f"Selection view {view_name!r} not found in snapshot {self.id!r}")
 
     def _load_base_page(self, page_idx: int) -> list[dict[str, Any]]:
-        with self._cache_lock:
+        with self._lock():
             cached = self._base_page_cache.get(page_idx)
         if cached is not None:
             return cached
@@ -179,7 +190,7 @@ class Snapshot:
         if kind != "base":
             raise VerificationError(f"Expected base LDPG at pages/{h_hex}.ldm")
         entries: list[dict[str, Any]] = json.loads(entries_json)
-        with self._cache_lock:
+        with self._lock():
             existing = self._base_page_cache.get(page_idx)
             if existing is not None:
                 return existing
@@ -188,7 +199,7 @@ class Snapshot:
 
     def _base_page_chunk_offsets(self, page_idx: int) -> tuple[list[dict[str, Any]], list[int]]:
         entries = self._load_base_page(page_idx)
-        with self._cache_lock:
+        with self._lock():
             offsets = self._base_page_row_offsets_cache.get(page_idx)
         if offsets is not None:
             return entries, offsets
@@ -197,7 +208,7 @@ class Snapshot:
         for ent in entries:
             acc += int(ent["num_rows"])
             offsets.append(acc)
-        with self._cache_lock:
+        with self._lock():
             existing = self._base_page_row_offsets_cache.get(page_idx)
             if existing is not None:
                 return entries, existing
@@ -213,13 +224,13 @@ class Snapshot:
 
     def _load_sidecar_page(self, layer: dict[str, Any], page_idx: int) -> list[dict[str, Any] | None]:
         cache_key = (str(layer["layer_name"]), page_idx)
-        with self._cache_lock:
+        with self._lock():
             cached = self._sidecar_page_cache.get(cache_key)
         if cached is not None:
             return cached
         h_hex = _uuid_list_to_hex(layer["sidecar_page_hashes"][page_idx])
         if h_hex == _ZERO_HASH_HEX:
-            with self._cache_lock:
+            with self._lock():
                 self._sidecar_page_cache.setdefault(cache_key, [])
                 return self._sidecar_page_cache[cache_key]
         raw = self._repo._get_immutable(
@@ -235,7 +246,7 @@ class Snapshot:
         if kind != "sidecar":
             raise VerificationError(f"Expected sidecar LDPG at sidecar_pages/{layer['layer_name']}/{h_hex}.ldm")
         slots: list[dict[str, Any] | None] = json.loads(slots_json)
-        with self._cache_lock:
+        with self._lock():
             existing = self._sidecar_page_cache.get(cache_key)
             if existing is not None:
                 return existing
@@ -246,13 +257,13 @@ class Snapshot:
         self, view: dict[str, Any], page_idx: int, base_rows: dict[str, int]
     ) -> dict[str, dict[str, Any]]:
         cache_key = (str(view["view_name"]), page_idx)
-        with self._cache_lock:
+        with self._lock():
             cached = self._view_page_cache.get(cache_key)
         if cached is not None:
             return cached
         h_hex = _uuid_list_to_hex(view["view_page_hashes"][page_idx])
         if h_hex == _ZERO_HASH_HEX:
-            with self._cache_lock:
+            with self._lock():
                 self._view_page_cache.setdefault(cache_key, {})
                 return self._view_page_cache[cache_key]
         raw = self._repo._get_immutable(
@@ -266,7 +277,7 @@ class Snapshot:
             )
         chunks = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
         by_uuid: dict[str, dict[str, Any]] = {c["chunk_uuid_hex"]: c for c in chunks}
-        with self._cache_lock:
+        with self._lock():
             existing = self._view_page_cache.get(cache_key)
             if existing is not None:
                 return existing
@@ -280,7 +291,7 @@ class Snapshot:
             return
         hashes = self._root["base_pages"]["page_hashes"]
         missing: list[tuple[int, str, str]] = []
-        with self._cache_lock:
+        with self._lock():
             for p_idx in page_indices:
                 if p_idx in self._base_page_cache:
                     continue
@@ -299,7 +310,7 @@ class Snapshot:
             if kind != "base":
                 raise VerificationError(f"Expected base LDPG at {rel}")
             decoded.append((p_idx, json.loads(entries_json)))
-        with self._cache_lock:
+        with self._lock():
             for p_idx, entries in decoded:
                 self._base_page_cache.setdefault(p_idx, entries)
 
@@ -318,7 +329,7 @@ class Snapshot:
         vname = str(view["view_name"])
         vhashes = view["view_page_hashes"]
         missing: list[tuple[int, str, str]] = []
-        with self._cache_lock:
+        with self._lock():
             for p_idx in page_indices:
                 cache_key = (vname, p_idx)
                 if cache_key in self._view_page_cache:
@@ -339,7 +350,7 @@ class Snapshot:
                 raise VerificationError(f"BLAKE3-256 mismatch for {rel} (got {actual})")
             chunks = json.loads(rs.ldv2_decode_ldsv_page(raw_b, base_rows_by_page[p_idx]))
             decoded.append(((vname, p_idx), {c["chunk_uuid_hex"]: c for c in chunks}))
-        with self._cache_lock:
+        with self._lock():
             for cache_key, by_uuid in decoded:
                 self._view_page_cache.setdefault(cache_key, by_uuid)
 
@@ -368,7 +379,7 @@ class Snapshot:
 
     def _group_layouts_for_fp(self, schema_fp: int) -> dict[int, tuple[int, int, int, int]]:
         """Returns `{file_local_column_id: (group_id, group_field_off, phys_dtype, byte_width)}` for `schema_fp`."""
-        with self._cache_lock:
+        with self._lock():
             cache = self._group_layouts_cache
         if cache is None:
             raw_json = self._root.get("schema", {}).get("group_layouts_json") or "{}"
@@ -390,7 +401,7 @@ class Snapshot:
                             col_id, field_off, phys_dt, byte_w = entry[0], entry[1], entry[2], entry[3]
                             member_map[int(col_id)] = (gid, int(field_off), int(phys_dt), int(byte_w))
                 built[int(fp_key)] = member_map
-            with self._cache_lock:
+            with self._lock():
                 if self._group_layouts_cache is None:
                     self._group_layouts_cache = built
                 cache = self._group_layouts_cache
@@ -487,9 +498,13 @@ class Snapshot:
                         break
                     # Detect cast-widened or malformed non-grouped fixed/tensor column via byte-width check.
                     if nrows_chunk > 0:
-                        if ltid in PRIM_BYTE_WIDTH and unc != PRIM_BYTE_WIDTH[ltid] * nrows_chunk:
-                            can_zero_footer = False
-                            break
+                        if ltid in PRIM_BYTE_WIDTH:
+                            expected_unc = (
+                                (nrows_chunk + 7) // 8 if ltid == TYPE_BOOL else PRIM_BYTE_WIDTH[ltid] * nrows_chunk
+                            )
+                            if unc != expected_unc:
+                                can_zero_footer = False
+                                break
                         if ltid == TYPE_FIXED_TENSOR:
                             if not shape or any(d <= 0 for d in shape) or offsets_len > 0:
                                 can_zero_footer = False
@@ -597,7 +612,7 @@ class Snapshot:
         fallback_sidecar_layers: dict[int, list[tuple[str, dict[str, Any], int]]] = {}
 
         def _fill_missing_col(logical_name: str, c_meta: dict[str, Any]) -> None:
-            if (int(c_meta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and c_meta.get("default_value_bytes"):
+            if (int(c_meta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
                 out[logical_name] = decode_default_value_bytes(c_meta, n_expected)
             else:
                 out[logical_name] = [None] * n_expected
@@ -644,7 +659,7 @@ class Snapshot:
                 raise VerificationError(f"Sidecar {slot['sidecar_uuid_hex']} binding mismatch against base chunk {cu}")
             resolved_sidecar_reads.append((slot, fb_specs))
 
-        # 1. Read base chunk columns (local mmap OR Contract 3 zero-Footer 1-RTT/2-RTT remote projection!)
+        # 1. Read base chunk columns (local mmap or zero-footer 1-RTT/2-RTT remote projection)
         store = self._repo._get_store()
         if base_cols_to_read:
             base_rel = f"chunks/{cu[:2]}/{cu}.ld2"
@@ -736,7 +751,7 @@ class Snapshot:
             v_prefix = [int(x) for x in v_entry.get("view_page_row_prefix") or []]
             pos_to_loc: dict[int, tuple[int, int, dict[str, Any], int]] = {}
             if len(v_prefix) == num_pages + 1 and v_prefix[-1] == total_v:
-                # O(log P) page lookup via Rev 10 view_page_row_prefix (M7), O(log C) chunk lookup via bisect!
+                # O(log P) page lookup via view_page_row_prefix, O(log C) chunk lookup via bisect
                 wanted_by_page: dict[int, list[int]] = {}
                 for g in set(idx_list):
                     p_idx = bisect.bisect_right(v_prefix, g) - 1

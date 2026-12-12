@@ -175,6 +175,11 @@ jobs:
 
           wheels = sorted(glob.glob("dist/litdata-*.whl"))
           assert len(wheels) == 6, f"Expected exactly 6 wheels (3.10-3.14, 3.14t), got {len(wheels)}: {wheels}"
+          expected_tags = ("cp310-cp310", "cp311-cp311", "cp312-cp312", "cp313-cp313", "cp314-cp314", "cp314-cp314t")
+          for tag in expected_tags:
+              assert any(f"-{tag}-" in os.path.basename(w) for w in wheels), (
+                  f"Missing expected wheel for ABI tag {tag!r}: {wheels}"
+              )
 
           ref = os.environ.get("GITHUB_REF", "")
           event = os.environ.get("GITHUB_EVENT_NAME", "")

@@ -283,6 +283,7 @@ class DatasetUpdate:
         col_ids = {
             name: int(res_map[int(c["logical_column_id"])]["file_local_column_id"]) for name, c in base_cols.items()
         }
+        id_to_name = {cid: name for name, cid in col_ids.items()}
         existing_pytree = snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}"
 
         ds_reader = Ldv2StreamingDataset(repo, snapshot_id=snap.id, shuffle=False, leases=False)
@@ -316,7 +317,40 @@ class DatasetUpdate:
                             f"Expected columns {sorted(col_ids.keys())}, got {sorted(batch_keys)}."
                         )
 
-                    nrows, rust_cols, sdescs = infer_and_pack_columns(packed_batch, col_ids)
+                    # Preserve per-column compression codecs from existing chunk spans.
+                    codecs: dict[str, tuple[int, int]] = {}
+                    seen_span_cols: set[str] = set()
+                    fallback_codec: tuple[int, int] | None = None
+                    member_map = snap._group_layouts_for_fp(int(old_ent.get("schema_fingerprint", 0)))
+                    group_to_cols: dict[int, list[str]] = {}
+                    for flid, mem in member_map.items():
+                        cname_m = id_to_name.get(int(flid))
+                        if cname_m is not None:
+                            group_to_cols.setdefault(int(mem[0]), []).append(cname_m)
+                    for sp in old_ent.get("spans") or []:
+                        sp_kind = int(sp.get("kind", 0))
+                        sp_id = int(sp.get("id", -1))
+                        sp_codec = (int(sp.get("codec_id", 0)), int(sp.get("codec_param", 0)))
+                        if sp_kind == 0:
+                            cname_sp = id_to_name.get(sp_id)
+                            if cname_sp is not None:
+                                seen_span_cols.add(cname_sp)
+                                if sp_codec[0] != 0:
+                                    codecs[cname_sp] = sp_codec
+                        elif sp_kind == 1:
+                            g_cols = group_to_cols.get(sp_id, [])
+                            for cname_sp in g_cols:
+                                seen_span_cols.add(cname_sp)
+                                if sp_codec[0] != 0:
+                                    codecs[cname_sp] = sp_codec
+                            if not g_cols and sp_codec[0] != 0 and fallback_codec is None:
+                                fallback_codec = sp_codec
+                    if fallback_codec is not None:
+                        for cname in col_ids:
+                            if cname not in seen_span_cols:
+                                codecs.setdefault(cname, fallback_codec)
+
+                    nrows, rust_cols, sdescs = infer_and_pack_columns(packed_batch, col_ids, codecs=codecs or None)
                     for sd in sdescs:
                         bc = base_cols[sd["name"]]
                         if not sd.get("_all_null"):

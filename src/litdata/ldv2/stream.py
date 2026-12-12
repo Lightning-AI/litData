@@ -133,7 +133,7 @@ class _Ldv2StreamingDatasetBase:
     def _maybe_acquire_reader_lease(self) -> None:
         if self._leases_mode is False:
             return
-        # Only rank 0 main process acquires reader leases (Contract 2 §3!)
+        # Only the rank-0 main process acquires reader leases
         try:
             import torch.distributed as dist
 
@@ -144,7 +144,7 @@ class _Ldv2StreamingDatasetBase:
 
         store = self._repo._get_store()
         if self._leases_mode == "auto" and store.is_local():
-            return  # Disabled automatically on local POSIX mounts per Contract 2 §3
+            return  # Disabled automatically on local POSIX mounts
 
         env_job = os.environ.get("TORCHELASTIC_RUN_ID") or os.environ.get("SLURM_JOB_ID")
         job_id = f"{env_job}-{uuid.uuid4().hex[:8]}" if env_job else f"ds-{uuid.uuid4().hex[:12]}"
@@ -177,18 +177,23 @@ class _Ldv2StreamingDatasetBase:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         new_snapshot_id = str(state["snapshot_id"])
         new_view = state.get("view")
+        new_seed = int(state.get("seed", self._seed))
         snap_changed = new_snapshot_id != self._snapshot_id
         view_changed = new_view != self._view
+        seed_changed = new_seed != self._seed
         self._snapshot_id = new_snapshot_id
         self._view = new_view
         self._epoch = int(state.get("epoch", 0))
         self._rows_yielded = int(state.get("rows_yielded", 0))
         self._resume_skip = self._rows_yielded
-        self._seed = int(state.get("seed", self._seed))
+        self._seed = new_seed
         if snap_changed or view_changed:
             self.close_readers()
             self._pytree_decoders.clear()
             self._phys_matches_cache.clear()
+            self._chunk_index_cache = None
+        elif seed_changed and 0.0 < float(getattr(self, "_subsample", 1.0)) < 1.0 and self._shuffle:
+            self.close_readers()
             self._chunk_index_cache = None
         if snap_changed:
             if self._reader_lease is not None and os.getpid() == self._owner_pid:
@@ -403,7 +408,7 @@ class _Ldv2StreamingDatasetBase:
                     else:
                         fast_count: int | None = None
                         if dyn_tok_layer_id == 0 and surviving is None:
-                            # O(1) Rev 10 M1 fast path: DirSpanEntry.total_elements from LDPG (zero chunk opens).
+                            # O(1) fast path: read DirSpanEntry.total_elements from LDPG without opening the chunk.
                             for sp in ent.get("spans", []):
                                 if int(sp.get("kind", -1)) == 0 and int(sp.get("id", -1)) == dyn_tok_flid:
                                     te = int(sp.get("total_elements", 0))
@@ -691,11 +696,12 @@ class _Ldv2StreamingDatasetBase:
         has_pytree = bool(meta.get("has_pytree"))
         tok_torch_dtype = meta.get("tok_torch_dtype")
 
+        eff_item_loader = item_loader if item_loader is not None else getattr(self, "_item_loader", None)
         # Detect specialized payload shapes matching StreamingDataset fast-path conventions
         is_tokens = (
             len(col_names) == 1
-            and item_loader is not None
-            and type(item_loader).__name__ == "TokensLoader"
+            and eff_item_loader is not None
+            and type(eff_item_loader).__name__ == "TokensLoader"
             and col_names[0] in schema_by_name
             and int(schema_by_name[col_names[0]]["logical_type_id"]) == TYPE_FIXED_TENSOR
         )
@@ -850,6 +856,7 @@ class _Ldv2StreamingDatasetBase:
         num_workers: int = 1,
     ) -> Ldv2SharedPlan:
         """Load the immutable LDSM chunk directory ONCE for zero-TTFB multi-worker streaming."""
+        eff_item_loader = item_loader if item_loader is not None else getattr(self, "_item_loader", None)
         if item_loader is not None and self._item_loader is None:
             self._item_loader = item_loader
             self._chunk_index_cache = None
@@ -956,7 +963,10 @@ class _Ldv2StreamingDatasetBase:
             token_shape = (token_block_size,)
             token_torch_dtype = dyn_tokens.get("torch_dtype")
         elif (
-            len(col_names) == 1 and item_loader is not None and type(item_loader).__name__ == "TokensLoader" and chunks
+            len(col_names) == 1
+            and eff_item_loader is not None
+            and type(eff_item_loader).__name__ == "TokensLoader"
+            and chunks
         ):
             c0 = schema_by_name.get(col_names[0])
             if c0 is not None and int(c0["logical_type_id"]) == TYPE_FIXED_TENSOR:
@@ -998,7 +1008,7 @@ class _Ldv2StreamingDatasetBase:
                     and int(cim.get("list_depth", 0)) == 1
                 ):
                     mode = "vlm"
-            elif not (len(col_names) == 1 and item_loader is None):
+            elif not (len(col_names) == 1 and eff_item_loader is None):
                 all_tm = True
                 for cname in col_names:
                     cd = schema_by_name.get(cname)
@@ -1056,7 +1066,7 @@ class _Ldv2StreamingDatasetBase:
             str_cols=str_cols,
             i64_cols=i64_cols,
             transform=transform,
-            item_loader=item_loader,
+            item_loader=eff_item_loader,
             chunk_row_maps=chunk_row_maps_list if any_row_map else None,
             meta_indices=meta_indices,
             use_delegate_cols=bool(has_sidecars or has_schema_evolution or not is_local or mode == "dynamic_tokens"),
@@ -1905,22 +1915,32 @@ class Ldv2FastWorkerIter:
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
-        unyielded = max(0, len(state.get("_micro_buf", ())) - int(state.get("_micro_pos", 0)))
+        micro_tail = list(state.get("_micro_buf", ()))[int(state.get("_micro_pos", 0)) :]
+        if state.get("_plan") is not None and state["_plan"].mode == "vlm" and micro_tail:
+            materialized: list[Any] = []
+            for item in micro_tail:
+                if isinstance(item, dict) and isinstance(item.get("images"), list):
+                    imgs = item["images"]
+                    if any(isinstance(x, memoryview) for x in imgs):
+                        item = dict(item)
+                        item["images"] = [bytes(x) if isinstance(x, memoryview) else x for x in imgs]
+                materialized.append(item)
+            micro_tail = materialized
         if state.get("_open_s_idx", -1) >= 0 and state.get("_row_pos", 0) < state.get("_row_len", 0):
-            eff_pos = max(0, int(state.get("_row_pos", 0)) - unyielded)
+            cur_pos = max(0, int(state.get("_row_pos", 0)))
             if state.get("_elastic_visits") is not None:
                 cur_idx = max(0, int(state.get("_shard_cursor", 1)) - 1)
                 s_idx, local_rows = state["_elastic_visits"][cur_idx]
-                rem_rows = list(local_rows[eff_pos:])
+                rem_rows = list(local_rows[cur_pos:])
                 new_visits = list(state["_elastic_visits"])
                 new_visits[cur_idx] = (s_idx, rem_rows)
                 state["_elastic_visits"] = new_visits
                 state["_shard_cursor"] = cur_idx
             else:
                 state["_shard_cursor"] = max(0, int(state.get("_shard_cursor", 1)) - 1)
-                state["_skip_pending"] = eff_pos
+                state["_skip_pending"] = cur_pos
         state["_row_pos"] = state.get("_row_len", 0)
-        state["_micro_buf"] = []
+        state["_micro_buf"] = micro_tail
         state["_micro_pos"] = 0
         state["_reader"] = None
         state["_chunk_mv"] = None
@@ -1966,6 +1986,13 @@ class Ldv2FastWorkerIter:
                     with contextlib.suppress(Exception):
                         prefetched_reader = self._prefetcher.take_reader(self._open_s_idx)
                 if prefetched_reader is not None:
+                    ident = (
+                        plan.chunk_identities[self._open_s_idx]
+                        if plan.chunk_identities is not None and 0 <= self._open_s_idx < len(plan.chunk_identities)
+                        else None
+                    )
+                    if ident is not None and ident[0] and ident[1]:
+                        prefetched_reader.verify_manifest_identity(ident[0], ident[1])
                     meta = self._delegate._ensure_chunk_index()
                     snap = meta["snap"]
                     active = snap._active_columns_by_name()
@@ -2297,6 +2324,7 @@ class Ldv2FastWorkerIter:
                 or slot.shape[0] < batch_size
                 or tuple(slot.shape[1:]) != row_shape
                 or slot.dtype != expected_torch_dt
+                or int(slot.element_size()) != int(np_dt.itemsize)
             ):
                 return -1
             dst_u8 = slot.view(torch.uint8).numpy().reshape(-1)
@@ -2397,7 +2425,7 @@ class Ldv2FastWorkerIter:
         if not (plan.mode == "tokens" and plan.transform is None and plan.token_col is not None):
             return False
         if plan.token_torch_dtype == "bfloat16":  # noqa: S105
-            return True
+            return np.dtype(plan.token_np_dtype).itemsize == 2
         return _resolve_torch_dtype_for_np(np.dtype(plan.token_np_dtype)) is not None
 
     def _alloc_token_batch_buf(
@@ -2453,7 +2481,7 @@ class Ldv2FastWorkerIter:
                         raise StopIteration
                     sub = arr[:written]
                     if is_bf16:
-                        return torch.from_numpy(sub.view(np.int16)).view(torch.bfloat16)
+                        return _Ldv2StreamingDatasetBase._wrap_token_block(sub, plan.token_torch_dtype)
                     return torch.from_numpy(sub)
                 avail = self._row_len - self._row_pos
             take = min(batch_size - written, avail)
@@ -2470,7 +2498,7 @@ class Ldv2FastWorkerIter:
                     arr[written + i] = col_arr[r]
             written += take
         if is_bf16:
-            return torch.from_numpy(arr.view(np.int16)).view(torch.bfloat16)
+            return _Ldv2StreamingDatasetBase._wrap_token_block(arr, plan.token_torch_dtype)
         return torch.from_numpy(arr)
 
     def __iter__(self) -> Ldv2FastWorkerIter:

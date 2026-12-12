@@ -41,6 +41,7 @@ from litdata.ldv2.types import (
     LDSV_WEIGHTS_UNIFORM_F32,
     SAFE_WIDENINGS,
     TYPE_FIXED_TENSOR,
+    TYPE_ID_TO_TORCH_DTYPE,
     TYPE_LIST,
     TYPE_NAME_TO_ID,
     TYPE_VAR_TENSOR,
@@ -212,6 +213,13 @@ class Branch:
         with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
             new_root = json.loads(json.dumps(base_snap._root))
             cols = new_root["schema"]["columns"]
+            orig_name_by_uuid: dict[str, str] = {
+                _uuid_list_to_hex(c["column_uuid"]): str(c["name"])
+                for c in cols
+                if "column_uuid" in c and (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+            }
+            orig_active_names: set[str] = set(orig_name_by_uuid.values())
+            cast_updates: list[tuple[str, str, str, int]] = []
 
             for op_kind, arg in ops:
                 if op_kind == "rename":
@@ -267,9 +275,56 @@ class Branch:
                                             f"Unsafe/narrowing cast on column {col_name!r}: {cur_tid} -> {target_tid}"
                                         )
                                     c["logical_type_id"] = target_tid
+                                cu_hex = _uuid_list_to_hex(c["column_uuid"]) if "column_uuid" in c else ""
+                                orig_cname = orig_name_by_uuid.get(cu_hex, col_name)
+                                cast_updates.append((col_name, orig_cname, cu_hex, target_tid))
                                 break
                         if not found:
                             raise SchemaEvolutionError(f"Cannot cast missing column {col_name!r}")
+
+            pt_raw = new_root["schema"].get("pytree_spec_json", "") or ""
+            if cast_updates and pt_raw and pt_raw != "{}":
+                pt_doc = json.loads(pt_raw)
+                if isinstance(pt_doc, dict):
+                    pt_changed = False
+                    col_codecs = pt_doc.get("col_codecs")
+                    col_codecs_by_uuid = pt_doc.get("col_codecs_by_uuid")
+                    for cname, orig_cname, cu_hex, new_tid in cast_updates:
+                        torch_dt = TYPE_ID_TO_TORCH_DTYPE.get(new_tid)
+                        if torch_dt is None:
+                            continue
+                        if isinstance(col_codecs_by_uuid, dict) and cu_hex and cu_hex in col_codecs_by_uuid:
+                            c_ent = col_codecs_by_uuid[cu_hex]
+                            if (
+                                isinstance(c_ent, dict)
+                                and c_ent.get("kind") == "torch"
+                                and c_ent.get("dtype") != torch_dt
+                            ):
+                                col_codecs_by_uuid[cu_hex] = {**c_ent, "dtype": torch_dt}
+                                pt_changed = True
+                        if isinstance(col_codecs, dict):
+                            if orig_cname in col_codecs:
+                                c_ent = col_codecs[orig_cname]
+                                if (
+                                    isinstance(c_ent, dict)
+                                    and c_ent.get("kind") == "torch"
+                                    and c_ent.get("dtype") != torch_dt
+                                ):
+                                    col_codecs[orig_cname] = {**c_ent, "dtype": torch_dt}
+                                    pt_changed = True
+                            elif cname != orig_cname and cname in col_codecs and cname not in orig_active_names:
+                                c_ent = col_codecs[cname]
+                                if (
+                                    isinstance(c_ent, dict)
+                                    and c_ent.get("kind") == "torch"
+                                    and c_ent.get("dtype") != torch_dt
+                                ):
+                                    col_codecs[cname] = {**c_ent, "dtype": torch_dt}
+                                    pt_changed = True
+                    if pt_changed:
+                        new_root["schema"]["pytree_spec_json"] = json.dumps(
+                            pt_doc, separators=(",", ":"), sort_keys=True
+                        )
 
             return self._repo._commit_new_snapshot(
                 branch_name=self.name,
@@ -316,12 +371,33 @@ class Branch:
                 or int(bc.get("elem_dtype_id", 0)) != int(cc.get("elem_dtype_id", 0))
                 or int(bc.get("list_depth", 0)) != int(cc.get("list_depth", 0))
                 or list(bc.get("shape", [])) != list(cc.get("shape", []))
+                or (int(bc.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT)
+                != (int(cc.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT)
+                or list(bc.get("default_value_bytes", [])) != list(cc.get("default_value_bytes", []))
             ):
                 return False
             br = base_res.get(int(bc["logical_column_id"]))
             cr = cur_res.get(int(cc["logical_column_id"]))
             if br is None or cr is None:
                 return False
+            b_fb_lid = int(br.get("fallback_layer_id", 0))
+            c_fb_lid = int(cr.get("fallback_layer_id", 0))
+            if (
+                int(br.get("flags", 0)) != int(cr.get("flags", 0))
+                or b_fb_lid != c_fb_lid
+                or int(br.get("fallback_file_local_column_id", 0)) != int(cr.get("fallback_file_local_column_id", 0))
+            ):
+                return False
+            if b_fb_lid > 0:
+                b_fbl = base_layers.get(b_fb_lid)
+                c_fbl = cur_layers.get(c_fb_lid)
+                if (
+                    b_fbl is None
+                    or c_fbl is None
+                    or b_fbl["layer_name"] != c_fbl["layer_name"]
+                    or c_fbl["sidecar_page_hashes"][:n_base_pages] != b_fbl["sidecar_page_hashes"][:n_base_pages]
+                ):
+                    return False
             b_lid = int(br["layer_id"])
             c_lid = int(cr["layer_id"])
             if (b_lid == 0) != (c_lid == 0):
@@ -496,6 +572,14 @@ class Branch:
                 continue
             b_tid = int(base_c["logical_type_id"])
             i_tid = int(inc["logical_type_id"])
+            if inc.get("_empty_list"):
+                if b_tid != TYPE_LIST or int(base_c.get("list_depth", 0)) != int(inc.get("list_depth", 0)):
+                    raise SchemaEvolutionError(
+                        f"Incompatible dtype for appended column {cname!r}: "
+                        f"empty list (list_depth={int(inc.get('list_depth', 0))}) vs "
+                        f"(type_id={b_tid}, list_depth={int(base_c.get('list_depth', 0))})"
+                    )
+                continue
             if b_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) and i_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR):
                 b_ed = int(base_c.get("elem_dtype_id", 0))
                 i_ed = int(inc.get("elem_dtype_id", 0))
@@ -544,16 +628,16 @@ class Branch:
         added_chunks = len(dir_entries)
         added_bytes = sum(int(e.get("chunk_bytes", 0)) for e in dir_entries)
 
-        # CAS commit loop with safe auto-rebase (Contract 2 §2.3 step 5)
+        # CAS commit loop with safe auto-rebase for concurrent append/disjoint mutations
         cur_ref_doc, cur_ref_meta = ref_doc, ref_meta
         cur_snap = base_snap
         for _attempt in range(8):
             new_root = json.loads(json.dumps(cur_snap._root))
-            # Merge group layouts for zero-Footer 1-RTT/2-RTT remote reads (Rev 10 M2/D5)
+            # Merge group layouts for zero-footer 1-RTT/2-RTT remote reads
             new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
                 new_root["schema"].get("group_layouts_json", "{}"), dir_entries
             )
-            # Reconcile pytree_spec_json across existing + appended chunks & bind column_uuids (D4)
+            # Reconcile pytree_spec_json across existing + appended chunks and bind column_uuids
             existing_pt = new_root["schema"].get("pytree_spec_json", "{}") or "{}"
             incoming_pt = pytree_spec_json or "{}"
             if existing_pt != "{}" or incoming_pt != "{}":
@@ -676,7 +760,7 @@ class Branch:
         max_workers: int = 1,
         chunk_indices: Sequence[int] | None = None,
     ) -> Snapshot:
-        """Zero-rewrite `.col.ld2` sidecar enrichment (Contract 2 §2.3 & §4.2).
+        """Zero-rewrite ``.col.ld2`` sidecar enrichment.
 
         Supports parallel chunk enrichment via ``max_workers`` and subset backfills via ``chunk_indices``
         (untouched chunks retain existing slots when ``replace=True``, or empty slots otherwise).
@@ -836,16 +920,30 @@ class Branch:
                     for sd in schema_descs:
                         prev_c = existing_layer_cols_by_name[sd["name"]]
                         if sd.get("_all_null"):
-                            # Subset chunk had all nulls/empty lists -> adopt existing column schema + nullability.
+                            # Subset chunk had all nulls -> adopt existing column schema + nullability.
                             sd["logical_type_id"] = int(prev_c["logical_type_id"])
                             sd["elem_dtype_id"] = int(prev_c.get("elem_dtype_id", 0))
                             sd["list_depth"] = int(prev_c.get("list_depth", 0))
                             sd["shape"] = list(prev_c.get("shape", []))
                             sd["flags"] = int(prev_c.get("flags", 0)) | COL_SCHEMA_FLAG_NULLABLE
                             sd.pop("_all_null", None)
+                        elif sd.get("_empty_list"):
+                            if int(prev_c["logical_type_id"]) != TYPE_LIST or int(prev_c.get("list_depth", 0)) != int(
+                                sd.get("list_depth", 0)
+                            ):
+                                raise SchemaEvolutionError(
+                                    f"Subset replace=True on layer {layer_name!r} "
+                                    f"changed schema of column {sd['name']!r}"
+                                )
+                            sd["elem_dtype_id"] = int(prev_c.get("elem_dtype_id", 0))
+                            sd["shape"] = list(prev_c.get("shape", []))
+                            prev_null = int(prev_c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE
+                            sd["flags"] = int(sd.get("flags", 0)) | prev_null
+                            sd.pop("_empty_list", None)
                         elif (
                             int(sd["logical_type_id"]) != int(prev_c["logical_type_id"])
                             or int(sd["elem_dtype_id"]) != int(prev_c["elem_dtype_id"])
+                            or int(sd.get("list_depth", 0)) != int(prev_c.get("list_depth", 0))
                             or list(sd.get("shape", [])) != list(prev_c.get("shape", []))
                         ):
                             raise SchemaEvolutionError(
@@ -963,16 +1061,20 @@ class Branch:
                 cur_same_layer = next((layer for layer in cur_layers if layer["layer_name"] == layer_name), None)
                 if not replace and cur_same_layer is not None:
                     raise ConcurrentCommitConflictError(f"Sidecar layer {layer_name!r} added concurrently")
-                if (
-                    replace
-                    and cur_same_layer is not None
-                    and existing_layer_orig_hashes is not None
-                    and cur_same_layer["sidecar_page_hashes"][: len(existing_layer_orig_hashes)]
-                    != existing_layer_orig_hashes
-                ):
-                    raise ConcurrentCommitConflictError(
-                        f"Sidecar layer {layer_name!r} was modified concurrently during replace=True"
-                    )
+                if replace:
+                    if existing_layer_orig_hashes is None and cur_same_layer is not None:
+                        raise ConcurrentCommitConflictError(
+                            f"Sidecar layer {layer_name!r} was created concurrently during replace=True"
+                        )
+                    if cur_same_layer is not None and existing_layer_orig_hashes is not None:
+                        n_orig = len(existing_layer_orig_hashes)
+                        cur_hashes = cur_same_layer["sidecar_page_hashes"]
+                        if cur_hashes[:n_orig] != existing_layer_orig_hashes or any(
+                            h != _ZERO_HASH for h in cur_hashes[n_orig:]
+                        ):
+                            raise ConcurrentCommitConflictError(
+                                f"Sidecar layer {layer_name!r} was modified concurrently during replace=True"
+                            )
 
                 replaced_layer_ids = (
                     {int(cur_same_layer["layer_id"])} if (replace and cur_same_layer is not None) else set()
@@ -1143,7 +1245,7 @@ class Branch:
             raise ValueError("Custom callable `weights=` requires explicit `input_columns=[...]`")
         req_col_list = sorted(req_cols)
 
-        # Map (layer_id, file-local column_id) -> logical column name for base + sidecar ZoneMap pruning (D7/D8)
+        # Map (layer_id, file-local column_id) -> logical column name for base and sidecar ZoneMap pruning
         active = base_snap._active_columns_by_name()
         missing_req = [c for c in req_col_list if c not in active]
         if missing_req:
@@ -1415,7 +1517,7 @@ class Branch:
         author: str = "",
         metadata: dict[str, str] | None = None,
     ) -> Snapshot:
-        """Auditable non-destructive forward rollback commit (Contract 2 §2.4).
+        """Auditable non-destructive forward rollback commit.
 
         Preserves `next_column_id = max(head.next_column_id, target.next_column_id)` and tombstones
         for any column IDs allocated after `target` so dropped IDs are NEVER reused!
@@ -1481,7 +1583,7 @@ class Branch:
         author: str = "",
         metadata: dict[str, str] | None = None,
     ) -> Snapshot:
-        """Zero-copy 3-way merge of `other` into `self` (Contract 2 §2.4).
+        """Zero-copy 3-way merge of ``other`` into ``self``.
 
         Matches columns strictly by `column_uuid` and sidecar layers by `layer_name`.
         Always places `self`'s previous head at `parent_snapshot_ids[0]` for first-parent `~N`.
