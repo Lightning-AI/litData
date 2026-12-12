@@ -8,8 +8,8 @@ on: # Trigger the workflow on push or pull request, but only for the main branch
     branches: [main]
     paths:
       - ".github/workflows/release-pypi.yml"
-      - "MANIFEST.in"
-      - "setup.py"
+      - "pyproject.toml"
+      - "rust/litdata-rs/**"
       - "requirements.txt"
       - "requirements/**"
   release:
@@ -19,75 +19,92 @@ on: # Trigger the workflow on push or pull request, but only for the main branch
 # based on https://github.com/pypa/gh-action-pypi-publish
 
 jobs:
-  build:
+  build-sdist:
+    name: Build litdata sdist
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install uv and setup Python 3.10
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
+          activate-environment: true
           python-version: "3.10"
+          enable-cache: true
 
-      - name: Install dependencies
+      - name: Build & validate litdata sdist
         run: |
-          pip install -U -q build twine pkginfo
-          pip list
-
-      - name: Build package
-        run: python -m build
-
-      - name: Check package
-        run: twine check dist/* --strict
-
-      # extras come from requirements/*.txt, which MANIFEST.in must include in the sdist
-      - name: Check wheel declares extras
-        run: pkginfo -f provides_extras dist/*.whl | grep -q "'extras'"
+          uv pip install "maturin>=1.7,<2.0" twine pkginfo
+          maturin sdist -o dist
+          ls -lh dist/
+          twine check dist/* --strict
+          pkginfo -f provides_extras dist/*.tar.gz | grep -q "'extras'"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pypi-packages-${{ github.sha }}
-          path: dist
+          name: pypi-litdata-sdist-${{ github.sha }}
+          path: dist/*.tar.gz
 
-  build-rust-wheels:
-    name: Build litdata-rs wheels (${{ matrix.label }})
-    if: startsWith(github.event.ref, 'refs/tags') || github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+  build-wheels:
+    name: Build litdata wheels (${{ matrix.label }})
+    if: >-
+      startsWith(github.event.ref, 'refs/tags') ||
+      github.event_name == 'release' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: "ubuntu-24.04", target: "x86_64", label: "linux-x86_64", manylinux: "2_28" }
-          - { os: "ubuntu-24.04-arm", target: "aarch64", label: "linux-aarch64", manylinux: "2_28" }
-          - { os: "macos-26", target: "aarch64-apple-darwin", label: "macos-arm64", manylinux: "" }
-          - { os: "windows-2025", target: "x64", label: "windows-x64", manylinux: "" }
+          - { os: "ubuntu-24.04", target: "x86_64", label: "linux-x86_64", manylinux: "2_28", macos_target: "" }
+          - { os: "ubuntu-24.04-arm", target: "aarch64", label: "linux-aarch64", manylinux: "2_28", macos_target: "" }
+          - { os: "macos-26", target: "aarch64-apple-darwin", label: "macos-arm64", manylinux: "", macos_target: "11.0" }
+          - { os: "macos-26", target: "x86_64-apple-darwin", label: "macos-x86_64", manylinux: "", macos_target: "10.15" }
+          - { os: "windows-2025", target: "x64", label: "windows-x64", manylinux: "", macos_target: "" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: true
 
       - name: Install Rust toolchain
         if: runner.os != 'Linux'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Setup CPython 3.10-3.14 & 3.14t (native runners)
-        if: runner.os != 'Linux'
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
-        with:
-          enable-cache: true
+      - name: Add macOS Rust target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: rustup target add "${{ matrix.target }}"
 
-      - name: Build litdata-rs wheels (Linux manylinux)
+      - name: Cache Cargo artifacts
+        if: runner.os != 'Linux'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/litdata-rs -> target"
+
+      - name: Build litdata wheels (Linux manylinux)
         if: runner.os == 'Linux'
         uses: PyO3/maturin-action@v1
         with:
-          working-directory: rust/litdata-rs
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
-          args: --release --out dist --find-interpreter
+          args: --release --strip --out dist --find-interpreter
           sccache: "true"
 
-      - name: Build litdata-rs wheels (macOS / Windows)
+      - name: Build litdata wheels (macOS / Windows)
         if: runner.os != 'Linux'
         shell: bash
         env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
+          UV_PYTHON_PREFERENCE: ${{ runner.os == 'macOS' && 'only-managed' || 'managed' }}
         run: |
           uv tool install "maturin>=1.7,<2.0"
           TARGET_ARGS=()
@@ -99,36 +116,40 @@ jobs:
           for pyver in 3.10 3.11 3.12 3.13 3.14 3.14t; do
             uv python install "${pyver}"
             PY_EXE="$(uv python find "${pyver}")"
-            uv tool run "maturin>=1.7,<2.0" build --release -m rust/litdata-rs/Cargo.toml "${TARGET_ARGS[@]}" --interpreter "${PY_EXE}" -o rust/litdata-rs/dist
+            uv tool run "maturin>=1.7,<2.0" build --release "${TARGET_ARGS[@]}" --interpreter "${PY_EXE}" -o dist
           done
 
-      - name: Build litdata-rs sdist
-        if: matrix.label == 'linux-x86_64'
-        uses: PyO3/maturin-action@v1
-        with:
-          command: sdist
-          working-directory: rust/litdata-rs
-          args: --out dist
+      - name: Check wheel metadata and extras
+        shell: bash
+        run: |
+          ls -lh dist/
+          uvx twine check dist/*.whl --strict
+          uv run --no-project --with pkginfo python - <<'PY'
+          import glob, pkginfo
+          wheels = sorted(glob.glob("dist/litdata-*.whl"))
+          assert len(wheels) >= 6, f"Expected >=6 wheels (3.10-3.14, 3.14t), got {wheels}"
+          for whl in wheels:
+              info = pkginfo.Wheel(whl)
+              assert info.name == "litdata", f"Unexpected name: {info.name}"
+              assert "extras" in info.provides_extras, f"Missing 'extras' in {whl}: {info.provides_extras}"
+          print(f"Validated {len(wheels)} litdata wheels")
+          PY
 
-      - name: Upload litdata-rs distributions
+      - name: Upload litdata wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pypi-litdata-rs-${{ matrix.label }}-${{ github.sha }}
-          path: rust/litdata-rs/dist/*
+          name: pypi-litdata-${{ matrix.label }}-${{ github.sha }}
+          path: dist/*.whl
 
   upload-release-assets:
-    needs: [build, build-rust-wheels]
+    needs: [build-sdist, build-wheels]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: pypi-packages-${{ github.sha }}
-          path: dist
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: pypi-litdata-rs-*-${{ github.sha }}
+          pattern: pypi-litdata-*-${{ github.sha }}
           path: dist
           merge-multiple: true
       - run: ls -lh dist/
@@ -139,7 +160,7 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
   publish-pypi:
-    needs: build
+    needs: [build-sdist, build-wheels]
     if: startsWith(github.event.ref, 'refs/tags') || github.event_name == 'release'
     runs-on: ubuntu-latest
     environment: release
@@ -149,30 +170,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: pypi-packages-${{ github.sha }}
+          pattern: pypi-litdata-*-${{ github.sha }}
           path: dist
+          merge-multiple: true
       - run: ls -lh dist/
 
-      - name: Publish distribution 📦 to PyPI
+      - name: Publish litdata distribution 📦 to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
-
-  publish-pypi-rust:
-    needs: build-rust-wheels
-    if: startsWith(github.event.ref, 'refs/tags') || github.event_name == 'release'
-    runs-on: ubuntu-latest
-    environment: release
-    timeout-minutes: 5
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: pypi-litdata-rs-*-${{ github.sha }}
-          path: dist-rs
-          merge-multiple: true
-      - run: ls -lh dist-rs/
-
-      - name: Publish litdata-rs wheels 📦 to PyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
-        with:
-          packages-dir: dist-rs/

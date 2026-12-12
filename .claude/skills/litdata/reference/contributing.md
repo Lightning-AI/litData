@@ -25,7 +25,7 @@ uv pip install -e ".[extras]" -r requirements/test.txt
 pre-commit install
 ```
 
-The package is `src/`-layout (`package_dir={"": "src"}`), installed editable. CLI entry point: `litdata.__main__:app`.
+The package uses `src/` layout with a Maturin mixed Python/Rust build (`pyproject.toml`, bundling `litdata._litdata_rs` from `rust/litdata-rs/`). CLI entry point: `litdata.__main__:app`.
 
 ## Design principles (honor when writing code)
 

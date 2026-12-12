@@ -97,15 +97,14 @@ jobs:
         env:
           # the supported PyTorch this job tests, from .github/torch-support.json
           TORCH_SPEC: ${{ matrix.torch-spec || needs.torch-support.outputs.latest_spec }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           test -n "${TORCH_SPEC}" || { echo "::error::TORCH_SPEC is empty, the torch-support job exported no spec"; exit 1; }
           uv pip install -U lightning-sdk
-          uv pip install -e ".[extras]" -r requirements/test.txt "torch==${TORCH_SPEC}" maturin -U -q
-          PY_EXE="$(python -c 'import sys; print(sys.executable)')"
-          maturin build --release -m rust/litdata-rs/Cargo.toml --interpreter "${PY_EXE}" -o dist-rs
-          uv pip install --no-deps --force-reinstall dist-rs/litdata_rs-*.whl
+          uv pip install -r requirements.txt -r requirements/extras.txt -r requirements/test.txt "torch==${TORCH_SPEC}" "maturin>=1.7,<2.0" -U -q
+          maturin develop --release
           uv pip list
-          python -c "import torch, _litdata_rs; print('torch', torch.__version__, 'litdata-rs', _litdata_rs.__name__)"
+          python -c "import torch, litdata, litdata._litdata_rs as rs; assert litdata.__version__ == rs.version(); print('torch', torch.__version__, 'litdata', litdata.__version__, 'rust', rs.__file__)"
 
       # torchcodec has no build for the oldest supported torch (it starts at 2.5), and uv installs a
       # newer one that only fails on import; dropping it lets the video tests skip themselves instead

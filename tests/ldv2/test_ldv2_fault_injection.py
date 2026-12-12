@@ -15,7 +15,10 @@ from typing import Any
 import numpy as np
 import pytest
 
-pytest.importorskip("_litdata_rs")
+from litdata._rust import get_rust_module
+
+if get_rust_module() is None:
+    pytest.skip("litdata._litdata_rs extension is not available", allow_module_level=True)
 
 import litdata as ld
 from litdata.ldv2 import (

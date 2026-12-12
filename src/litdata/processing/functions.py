@@ -558,10 +558,10 @@ def optimize(
         key_fn: Optional callable ``sample -> key`` (str or int). When set, writes a ``keys/``
             sidecar mapping each key to its sample ``index`` (and chunk location) for
             ``dataset[key]`` / ``dataset_update``.
-        format: Output storage format: ``"v2"`` (default when ``litdata-rs`` is available — LDV2
-            versioned columnar ``.ld2`` repository) or ``"v1"`` (legacy LitData v1 binary chunks).
-            When ``None`` (default), uses ``"v2"`` unless ``TemporalArrayLoader`` is requested,
-            appending to an existing v1 dataset, or ``litdata-rs`` is unavailable.
+        format: Output storage format: ``"v2"`` (default — LitData v2 versioned columnar ``.ld2``
+            repository) or ``"v1"`` (legacy LitData v1 binary chunks). When ``None`` (default),
+            uses ``"v2"`` unless ``TemporalArrayLoader`` is requested, appending to an existing v1
+            dataset, or the compiled Rust extension is disabled via ``LITDATA_USE_RUST=0``.
     """
     _check_version_and_prompt_upgrade(__version__)
 
@@ -598,8 +598,9 @@ def optimize(
             import warnings
 
             warnings.warn(
-                "`litdata-rs` is not installed or disabled via LITDATA_USE_RUST=0; falling back to legacy "
-                "`format='v1'`. Install `litdata-rs` to use LDV2 (`format='v2'`) by default.",
+                "The bundled Rust extension (`litdata._litdata_rs`) is unavailable or disabled via "
+                "LITDATA_USE_RUST=0; falling back to legacy `format='v1'`. Reinstall `litdata` from a "
+                "prebuilt wheel or unset LITDATA_USE_RUST=0 to use LitData v2 (`format='v2'`).",
                 UserWarning,
                 stacklevel=2,
             )

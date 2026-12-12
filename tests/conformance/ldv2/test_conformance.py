@@ -18,7 +18,11 @@ from typing import Any
 
 import pytest
 
-rs = pytest.importorskip("_litdata_rs")
+from litdata._rust import get_rust_module
+
+rs = get_rust_module()
+if rs is None:
+    pytest.skip("litdata._litdata_rs extension is not available", allow_module_level=True)
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
 

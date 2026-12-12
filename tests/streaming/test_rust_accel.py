@@ -701,8 +701,8 @@ def test_missing_rust_extension_import_error_and_fallback(monkeypatch: pytest.Mo
     orig_import = importlib.import_module
 
     def _fail_import(name: str, package: str | None = None) -> Any:
-        if name == "_litdata_rs":
-            raise ImportError("simulated missing _litdata_rs")
+        if name in ("litdata._litdata_rs", "_litdata_rs"):
+            raise ImportError(f"simulated missing {name}")
         return orig_import(name, package)
 
     monkeypatch.setattr(rust_mod, "_CACHED_MOD", rust_mod._UNSET)

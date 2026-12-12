@@ -15,6 +15,7 @@ import pytest
 import torch
 
 import litdata as ld
+from litdata._rust import get_rust_module
 from litdata.ldv2 import DatasetRepo, col
 from litdata.ldv2.exceptions import ConcurrentCommitConflictError
 from litdata.streaming.backend import is_complete_dataset_dir
@@ -24,7 +25,9 @@ from litdata.streaming.dataset_update import dataset_update
 from litdata.streaming.item_loader import TokensLoader
 from litdata.streaming.sampler import ChunkedIndex
 
-rs = pytest.importorskip("_litdata_rs")
+rs = get_rust_module()
+if rs is None:
+    pytest.skip("litdata._litdata_rs extension is not available", allow_module_level=True)
 
 
 def _hetero_worker_fn(item: tuple[int, bool]) -> dict[str, Any]:

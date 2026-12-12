@@ -1,12 +1,12 @@
-# `litdata-rs`
+# LitData Rust Engine (`litdata._litdata_rs`)
 
-Optional GIL-free Rust acceleration layer (`_litdata_rs`) for `litdata`.
+GIL-free Rust storage and acceleration engine (`litdata._litdata_rs`) bundled directly inside the `litdata` package.
 
-Core `litdata` remains a pure-Python `py3-none-any` package with zero Rust build dependencies. When `litdata-rs` is installed alongside `litdata`, hot data-loading, sequence-packing, deterministic permutation, and parallel chunk-ingestion paths automatically delegate to Rust while releasing the Python GIL (`py.detach(...)`), and fall back transparently to pure Python otherwise.
+Prebuilt `litdata` wheels for **Linux** (`x86_64`, `aarch64`), **macOS** (Apple Silicon & Intel), and **Windows** (`x64`) across CPython `3.10–3.14` and free-threaded `3.14t` ship with `litdata._litdata_rs` compiled in — no separate package install is required. Hot data-loading, columnar v2 storage, serialization, sequence-packing, deterministic permutation, and parallel chunk-ingestion paths release the Python GIL (`py.detach(...)`), and v1 paths can still fall back to pure Python via `LITDATA_USE_RUST=0`.
 
 ## Architecture
 
-`litdata-rs` is structured as a single PyO3 (`0.30`, `gil_used = false`) extension crate (`rust/litdata-rs/`) containing both v1 acceleration and the **LitData v2** versioned columnar storage engine (now the default format in `litdata.optimize()`):
+The Rust engine is structured as a single PyO3 (`0.30`, `gil_used = false`) extension crate (`rust/litdata-rs/`) built from the repository root via `maturin` (`pyproject.toml`), containing both v1 acceleration and the **LitData v2** versioned columnar storage engine (default format in `litdata.optimize()`):
 
 - **`ldv2/`** — LitData v2 versioned columnar storage engine:
   - `format.rs` / `codecs.rs` / `crypto.rs` — `.ld2` chunk wire format (forward-compatible `min_reader_ver`, incompat/compat split flags, AI/sub-byte dtypes `bf16`/`fp8`/`fp4`/`int4`/`uint4`/`complex`), SWAR SIMD `BITPACK` (FoR/constant/63-bit) + `LZ4`/`ZSTD` + `CODEC_ADAPTIVE`, IEEE-754/FP8/bool ZoneMaps, **BLAKE3-256** content addressing, configurable per-stripe CRC32C (`stripe_shift`), and zeroizing AES-256-GCM + HKDF-SHA256 encryption (`KeyRing`, `require_encryption`).
@@ -23,20 +23,20 @@ Core `litdata` remains a pure-Python `py3-none-any` package with zero Rust build
 - **`ingest.rs`** — Bounded-memory streaming, Rayon-parallel tar (`.tar`, `.tar.gz`, `.tar.zst`) and small-file ingestion into classic (zero-copy `BufWriter`) or `LDFZ01` zstd `.bin` chunks with atomic two-stage temp-file + rename commits, automatic rollback on error, and path-traversal guards.
 - **`pybuf.rs`** — Safe RAII wrappers around CPython's buffer protocol (`ReadOnlyPyBuf`, `WritablePyBuf`) with dtype/format validation, overlap detection, and `Send` views for GIL-free execution.
 
-## Building & Installing
+## Building from source
 
-Requires a Rust toolchain (`rustup`, stable Rust) and `maturin>=1.7,<2.0`:
+Prebuilt wheels are published to PyPI for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x64`). To build `litdata` from source, install a stable Rust toolchain (`rustup`) and `maturin>=1.7,<2.0`, then run from the repository root:
 
 ```bash
 pip install maturin
-maturin develop --release --manifest-path rust/litdata-rs/Cargo.toml
+maturin develop --release
 ```
 
 To build a wheel directly:
 
 ```bash
-maturin build --release --manifest-path rust/litdata-rs/Cargo.toml --out dist
-pip install dist/litdata_rs-*.whl
+maturin build --release --out dist
+pip install dist/litdata-*.whl
 ```
 
 Run pure-Rust checks and tests (no Python required for core unit tests):
@@ -53,15 +53,15 @@ cargo test --manifest-path rust/litdata-rs/Cargo.toml --all-targets
 
 | Value | Behavior |
 | --- | --- |
-| `auto` (default, or unset) | Use `_litdata_rs` automatically if installed; otherwise fall back silently to pure Python. |
-| `1` / `true` / `yes` / `on` | Require `_litdata_rs`; raise a clear `ImportError` if the extension is missing. |
-| `0` / `false` / `no` / `off` | Disable Rust acceleration and force the pure-Python implementation. |
+| `auto` (default, or unset) | Use `litdata._litdata_rs` automatically when available; fall back cleanly to pure Python for v1 paths. |
+| `1` / `true` / `yes` / `on` | Require `litdata._litdata_rs`; raise a clear `ImportError` if the extension is missing. |
+| `0` / `false` / `no` / `off` | Disable Rust acceleration and force the pure-Python v1 implementation. |
 
 ## Python 3.14t Free-Threading Support
 
-`_litdata_rs` is compiled with PyO3 `#[pymodule(gil_used = false)]` and releases the GIL on all bulk I/O, decompression, packing, permutation, and ingestion routines:
+`litdata._litdata_rs` is compiled with PyO3 `#[pymodule(gil_used = false)]` and releases the GIL on all bulk I/O, decompression, packing, permutation, and ingestion routines:
 
-- Importing `_litdata_rs` on free-threaded CPython 3.14t (`PYTHON_GIL=0`) keeps `sys._is_gil_enabled() == False`.
+- Importing `litdata._litdata_rs` on free-threaded CPython 3.14t (`PYTHON_GIL=0`) keeps `sys._is_gil_enabled() == False`.
 - Shared caches (`ChunkCache`) use `RwLock` with fork-PID guards and poisoned-lock recovery; `RustSequencePacker` serializes per-instance state via an internal `Mutex`; `litdata._rust` uses double-checked locking during lazy extension import.
 - Multi-threaded `StreamingDataLoader(backend="thread", ...)` workers execute chunk reads and zstd decompression concurrently without GIL contention.
 
@@ -106,7 +106,7 @@ cargo test --manifest-path rust/litdata-rs/Cargo.toml --all-targets
 
 ### Legacy v1 Accelerator Benchmarks (`benchmarks/bench_rust_accel.py`)
 
-Measured via `benchmarks/bench_rust_accel.py` comparing `LITDATA_USE_RUST=0` (pure Python) vs `LITDATA_USE_RUST=1` (`litdata-rs`) on NVIDIA H200 (Linux x86_64) across Python 3.13 (GIL) and Python 3.14t (`PYTHON_GIL=0`):
+Measured via `benchmarks/bench_rust_accel.py` comparing `LITDATA_USE_RUST=0` (pure Python) vs `LITDATA_USE_RUST=1` (`litdata._litdata_rs`) on NVIDIA H200 (Linux x86_64) across Python 3.13 (GIL) and Python 3.14t (`PYTHON_GIL=0`):
 
 | Workload | Metric | Py 3.13 (Py -> Rust) | Py 3.14t `GIL=0` (Py -> Rust) |
 | --- | --- | --- | --- |

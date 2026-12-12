@@ -31,7 +31,7 @@ git clone https://github.com/{YOUR_USERNAME}/litdata.git
 cd litdata
 
 # 2. create and activate an environment
-#    any Python version in `python_requires` (see setup.py) works
+#    any Python version in `requires-python` (see pyproject.toml) works
 uv venv --python 3.12
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 

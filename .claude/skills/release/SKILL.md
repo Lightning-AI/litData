@@ -23,17 +23,18 @@ Invoke explicitly as `/release <X.Y.Z>`. Do not run automatically.
 
 ## 2. Bump version & changelog
 
-1. Update `__version__ = "<X.Y.Z>"` in `src/litdata/__about__.py`.
+1. Update `__version__ = "<X.Y.Z>"` in `src/litdata/__about__.py` AND `version = "<X.Y.Z>"` in `rust/litdata-rs/Cargo.toml` (refresh `rust/litdata-rs/Cargo.lock` via `cargo update --manifest-path rust/litdata-rs/Cargo.toml -p litdata-rs`).
 2. Add a dated `## [<X.Y.Z>] - YYYY-MM-DD` section at the top of `src/litdata/CHANGELOG.md` summarizing user-visible `Added`, `Changed`, `Fixed`, and `Security` entries from `git log` (with PR links), plus update the bottom comparison links.
 3. Verify `python3 .github/scripts/torch_support.py check` passes.
 
 ## 3. Validate build artifacts locally
 
-Build both sdist and wheel in an isolated environment and validate PyPI metadata before pushing:
+Build both sdist and wheel with `maturin` and validate PyPI metadata before pushing:
 
 ```bash
 rm -rf dist build
-python -m build
+maturin sdist -o dist
+maturin build --release -o dist
 twine check dist/* --strict
 python -c "import glob, pkginfo; [print(p, pkginfo.Wheel(p).version if p.endswith('.whl') else pkginfo.SDist(p).version) for p in sorted(glob.glob('dist/*'))]"
 ```

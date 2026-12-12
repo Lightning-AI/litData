@@ -1,9 +1,12 @@
 [package]
 name = "litdata-rs"
-version = "0.1.0"
+version = "0.2.78"
 edition = "2021"
-description = "Optional GIL-free Rust acceleration layer for Lightning-AI/litData"
+description = "GIL-free Rust storage and acceleration engine bundled in litdata"
 license = "Apache-2.0"
+homepage = "https://github.com/Lightning-AI/litdata"
+repository = "https://github.com/Lightning-AI/litdata"
+documentation = "https://lightning-ai.github.io/litdata/"
 
 [lib]
 name = "_litdata_rs"
