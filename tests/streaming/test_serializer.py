@@ -41,6 +41,7 @@ from litdata.streaming.serializers import (
     NiftiSerializer,
     NoHeaderNumpySerializer,
     NoHeaderTensorSerializer,
+    NumpyScalarSerializer,
     NumpySerializer,
     PDFSerializer,
     PILSerializer,
@@ -88,6 +89,7 @@ def test_serializers():
         "bytes",
         "no_header_numpy",
         "numpy",
+        "numpy_scalar",
         "no_header_tensor",
         "tensor",
         "json",
@@ -282,6 +284,48 @@ def test_numpy_serializer():
             assert deserialized_tensor.dtype == dtype
             assert deserialized_tensor.flags.writeable
             np.testing.assert_equal(tensor, deserialized_tensor)
+
+
+def test_numpy_serializer_zero_dim_array():
+    serializer = NumpySerializer()
+    array = np.array(2.5, dtype=np.float32)
+    assert serializer.can_serialize(array)
+
+    data, _ = serializer.serialize(array)
+    restored = serializer.deserialize(data)
+
+    assert isinstance(restored, np.ndarray)
+    assert restored.shape == ()
+    assert restored.dtype == np.float32
+    assert restored == array
+
+    assert not serializer.can_serialize(np.array("abc"))
+    assert not serializer.can_serialize(np.array(None, dtype=object))
+    assert not serializer.can_serialize(np.array(1, dtype=">i4"))
+
+
+def test_numpy_scalar_serializer():
+    serializer = NumpyScalarSerializer()
+
+    for dtype in _NUMPY_DTYPES_MAPPING.values():
+        if dtype.name in ["object", "bytes", "str", "void"]:
+            assert not serializer.can_serialize(np.zeros((), dtype=dtype)[()])
+            continue
+        scalar = np.ones((), dtype=dtype)[()]
+        assert serializer.can_serialize(scalar)
+
+        data, name = serializer.serialize(scalar)
+        assert name is None
+        restored = serializer.deserialize(data)
+
+        assert type(restored) is type(scalar)
+        assert restored.dtype == dtype
+        assert restored == scalar
+
+    assert not serializer.can_serialize(np.array([1, 2]))
+    assert not serializer.can_serialize(np.array(1))
+    assert not serializer.can_serialize(1)
+    assert not serializer.can_serialize(np.datetime64("2024-01-01"))
 
 
 def test_assert_bfloat16_tensor_serializer():
