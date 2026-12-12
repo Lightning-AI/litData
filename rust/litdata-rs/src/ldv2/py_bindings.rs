@@ -448,8 +448,8 @@ fn extract_row_indices_usize(obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
             match kind {
                 BufferIntKind::I64 => {
                     let mut out = Vec::with_capacity(raw.len() / 8);
-                    for c in raw.chunks_exact(8) {
-                        let v = i64::from_ne_bytes(c.try_into().unwrap());
+                    for &c in raw.as_chunks::<8>().0 {
+                        let v = i64::from_ne_bytes(c);
                         if v < 0 {
                             return Err(PyValueError::new_err(format!("negative row index: {v}")));
                         }
@@ -459,8 +459,8 @@ fn extract_row_indices_usize(obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
                 }
                 BufferIntKind::U64 => {
                     let mut out = Vec::with_capacity(raw.len() / 8);
-                    for c in raw.chunks_exact(8) {
-                        let v = u64::from_ne_bytes(c.try_into().unwrap());
+                    for &c in raw.as_chunks::<8>().0 {
+                        let v = u64::from_ne_bytes(c);
                         out.push(usize::try_from(v).map_err(|_| {
                             PyValueError::new_err(format!("row index overflows usize: {v}"))
                         })?);
@@ -469,8 +469,8 @@ fn extract_row_indices_usize(obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
                 }
                 BufferIntKind::I32 => {
                     let mut out = Vec::with_capacity(raw.len() / 4);
-                    for c in raw.chunks_exact(4) {
-                        let v = i32::from_ne_bytes(c.try_into().unwrap());
+                    for &c in raw.as_chunks::<4>().0 {
+                        let v = i32::from_ne_bytes(c);
                         if v < 0 {
                             return Err(PyValueError::new_err(format!("negative row index: {v}")));
                         }
@@ -480,8 +480,8 @@ fn extract_row_indices_usize(obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
                 }
                 BufferIntKind::U32 => {
                     let mut out = Vec::with_capacity(raw.len() / 4);
-                    for c in raw.chunks_exact(4) {
-                        out.push(u32::from_ne_bytes(c.try_into().unwrap()) as usize);
+                    for &c in raw.as_chunks::<4>().0 {
+                        out.push(u32::from_ne_bytes(c) as usize);
                     }
                     return Ok(out);
                 }
@@ -501,8 +501,8 @@ fn extract_row_indices_u32(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
             match kind {
                 BufferIntKind::I64 => {
                     let mut out = Vec::with_capacity(raw.len() / 8);
-                    for c in raw.chunks_exact(8) {
-                        let v = i64::from_ne_bytes(c.try_into().unwrap());
+                    for &c in raw.as_chunks::<8>().0 {
+                        let v = i64::from_ne_bytes(c);
                         out.push(u32::try_from(v).map_err(|_| {
                             PyValueError::new_err(format!("row index out of u32 range: {v}"))
                         })?);
@@ -511,8 +511,8 @@ fn extract_row_indices_u32(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
                 }
                 BufferIntKind::U64 => {
                     let mut out = Vec::with_capacity(raw.len() / 8);
-                    for c in raw.chunks_exact(8) {
-                        let v = u64::from_ne_bytes(c.try_into().unwrap());
+                    for &c in raw.as_chunks::<8>().0 {
+                        let v = u64::from_ne_bytes(c);
                         out.push(u32::try_from(v).map_err(|_| {
                             PyValueError::new_err(format!("row index out of u32 range: {v}"))
                         })?);
@@ -521,8 +521,8 @@ fn extract_row_indices_u32(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
                 }
                 BufferIntKind::I32 => {
                     let mut out = Vec::with_capacity(raw.len() / 4);
-                    for c in raw.chunks_exact(4) {
-                        let v = i32::from_ne_bytes(c.try_into().unwrap());
+                    for &c in raw.as_chunks::<4>().0 {
+                        let v = i32::from_ne_bytes(c);
                         out.push(u32::try_from(v).map_err(|_| {
                             PyValueError::new_err(format!("row index out of u32 range: {v}"))
                         })?);
@@ -531,8 +531,8 @@ fn extract_row_indices_u32(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
                 }
                 BufferIntKind::U32 => {
                     let mut out = Vec::with_capacity(raw.len() / 4);
-                    for c in raw.chunks_exact(4) {
-                        out.push(u32::from_ne_bytes(c.try_into().unwrap()));
+                    for &c in raw.as_chunks::<4>().0 {
+                        out.push(u32::from_ne_bytes(c));
                     }
                     return Ok(out);
                 }

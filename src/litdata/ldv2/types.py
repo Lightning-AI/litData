@@ -972,7 +972,7 @@ def infer_and_pack_columns(
                     raise ValueError(f"Mixed tensor ranks in column {name!r}: {sorted(set(shapes))}")
                 shape_dims = [0] * ndim
                 row_offsets = [0]
-                row_shapes: list[int] = []
+                row_shapes = []
                 buf = bytearray()
                 for v in raw_list:
                     if v is None:

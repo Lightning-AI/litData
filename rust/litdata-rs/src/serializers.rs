@@ -406,7 +406,7 @@ pub fn decode_jpeg_to_chw(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String
             .iter_mut()
             .zip(g_dst.iter_mut())
             .zip(b_dst.iter_mut())
-            .zip(pixels.chunks_exact(3))
+            .zip(pixels.as_chunks::<3>().0)
         {
             r.write(px[0]);
             g.write(px[1]);

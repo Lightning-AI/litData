@@ -260,6 +260,7 @@ def test_pytree_codec_non_media_paths_and_grayscale_jpeg(tmp_path: Path) -> None
 
 def test_dataset_update_conflict_and_views(tmp_path: Path) -> None:
     """P-C8 & R-C2: dataset_update detects concurrent commits & rejects selection views; NEST_RECS bomb blocked."""
+    pytest.importorskip("polars")
     out_dir = str(tmp_path / "enc_upd")
     ld.optimize(
         fn=_keyed_row,

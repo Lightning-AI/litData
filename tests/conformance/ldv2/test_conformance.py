@@ -3,7 +3,7 @@
 """Independent pure-Python Contract 1 & Contract 2 wire conformance verifier + golden fixtures.
 
 Deliberately avoids `_litdata_rs` on the decoding path so any divergence between the Rust writer
-and the normative binary wire specification (RFC 0001 / Contract 1 Rev 9 / Contract 2 Rev 9) is
+and the normative binary wire specification (RFC 0001 / Contract 1 Rev 10 / Contract 2 Rev 10) is
 caught independently!
 """
 
@@ -22,17 +22,18 @@ rs = pytest.importorskip("_litdata_rs")
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
 
-# Contract 1 Rev 9 wire struct formats (normative little-endian #[repr(C)])
+# Contract 1 Rev 10 wire struct formats (normative little-endian #[repr(C)])
 CHUNK_MAGIC = b"LDV2"
 TRAILER_MAGIC = b"2VDL"
+FORMAT_VERSION_U16 = 0x0100  # ((major=1 << 8) | minor=0)
 FILE_HEADER_FMT = "<4sHHHHI16sII20sI"  # 64 bytes
 FILE_TRAILER_FMT = "<III4s"  # 16 bytes
 
-# Contract 2 Rev 9 wire struct formats
+# Contract 2 Rev 10 wire struct formats
 LDSM_MAGIC = b"LDSM"
 LDPG_MAGIC = b"LDPG"
 LDSM_HEADER_FMT = "<4sHHHHI III 16s 16s I".replace(" ", "")  # 64 bytes
-LDPG_HEADER_FMT = "<4sHHII QQQ 20s I".replace(" ", "")  # 64 bytes
+LDPG_HEADER_FMT = "<4sHHHHI QQQQ 12s I".replace(" ", "")  # 64 bytes
 
 
 def _crc32c(data: bytes) -> int:
@@ -63,7 +64,7 @@ def _hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
 
 
 def parse_ld2_independently(raw: bytes, *, dek: bytes | None = None) -> dict[str, Any]:
-    """Independently parses and validates a Contract 1 Rev 9 `.ld2` / `.col.ld2` file in pure Python."""
+    """Independently parses and validates a Contract 1 Rev 10 `.ld2` / `.col.ld2` file in pure Python."""
     assert struct.calcsize(FILE_HEADER_FMT) == 64
     assert struct.calcsize(FILE_TRAILER_FMT) == 16
     assert len(raw) >= 80, f"file too short: {len(raw)}"
@@ -84,7 +85,7 @@ def parse_ld2_independently(raw: bytes, *, dek: bytes | None = None) -> dict[str
     assert magic == CHUNK_MAGIC, f"bad header magic {magic!r}"
     assert ver_maj == 1
     assert ver_min == 0
-    assert min_reader_ver == 1
+    assert min_reader_ver == FORMAT_VERSION_U16
     assert reserved == b"\x00" * 20
     assert _crc32c(raw[0:60]) == header_crc, "FileHeader CRC32C mismatch!"
 
@@ -132,7 +133,7 @@ def parse_ld2_independently(raw: bytes, *, dek: bytes | None = None) -> dict[str
         tlvs[tag] = payload
     assert pos == len(footer_bytes), "trailing bytes after final TLV"
 
-    # Verify STRING_TABLE (0x0001) exists
+    # Verify STRING_TABLE (0x0001) and COLUMN_DESCRIPTORS (0x0004) exist
     assert 0x0001 in tlvs
     assert 0x0004 in tlvs
     return {
@@ -151,7 +152,7 @@ def parse_ld2_independently(raw: bytes, *, dek: bytes | None = None) -> dict[str
 
 
 def parse_ldsm_independently(raw: bytes, *, dek: bytes | None = None) -> dict[str, Any]:
-    """Independently parses a Contract 2 `LDSM` snapshot root in pure Python."""
+    """Independently parses a Contract 2 Rev 10 `LDSM` snapshot root in pure Python."""
     assert struct.calcsize(LDSM_HEADER_FMT) == 64
     (
         magic,
@@ -170,7 +171,7 @@ def parse_ldsm_independently(raw: bytes, *, dek: bytes | None = None) -> dict[st
     assert magic == LDSM_MAGIC
     assert ver_maj == 1
     assert ver_min == 0
-    assert min_reader_ver == 1
+    assert min_reader_ver == FORMAT_VERSION_U16
     assert reserved == b"\x00" * 16
     assert _crc32c(raw[0:60]) == header_crc, "LdsmHeader CRC32C mismatch!"
 
@@ -205,34 +206,40 @@ def parse_ldsm_independently(raw: bytes, *, dek: bytes | None = None) -> dict[st
 
 
 def parse_ldpg_independently(raw: bytes) -> dict[str, Any]:
-    """Independently parses a Contract 2 `LDPG` directory page in pure Python."""
+    """Independently parses a Contract 2 Rev 10 `LDPG` directory page in pure Python."""
     assert struct.calcsize(LDPG_HEADER_FMT) == 64
     (
         magic,
-        version,
+        ver_maj,
+        ver_min,
+        min_reader_ver,
         flags,
-        res0,
         chunk_count,
         total_rows,
         entry_offsets_off,
         entries_off,
-        res1,
+        trailing_tlv_off,
+        reserved1,
         header_crc,
     ) = struct.unpack_from(LDPG_HEADER_FMT, raw, 0)
     assert magic == LDPG_MAGIC
-    assert version == 1
-    assert res0 == 0
-    assert res1 == b"\x00" * 20
+    assert ver_maj == 1
+    assert ver_min == 0
+    assert min_reader_ver == FORMAT_VERSION_U16
+    assert reserved1 == b"\x00" * 12
     assert _crc32c(raw[0:60]) == header_crc, "DirPageHeader CRC32C mismatch!"
     assert entry_offsets_off == 64
     assert entries_off >= entry_offsets_off + 4 * (chunk_count + 1)
-    # Verify trailing 16B BLAKE3-128 isn't all zeros
-    assert len(raw) >= entries_off + 16
-    assert raw[-16:] != b"\x00" * 16
+    # Verify trailing 4-byte page CRC32C
+    assert len(raw) >= entries_off + 4
+    stored_page_crc = struct.unpack_from("<I", raw, len(raw) - 4)[0]
+    assert _crc32c(raw[:-4]) == stored_page_crc, "LDPG trailing page_crc32c mismatch!"
     return {
         "is_sidecar": (flags & 1) != 0,
+        "omits_spans": (flags & 2) != 0,
         "chunk_count": chunk_count,
         "total_rows": total_rows,
+        "trailing_tlv_off": trailing_tlv_off,
         "byte_len": len(raw),
     }
 
@@ -242,8 +249,8 @@ def parse_ldpg_independently(raw: bytes) -> dict[str, Any]:
 # =============================================================================
 
 
-def test_contract1_exact_896b_worked_example_and_golden() -> None:
-    """Validates Contract 1 §5 exact 896-byte worked example independently in pure Python AND checks golden file."""
+def test_contract1_exact_1008b_worked_example_and_golden() -> None:
+    """Validates Contract 1 Rev 10 §5 exact 1008-byte worked example independently in pure Python AND golden file."""
     cols = [
         {
             "column_id": 0,
@@ -277,32 +284,32 @@ def test_contract1_exact_896b_worked_example_and_golden() -> None:
     ]
     opts = json.dumps({"num_rows": 3, "chunk_uuid_hex": "42" * 16, "enable_stripe_crcs": False})
     chunk_bytes, dir_json = rs.ldv2_write_chunk(cols, opts, None)
-    assert len(chunk_bytes) == 896, f"Expected exact 896-byte Contract 1 §5 file, got {len(chunk_bytes)}"
+    assert len(chunk_bytes) == 1008, f"Expected exact 1008-byte Contract 1 Rev 10 §5 file, got {len(chunk_bytes)}"
 
     # Check against checked-in golden fixture
     GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
-    golden_896 = GOLDEN_DIR / "contract1_worked_896b.ld2"
-    if not golden_896.exists():
-        golden_896.write_bytes(chunk_bytes)
-    assert golden_896.read_bytes() == chunk_bytes, "Golden 896-byte .ld2 fixture diverged!"
+    golden_1008 = GOLDEN_DIR / "contract1_worked_1008b.ld2"
+    if not golden_1008.exists():
+        golden_1008.write_bytes(chunk_bytes)
+    assert golden_1008.read_bytes() == chunk_bytes, "Golden 1008-byte .ld2 fixture diverged!"
 
     # Independent pure-Python verification!
     parsed = parse_ld2_independently(chunk_bytes)
-    assert parsed["file_size"] == 896
+    assert parsed["file_size"] == 1008
     assert parsed["num_rows"] == 3
     assert parsed["chunk_uuid_hex"] == "42" * 16
     assert parsed["footer_off"] == 320
-    assert parsed["footer_len"] == 560
+    assert parsed["footer_len"] == 672
     assert not parsed["has_auth_tag"]
     assert parsed["string_table"] == b"labelscorecaption"
 
     de = json.loads(dir_json)
     assert de["num_rows"] == 3
-    assert de["chunk_bytes"] == 896
+    assert de["chunk_bytes"] == 1008
 
 
 def test_contract1_encrypted_chunk_independent_hmac_and_golden() -> None:
-    """Verifies Contract 1 §4.2 HKDF-SHA256 + FooterAuthTag independently in pure Python."""
+    """Verifies Contract 1 Rev 10 §4.2 HKDF-SHA256 + FooterAuthTag independently in pure Python."""
     dek = bytes(range(32))
     cols = [
         {
@@ -351,7 +358,7 @@ def test_contract1_malformed_and_dos_rejection() -> None:
     with pytest.raises(ValueError, match="InvalidFormat|magic"):
         rs.ChunkReaderV2.from_bytes(b"NOPE" + b"\x00" * 120, None)
 
-    valid = (GOLDEN_DIR / "contract1_worked_896b.ld2").read_bytes()
+    valid = (GOLDEN_DIR / "contract1_worked_1008b.ld2").read_bytes()
 
     # Flip a byte inside footer -> CRC32C failure
     bad_crc = bytearray(valid)
@@ -367,13 +374,13 @@ def test_contract1_malformed_and_dos_rejection() -> None:
 
     # Corrupt footer_len so footer_off is unaligned / out of bounds
     bad_len = bytearray(valid)
-    struct.pack_into("<I", bad_len, len(bad_len) - 16, 561)
+    struct.pack_into("<I", bad_len, len(bad_len) - 16, 673)
     with pytest.raises(ValueError, match="InvalidFormat|Corruption|footer|CRC"):
         rs.ChunkReaderV2.from_bytes(bytes(bad_len), None)
 
 
 def test_contract2_ldsm_and_ldpg_independent_verification() -> None:
-    """Independently parses Rust-encoded `LDSM` (plain + authenticated) and `LDPG` pages."""
+    """Independently parses Rust-encoded Rev 10 `LDSM` (plain + authenticated) and `LDPG` pages."""
     dek = bytes(reversed(range(32)))
     root_doc = {
         "tx_id": [0x33] * 16,
@@ -385,6 +392,7 @@ def test_contract2_ldsm_and_ldpg_independent_verification() -> None:
             "created_at_unix_ms": 1700000000000,
             "total_rows": 3,
             "total_chunks": 1,
+            "total_base_bytes": 1008,
             "next_column_id": 1,
         },
         "schema": {
@@ -414,7 +422,11 @@ def test_contract2_ldsm_and_ldpg_independent_verification() -> None:
                 "fallback_file_local_column_id": 0,
             }
         ],
-        "base_pages": {"page_row_prefix": [0, 3], "page_hashes": [[0xAA] * 16]},
+        "base_pages": {
+            "page_row_prefix": [0, 3],
+            "page_chunk_prefix": [0, 1],
+            "page_hashes": [[0xAA] * 32],
+        },
         "sidecar_layers": [],
         "selection_views": [],
         "storage_namespaces": [],
@@ -434,7 +446,7 @@ def test_contract2_ldsm_and_ldpg_independent_verification() -> None:
     assert parsed_auth["has_auth"] is True
     assert parsed_auth["tx_id_hex"] == "33" * 16
 
-    # Encode a base LDPG page and verify independently
+    # Encode a base LDPG page and verify independently (Rev 10 BLAKE3-256 = 64 hex chars)
     _, dir_json = rs.ldv2_write_chunk(
         [
             {
@@ -453,6 +465,8 @@ def test_contract2_ldsm_and_ldpg_independent_verification() -> None:
     page_bytes, page_hash_hex = rs.ldv2_encode_base_dir_page(json.dumps([json.loads(dir_json)]))
     parsed_pg = parse_ldpg_independently(page_bytes)
     assert parsed_pg["is_sidecar"] is False
+    assert parsed_pg["omits_spans"] is False
     assert parsed_pg["chunk_count"] == 1
     assert parsed_pg["total_rows"] == 4
-    assert len(page_hash_hex) == 32
+    assert parsed_pg["trailing_tlv_off"] == 0
+    assert len(page_hash_hex) == 64

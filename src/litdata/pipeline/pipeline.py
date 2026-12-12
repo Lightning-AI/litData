@@ -426,7 +426,9 @@ class _LaneExecutor:
             if suffix_has_batch_pack and isinstance(self._lookahead[0], PipelineRecord):
                 batch_recs: list[PipelineRecord] = []
                 while self._lookahead and isinstance(self._lookahead[0], PipelineRecord):
-                    batch_recs.append(self._lookahead.popleft())
+                    rec = self._lookahead.popleft()
+                    assert isinstance(rec, PipelineRecord)
+                    batch_recs.append(rec)
                 outputs = (
                     self._feed_suffix_batch(batch_recs) if len(batch_recs) > 1 else self._feed_suffix(batch_recs[0])
                 )

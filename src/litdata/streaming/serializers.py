@@ -158,7 +158,7 @@ class PILSerializer(Serializer):
         width, height, mode_size = np.frombuffer(data[:idx], np.uint32)
         idx2 = idx + mode_size
         mode = bytes(data[idx:idx2]).decode("utf-8")
-        size = width, height
+        size = int(width), int(height)
         raw = data[idx2:]
         return Image.frombytes(mode, size, raw)  # pyright: ignore
 

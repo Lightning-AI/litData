@@ -39,6 +39,7 @@ from litdata.ldv2.repo import (
     VerifyReport,
 )
 from litdata.ldv2.types import (
+    CODEC_ADAPTIVE,
     CODEC_BITPACK,
     CODEC_LZ4,
     CODEC_NONE,
@@ -65,6 +66,7 @@ __all__ = [
     "CODEC_BITPACK",
     "CODEC_LZ4",
     "CODEC_ZSTD",
+    "CODEC_ADAPTIVE",
     "Ldv2Error",
     "RefNotFoundError",
     "BranchNotFoundError",

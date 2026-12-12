@@ -10,6 +10,7 @@ import os
 import threading
 import time
 import uuid
+import weakref
 from typing import Any
 
 from litdata.ldv2.exceptions import (
@@ -25,6 +26,19 @@ DEFAULT_WRITER_ZOMBIE_MARGIN_SECS = 30 * 60  # 30 minutes (fence at 90 min)
 DEFAULT_READER_LEASE_TTL_SECS = 4 * 3600  # 4 hours
 DEFAULT_READER_HB_INTERVAL_SECS = 15 * 60  # 15 minutes
 DEFAULT_READER_ZOMBIE_MARGIN_SECS = 30 * 60
+
+
+class _LeaseHeartbeatThread(threading.Thread):
+    """Daemon lease-heartbeat thread exposing `.stop()` so test/process teardown stops it cleanly."""
+
+    def __init__(self, target: Any, name: str, stop_evt: threading.Event) -> None:
+        super().__init__(target=target, name=name, daemon=True)
+        self._stop_evt = stop_evt
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=2.0)
 
 
 def _list_tombstoned_snapshots(store: Any) -> set[str]:
@@ -142,25 +156,36 @@ class ReaderLease:
             self._last_ack_mono = time.monotonic()
 
     def _start_heartbeat(self) -> None:
+        stop_evt = self._stop_evt
+        interval = self.heartbeat_interval_secs
+        owner_pid = self._owner_pid
+        lease_ref = weakref.ref(self)
+        weakref.finalize(self, stop_evt.set)
+
         def _loop() -> None:
             backoff = 1.0
             while True:
-                wait_s = self.heartbeat_interval_secs if backoff <= 1.0 else min(backoff, self.heartbeat_interval_secs)
-                if self._stop_evt.wait(wait_s):
+                wait_s = interval if backoff <= 1.0 else min(backoff, interval)
+                if stop_evt.wait(wait_s):
                     return
-                if os.getpid() != self._owner_pid:
+                if os.getpid() != owner_pid:
+                    return
+                lease = lease_ref()
+                if lease is None:
                     return
                 try:
-                    self._store_factory().put(self.path, self._payload(), True)
-                    with self._state_lock:
-                        self._last_ack_mono = time.monotonic()
+                    lease._store_factory().put(lease.path, lease._payload(), True)
+                    with lease._state_lock:
+                        lease._last_ack_mono = time.monotonic()
                     backoff = 1.0
                 except Exception:
                     # Retry transient network/credential errors with bounded backoff rather than
                     # silently letting the lease expire on a single 503 blip.
                     backoff = min(backoff * 2.0, 60.0)
+                finally:
+                    del lease
 
-        self._thread = threading.Thread(target=_loop, name=f"ldv2-rlease-{self.job_id[:8]}", daemon=True)
+        self._thread = _LeaseHeartbeatThread(target=_loop, name=f"ldv2-rlease-{self.job_id[:8]}", stop_evt=stop_evt)
         self._thread.start()
 
     def release(self) -> None:
@@ -300,27 +325,38 @@ class WriterLease:
                 st.head(key)
 
     def _start_heartbeat(self) -> None:
+        stop_evt = self._stop_evt
+        interval = self.hb_interval_secs
+        owner_pid = self._owner_pid
+        lease_ref = weakref.ref(self)
+        weakref.finalize(self, stop_evt.set)
+
         def _loop() -> None:
             backoff = 1.0
             while True:
-                wait_s = self.hb_interval_secs if backoff <= 1.0 else min(backoff, self.hb_interval_secs)
-                if self._stop_evt.wait(wait_s):
+                wait_s = interval if backoff <= 1.0 else min(backoff, interval)
+                if stop_evt.wait(wait_s):
                     return
-                if os.getpid() != self._owner_pid:
+                if os.getpid() != owner_pid:
+                    return
+                lease = lease_ref()
+                if lease is None:
                     return
                 try:
                     # Serialize heartbeat PUT against release() so a slow in-flight cloud PUT
                     # can never recreate `.hb` after release() deleted `.hb` and `.born`!
-                    with self._state_lock:
-                        if self._stop_evt.is_set() or not self._acquired or os.getpid() != self._owner_pid:
+                    with lease._state_lock:
+                        if stop_evt.is_set() or not lease._acquired or os.getpid() != owner_pid:
                             return
-                        self._store_factory().put(self.hb_path, self._meta_bytes(), True)
-                        self._last_hb_ack_mono = time.monotonic()
+                        lease._store_factory().put(lease.hb_path, lease._meta_bytes(), True)
+                        lease._last_hb_ack_mono = time.monotonic()
                     backoff = 1.0
                 except Exception:
                     backoff = min(backoff * 2.0, 60.0)
+                finally:
+                    del lease
 
-        self._thread = threading.Thread(target=_loop, name=f"ldv2-wlease-{self.tx_id[:8]}", daemon=True)
+        self._thread = _LeaseHeartbeatThread(target=_loop, name=f"ldv2-wlease-{self.tx_id[:8]}", stop_evt=stop_evt)
         self._thread.start()
 
     def release(self) -> None:
