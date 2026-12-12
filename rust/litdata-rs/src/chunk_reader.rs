@@ -789,7 +789,8 @@ impl ChunkCache {
         };
 
         let inflated: Result<Vec<InflatedFrame>, ChunkError> = if misses.len() >= 2 {
-            misses.par_iter().map(|&fi| inflate_one(fi)).collect()
+            crate::ldv2::ldv2_rayon_pool()
+                .install(|| misses.par_iter().map(|&fi| inflate_one(fi)).collect())
         } else {
             misses.iter().map(|&fi| inflate_one(fi)).collect()
         };
@@ -856,14 +857,16 @@ impl ChunkCache {
                 if sample_zstd {
                     let raw = chunk.bytes();
                     let decoded: Result<Vec<Vec<u8>>, ChunkError> = if item_indices.len() >= 4 {
-                        item_indices
-                            .par_iter()
-                            .map(|&idx| {
-                                let lo = offsets[idx] as usize;
-                                let hi = offsets[idx + 1] as usize;
-                                decompress_zstd_bounded(&raw[lo..hi], MAX_DECOMPRESSED_BYTES)
-                            })
-                            .collect()
+                        crate::ldv2::ldv2_rayon_pool().install(|| {
+                            item_indices
+                                .par_iter()
+                                .map(|&idx| {
+                                    let lo = offsets[idx] as usize;
+                                    let hi = offsets[idx + 1] as usize;
+                                    decompress_zstd_bounded(&raw[lo..hi], MAX_DECOMPRESSED_BYTES)
+                                })
+                                .collect()
+                        })
                     } else {
                         item_indices
                             .iter()
@@ -1478,7 +1481,7 @@ pub mod py_bindings {
         RaggedNumpy(Vec<ParsedLeafEntry>),
     }
 
-    #[pyclass(name = "ChunkReader", module = "_litdata_rs")]
+    #[pyclass(name = "ChunkReader", module = "litdata._litdata_rs")]
     pub struct PyChunkReader {
         cache: Arc<ChunkCache>,
     }
@@ -1795,7 +1798,7 @@ pub mod py_bindings {
             }
         }
 
-        let mut pinned_bufs: Vec<WritablePyBuf> = Vec::with_capacity(num_fields);
+        let mut pinned_bufs: Vec<WritablePyBuf<'_>> = Vec::with_capacity(num_fields);
         let mut send_slices: Vec<SendMutSlice> = Vec::with_capacity(num_fields);
         for (f, buf_obj) in dst_buffers.iter().enumerate() {
             let wb = WritablePyBuf::acquire(buf_obj)?;
@@ -1810,6 +1813,16 @@ pub mod py_bindings {
             }
             send_slices.push(wb.as_send_slice());
             pinned_bufs.push(wb);
+        }
+        for (i, a) in send_slices.iter().enumerate() {
+            for b in &send_slices[i + 1..] {
+                if ranges_overlap(a.ptr, a.len, b.ptr, b.len) {
+                    drop(pinned_bufs);
+                    return Err(PyValueError::new_err(
+                        "destination buffers must not alias one another",
+                    ));
+                }
+            }
         }
 
         let cache_arc = Arc::clone(cache);

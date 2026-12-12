@@ -144,13 +144,18 @@ def _is_native_list(val: list[Any], ser_map: dict[str, Serializer] | None = None
         return False
     if isinstance(first, (bool, np.bool_)):
         return all(isinstance(x, (bool, np.bool_)) for x in val)
-    if isinstance(first, (int, np.integer)):
-        return all(
-            isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)) and _I64_MIN <= int(x) <= _I64_MAX
-            for x in val
-        )
-    if isinstance(first, (float, np.floating)):
-        return all(isinstance(x, (float, np.floating, int, np.integer)) and not isinstance(x, bool) for x in val)
+    if isinstance(first, (int, np.integer, float, np.floating)):
+        has_float = False
+        for x in val:
+            if isinstance(x, (bool, np.bool_)):
+                return False
+            if isinstance(x, (float, np.floating)):
+                has_float = True
+            elif not isinstance(x, (int, np.integer)):
+                return False
+        if not has_float:
+            return all(_I64_MIN <= int(x) <= _I64_MAX for x in val)
+        return True
     if isinstance(first, str):
         return all(isinstance(x, str) and not _is_materializable_file_path(x, ser_map) for x in val)
     if isinstance(first, (bytes, bytearray, memoryview)):
@@ -539,19 +544,32 @@ def parse_pytree_spec(pytree_spec_json: str | None) -> dict[str, Any] | None:
 
 def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
     """Reconcile ``pytree_spec_json`` across chunks and workers."""
-    a_empty = not spec_a or spec_a == "{}"
-    b_empty = not spec_b or spec_b == "{}"
-    if a_empty and b_empty:
-        return "{}"
-    if a_empty:
+    if not spec_a:
         return spec_b or "{}"
-    if b_empty:
-        return spec_a or "{}"
+    if not spec_b:
+        return spec_a
     if spec_a == spec_b:
-        return spec_a or "{}"
+        return spec_a
 
-    da = json.loads(spec_a or "{}")
-    db = json.loads(spec_b or "{}")
+    if spec_a == "{}":
+        db = json.loads(spec_b)
+        if db.get("kind") in ("dict", "dict_cols"):
+            return spec_b
+        raise ValueError(
+            "The config isn't consistent between chunks: "
+            f"Incompatible sample structures across chunks/workers: 'dict' vs {db.get('kind')!r}"
+        )
+    if spec_b == "{}":
+        da = json.loads(spec_a)
+        if da.get("kind") in ("dict", "dict_cols"):
+            return spec_a
+        raise ValueError(
+            "The config isn't consistent between chunks: "
+            f"Incompatible sample structures across chunks/workers: {da.get('kind')!r} vs 'dict'"
+        )
+
+    da = json.loads(spec_a)
+    db = json.loads(spec_b)
     if da.get("kind") != db.get("kind"):
         raise ValueError(
             "The config isn't consistent between chunks: "
@@ -559,7 +577,7 @@ def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
         )
     kind = da["kind"]
     if kind == "tagged_row":
-        return spec_a or "{}"
+        return spec_a
     if kind == "pytree" and (da.get("tree_spec") != db.get("tree_spec") or da.get("leaf_cols") != db.get("leaf_cols")):
         raise ValueError(
             "The config isn't consistent between chunks: Incompatible PyTree structures across chunks/workers"
@@ -589,7 +607,13 @@ def bind_pytree_spec_column_uuids(pytree_spec_json: str | None, columns: list[di
     doc = json.loads(pytree_spec_json)
     if not isinstance(doc, dict) or not doc.get("kind"):
         return pytree_spec_json
-    name_to_uuid = {str(c["name"]): bytes(c["column_uuid"]).hex() for c in columns if "column_uuid" in c}
+    from litdata.ldv2.types import COL_SCHEMA_FLAG_TOMBSTONED
+
+    name_to_uuid = {
+        str(c["name"]): bytes(c["column_uuid"]).hex()
+        for c in columns
+        if "column_uuid" in c and (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+    }
     changed = False
     if doc.get("col_codecs"):
         by_uuid = dict(doc.get("col_codecs_by_uuid") or {})
@@ -737,11 +761,11 @@ class PyTreeRowDecoder:
             arr = arr.copy()
         if dtype_str == "bfloat16":
             if arr.dtype == np.uint16:
-                return torch_mod.from_numpy(arr).view(torch_mod.bfloat16)
+                return torch_mod.from_numpy(arr.view(np.int16)).view(torch_mod.bfloat16)
             # Native TYPE_BF16 decoded to float32 via (u16 << 16).view(f32): reverse shift is 100% bit-exact!
             if arr.dtype == np.float32:
-                u16 = (arr.view(np.uint32) >> 16).astype(np.uint16)
-                return torch_mod.from_numpy(u16).view(torch_mod.bfloat16)
+                i16 = (arr.view(np.uint32) >> 16).astype(np.uint16).view(np.int16)
+                return torch_mod.from_numpy(i16).view(torch_mod.bfloat16)
             return torch_mod.from_numpy(arr).to(torch_mod.bfloat16)
         if dtype_str in _TORCH_RAW_TYPED_DTYPES and hasattr(torch_mod, dtype_str):
             return torch_mod.from_numpy(arr.view(np.uint8)).view(getattr(torch_mod, dtype_str))

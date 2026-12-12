@@ -27,6 +27,7 @@ from urllib import parse
 
 from litdata.constants import _LIGHTNING_SDK_AVAILABLE, _SUPPORTED_PROVIDERS
 from litdata.streaming.fs_provider import _get_fs_provider, not_supported_provider
+from litdata.utilities.uri import CLOUD_SCHEMES, normalize_local_uri
 
 if TYPE_CHECKING:
     from lightning_sdk import Machine
@@ -47,7 +48,7 @@ class CloudProvider(str, Enum):
     GCP = "gcp"
 
 
-def _resolve_dir(dir_path: str | Path | Dir | None) -> Dir:
+def _resolve_dir(dir_path: str | os.PathLike[str] | Dir | None) -> Dir:
     if isinstance(dir_path, Dir):
         return Dir(
             path=str(dir_path.path) if dir_path.path else None,
@@ -58,37 +59,23 @@ def _resolve_dir(dir_path: str | Path | Dir | None) -> Dir:
     if dir_path is None:
         return Dir()
 
+    if isinstance(dir_path, os.PathLike) and not isinstance(dir_path, Path):
+        dir_path = os.fspath(dir_path)
+
     if not isinstance(dir_path, (str, Path)):
         raise ValueError(f"`dir_path` must be either a string, Path, or Dir, got: {type(dir_path)}")
 
     if isinstance(dir_path, str):
-        cloud_prefixes = (
-            "s3://",
-            "gs://",
-            "gcs://",
-            "r2://",
-            "az://",
-            "azure://",
-            "abfs://",
-            "abfss://",
-            "hf://",
-        )
-        if dir_path.startswith(cloud_prefixes):
+        if dir_path.startswith(CLOUD_SCHEMES):
             return Dir(path=None, url=dir_path)
 
         if dir_path.startswith("local:"):
+            # Validate consistently with normalize_local_uri (rejects invalid "local:s3://...").
+            normalize_local_uri(dir_path)
             return Dir(path=None, url=dir_path)
 
         if dir_path.startswith("file://"):
-            import urllib.parse
-            import urllib.request
-
-            parsed = urllib.parse.urlparse(dir_path)
-            path_part = urllib.request.url2pathname(parsed.path)
-            if parsed.netloc and parsed.netloc.lower() != "localhost":
-                dir_path = f"//{parsed.netloc}{path_part}"
-            else:
-                dir_path = path_part
+            dir_path = normalize_local_uri(dir_path)
 
         dir_path = _resolve_time_template(dir_path)
 

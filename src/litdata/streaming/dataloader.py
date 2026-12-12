@@ -791,16 +791,18 @@ class _ThreadWorkerError:
 
 
 class _RingBatchItem:
-    __slots__ = ("slot_idx", "batch", "worker_id", "wrapper_meta")
+    __slots__ = ("slot_idx", "generation", "batch", "worker_id", "wrapper_meta")
 
     def __init__(
         self,
         slot_idx: int,
+        generation: int,
         batch: Any,
         worker_id: int,
         wrapper_meta: dict[str, Any] | None = None,
     ) -> None:
         self.slot_idx = slot_idx
+        self.generation = generation
         self.batch = batch
         self.worker_id = worker_id
         self.wrapper_meta = wrapper_meta
@@ -1059,7 +1061,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
             except queue.Empty:
                 return
             if ring is not None and isinstance(item, _RingBatchItem):
-                ring.release(item.slot_idx, None)
+                ring.release_for_generation(item.slot_idx, item.generation, None)
 
     def _wake_all_gate_waiters(self) -> None:
         for sem in self._gate_sems:
@@ -1114,15 +1116,15 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
             for _ in range(unspent):
                 self._grant_one_permit_locked()
 
-    def _acquire_ring_slot(self) -> tuple[int, Any]:
+    def _acquire_ring_slot(self) -> tuple[int, int, Any]:
         ring = self._ring
         assert ring is not None
         while not self._epoch_cancel_event.is_set() and not self._stop_event.is_set():
             try:
-                return ring.acquire_for_write(timeout=0.05, check_aliases=self._ring_check_aliases)
+                return ring.acquire_for_write_with_generation(timeout=0.05, check_aliases=self._ring_check_aliases)
             except queue.Empty:
                 continue
-        return -1, None
+        return -1, -1, None
 
     def _put_item(self, q: queue.Queue[Any], item: Any, *, must_deliver: bool = False) -> bool:
         while True:
@@ -1138,7 +1140,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                     with contextlib.suppress(queue.Empty):
                         evicted = q.get_nowait()
                         if self._ring is not None and isinstance(evicted, _RingBatchItem):
-                            self._ring.release(evicted.slot_idx, None)
+                            self._ring.release_for_generation(evicted.slot_idx, evicted.generation, None)
 
     def _worker_main(self, worker_id: int) -> None:
         worker_env = _WorkerEnv(world_size=self._num_workers, rank=worker_id)
@@ -1308,6 +1310,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
             permit_transferred = False
             slot_idx = -1
+            slot_gen = -1
             slot_transferred = False
             slot: Any = None
             batch_view: Any = None
@@ -1330,7 +1333,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                         continue
                     break
 
-                slot_idx, slot = self._acquire_ring_slot()
+                slot_idx, slot_gen, slot = self._acquire_ring_slot()
                 if slot_idx < 0:
                     break
 
@@ -1342,7 +1345,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
                     if n_written > 0:
                         batch_view = slice_slot(slot, n_written, batch_size)
-                        ring_item = _RingBatchItem(slot_idx, batch_view, worker_id)
+                        ring_item = _RingBatchItem(slot_idx, slot_gen, batch_view, worker_id)
                         if self._put_item(q, ring_item):
                             slot_transferred = True
                             permit_transferred = True
@@ -1356,7 +1359,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                         self._ring_unsupported = True
                         # Clone already-written rows out of the slot before releasing it, then read remainder.
                         prefix_items = [tree_map(lambda t, i=idx: t[i].clone(), slot) for idx in range(written)]
-                        ring.release(slot_idx, None)
+                        ring.release_for_generation(slot_idx, slot_gen, None)
                         slot_idx = -1
                         rem = batch_size - written
                         tail_items: list[Any] = []
@@ -1402,7 +1405,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
                 if ok:
                     consecutive_copy_failures = 0
-                    ring_item = _RingBatchItem(slot_idx, batch_view, worker_id, wrapper_meta=wrapper_meta)
+                    ring_item = _RingBatchItem(slot_idx, slot_gen, batch_view, worker_id, wrapper_meta=wrapper_meta)
                     if self._put_item(q, ring_item):
                         slot_transferred = True
                         permit_transferred = True
@@ -1412,7 +1415,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                 consecutive_copy_failures += 1
                 if consecutive_copy_failures >= 2:
                     self._ring_unsupported = True
-                ring.release(slot_idx, None)
+                ring.release_for_generation(slot_idx, slot_gen, None)
                 slot_idx = -1
                 if self._put_item(q, batch):
                     permit_transferred = True
@@ -1425,7 +1428,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                 batch = None
                 sample_batch = None
                 if slot_idx >= 0 and not slot_transferred:
-                    ring.release(slot_idx, None)
+                    ring.release_for_generation(slot_idx, slot_gen, None)
                 if not permit_transferred:
                     self._release_ring_permit()
 
@@ -1500,7 +1503,9 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                     def _on_released(_eid: int = item_epoch_id) -> None:
                         self._release_ring_permit(expected_epoch_id=_eid)
 
-                    release_cb = ring.make_release_callback(slot_idx, on_released=_on_released)
+                    release_cb = ring.make_release_callback(
+                        slot_idx, on_released=_on_released, generation=item.generation
+                    )
                     if self._ring_yield_handle:
                         return (slot_idx, batch_out, release_cb)
                     # Direct consumption without StreamingDataLoader.__iter__: keep slot alive until next call.
@@ -2502,17 +2507,19 @@ class StreamingDataLoader(DataLoader):
                                     yield (-1, sample_batch, lambda _ev=None: None)
                                     sample_batch = None
                                 else:
-                                    s_idx, slot = c_ring.acquire_for_write(check_aliases=prefetch_is_cpu)
+                                    s_idx, s_gen, slot = c_ring.acquire_for_write_with_generation(
+                                        check_aliases=prefetch_is_cpu
+                                    )
                                     try:
                                         view, ok = copy_batch_into_slot(slot, sample_batch)
                                     except BaseException:
                                         slot = None
-                                        c_ring.release(s_idx, None)
+                                        c_ring.release_for_generation(s_idx, s_gen, None)
                                         raise
                                     slot = None
                                     if ok:
                                         consumer_copy_failures = 0
-                                        cb = c_ring.make_release_callback(s_idx)
+                                        cb = c_ring.make_release_callback(s_idx, generation=s_gen)
                                         sample_batch = None
                                         yield (s_idx, view, cb)
                                         view = None
@@ -2521,7 +2528,7 @@ class StreamingDataLoader(DataLoader):
                                         consumer_copy_failures += 1
                                         if consumer_copy_failures >= 2:
                                             self._consumer_ring_unsupported = True
-                                        c_ring.release(s_idx, None)
+                                        c_ring.release_for_generation(s_idx, s_gen, None)
                                         view = None
                                         yield (-1, sample_batch, lambda _ev=None: None)
                                         sample_batch = None
@@ -2625,23 +2632,25 @@ class StreamingDataLoader(DataLoader):
                                         ):
                                             self._consumer_ring_unsupported = True
                                     else:
-                                        s_idx, slot = c_ring.acquire_for_write(check_aliases=True)
+                                        s_idx, s_gen, slot = c_ring.acquire_for_write_with_generation(
+                                            check_aliases=True
+                                        )
                                         try:
                                             view, ok = copy_batch_into_slot(slot, sample_batch)
                                         except BaseException:
                                             slot = None
-                                            c_ring.release(s_idx, None)
+                                            c_ring.release_for_generation(s_idx, s_gen, None)
                                             raise
                                         slot = None
                                         if ok:
                                             consumer_copy_failures = 0
                                             out_batch = view
-                                            cur_release = c_ring.make_release_callback(s_idx)
+                                            cur_release = c_ring.make_release_callback(s_idx, generation=s_gen)
                                         else:
                                             consumer_copy_failures += 1
                                             if consumer_copy_failures >= 2:
                                                 self._consumer_ring_unsupported = True
-                                            c_ring.release(s_idx, None)
+                                            c_ring.release_for_generation(s_idx, s_gen, None)
                                         view = None
                                 sample_batch = None
                                 if trace_on:

@@ -47,7 +47,7 @@ use crate::ldv2::writer::{
 };
 use crate::pybuf::{BufferIntKind, ReadOnlyPyBuf, WritablePyBuf};
 
-create_exception!(_litdata_rs, Ldv2CasConflictError, PyException);
+create_exception!(litdata._litdata_rs, Ldv2CasConflictError, PyException);
 
 fn to_py_err(e: Ldv2Error) -> PyErr {
     match e {
@@ -888,7 +888,7 @@ pub fn ldv2_write_chunk_file(
 
 /// Zero-copy read-only Python buffer view backed by an `Arc<Mmap>` or `Arc<Vec<u8>>`
 /// into an immutable `.ld2` chunk. Safe across free-threaded Python 3.14t (`GIL=0`) workers.
-#[pyclass(frozen, name = "Ldv2BufferSlice")]
+#[pyclass(frozen, name = "Ldv2BufferSlice", module = "litdata._litdata_rs")]
 pub struct PyLdv2BufferSlice {
     backing: Backing,
     offset: usize,
@@ -939,24 +939,31 @@ impl PyLdv2BufferSlice {
     }
 }
 
+const OWNED_BUF_READER_SHIFT: u32 = usize::BITS / 2;
+const OWNED_BUF_EXPORT_MASK: usize = (1usize << OWNED_BUF_READER_SHIFT) - 1;
+const OWNED_BUF_READER_STEP: usize = 1usize << OWNED_BUF_READER_SHIFT;
+const OWNED_BUF_READER_MASK: usize = !OWNED_BUF_EXPORT_MASK;
+
 /// Zero-copy writable buffer owning a decoded Rust `Vec<u8>`, exposed to NumPy via PEP 3118
 /// (`np.frombuffer(buf, dtype=...)` yields a writable array with ZERO extra copies).
 ///
 /// Uses raw heap ownership (`NonNull<u8>` + `len` + `cap`) instead of `Box<[u8]>` so handing out
 /// a writable pointer (`readonly = 0`) to NumPy/PyTorch never aliases an immutable `&[u8]`
 /// reference (sound under Stacked/Tree Borrows and free-threaded Py3.14t).
-#[pyclass(frozen, name = "Ldv2OwnedBuffer")]
+#[pyclass(frozen, name = "Ldv2OwnedBuffer", module = "litdata._litdata_rs")]
 pub struct PyLdv2OwnedBuffer {
     ptr: std::ptr::NonNull<u8>,
     len: usize,
     cap: usize,
-    exports: std::sync::atomic::AtomicUsize,
+    /// Packed reader/writer state: upper half counts active `tobytes()` readers (`OWNED_BUF_READER_STEP`),
+    /// lower half (`OWNED_BUF_EXPORT_MASK`) counts active writable PEP 3118 buffer exports.
+    state: std::sync::atomic::AtomicUsize,
 }
 
 // SAFETY: `PyLdv2OwnedBuffer` uniquely owns its heap allocation `(ptr, len, cap)` transferred from
-// `Vec<u8>`. Active PEP 3118 exports are counted atomically via `exports`; `Drop` runs only after
-// Python releases all buffer views (each holding a reference to `slf`), and `tobytes()` refuses
-// to materialize a Rust `&[u8]` while any writable buffer view is exported.
+// `Vec<u8>`. Active `tobytes()` readers and writable PEP 3118 exports are kept strictly mutually
+// exclusive via atomic CAS transitions on `state`; `Drop` runs only after Python releases all
+// buffer views (each holding a reference to `slf`).
 #[allow(unsafe_code)]
 unsafe impl Send for PyLdv2OwnedBuffer {}
 #[allow(unsafe_code)]
@@ -976,7 +983,7 @@ impl PyLdv2OwnedBuffer {
             ptr,
             len,
             cap,
-            exports: std::sync::atomic::AtomicUsize::new(0),
+            state: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -1001,13 +1008,39 @@ impl PyLdv2OwnedBuffer {
     }
 
     fn tobytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        if self.exports.load(std::sync::atomic::Ordering::Acquire) != 0 {
-            return Err(pyo3::exceptions::PyBufferError::new_err(
-                "cannot call tobytes() while writable buffer views are exported",
-            ));
+        let mut cur = self.state.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if (cur & OWNED_BUF_EXPORT_MASK) != 0 {
+                return Err(pyo3::exceptions::PyBufferError::new_err(
+                    "cannot call tobytes() while writable buffer views are exported",
+                ));
+            }
+            let Some(next) = cur.checked_add(OWNED_BUF_READER_STEP) else {
+                return Err(pyo3::exceptions::PyBufferError::new_err(
+                    "tobytes() reader count overflow",
+                ));
+            };
+            match self.state.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
-        // SAFETY: `exports == 0` guarantees no active writable buffer views exist; `ptr..ptr+len`
-        // is valid initialized memory owned by `self` (or dangling for `len == 0`).
+        struct ReaderGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for ReaderGuard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .fetch_sub(OWNED_BUF_READER_STEP, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = ReaderGuard(&self.state);
+        // SAFETY: `ReaderGuard` guarantees `(state & OWNED_BUF_EXPORT_MASK) == 0` and blocks any
+        // concurrent `__getbuffer__` export until `PyBytes::new` completes; `ptr..ptr+len` is valid
+        // initialized memory owned by `self` (or dangling for `len == 0`).
         #[allow(unsafe_code)]
         let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
         Ok(PyBytes::new(py, slice))
@@ -1019,9 +1052,32 @@ impl PyLdv2OwnedBuffer {
         view: *mut pyo3::ffi::Py_buffer,
         flags: c_int,
     ) -> PyResult<()> {
+        if view.is_null() {
+            return Ok(());
+        }
         let this = slf.borrow();
-        this.exports
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let mut cur = this.state.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if (cur & OWNED_BUF_READER_MASK) != 0 {
+                return Err(pyo3::exceptions::PyBufferError::new_err(
+                    "cannot export writable buffer view while tobytes() is reading",
+                ));
+            }
+            if (cur & OWNED_BUF_EXPORT_MASK) == OWNED_BUF_EXPORT_MASK {
+                return Err(pyo3::exceptions::PyBufferError::new_err(
+                    "writable buffer view export count overflow",
+                ));
+            }
+            match this.state.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         let ptr = this.ptr.as_ptr() as *mut std::ffi::c_void;
         let rc = pyo3::ffi::PyBuffer_FillInfo(
             view,
@@ -1032,8 +1088,8 @@ impl PyLdv2OwnedBuffer {
             flags,
         );
         if rc != 0 {
-            this.exports
-                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            this.state
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
             return Err(PyErr::fetch(slf.py()));
         }
         Ok(())
@@ -1041,12 +1097,12 @@ impl PyLdv2OwnedBuffer {
 
     #[allow(unsafe_code)]
     unsafe fn __releasebuffer__(&self, _view: *mut pyo3::ffi::Py_buffer) {
-        self.exports
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.state
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
-#[pyclass(frozen, name = "ChunkReaderV2")]
+#[pyclass(frozen, name = "ChunkReaderV2", module = "litdata._litdata_rs")]
 pub struct PyChunkReaderV2 {
     inner: Arc<ChunkReaderV2>,
 }
@@ -1784,23 +1840,20 @@ impl PyChunkReaderV2 {
                 "destination buffer aliases ChunkReaderV2 backing memory",
             ));
         }
-        let ranges_overlap = |a: usize, al: usize, b: usize, bl: usize| -> bool {
-            al > 0 && bl > 0 && a < b.saturating_add(bl) && b < a.saturating_add(al)
-        };
-        if ranges_overlap(
-            ptr_slice.as_mut_ptr() as usize,
+        if crate::pybuf::ranges_overlap(
+            ptr_slice.as_mut_ptr(),
             ptr_bytes_needed,
-            len_slice.as_mut_ptr() as usize,
+            len_slice.as_mut_ptr(),
             ptr_bytes_needed,
-        ) || ranges_overlap(
-            ptr_slice.as_mut_ptr() as usize,
+        ) || crate::pybuf::ranges_overlap(
+            ptr_slice.as_mut_ptr(),
             ptr_bytes_needed,
-            lbl_ptr as usize,
+            lbl_ptr,
             lbl_needed,
-        ) || ranges_overlap(
-            len_slice.as_mut_ptr() as usize,
+        ) || crate::pybuf::ranges_overlap(
+            len_slice.as_mut_ptr(),
             ptr_bytes_needed,
-            lbl_ptr as usize,
+            lbl_ptr,
             lbl_needed,
         ) {
             drop(lbl_wbuf);
@@ -1929,7 +1982,8 @@ impl PyChunkReaderV2 {
         let indices = extract_row_indices_usize(row_indices)?;
         let raw = self.inner.raw_bytes();
         let num_rows = self.inner.header.num_rows as usize;
-        // Validate optional worker-local `chunk_mv` is a 1D memoryview pointing at this exact backing.
+        // Validate optional worker-local `chunk_mv` is a 1D, read-only, contiguous byte ("B")
+        // memoryview pointing at this exact backing.
         let mv_ptr: Option<*mut pyo3::ffi::PyObject> = if !copy_bytes {
             if let Some(cmv) = chunk_mv {
                 #[allow(unsafe_code)]
@@ -1939,12 +1993,21 @@ impl PyChunkReaderV2 {
                         if pyo3::ffi::PyObject_GetBuffer(
                             cmv.as_ptr(),
                             &mut view,
-                            pyo3::ffi::PyBUF_SIMPLE,
+                            pyo3::ffi::PyBUF_ND
+                                | pyo3::ffi::PyBUF_FORMAT
+                                | pyo3::ffi::PyBUF_STRIDES,
                         ) == 0
                         {
+                            let fmt_ok = !view.format.is_null()
+                                && std::ffi::CStr::from_ptr(view.format).to_bytes() == b"B";
+                            let stride_ok =
+                                view.ndim == 1 && (view.strides.is_null() || *view.strides == 1);
                             let ok = view.buf == raw.as_ptr().cast_mut().cast()
                                 && view.len == raw.len() as pyo3::ffi::Py_ssize_t
-                                && view.itemsize == 1;
+                                && view.itemsize == 1
+                                && view.readonly != 0
+                                && fmt_ok
+                                && stride_ok;
                             pyo3::ffi::PyBuffer_Release(&mut view);
                             ok
                         } else {
@@ -2632,7 +2695,7 @@ pub fn ldv2_plan_ranges(
     )
 }
 
-#[pyclass(frozen, name = "Ldv2Store")]
+#[pyclass(frozen, name = "Ldv2Store", module = "litdata._litdata_rs")]
 pub struct PyLdv2Store {
     inner: Arc<Ldv2Store>,
     uploader: Ldv2AsyncUploader,
@@ -3405,20 +3468,14 @@ pub fn ldv2_ingest_image_files(
                                 align_4k: false,
                             },
                         ];
-                        let mut opts = ChunkWriteOptions {
-                            chunk_uuid: Some(chunk_uuid),
-                            file_kind: FILE_KIND_BASE_CHUNK,
-                            align_4k: false,
-                            enable_stripe_crcs,
-                            encryption: encryption.as_ref().map(|(kid, z)| (*kid, **z)),
-                            sync_file: sync_files,
-                            ..ChunkWriteOptions::default()
-                        };
-                        let written = write_chunk_to_file(&shard_path, n as u32, cols, &opts);
-                        if let Some((_, ref mut key)) = opts.encryption {
-                            zeroize::Zeroize::zeroize(key);
-                        }
-                        let written = written?;
+                        let mut opts = ChunkWriteOptions::default();
+                        opts.chunk_uuid = Some(chunk_uuid);
+                        opts.file_kind = FILE_KIND_BASE_CHUNK;
+                        opts.align_4k = false;
+                        opts.enable_stripe_crcs = enable_stripe_crcs;
+                        opts.encryption = encryption.as_ref().map(|(kid, z)| (*kid, **z));
+                        opts.sync_file = sync_files;
+                        let written = write_chunk_to_file(&shard_path, n as u32, cols, &opts)?;
                         let dir_entry = build_base_chunk_dir_entry(&written)?;
                         let mut ej = PyBaseChunkDirEntryJson::from(&dir_entry);
                         let gl = extract_group_layouts_from_written(&written);
@@ -3435,7 +3492,7 @@ pub fn ldv2_ingest_image_files(
     serde_json::to_string(&entries).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-#[pyclass(frozen, name = "Ldv2Prefetcher")]
+#[pyclass(frozen, name = "Ldv2Prefetcher", module = "litdata._litdata_rs")]
 pub struct PyLdv2Prefetcher {
     inner: Ldv2Prefetcher,
 }

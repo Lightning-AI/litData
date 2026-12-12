@@ -3,13 +3,13 @@
 //! Filter Pruning (Rev 10).
 
 use crate::ldv2::format::{
-    is_integer_or_timestamp, is_signed_int_or_ts, is_unsigned_int, primitive_byte_width,
-    stripe_size_for_shift, Ldv2Error, Ldv2Result, CODEC_BITPACK, CODEC_LZ4, CODEC_NONE, CODEC_ZSTD,
-    COL_FLAG_HAS_ZONE_MAP, COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN, COL_FLAG_ZONE_HAS_NULLS,
-    STRIPE_SHIFT_DEFAULT, STRIPE_SHIFT_INLINE, TYPE_BF16, TYPE_BOOL, TYPE_F16, TYPE_F32, TYPE_F64,
-    TYPE_FP8_E4M3FN, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2, TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0, TYPE_I16,
-    TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32,
-    TYPE_U64, TYPE_U8,
+    bitmap_bytes, is_integer_or_timestamp, is_signed_int_or_ts, is_unsigned_int,
+    primitive_byte_width, stripe_size_for_shift, Ldv2Error, Ldv2Result, CODEC_BITPACK, CODEC_LZ4,
+    CODEC_NONE, CODEC_ZSTD, COL_FLAG_HAS_ZONE_MAP, COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN,
+    COL_FLAG_ZONE_HAS_NULLS, STRIPE_SHIFT_DEFAULT, STRIPE_SHIFT_INLINE, TYPE_BF16, TYPE_BOOL,
+    TYPE_F16, TYPE_F32, TYPE_F64, TYPE_FP8_E4M3FN, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2,
+    TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS,
+    TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8,
 };
 
 use crate::ldv2::ldv2_rayon_pool;
@@ -164,6 +164,29 @@ const fn zigzag_encode_i64(v: i64) -> u64 {
 #[inline]
 const fn zigzag_decode_i64(u: u64) -> i64 {
     ((u >> 1) as i64) ^ -((u & 1) as i64)
+}
+
+/// Checked version of `bitpack_encoded_len`, returning `None` on `usize` overflow.
+#[inline]
+pub const fn checked_bitpack_encoded_len(elem_count: usize, w: u8) -> Option<usize> {
+    if w == 0 || elem_count == 0 {
+        Some(0)
+    } else {
+        elem_count.div_ceil(8).checked_mul(w as usize)
+    }
+}
+
+/// Checked version of `bitpack_encoded_len_param`, returning `None` on `usize` overflow.
+#[inline]
+pub const fn checked_bitpack_encoded_len_param(
+    elem_count: usize,
+    param: BitpackParam,
+) -> Option<usize> {
+    let base_prefix = if param.for_mode { 8usize } else { 0usize };
+    match checked_bitpack_encoded_len(elem_count, param.bit_width) {
+        Some(payload) => base_prefix.checked_add(payload),
+        None => None,
+    }
 }
 
 /// Computes the packed payload byte length (excluding optional 8-byte FOR `base`) for
@@ -761,7 +784,8 @@ pub fn bitpack_encode_into(
         ));
     }
     let count = native_bytes.len() / elem_w;
-    let expected_out = bitpack_encoded_len_param(count, param);
+    let expected_out = checked_bitpack_encoded_len_param(count, param)
+        .ok_or_else(|| Ldv2Error::InvalidArgument("bitpack_encode_into length overflow".into()))?;
     if out.len() != expected_out {
         return Err(Ldv2Error::InvalidArgument(format!(
             "bitpack_encode_into output slice len {} != expected {expected_out}",
@@ -849,7 +873,7 @@ pub fn bitpack_encode_into(
     if w <= 32 {
         let max_u32 = max_val as u32;
         match (dtype_id, param.zigzag) {
-            (TYPE_BOOL | TYPE_U8, _) => encode_payload_u32(native_bytes, 1, w, out, |c| {
+            (TYPE_U8, _) => encode_payload_u32(native_bytes, 1, w, out, |c| {
                 let v = c[0] as u32;
                 if v > max_u32 {
                     return Err(Ldv2Error::InvalidArgument(format!(
@@ -965,7 +989,8 @@ pub fn bitpack_encode(
         ));
     }
     let count = native_bytes.len() / elem_w;
-    let out_len = bitpack_encoded_len_param(count, param);
+    let out_len = checked_bitpack_encoded_len_param(count, param)
+        .ok_or_else(|| Ldv2Error::InvalidArgument("bitpack_encode length overflow".into()))?;
     let mut out = vec![0u8; out_len];
     bitpack_encode_into(dtype_id, param, native_bytes, &mut out)?;
     Ok(out)
@@ -1086,7 +1111,7 @@ where
 #[inline]
 fn write_elem_le(dtype_id: u16, raw_u64: u64, dst: &mut [u8]) {
     match dtype_id {
-        TYPE_BOOL | TYPE_U8 | TYPE_I8 => dst[0] = raw_u64 as u8,
+        TYPE_U8 | TYPE_I8 => dst[0] = raw_u64 as u8,
         TYPE_U16 | TYPE_I16 => dst.copy_from_slice(&(raw_u64 as u16).to_le_bytes()),
         TYPE_U32 | TYPE_I32 => dst.copy_from_slice(&(raw_u64 as u32).to_le_bytes()),
         TYPE_U64 | TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
@@ -1107,7 +1132,8 @@ pub fn bitpack_decode_into(
 ) -> Ldv2Result<()> {
     param.validate_for_dtype(dtype_id, false)?;
     let w = param.bit_width;
-    let expected_len = bitpack_encoded_len_param(elem_count, param);
+    let expected_len = checked_bitpack_encoded_len_param(elem_count, param)
+        .ok_or_else(|| Ldv2Error::InvalidFormat("BITPACK encoded length overflow".into()))?;
     if packed.len() != expected_len {
         return Err(Ldv2Error::InvalidFormat(format!(
             "BITPACK buffer len {} != expected {expected_len}",
@@ -1166,7 +1192,7 @@ pub fn bitpack_decode_into(
 
     if w <= 32 {
         match (dtype_id, param.zigzag) {
-            (TYPE_U8 | TYPE_BOOL, _) => {
+            (TYPE_U8, _) => {
                 decode_payload_u32::<1, _>(packed, w, elem_count, out, |u, dst| dst[0] = u as u8)
             }
             (TYPE_U16, _) => decode_payload_u32::<2, _>(packed, w, elem_count, out, |u, dst| {
@@ -1392,7 +1418,9 @@ pub fn decompress_frame(
                 Ldv2Error::InvalidFormat("BITPACK frame on non-integer column".into())
             })?;
             let param = BitpackParam::from_wire(codec_param)?;
-            let elem_w = primitive_byte_width(dtype).unwrap();
+            let elem_w = primitive_byte_width(dtype).ok_or_else(|| {
+                Ldv2Error::InvalidFormat(format!("BITPACK unsupported dtype {dtype}"))
+            })?;
             if !expected_uncomp_len.is_multiple_of(elem_w) {
                 return Err(Ldv2Error::InvalidFormat(
                     "BITPACK uncomp_len not a multiple of element width".into(),
@@ -1463,7 +1491,9 @@ pub fn decompress_frame_into(
                 Ldv2Error::InvalidFormat("BITPACK frame on non-integer column".into())
             })?;
             let param = BitpackParam::from_wire(codec_param)?;
-            let elem_w = primitive_byte_width(dtype).unwrap();
+            let elem_w = primitive_byte_width(dtype).ok_or_else(|| {
+                Ldv2Error::InvalidFormat(format!("BITPACK unsupported dtype {dtype}"))
+            })?;
             if !expected_uncomp_len.is_multiple_of(elem_w) {
                 return Err(Ldv2Error::InvalidFormat(
                     "BITPACK uncomp_len not a multiple of element width".into(),
@@ -1631,6 +1661,28 @@ pub fn compute_scalar_zone_map(
         // Complex types have no total order / don't fit 8-byte zone_min/zone_max
         return Ok(ZoneMapStats::default());
     }
+    let expected_raw_len = if logical_type_id == TYPE_BOOL && is_bitpacked_bool {
+        bitmap_bytes(num_rows)
+    } else {
+        (num_rows as usize)
+            .checked_mul(width)
+            .ok_or_else(|| Ldv2Error::InvalidArgument("ZoneMap input byte size overflow".into()))?
+    };
+    if raw_bytes.len() < expected_raw_len {
+        return Err(Ldv2Error::InvalidArgument(format!(
+            "ZoneMap raw_bytes len {} < expected {expected_raw_len}",
+            raw_bytes.len()
+        )));
+    }
+    if let Some(bm) = validity_bitmap {
+        let expected_bm = bitmap_bytes(num_rows);
+        if bm.len() < expected_bm {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "ZoneMap validity_bitmap len {} < expected {expected_bm}",
+                bm.len()
+            )));
+        }
+    }
 
     let mut has_nulls = false;
     let mut has_nan = false;
@@ -1752,23 +1804,51 @@ pub fn compute_scalar_zone_map(
 /// Decodes IEEE-754 F16 / BF16 / F32 / F64 and OCP FP8 variants to `f64`.
 pub fn decode_float_to_f64(type_id: u16, bytes: &[u8]) -> f64 {
     match type_id {
-        TYPE_F32 => f32::from_le_bytes(bytes[..4].try_into().unwrap()) as f64,
-        TYPE_F64 => f64::from_le_bytes(bytes[..8].try_into().unwrap()),
+        TYPE_F32 => {
+            let Some(arr) = bytes.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+                return f64::NAN;
+            };
+            f32::from_le_bytes(arr) as f64
+        }
+        TYPE_F64 => {
+            let Some(arr) = bytes.get(..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) else {
+                return f64::NAN;
+            };
+            f64::from_le_bytes(arr)
+        }
         TYPE_BF16 => {
-            let upper = u16::from_le_bytes(bytes[..2].try_into().unwrap()) as u32;
+            let Some(arr) = bytes.get(..2).and_then(|s| <[u8; 2]>::try_from(s).ok()) else {
+                return f64::NAN;
+            };
+            let upper = u16::from_le_bytes(arr) as u32;
             f32::from_bits(upper << 16) as f64
         }
-        TYPE_F16 => f16_to_f32(u16::from_le_bytes(bytes[..2].try_into().unwrap())) as f64,
-        TYPE_FP8_E4M3FN => fp8_e4m3fn_to_f32(bytes[0]) as f64,
-        TYPE_FP8_E5M2 => fp8_e5m2_to_f32(bytes[0]) as f64,
-        TYPE_FP8_E4M3FNUZ => fp8_e4m3fnuz_to_f32(bytes[0]) as f64,
-        TYPE_FP8_E5M2FNUZ => fp8_e5m2fnuz_to_f32(bytes[0]) as f64,
-        TYPE_FP8_E8M0 => fp8_e8m0_to_f32(bytes[0]) as f64,
+        TYPE_F16 => {
+            let Some(arr) = bytes.get(..2).and_then(|s| <[u8; 2]>::try_from(s).ok()) else {
+                return f64::NAN;
+            };
+            f16_to_f32(u16::from_le_bytes(arr)) as f64
+        }
+        TYPE_FP8_E4M3FN => bytes
+            .first()
+            .map_or(f64::NAN, |&b| fp8_e4m3fn_to_f32(b) as f64),
+        TYPE_FP8_E5M2 => bytes
+            .first()
+            .map_or(f64::NAN, |&b| fp8_e5m2_to_f32(b) as f64),
+        TYPE_FP8_E4M3FNUZ => bytes
+            .first()
+            .map_or(f64::NAN, |&b| fp8_e4m3fnuz_to_f32(b) as f64),
+        TYPE_FP8_E5M2FNUZ => bytes
+            .first()
+            .map_or(f64::NAN, |&b| fp8_e5m2fnuz_to_f32(b) as f64),
+        TYPE_FP8_E8M0 => bytes
+            .first()
+            .map_or(f64::NAN, |&b| fp8_e8m0_to_f32(b) as f64),
         _ => f64::NAN,
     }
 }
 
-fn f16_to_f32(bits: u16) -> f32 {
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits & 0x8000) as u32) << 16;
     let exp = (bits >> 10) & 0x1F;
     let mant = (bits & 0x03FF) as u32;

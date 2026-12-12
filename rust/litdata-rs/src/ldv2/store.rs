@@ -1,7 +1,7 @@
 //! Unified Rust-Native Object Store for LDV2 (`Ldv2Store`).
 //!
 //! Eliminates Python networking dependencies (`obstore`/`boto3`/`fsspec`) for LDV2 by embedding
-//! Apache Arrow's `object_store` crate directly inside `litdata-rs`:
+//! Apache Arrow's `object_store` crate directly inside `litdata._litdata_rs`:
 //! - **Fork-safe PID-keyed Tokio runtime**: lazily started on first cloud I/O, never on
 //!   `DatasetRepo.__init__` or import; if PyTorch DataLoader `fork()`s after parent I/O, the
 //!   child detects the PID change, never drops the dead parent runtime, and spawns a fresh one.
@@ -20,7 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 #[cfg(feature = "cloud")]
 use std::sync::RwLock;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -123,6 +123,39 @@ pub(crate) fn fork_safe_runtime() -> Ldv2Result<&'static tokio::runtime::Runtime
     let leaked: *mut tokio::runtime::Runtime = Box::into_raw(Box::new(rt));
     RT_PTR.store(leaked, Ordering::Release);
     RT_PID.store(pid, Ordering::Release);
+    Ok(unsafe { &*leaked })
+}
+
+/// Fork-safe PID-keyed `reqwest::Client` (avoids reloading OS TLS root certs on every clock probe).
+#[cfg(feature = "cloud")]
+fn fork_safe_http_client() -> Ldv2Result<&'static reqwest::Client> {
+    static CLIENT_PID: AtomicU32 = AtomicU32::new(0);
+    static CLIENT_PTR: AtomicPtr<reqwest::Client> = AtomicPtr::new(std::ptr::null_mut());
+    static CLIENT_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    let pid = std::process::id();
+    if CLIENT_PID.load(Ordering::Acquire) == pid {
+        let ptr = CLIENT_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return Ok(unsafe { &*ptr });
+        }
+    }
+
+    let _guard = CLIENT_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if CLIENT_PID.load(Ordering::Acquire) == pid {
+        let ptr = CLIENT_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return Ok(unsafe { &*ptr });
+        }
+    }
+    // Forked child or first init: deliberately never drop an inherited parent HTTP client.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| Ldv2Error::Io(format!("failed to create reqwest::Client: {e}")))?;
+    let leaked: *mut reqwest::Client = Box::into_raw(Box::new(client));
+    CLIENT_PTR.store(leaked, Ordering::Release);
+    CLIENT_PID.store(pid, Ordering::Release);
     Ok(unsafe { &*leaked })
 }
 
@@ -640,18 +673,21 @@ impl LocalPosixStore {
             // Trailing slash names a directory prefix strictly: if the directory does not
             // exist, return immediately in O(1) instead of falling back to parent / repo root.
             let p = self.root.join(trimmed_check);
+            self.verify_containment(&p)?;
             if !p.is_dir() {
                 return Ok(Vec::new());
             }
             p
         } else {
             let p = self.root.join(clean_prefix);
+            self.verify_containment(&p)?;
             if p.is_dir() {
                 p
             } else {
                 p.parent().unwrap_or(&self.root).to_path_buf()
             }
         };
+        self.verify_containment(&search_root)?;
         if !search_root.is_dir() {
             return Ok(Vec::new());
         }
@@ -663,6 +699,12 @@ impl LocalPosixStore {
                 Err(_) => continue,
             };
             for ent in rd.flatten() {
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let path = ent.path();
                 let name = ent.file_name();
                 let name_s = name.to_string_lossy();
@@ -674,7 +716,7 @@ impl LocalPosixStore {
                     continue;
                 };
                 let rel_s = rel_p.to_string_lossy().replace('\\', "/");
-                if path.is_dir() {
+                if ft.is_dir() {
                     let rel_dir = format!("{rel_s}/");
                     if clean_prefix.is_empty()
                         || rel_dir.starts_with(clean_prefix)
@@ -682,7 +724,7 @@ impl LocalPosixStore {
                     {
                         stack.push(path);
                     }
-                } else if path.is_file() && rel_s.starts_with(clean_prefix) {
+                } else if ft.is_file() && rel_s.starts_with(clean_prefix) {
                     if let Ok(sum) = Self::file_summary(&rel_s, &path, None) {
                         out.push(sum);
                     }
@@ -722,6 +764,21 @@ pub(crate) struct CloudObjectStore {
     opts: HashMap<String, String>,
     base_prefix: String,
     client: RwLock<Option<(u32, Arc<dyn ObjectStore>)>>,
+}
+
+#[cfg(feature = "cloud")]
+impl Drop for CloudObjectStore {
+    fn drop(&mut self) {
+        let slot = self.client.get_mut().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|(owner_pid, _)| *owner_pid != std::process::id())
+        {
+            // Inherited pre-fork HTTP pool belongs to a dead parent Tokio runtime:
+            // leak the Arc instead of dropping it in the forked child.
+            std::mem::forget(slot.take());
+        }
+    }
 }
 
 #[cfg(feature = "cloud")]
@@ -845,19 +902,21 @@ impl CloudObjectStore {
             normalized_uri = format!("s3://{rest}");
             opts.entry("region".into()).or_insert_with(|| "auto".into());
             if !opts.contains_key("endpoint") && !opts.contains_key("aws_endpoint") {
-                if let Ok(ep) = std::env::var("R2_ENDPOINT_URL").map(|s| s.trim().to_string()) {
-                    if !ep.is_empty() {
-                        opts.insert("endpoint".into(), ep);
-                    }
-                } else if let Ok(acc) =
-                    std::env::var("CLOUDFLARE_ACCOUNT_ID").map(|s| s.trim().to_string())
+                if let Some(ep) = std::env::var("R2_ENDPOINT_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
                 {
-                    if !acc.is_empty() {
-                        opts.insert(
-                            "endpoint".into(),
-                            format!("https://{acc}.r2.cloudflarestorage.com"),
-                        );
-                    }
+                    opts.insert("endpoint".into(), ep);
+                } else if let Some(acc) = std::env::var("CLOUDFLARE_ACCOUNT_ID")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    opts.insert(
+                        "endpoint".into(),
+                        format!("https://{acc}.r2.cloudflarestorage.com"),
+                    );
                 }
             }
             if opts
@@ -1433,10 +1492,7 @@ impl CloudObjectStore {
         if let Some(endpoint) = self.http_date_endpoint() {
             let rt = fork_safe_runtime()?;
             let head_ms: Option<i64> = rt.block_on(async {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()
-                    .ok()?;
+                let client = fork_safe_http_client().ok()?;
                 let resp = client.head(&endpoint).send().await.ok()?;
                 let date_val = resp.headers().get("date")?.to_str().ok()?;
                 Self::parse_http_date_unix_ms(date_val)
@@ -1512,7 +1568,7 @@ impl Ldv2Store {
             {
                 let _ = storage_options;
                 return Err(Ldv2Error::UnsupportedFeature(
-                    "litdata-rs built without 'cloud' feature (object_store)".into(),
+                    "litdata._litdata_rs built without 'cloud' feature (object_store)".into(),
                 ));
             }
         } else {
@@ -1857,7 +1913,11 @@ impl Ldv2Store {
             {
                 match decode_from_reader(&reader) {
                     Ok(cols) => return Ok((cols, 0, 0)),
-                    Err(Ldv2Error::Corruption(_)) => {
+                    Err(
+                        Ldv2Error::Corruption(_)
+                        | Ldv2Error::Crypto(_)
+                        | Ldv2Error::InvalidFormat(_),
+                    ) => {
                         // Corrupt cached body detected by frame/stripe CRC -> evict & re-fetch from remote.
                         cache.remove_exact(cache_key);
                     }
@@ -1939,6 +1999,7 @@ impl Ldv2Store {
                     let mut segments: Vec<(u64, Bytes)> = Vec::with_capacity(2 + plan.ranges.len());
 
                     let mut have_hdr = false;
+                    let mut cached_step25_keys: Vec<String> = Vec::new();
                     if let Some(cache) = &self.cache {
                         if let Some(packed) = cache.try_get_exact(&hdr_cache_key)? {
                             if packed.len() >= FILE_HEADER_SIZE + 8 {
@@ -1951,8 +2012,13 @@ impl Ldv2Store {
                                     let pb = Bytes::from(packed);
                                     segments.push((0u64, pb.slice(..FILE_HEADER_SIZE)));
                                     segments.push((t_off, pb.slice(FILE_HEADER_SIZE + 8..)));
+                                    cached_step25_keys.push(hdr_cache_key.clone());
                                     have_hdr = true;
+                                } else {
+                                    cache.remove_exact(&hdr_cache_key);
                                 }
+                            } else {
+                                cache.remove_exact(&hdr_cache_key);
                             }
                         }
                     }
@@ -1966,8 +2032,12 @@ impl Ldv2Store {
                         let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
                         if let Some(cache) = &self.cache {
                             if let Some(hit) = cache.try_get_exact(&sk)? {
-                                segments.push((r.start, Bytes::from(hit)));
-                                continue;
+                                if hit.len() as u64 == r.end.saturating_sub(r.start) {
+                                    cached_step25_keys.push(sk);
+                                    segments.push((r.start, Bytes::from(hit)));
+                                    continue;
+                                }
+                                cache.remove_exact(&sk);
                             }
                         }
                         raw_misses.push(*r);
@@ -2031,13 +2101,15 @@ impl Ldv2Store {
                     }
 
                     // Verify header + footer + all column CRCs/AEAD BEFORE caching!
-                    if let Ok(sparse_reader) = ChunkReaderV2::open_sparse_bytes_with_options(
+                    match ChunkReaderV2::open_sparse_bytes_with_options(
                         chunk_bytes,
                         segments,
                         key_ring,
                         require_encryption,
-                    ) {
-                        if let Ok(cols) = decode_from_reader(&sparse_reader) {
+                    )
+                    .and_then(|sparse_reader| decode_from_reader(&sparse_reader))
+                    {
+                        Ok(cols) => {
                             if let Some(cache) = &self.cache {
                                 if let (Some(h), Some((t_off, t_buf))) = (fetched_hdr, fetched_tail)
                                 {
@@ -2054,6 +2126,18 @@ impl Ldv2Store {
                             }
                             return Ok((cols, bytes_fetched, http_reqs));
                         }
+                        Err(
+                            Ldv2Error::Corruption(_)
+                            | Ldv2Error::Crypto(_)
+                            | Ldv2Error::InvalidFormat(_),
+                        ) if !cached_step25_keys.is_empty() => {
+                            if let Some(cache) = &self.cache {
+                                for sk in &cached_step25_keys {
+                                    cache.remove_exact(sk);
+                                }
+                            }
+                        }
+                        Err(_) => {}
                     }
                     // If the hint was stale/incomplete (e.g. grouped column mismatch), fall through cleanly to standard discovery,
                     // preserving any bytes/requests spent on the attempted 1-RTT fetch.
@@ -2265,10 +2349,28 @@ impl Ldv2Store {
     ) -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
         let col_names: Vec<&str> = col_specs.iter().map(|c| c.name.as_str()).collect();
         let decode_from_reader = |reader: &ChunkReaderV2| -> Ldv2Result<Vec<DecodedColumn>> {
-            match row_indices {
-                Some(rows) => reader.take_columns_rows(&col_names, rows),
-                None => reader.read_columns(&col_names),
+            let mut phys_names: Vec<&str> = Vec::with_capacity(col_specs.len());
+            for spec in col_specs {
+                let idx = reader
+                    .id_to_index
+                    .get(&spec.file_local_column_id)
+                    .copied()
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidArgument(format!(
+                            "column '{}' (file_local_column_id={}) not found",
+                            spec.name, spec.file_local_column_id
+                        ))
+                    })?;
+                phys_names.push(reader.column_names[idx].as_str());
             }
+            let mut cols = match row_indices {
+                Some(rows) => reader.take_columns_rows(&phys_names, rows)?,
+                None => reader.read_columns(&phys_names)?,
+            };
+            for (col, spec) in cols.iter_mut().zip(col_specs.iter()) {
+                col.name = spec.name.clone();
+            }
+            Ok(cols)
         };
 
         // 1. Fast NVMe NodeCache zero-copy full-chunk hit -> ZERO HTTP requests + M6 identity check!
@@ -2282,7 +2384,11 @@ impl Ldv2Store {
                 if id_ok {
                     match decode_from_reader(&reader) {
                         Ok(cols) => return Ok((cols, 0, 0)),
-                        Err(Ldv2Error::Corruption(_)) => {
+                        Err(
+                            Ldv2Error::Corruption(_)
+                            | Ldv2Error::Crypto(_)
+                            | Ldv2Error::InvalidFormat(_),
+                        ) => {
                             cache.remove_exact(cache_key);
                         }
                         Err(e) => return Err(e),
@@ -2300,21 +2406,23 @@ impl Ldv2Store {
             RangePlannerConfig::cloud_default()
         };
 
-        let fetch_full_verified = || -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
-            let (full, _) = self.get_bytes(rel)?;
-            let fetched = full.len() as u64;
-            let reader = ChunkReaderV2::open_bytes_shared_with_options(
-                full.clone(),
-                key_ring,
-                require_encryption,
-            )?;
-            reader.verify_manifest_identity(&meta.chunk_uuid, &meta.footer_auth_or_blake3)?;
-            let cols = decode_from_reader(&reader)?;
-            if let Some(cache) = &self.cache {
-                let _ = cache.put_verified_exact(cache_key, &full);
-            }
-            Ok((cols, fetched, 1))
-        };
+        let fetch_full_verified =
+            |prior_bytes: u64, prior_reqs: usize| -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
+                let (full, _) = self.get_bytes(rel)?;
+                let fetched = prior_bytes.saturating_add(full.len() as u64);
+                let reqs = prior_reqs.saturating_add(1);
+                let reader = ChunkReaderV2::open_bytes_shared_with_options(
+                    full.clone(),
+                    key_ring,
+                    require_encryption,
+                )?;
+                reader.verify_manifest_identity(&meta.chunk_uuid, &meta.footer_auth_or_blake3)?;
+                let cols = decode_from_reader(&reader)?;
+                if let Some(cache) = &self.cache {
+                    let _ = cache.put_verified_exact(cache_key, &full);
+                }
+                Ok((cols, fetched, reqs))
+            };
 
         // Collect all DirSpanEntry items needed by `col_specs`
         let mut needed_spans: Vec<DirSpanEntry> = Vec::with_capacity(col_specs.len() * 2);
@@ -2356,6 +2464,43 @@ impl Ldv2Store {
             }
         }
 
+        // Only skip NodeCache xxh3_64 verification (`try_get_magic_checked`) when EVERY needed span
+        // overlapped by `r` is authenticated end-to-end by AEAD, frame CRCs, or stripe CRCs.
+        let range_is_authenticated = |r: ByteRange| -> bool {
+            const AUTH_FLAGS: u16 = crate::ldv2::manifest::DIR_SPAN_ENCRYPTED
+                | crate::ldv2::manifest::DIR_SPAN_HAS_FRAME_TABLE
+                | crate::ldv2::manifest::DIR_SPAN_HAS_STRIPE_CRCS;
+            let mut covered_any = false;
+            for sp in &needed_spans {
+                let sp_start = sp.region_off;
+                let sp_end = sp.region_off.saturating_add(sp.region_len);
+                if r.start < sp_end && sp_start < r.end {
+                    covered_any = true;
+                    if (sp.flags & AUTH_FLAGS) == 0 {
+                        return false;
+                    }
+                }
+            }
+            covered_any
+        };
+        let try_get_cached_span =
+            |cache: &NodeCache, sk: &str, r: ByteRange| -> Ldv2Result<Option<Vec<u8>>> {
+                let expected_len = r.end.saturating_sub(r.start);
+                let hit = if range_is_authenticated(r) {
+                    cache.try_get_magic_checked(sk)?
+                } else {
+                    cache.try_get_exact(sk)?
+                };
+                match hit {
+                    Some(bytes) if bytes.len() as u64 == expected_len => Ok(Some(bytes)),
+                    Some(_) => {
+                        cache.remove_exact(sk);
+                        Ok(None)
+                    }
+                    None => Ok(None),
+                }
+            };
+
         let mut bytes_fetched: u64 = 0;
         let mut http_reqs: usize = 0;
         let mut segments: Vec<(u64, Bytes)> = Vec::new();
@@ -2372,7 +2517,7 @@ impl Ldv2Store {
                     // Full-column projection: 1 RTT data spans ONLY (zero Header, zero Footer!)
                     let plan = plan_full_projection(&needed_spans, chunk_bytes, planner_cfg);
                     if plan.collapsed_to_full_object {
-                        return fetch_full_verified();
+                        return fetch_full_verified(bytes_fetched, http_reqs);
                     }
                     let mut misses: Vec<ByteRange> = Vec::new();
                     let mut uncached_keys: Vec<(ByteRange, String)> = Vec::new();
@@ -2380,7 +2525,7 @@ impl Ldv2Store {
                         let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
                         if use_cache_reads {
                             if let Some(cache) = &self.cache {
-                                if let Some(hit) = cache.try_get_magic_checked(&sk)? {
+                                if let Some(hit) = try_get_cached_span(cache, &sk, *r)? {
                                     cache_hit_keys.push(sk);
                                     segments.push((r.start, Bytes::from(hit)));
                                     continue;
@@ -2393,7 +2538,7 @@ impl Ldv2Store {
                     if !misses.is_empty() {
                         let mplan = plan_ranges(&misses, chunk_bytes, planner_cfg);
                         if mplan.collapsed_to_full_object {
-                            return fetch_full_verified();
+                            return fetch_full_verified(bytes_fetched, http_reqs);
                         }
                         http_reqs += mplan.ranges.len();
                         let bufs = self.get_ranges_bytes(rel, &mplan.ranges)?;
@@ -2428,7 +2573,7 @@ impl Ldv2Store {
                     }
                     let rtt1_plan = plan_ranges(&rtt1_req, chunk_bytes, planner_cfg);
                     if rtt1_plan.collapsed_to_full_object {
-                        return fetch_full_verified();
+                        return fetch_full_verified(bytes_fetched, http_reqs);
                     }
                     if !rtt1_plan.ranges.is_empty() {
                         let mut misses: Vec<ByteRange> = Vec::new();
@@ -2437,7 +2582,7 @@ impl Ldv2Store {
                             let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
                             if use_cache_reads {
                                 if let Some(cache) = &self.cache {
-                                    if let Some(hit) = cache.try_get_magic_checked(&sk)? {
+                                    if let Some(hit) = try_get_cached_span(cache, &sk, *r)? {
                                         cache_hit_keys.push(sk);
                                         segments.push((r.start, Bytes::from(hit)));
                                         continue;
@@ -2450,7 +2595,7 @@ impl Ldv2Store {
                         if !misses.is_empty() {
                             let mplan = plan_ranges(&misses, chunk_bytes, planner_cfg);
                             if mplan.collapsed_to_full_object {
-                                return fetch_full_verified();
+                                return fetch_full_verified(bytes_fetched, http_reqs);
                             }
                             http_reqs += mplan.ranges.len();
                             let bufs = self.get_ranges_bytes(rel, &mplan.ranges)?;
@@ -2487,9 +2632,11 @@ impl Ldv2Store {
                         .and_then(|mr| mr.plan_sparse_random_rows_rtt2(&col_names, rows))
                         {
                             Ok(r) => r,
-                            Err(Ldv2Error::Corruption(_) | Ldv2Error::Crypto(_))
-                                if use_cache_reads && !cache_hit_keys.is_empty() =>
-                            {
+                            Err(
+                                Ldv2Error::Corruption(_)
+                                | Ldv2Error::Crypto(_)
+                                | Ldv2Error::InvalidFormat(_),
+                            ) if use_cache_reads && !cache_hit_keys.is_empty() => {
                                 if let Some(cache) = &self.cache {
                                     for sk in &cache_hit_keys {
                                         cache.remove_exact(sk);
@@ -2501,6 +2648,9 @@ impl Ldv2Store {
                             Err(e) => return Err(e),
                         };
                         let rtt2_plan = plan_ranges(&meta_reader, chunk_bytes, planner_cfg);
+                        if rtt2_plan.collapsed_to_full_object {
+                            return fetch_full_verified(bytes_fetched, http_reqs);
+                        }
                         if !rtt2_plan.ranges.is_empty() {
                             let mut misses: Vec<ByteRange> = Vec::new();
                             let mut uncached_keys: Vec<(ByteRange, String)> = Vec::new();
@@ -2508,7 +2658,7 @@ impl Ldv2Store {
                                 let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
                                 if use_cache_reads {
                                     if let Some(cache) = &self.cache {
-                                        if let Some(hit) = cache.try_get_magic_checked(&sk)? {
+                                        if let Some(hit) = try_get_cached_span(cache, &sk, *r)? {
                                             cache_hit_keys.push(sk);
                                             segments.push((r.start, Bytes::from(hit)));
                                             continue;
@@ -2553,9 +2703,9 @@ impl Ldv2Store {
                     }
                     return Ok((cols, bytes_fetched, http_reqs));
                 }
-                Err(Ldv2Error::Corruption(_) | Ldv2Error::Crypto(_))
-                    if use_cache_reads && !cache_hit_keys.is_empty() =>
-                {
+                Err(
+                    Ldv2Error::Corruption(_) | Ldv2Error::Crypto(_) | Ldv2Error::InvalidFormat(_),
+                ) if use_cache_reads && !cache_hit_keys.is_empty() => {
                     if let Some(cache) = &self.cache {
                         for sk in &cache_hit_keys {
                             cache.remove_exact(sk);
@@ -2669,6 +2819,16 @@ impl Ldv2Store {
                 if req.start >= mr.start && req.end <= mr.end {
                     let s = (req.start - mr.start) as usize;
                     let e = (req.end - mr.start) as usize;
+                    if s > e || e > buf.len() {
+                        return Err(Ldv2Error::Io(format!(
+                            "short range response for [{}, {}): merged [{}, {}) returned {} bytes",
+                            req.start,
+                            req.end,
+                            mr.start,
+                            mr.end,
+                            buf.len()
+                        )));
+                    }
                     found = Some(buf[s..e].to_vec());
                     break;
                 }
@@ -2916,6 +3076,12 @@ impl Ldv2Prefetcher {
 
 impl Drop for Ldv2Prefetcher {
     fn drop(&mut self) {
+        if std::process::id() != self.owner_pid {
+            let map = self.tasks.get_mut().unwrap_or_else(|e| e.into_inner());
+            let stale = std::mem::take(map);
+            std::mem::forget(stale);
+            return;
+        }
         self.cancel_all();
     }
 }
@@ -2925,12 +3091,18 @@ type UploadHandle = tokio::task::JoinHandle<Ldv2Result<PutResultMeta>>;
 #[cfg(not(feature = "cloud"))]
 type UploadHandle = std::thread::JoinHandle<Ldv2Result<PutResultMeta>>;
 
+struct UploadQueue {
+    handles: std::collections::VecDeque<UploadHandle>,
+    reserved: usize,
+}
+
 /// Bounded async upload queue that overlaps `.ld2` chunk PUTs with packing/compressing the next chunk.
 pub struct Ldv2AsyncUploader {
     store: Arc<Ldv2Store>,
     max_inflight: usize,
     owner_pid: u32,
-    inflight: Mutex<std::collections::VecDeque<UploadHandle>>,
+    inflight: Mutex<UploadQueue>,
+    slot_cv: Condvar,
 }
 
 impl Ldv2AsyncUploader {
@@ -2939,7 +3111,11 @@ impl Ldv2AsyncUploader {
             store,
             max_inflight: max_inflight.clamp(1, 16),
             owner_pid: std::process::id(),
-            inflight: Mutex::new(std::collections::VecDeque::new()),
+            inflight: Mutex::new(UploadQueue {
+                handles: std::collections::VecDeque::new(),
+                reserved: 0,
+            }),
+            slot_cv: Condvar::new(),
         }
     }
 
@@ -2963,18 +3139,50 @@ impl Ldv2AsyncUploader {
             self.store.put(&rel_path, data, no_cache)?;
             return Ok(());
         }
-        // Apply backpressure: if at capacity, await the oldest in-flight upload first.
-        let oldest = {
+
+        struct ReserveGuard<'a> {
+            uploader: &'a Ldv2AsyncUploader,
+            armed: bool,
+        }
+        impl Drop for ReserveGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut guard = self
+                        .uploader
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.reserved = guard.reserved.saturating_sub(1);
+                    self.uploader.slot_cv.notify_one();
+                }
+            }
+        }
+
+        // Atomically reserve an in-flight slot (bounding `handles.len() + reserved <= max_inflight`),
+        // awaiting the oldest queued upload without holding the mutex when at capacity.
+        let mut reserve = ReserveGuard {
+            uploader: self,
+            armed: false,
+        };
+        let to_join = {
             let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= self.max_inflight {
-                guard.pop_front()
-            } else {
-                None
+            loop {
+                if guard.handles.len() + guard.reserved < self.max_inflight {
+                    guard.reserved += 1;
+                    reserve.armed = true;
+                    break None;
+                }
+                if let Some(h) = guard.handles.pop_front() {
+                    guard.reserved += 1;
+                    reserve.armed = true;
+                    break Some(h);
+                }
+                guard = self.slot_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         };
-        if let Some(h) = oldest {
+        if let Some(h) = to_join {
             if let Err(e) = Self::join_one(h) {
-                // Drain/abort remaining queued tasks so a failed batch never poisons a reused store.
+                // Abort remaining queued tasks so a failed batch never poisons a reused store.
                 self.abort_remaining();
                 return Err(e);
             }
@@ -2992,10 +3200,11 @@ impl Ldv2AsyncUploader {
             .spawn(move || store.put(&rel_path, data, no_cache))
             .map_err(|e| Ldv2Error::Io(format!("failed to spawn upload thread: {e}")))?;
 
-        self.inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(handle);
+        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reserved = guard.reserved.saturating_sub(1);
+        reserve.armed = false;
+        guard.handles.push_back(handle);
+        self.slot_cv.notify_one();
         Ok(())
     }
 
@@ -3005,14 +3214,15 @@ impl Ldv2AsyncUploader {
         }
         let handles: Vec<UploadHandle> = {
             let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            guard.drain(..).collect()
+            let drained = guard.handles.drain(..).collect();
+            self.slot_cv.notify_all();
+            drained
         };
         for h in handles {
             #[cfg(feature = "cloud")]
-            {
-                h.abort();
-            }
-            let _ = Self::join_one(h);
+            h.abort();
+            #[cfg(not(feature = "cloud"))]
+            drop(h);
         }
     }
 
@@ -3022,7 +3232,9 @@ impl Ldv2AsyncUploader {
         }
         let handles: Vec<UploadHandle> = {
             let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            guard.drain(..).collect()
+            let drained = guard.handles.drain(..).collect();
+            self.slot_cv.notify_all();
+            drained
         };
         let mut first_err: Option<Ldv2Error> = None;
         for h in handles {
@@ -3041,6 +3253,18 @@ impl Ldv2AsyncUploader {
 
 impl Drop for Ldv2AsyncUploader {
     fn drop(&mut self) {
-        self.abort_remaining();
+        if std::process::id() != self.owner_pid {
+            let q = self.inflight.get_mut().unwrap_or_else(|e| e.into_inner());
+            let stale = std::mem::take(&mut q.handles);
+            std::mem::forget(stale);
+            return;
+        }
+        let q = self.inflight.get_mut().unwrap_or_else(|e| e.into_inner());
+        for h in q.handles.drain(..) {
+            #[cfg(feature = "cloud")]
+            h.abort();
+            #[cfg(not(feature = "cloud"))]
+            drop(h);
+        }
     }
 }

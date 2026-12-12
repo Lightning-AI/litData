@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import json
 import math
@@ -6,16 +8,31 @@ import shutil
 import tempfile
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from litdata.constants import _DEFAULT_CACHE_DIR, _DEFAULT_LIGHTNING_CACHE_DIR, _INDEX_FILENAME
-from litdata.streaming.downloader import get_downloader
-from litdata.streaming.item_loader import BaseItemLoader, TokensLoader
-from litdata.streaming.resolver import Dir, _resolve_dir
 from litdata.utilities.path_safety import _join_within_root, _validate_relative_path
 from litdata.utilities.subsample import shuffle_lists_together, subsample_filenames_and_roi
+
+if TYPE_CHECKING:
+    from litdata.streaming.item_loader import BaseItemLoader
+    from litdata.streaming.resolver import Dir
+
+
+def get_downloader(*args: Any, **kwargs: Any) -> Any:
+    """Lazy wrapper around ``litdata.streaming.downloader.get_downloader`` to avoid circular imports."""
+    from litdata.streaming.downloader import get_downloader as _get_downloader
+
+    return _get_downloader(*args, **kwargs)
+
+
+def _resolve_dir(*args: Any, **kwargs: Any) -> Dir:
+    """Lazy wrapper around ``litdata.streaming.resolver._resolve_dir`` to avoid circular imports."""
+    from litdata.streaming.resolver import _resolve_dir as _streaming_resolve_dir
+
+    return _streaming_resolve_dir(*args, **kwargs)
 
 
 def _looks_like_parquet_dir(path: str | None, fnmatch_pattern: str | None) -> bool:
@@ -238,6 +255,8 @@ def _read_updated_at(
     index_path: str | None = None,
 ) -> str:
     """Read last updated timestamp from index.json file."""
+    from litdata.streaming.resolver import Dir
+
     last_updation_timestamp = "0"
     index_json_content = None
     assert isinstance(input_dir, Dir)
@@ -347,13 +366,17 @@ def generate_roi(chunks: list[dict[str, Any]], item_loader: BaseItemLoader | Non
     """Generates default region_of_interest for chunks."""
     roi = []
 
-    if isinstance(item_loader, TokensLoader):
-        for idx, chunk in enumerate(chunks):
-            roi.append((0, chunk["dim"] // item_loader._block_size))
-    else:
-        for i, chunk in enumerate(chunks):
-            end = chunk["chunk_size"]
-            roi.append((0, end))
+    if item_loader is not None:
+        from litdata.streaming.item_loader import TokensLoader
+
+        if isinstance(item_loader, TokensLoader):
+            for idx, chunk in enumerate(chunks):
+                roi.append((0, chunk["dim"] // item_loader._block_size))
+            return roi
+
+    for i, chunk in enumerate(chunks):
+        end = chunk["chunk_size"]
+        roi.append((0, end))
 
     return roi
 

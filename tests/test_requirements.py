@@ -156,7 +156,6 @@ class TestLoadRequirements:
 
 class TestPackagingMetadataSync:
     def test_pyproject_matches_requirements_and_cargo_version(self):
-        import re
         from pathlib import Path
 
         from packaging.requirements import Requirement
@@ -175,11 +174,10 @@ class TestPackagingMetadataSync:
             import tomli as tomllib  # type: ignore[no-redef]
 
         pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-        cargo_text = cargo_path.read_text(encoding="utf-8")
-        m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, flags=re.MULTILINE)
-        assert m is not None, "Could not find package version in rust/litdata-rs/Cargo.toml"
-        assert m.group(1) == litdata.__version__, (
-            f"Cargo.toml version ({m.group(1)}) must match litdata.__version__ ({litdata.__version__})"
+        cargo = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+        cargo_version = cargo["package"]["version"]
+        assert cargo_version == litdata.__version__, (
+            f"Cargo.toml version ({cargo_version}) must match litdata.__version__ ({litdata.__version__})"
         )
 
         def _norm(reqs: list[str]) -> set[str]:

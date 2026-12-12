@@ -41,6 +41,7 @@ from litdata.ldv2.types import (
     LDSV_WEIGHTS_UNIFORM_F32,
     SAFE_WIDENINGS,
     TYPE_FIXED_TENSOR,
+    TYPE_LIST,
     TYPE_NAME_TO_ID,
     TYPE_VAR_TENSOR,
     ColumnExpr,
@@ -283,6 +284,64 @@ class Branch:
                 metadata=metadata,
             )
 
+    def _is_append_only_descendant(self, base_snap: Snapshot, cur_snap: Snapshot) -> bool:
+        """Return True iff ``cur_snap`` is a strict append-only descendant of ``base_snap``.
+
+        Rejects force-resets, ``rollback()``, and ``optimize(mode='overwrite')`` where
+        ``base_pages.page_hashes`` was rewritten or truncated even if ``base_snap`` remains an ancestor.
+        """
+        if not self._repo._is_ancestor(base_snap.id, cur_snap.id):
+            return False
+        base_pages = base_snap._root["base_pages"]["page_hashes"]
+        cur_pages = cur_snap._root["base_pages"]["page_hashes"]
+        return len(cur_pages) >= len(base_pages) and cur_pages[: len(base_pages)] == base_pages
+
+    def _referenced_columns_unchanged(self, base_snap: Snapshot, cur_snap: Snapshot, col_names: Iterable[str]) -> bool:
+        """Return True iff every referenced column retains identical identity, type, and physical binding."""
+        base_active = base_snap._active_columns_by_name()
+        cur_active = cur_snap._active_columns_by_name()
+        base_res = base_snap._resolution_by_logical_id()
+        cur_res = cur_snap._resolution_by_logical_id()
+        base_layers = base_snap._sidecar_layer_by_id()
+        cur_layers = cur_snap._sidecar_layer_by_id()
+        n_base_pages = len(base_snap._root["base_pages"]["page_hashes"])
+        for name in col_names:
+            bc = base_active.get(name)
+            cc = cur_active.get(name)
+            if bc is None or cc is None:
+                return False
+            if (
+                list(bc["column_uuid"]) != list(cc["column_uuid"])
+                or int(bc["logical_type_id"]) != int(cc["logical_type_id"])
+                or int(bc.get("elem_dtype_id", 0)) != int(cc.get("elem_dtype_id", 0))
+                or int(bc.get("list_depth", 0)) != int(cc.get("list_depth", 0))
+                or list(bc.get("shape", [])) != list(cc.get("shape", []))
+            ):
+                return False
+            br = base_res.get(int(bc["logical_column_id"]))
+            cr = cur_res.get(int(cc["logical_column_id"]))
+            if br is None or cr is None:
+                return False
+            b_lid = int(br["layer_id"])
+            c_lid = int(cr["layer_id"])
+            if (b_lid == 0) != (c_lid == 0):
+                return False
+            if b_lid == 0:
+                if int(br["file_local_column_id"]) != int(cr["file_local_column_id"]):
+                    return False
+            else:
+                bl = base_layers.get(b_lid)
+                cl = cur_layers.get(c_lid)
+                if bl is None or cl is None:
+                    return False
+                if (
+                    bl["layer_name"] != cl["layer_name"]
+                    or int(br["file_local_column_id"]) != int(cr["file_local_column_id"])
+                    or cl["sidecar_page_hashes"][:n_base_pages] != bl["sidecar_page_hashes"][:n_base_pages]
+                ):
+                    return False
+        return True
+
     def append(
         self,
         records: Iterable[dict[str, Any]],
@@ -294,6 +353,7 @@ class Branch:
         author: str = "",
         metadata: dict[str, str] | None = None,
         key_id: int | None = None,
+        columnar_batches: bool = False,
     ) -> Snapshot:
         """Appends new base chunks onto this branch as fresh position-independent `LDPG` page(s).
 
@@ -314,6 +374,9 @@ class Branch:
             name: int(res_map[int(c["logical_column_id"])]["file_local_column_id"])
             for name, c in base_schema_by_name.items()
         }
+        nullable_base_cols = {
+            name for name, c in base_schema_by_name.items() if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) != 0
+        }
 
         with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
             dir_entries, appended_schemas, added_rows, new_ca_keys = self._repo._write_chunks_and_pages(
@@ -323,6 +386,8 @@ class Branch:
                 chunk_bytes=chunk_bytes,
                 codecs=codecs,
                 key_id=key_id,
+                columnar_batches=columnar_batches,
+                nullable_cols=nullable_base_cols,
             )
             if not dir_entries:
                 return base_snap
@@ -453,6 +518,19 @@ class Branch:
                     )
                 elif b_tid == TYPE_FIXED_TENSOR and i_tid == TYPE_VAR_TENSOR:
                     promote_to_var_tensor.add(cname)
+            elif b_tid == TYPE_LIST and i_tid == TYPE_LIST:
+                b_ed = int(base_c.get("elem_dtype_id", 0))
+                i_ed = int(inc.get("elem_dtype_id", 0))
+                b_ld = int(base_c.get("list_depth", 0))
+                i_ld = int(inc.get("list_depth", 0))
+                if b_ld != i_ld:
+                    raise SchemaEvolutionError(
+                        f"Incompatible list_depth for appended column {cname!r}: {i_ld} vs {b_ld}"
+                    )
+                if b_ed != i_ed and b_ed not in SAFE_WIDENINGS.get(i_ed, set()):
+                    raise SchemaEvolutionError(
+                        f"Incompatible list element dtype for appended column {cname!r}: {i_ed} vs {b_ed}"
+                    )
             elif b_tid != i_tid and b_tid not in SAFE_WIDENINGS.get(i_tid, set()):
                 raise SchemaEvolutionError(
                     f"Incompatible dtype for appended column {cname!r}: got type_id={i_tid}, expected {b_tid}"
@@ -476,10 +554,12 @@ class Branch:
                 new_root["schema"].get("group_layouts_json", "{}"), dir_entries
             )
             # Reconcile pytree_spec_json across existing + appended chunks & bind column_uuids (D4)
-            if pytree_spec_json and pytree_spec_json != "{}":
+            existing_pt = new_root["schema"].get("pytree_spec_json", "{}") or "{}"
+            incoming_pt = pytree_spec_json or "{}"
+            if existing_pt != "{}" or incoming_pt != "{}":
                 from litdata.ldv2.pytree_codec import bind_pytree_spec_column_uuids
 
-                merged_spec = merge_pytree_specs(new_root["schema"].get("pytree_spec_json", "{}"), pytree_spec_json)
+                merged_spec = merge_pytree_specs(existing_pt, incoming_pt)
                 new_root["schema"]["pytree_spec_json"] = bind_pytree_spec_column_uuids(
                     merged_spec, new_root["schema"]["columns"]
                 )
@@ -547,9 +627,9 @@ class Branch:
                 # Re-read branch head & check safe rebase eligibility
                 cur_ref_doc, cur_ref_meta = self._repo._read_branch_ref_or_deleted(self.name)
                 cur_snap = self._repo.snapshot(cur_ref_doc["snapshot_id"])
-                if not self._repo._is_ancestor(base_snap.id, cur_snap.id):
+                if not self._is_append_only_descendant(base_snap, cur_snap):
                     raise ConcurrentCommitConflictError(
-                        f"Branch {self.name!r} was force-reset or recreated; cannot auto-rebase"
+                        f"Branch {self.name!r} was force-reset, rolled back, or overwritten; cannot auto-rebase"
                     )
                 # Verify base schema column identities, physical column_ids, and dtypes did not change
                 base_active = base_snap._active_columns_by_name()
@@ -793,9 +873,7 @@ class Branch:
                     w_opts["key_id"] = enc_key_id
 
                 if is_local:
-                    # Direct local write without per-chunk fsync (eliminates O(N) ext4 journal stalls);
-                    # directories are synced once before the atomic manifest CAS commit.
-                    w_opts["sync_file"] = False
+                    w_opts["sync_file"] = True
                     sc_dir = os.path.join(local_root, "sidecars", sidecar_uuid[:2])
                     os.makedirs(sc_dir, exist_ok=True)
                     sc_abs = os.path.join(sc_dir, f"{sidecar_uuid}.col.ld2")
@@ -857,6 +935,9 @@ class Branch:
             all_sidecar_entries_for_layouts: list[dict[str, Any]] = []
             for p_idx in range(num_pages):
                 page_slots = results_by_page[p_idx]
+                if not any(s is not None for s in page_slots):
+                    sidecar_page_hashes.append(_ZERO_HASH)
+                    continue
                 max_spans = max((len(s.get("spans", [])) for s in page_slots if s is not None), default=0)
                 omit_spans = max_spans > 64
                 for s in page_slots:
@@ -893,15 +974,27 @@ class Branch:
                         f"Sidecar layer {layer_name!r} was modified concurrently during replace=True"
                     )
 
-                cur_active_names = {
+                replaced_layer_ids = (
+                    {int(cur_same_layer["layer_id"])} if (replace and cur_same_layer is not None) else set()
+                )
+                replaced_lcids = (
+                    {
+                        int(r["logical_column_id"])
+                        for r in new_root.get("resolution", [])
+                        if int(r["layer_id"]) in replaced_layer_ids
+                    }
+                    if replaced_layer_ids
+                    else set()
+                )
+                other_active_names = {
                     c["name"]
                     for c in new_root["schema"]["columns"]
                     if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+                    and int(c["logical_column_id"]) not in replaced_lcids
                 }
-                if not replace:
-                    overlap = cur_active_names & set(sidecar_col_ids.keys())
-                    if overlap:
-                        raise ConcurrentCommitConflictError(f"Column name collision during add_columns: {overlap}")
+                overlap = other_active_names & set(sidecar_col_ids.keys())
+                if overlap:
+                    raise ConcurrentCommitConflictError(f"Column name collision during add_columns: {overlap}")
 
                 next_cid = int(new_root["meta"]["next_column_id"])
                 next_layer_id = max((int(layer["layer_id"]) for layer in cur_layers), default=0) + 1
@@ -912,20 +1005,11 @@ class Branch:
                 if cur_num_pages > len(padded_hashes):
                     padded_hashes.extend([_ZERO_HASH] * (cur_num_pages - len(padded_hashes)))
 
-                # Remove old layer and tombstone ALL columns that resolved to the replaced layer
-                if replace:
-                    removed_layer_ids = {
-                        int(layer["layer_id"]) for layer in cur_layers if layer["layer_name"] == layer_name
-                    }
-                    if removed_layer_ids:
-                        removed_lcids = {
-                            int(r["logical_column_id"])
-                            for r in new_root.get("resolution", [])
-                            if int(r["layer_id"]) in removed_layer_ids
-                        }
-                        for c in new_root["schema"]["columns"]:
-                            if int(c["logical_column_id"]) in removed_lcids:
-                                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
+                # Remove old layer and tombstone ONLY columns that resolved to the replaced layer
+                if replace and replaced_layer_ids:
+                    for c in new_root["schema"]["columns"]:
+                        if int(c["logical_column_id"]) in replaced_lcids:
+                            c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
                     new_root["sidecar_layers"] = [layer for layer in cur_layers if layer["layer_name"] != layer_name]
 
                 new_root["sidecar_layers"].append(
@@ -947,19 +1031,18 @@ class Branch:
                     cname = sd["name"]
                     target_uuid = sidecar_col_uuids[cname]
                     preserved_flags = int(sd["flags"])
-                    if replace:
-                        # Remove superseded entries sharing this column_uuid (keeps column_uuid unique + stable!)
-                        # and tombstone any other remaining active column of the same name.
+                    if replace and replaced_lcids:
+                        # Remove superseded entries from the replaced layer sharing this column_uuid
+                        # (keeps column_uuid unique + stable without touching base or other sidecar layers).
                         kept_cols = []
                         removed_uu_lcids: set[int] = set()
                         for c in new_root["schema"]["columns"]:
-                            if list(c["column_uuid"]) == target_uuid:
-                                removed_uu_lcids.add(int(c["logical_column_id"]))
+                            c_lcid = int(c["logical_column_id"])
+                            if c_lcid in replaced_lcids and list(c["column_uuid"]) == target_uuid:
+                                removed_uu_lcids.add(c_lcid)
                                 if target_chunks is not None:
                                     preserved_flags |= int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE
                                 continue
-                            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == cname:
-                                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
                             kept_cols.append(c)
                         new_root["schema"]["columns"] = kept_cols
                         if removed_uu_lcids:
@@ -1012,8 +1095,12 @@ class Branch:
                 except ConcurrentCommitConflictError:
                     cur_ref_doc, cur_ref_meta = self._repo._read_branch_ref_or_deleted(self.name)
                     cur_snap = self._repo.snapshot(cur_ref_doc["snapshot_id"])
-                    if not self._repo._is_ancestor(base_snap.id, cur_snap.id):
+                    if not self._is_append_only_descendant(base_snap, cur_snap):
                         raise ConcurrentCommitConflictError("Branch rewritten; cannot rebase add_columns")
+                    if not self._referenced_columns_unchanged(base_snap, cur_snap, input_columns):
+                        raise ConcurrentCommitConflictError(
+                            "Referenced input_columns changed concurrently; cannot rebase add_columns"
+                        )
                     tx_id = uuid.uuid4().hex
             raise ConcurrentCommitConflictError(f"Exceeded CAS rebase retries on branch {self.name!r}")
 
@@ -1052,10 +1139,15 @@ class Branch:
 
         if isinstance(weights, ColumnExpr):
             req_cols |= weights.referenced_columns()
+        elif weights is not None and not req_cols:
+            raise ValueError("Custom callable `weights=` requires explicit `input_columns=[...]`")
         req_col_list = sorted(req_cols)
 
         # Map (layer_id, file-local column_id) -> logical column name for base + sidecar ZoneMap pruning (D7/D8)
         active = base_snap._active_columns_by_name()
+        missing_req = [c for c in req_col_list if c not in active]
+        if missing_req:
+            raise KeyError(f"Column(s) {missing_req!r} not found in snapshot {base_snap.id!r}")
         res_map = base_snap._resolution_by_logical_id()
         layers_by_id = base_snap._sidecar_layer_by_id()
         flid_to_base_name: dict[int, str] = {}
@@ -1142,12 +1234,14 @@ class Branch:
                                         continue
                                     cmeta = active[sname]
                                     res = res_map[int(cmeta["logical_column_id"])]
-                                    if (int(res.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0 and int(
-                                        res.get("fallback_layer_id", 0)
-                                    ) == 0:
-                                        fb_zm = base_zm_by_flid.get(int(res.get("fallback_file_local_column_id", 0)))
-                                        if fb_zm is not None:
-                                            zm_by_name[sname] = fb_zm
+                                    if (int(res.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0:
+                                        if int(res.get("fallback_layer_id", 0)) == 0:
+                                            fb_zm = base_zm_by_flid.get(
+                                                int(res.get("fallback_file_local_column_id", 0))
+                                            )
+                                            if fb_zm is not None:
+                                                zm_by_name[sname] = fb_zm
+                                        # fallback_layer_id > 0: conservatively omit from zm_by_name so pruning skips.
                                     elif (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and cmeta.get(
                                         "default_value_bytes"
                                     ):
@@ -1161,10 +1255,14 @@ class Branch:
                         p_idx, slot_idx, ent, req_col_list, sidecar_page_cache=sidecar_cache
                     )
                     mask = (
-                        where.evaluate(batch)
+                        np.asarray(where.evaluate(batch), dtype=np.bool_)
                         if isinstance(where, ColumnExpr)
                         else np.asarray(where(batch), dtype=np.bool_)
                     )
+                    if mask.ndim != 1 or len(mask) != nrows:
+                        raise ValueError(
+                            f"create_view `where` mask must be 1-D with length {nrows}, got shape {mask.shape}"
+                        )
                     surv_idx = np.flatnonzero(mask).astype(np.uint32).tolist()
                     if parent_rows_set is not None:
                         surv_idx = [r for r in surv_idx if r in parent_rows_set]
@@ -1173,12 +1271,24 @@ class Branch:
 
                     chunk_w: list[float] | None = None
                     if weights is not None:
-                        w_arr = (
-                            weights.evaluate(batch)
-                            if isinstance(weights, ColumnExpr)
-                            else np.asarray(weights(batch), dtype=np.float32)
-                        )
-                        w_sel = np.asarray(w_arr, dtype=np.float32)[surv_idx]
+                        if isinstance(weights, ColumnExpr):
+                            w_raw = weights.evaluate(batch)
+                        else:
+                            try:
+                                w_raw = weights(batch)
+                            except KeyError as exc:
+                                if not input_columns:
+                                    raise ValueError(
+                                        f"Custom callable `weights=` accessed column {exc} not referenced by "
+                                        "`where=`; pass explicit `input_columns=[...]`"
+                                    ) from exc
+                                raise
+                        w_arr = np.asarray(w_raw, dtype=np.float32)
+                        if w_arr.ndim != 1 or len(w_arr) != nrows:
+                            raise ValueError(
+                                f"create_view `weights` must be 1-D with length {nrows}, got shape {w_arr.shape}"
+                            )
+                        w_sel = w_arr[surv_idx]
                         if np.any(~np.isfinite(w_sel)) or np.any(w_sel < 0.0):
                             raise ValueError("LDSV weights must be finite and >= 0.0")
                         chunk_w = [float(x) for x in w_sel.tolist()]
@@ -1275,8 +1385,25 @@ class Branch:
                 except ConcurrentCommitConflictError:
                     cur_ref_doc, cur_ref_meta = self._repo._read_branch_ref_or_deleted(self.name)
                     cur_snap = self._repo.snapshot(cur_ref_doc["snapshot_id"])
-                    if not self._repo._is_ancestor(base_snap.id, cur_snap.id):
+                    if not self._is_append_only_descendant(base_snap, cur_snap):
                         raise ConcurrentCommitConflictError("Branch rewritten; cannot rebase create_view")
+                    if not self._referenced_columns_unchanged(base_snap, cur_snap, req_col_list):
+                        raise ConcurrentCommitConflictError(
+                            "Referenced columns changed concurrently; cannot rebase create_view"
+                        )
+                    if parent_view:
+                        cur_pv = next(
+                            (v for v in cur_snap._root.get("selection_views", []) if v["view_name"] == parent_view),
+                            None,
+                        )
+                        if (
+                            cur_pv is None
+                            or parent_v_entry is None
+                            or cur_pv["view_page_hashes"][:num_pages] != parent_v_entry["view_page_hashes"][:num_pages]
+                        ):
+                            raise ConcurrentCommitConflictError(
+                                f"Parent view {parent_view!r} changed concurrently; cannot rebase create_view"
+                            )
                     tx_id = uuid.uuid4().hex
             raise ConcurrentCommitConflictError(f"Exceeded CAS rebase retries on branch {self.name!r}")
 

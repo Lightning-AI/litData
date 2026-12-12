@@ -226,11 +226,9 @@ def get_lightning_bucket_credentials(
     """Return ``(creds, refresh_at_monotonic, hard_expiry_monotonic)`` for a Lightning data connection."""
     from time import monotonic
 
-    creds = _login_and_get_temp_bucket_credentials(data_connection_id, force_refresh=force_refresh)
+    fetched_at, creds = _cached_temp_bucket_credentials(data_connection_id, force_refresh=force_refresh)
     now_wall = time()
     now_mono = monotonic()
-    cached_entry = _temp_creds_cache.get(data_connection_id)
-    fetched_at = cached_entry[0] if cached_entry is not None else now_wall
     expires_at = _credentials_expiry(creds)
     interval = _refetch_interval_for(expires_at, fetched_at, _DEFAULT_REFETCH_INTERVAL)
     remaining = max(0.0, (fetched_at + interval) - now_wall)

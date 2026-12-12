@@ -77,10 +77,14 @@ def _assert_supported_write_url(output_dir: Dir, *, output_format: Literal["v1",
     scheme = parse.urlparse(output_dir.url).scheme
     supported = _V2_SUPPORTED_WRITE_PROVIDERS if output_format == "v2" else _SUPPORTED_PROVIDERS
     if scheme and scheme not in supported:
+        if output_format == "v2":
+            hint = "Stream from hf:// with StreamingDataset or write to a local directory or supported cloud bucket."
+        else:
+            hint = "Stream from azure:// or hf:// with StreamingDataset after uploading via s3/gs/r2 or a local copy."
         raise ValueError(
             f"Cannot write optimized data to `{scheme}://` ({output_dir.url}). "
             f"Supported upload schemes: {', '.join(supported)}. "
-            "Stream from azure:// or hf:// with StreamingDataset after uploading via s3/gs/r2 or a local copy."
+            f"{hint}"
         )
 
 
@@ -581,18 +585,22 @@ def optimize(
         raise ValueError(f"Unsupported `format`: {format!r}. Expected 'v1', 'v2', or None.")
 
     from litdata._rust import require_ldv2_rs, rust_available
+    from litdata.streaming.item_loader import TokensLoader
     from litdata.streaming.temporal import TemporalArrayLoader
 
     is_temporal = isinstance(item_loader, TemporalArrayLoader)
+    is_custom_loader = item_loader is not None and not isinstance(item_loader, TokensLoader)
     if format == "v2":
         if is_temporal:
             raise ValueError("TemporalArrayLoader is only supported with `format='v1'`.")
+        if is_custom_loader:
+            raise ValueError(f"Custom item_loader `{type(item_loader).__name__}` is only supported with `format='v1'`.")
         require_ldv2_rs()
         resolved_format: Literal["v1", "v2"] = "v2"
     elif format == "v1":
         resolved_format = "v1"
     else:
-        if is_temporal:
+        if is_temporal or is_custom_loader:
             resolved_format = "v1"
         elif not rust_available():
             import warnings
@@ -1005,6 +1013,8 @@ def _merge_v2_datasets(
     merged_pytree: str = "{}"
     copy_tasks: list[tuple[Any, str]] = []
     seen_uuids: set[str] = set()
+    seen_del_hashes: set[str] = set()
+    total_deleted_rows = 0
     ref_col_ids: dict[str, int] | None = None
 
     for in_dir in resolved_input_dirs:
@@ -1014,6 +1024,9 @@ def _merge_v2_datasets(
         snap = in_repo.branch("main").snapshot()
         if snap._root.get("sidecar_layers"):
             raise NotImplementedError("merge_datasets() does not yet support LDV2 datasets with sidecar layers.")
+        if snap._root.get("selection_views"):
+            raise NotImplementedError("merge_datasets() does not yet support LDV2 datasets with selection views.")
+        total_deleted_rows += int(snap._root.get("meta", {}).get("total_deleted_rows", 0))
         res_map = snap._resolution_by_logical_id()
         sdescs: list[dict[str, Any]] = []
         col_id_map: dict[str, int] = {}
@@ -1053,6 +1066,15 @@ def _merge_v2_datasets(
                 if cu not in seen_uuids:
                     seen_uuids.add(cu)
                     copy_tasks.append((in_store, rel))
+                del_hash_raw = ent.get("del_vec_hash")
+                del_hash_hex: str | None = None
+                if isinstance(del_hash_raw, str) and del_hash_raw and set(del_hash_raw) != {"0"}:
+                    del_hash_hex = del_hash_raw
+                elif isinstance(del_hash_raw, (list, bytes, bytearray)) and any(del_hash_raw):
+                    del_hash_hex = bytes(del_hash_raw).hex()
+                if del_hash_hex is not None and del_hash_hex not in seen_del_hashes:
+                    seen_del_hashes.add(del_hash_hex)
+                    copy_tasks.append((in_store, f"deletes/{del_hash_hex}.roaring"))
 
     def _copy_one(task: tuple[Any, str]) -> None:
         src_store, rel = task
@@ -1065,11 +1087,23 @@ def _merge_v2_datasets(
         for future in _tqdm(concurrent.futures.as_completed(futures), total=len(futures)):
             future.result()
 
+    commit_kwargs: dict[str, Any] = {
+        "branch": "main",
+        "mode": "create",
+        "message": "litdata.merge_datasets",
+        "pytree_spec_json": merged_pytree,
+    }
+    if total_deleted_rows > 0:
+        import inspect
+
+        if "total_deleted_rows" in inspect.signature(out_repo.commit_prewritten_chunks).parameters:
+            commit_kwargs["total_deleted_rows"] = total_deleted_rows
+        else:
+            raise NotImplementedError(
+                "merge_datasets() requires LDV2 delete-vector commit support for datasets with deleted rows."
+            )
     out_repo.commit_prewritten_chunks(
         all_entries,
         merged_schemas or [],
-        branch="main",
-        mode="create",
-        message="litdata.merge_datasets",
-        pytree_spec_json=merged_pytree,
+        **commit_kwargs,
     )

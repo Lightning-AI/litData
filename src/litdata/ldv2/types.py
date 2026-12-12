@@ -180,6 +180,32 @@ TYPE_ID_TO_NP_DTYPE: dict[int, np.dtype] = {
     TYPE_TIMESTAMP_NS: np.dtype("<i8"),
 }
 
+# Canonical physical byte width per Contract 1 fixed-width primitive logical_type_id.
+PRIM_BYTE_WIDTH: dict[int, int] = {
+    TYPE_BOOL: 1,
+    TYPE_I8: 1,
+    TYPE_I16: 2,
+    TYPE_I32: 4,
+    TYPE_I64: 8,
+    TYPE_U8: 1,
+    TYPE_U16: 2,
+    TYPE_U32: 4,
+    TYPE_U64: 8,
+    TYPE_F16: 2,
+    TYPE_BF16: 2,
+    TYPE_F32: 4,
+    TYPE_F64: 8,
+    TYPE_FP8_E4M3FN: 1,
+    TYPE_FP8_E5M2: 1,
+    TYPE_TIMESTAMP_US: 8,
+    TYPE_TIMESTAMP_NS: 8,
+    TYPE_FP8_E4M3FNUZ: 1,
+    TYPE_FP8_E5M2FNUZ: 1,
+    TYPE_FP8_E8M0: 1,
+    TYPE_COMPLEX64: 8,
+    TYPE_COMPLEX128: 16,
+}
+
 _SUB_BYTE_4BIT_TYPES = frozenset({TYPE_FP4_E2M1, TYPE_INT4, TYPE_UINT4})
 _FP8_RAW_BYTE_TYPES = frozenset({TYPE_FP8_E4M3FN, TYPE_FP8_E5M2, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0})
 
@@ -194,7 +220,8 @@ class RawTypedTensor:
 
 
 _REF_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SNAPSHOT_ID_RE = re.compile(r"^v[0-9]{8,}-[0-9a-f]{32}$")
+SNAPSHOT_ID_RE = re.compile(r"^v[0-9]{8,}-[0-9a-f]{32}$")
+_SNAPSHOT_ID_RE = SNAPSHOT_ID_RE
 
 
 def validate_ref_name(name: str, kind: str = "ref") -> str:
@@ -275,17 +302,35 @@ class ColumnExpr:
     def __add__(self, other: Any) -> ColumnExpr:
         return BinaryExpr("+", self, _wrap_expr(other))
 
+    def __radd__(self, other: Any) -> ColumnExpr:
+        return BinaryExpr("+", _wrap_expr(other), self)
+
     def __sub__(self, other: Any) -> ColumnExpr:
         return BinaryExpr("-", self, _wrap_expr(other))
+
+    def __rsub__(self, other: Any) -> ColumnExpr:
+        return BinaryExpr("-", _wrap_expr(other), self)
 
     def __mul__(self, other: Any) -> ColumnExpr:
         return BinaryExpr("*", self, _wrap_expr(other))
 
+    def __rmul__(self, other: Any) -> ColumnExpr:
+        return BinaryExpr("*", _wrap_expr(other), self)
+
     def __truediv__(self, other: Any) -> ColumnExpr:
         return BinaryExpr("/", self, _wrap_expr(other))
 
+    def __rtruediv__(self, other: Any) -> ColumnExpr:
+        return BinaryExpr("/", _wrap_expr(other), self)
+
     def __mod__(self, other: Any) -> ColumnExpr:
         return BinaryExpr("%", self, _wrap_expr(other))
+
+    def __rmod__(self, other: Any) -> ColumnExpr:
+        return BinaryExpr("%", _wrap_expr(other), self)
+
+    def __neg__(self) -> ColumnExpr:
+        return UnaryExpr("-", self)
 
     def referenced_columns(self) -> set[str]:
         raise NotImplementedError
@@ -394,6 +439,10 @@ class UnaryExpr(ColumnExpr):
                     val.shape
                 )
             return np.logical_not(val)
+        if self.op == "-":
+            if val.dtype == object:
+                return np.asarray([None if v is None else -v for v in val.ravel()], dtype=object).reshape(val.shape)
+            return np.negative(val)
         raise ValueError(f"Unsupported unary op {self.op!r}")
 
     def describe(self) -> str:
@@ -486,15 +535,16 @@ class BinaryExpr(ColumnExpr):
             and isinstance(self.right, LiteralExpr)
         ):
             raw_v = self.right.value
-            if isinstance(raw_v, bool):
-                val: int | float = 1 if raw_v else 0
-            elif isinstance(raw_v, int):
+            if isinstance(raw_v, (bool, np.bool_)):
+                val: int | float = 1 if bool(raw_v) else 0
+            elif isinstance(raw_v, (int, np.integer)):
+                iv = int(raw_v)
                 # Rust ZoneValue supports exact lossless i64 and u64 comparisons (even > 2^53!).
-                if raw_v < -(1 << 63) or raw_v >= (1 << 64):
+                if iv < -(1 << 63) or iv >= (1 << 64):
                     return False
-                val = raw_v
-            elif isinstance(raw_v, float):
-                val = raw_v
+                val = iv
+            elif isinstance(raw_v, (float, np.floating)):
+                val = float(raw_v)
             else:
                 return False
             zm = zone_maps_by_col_name.get(self.left.name)
@@ -549,7 +599,19 @@ def infer_and_pack_columns(
     if isinstance(rows_or_cols, dict):
         col_data: dict[str, list[Any] | np.ndarray] = rows_or_cols
         col_names = list(col_data.keys())
-        num_rows = len(col_data[col_names[0]]) if col_names else 0
+        if not col_names:
+            return 0, [], []
+        lengths: dict[str, int] = {}
+        for k in col_names:
+            v = col_data[k]
+            if isinstance(v, np.ndarray) and v.ndim == 0:
+                raise ValueError(f"Column {k!r} ndarray must be at least 1-D (got 0-D scalar)")
+            lengths[k] = len(v)
+        num_rows = lengths[col_names[0]]
+        if any(n != num_rows for n in lengths.values()):
+            raise ValueError(f"Columnar batch has mismatched column lengths: {lengths}")
+        if num_rows == 0:
+            return 0, [], []
     else:
         num_rows = len(rows_or_cols)
         if num_rows == 0:
@@ -635,7 +697,8 @@ def infer_and_pack_columns(
         validity_flags = [v is not None for v in raw_list] if has_nulls else None
         validity_bmp = _pack_validity_bitmap(validity_flags) if validity_flags is not None else None
         schema_flags = COL_SCHEMA_FLAG_NULLABLE if has_nulls else 0
-        sample = next((v for v in raw_list if v is not None), None)
+        non_null = [v for v in raw_list if v is not None]
+        sample = non_null[0] if non_null else None
 
         if sample is None:
             # All-null column -> placeholder marked `_all_null` so cross-chunk schema merge upgrades safely.
@@ -665,6 +728,10 @@ def infer_and_pack_columns(
                 }
             )
         elif isinstance(sample, (bool, np.bool_)):
+            if not all(isinstance(v, (bool, np.bool_)) for v in non_null):
+                raise ValueError(
+                    f"Mixed types in boolean column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
             data_bytes = bytes(1 if bool(v) else 0 for v in raw_list)
             rust_inputs.append(
                 {
@@ -689,9 +756,11 @@ def infer_and_pack_columns(
                     "shape": [],
                 }
             )
-        elif isinstance(sample, (int, np.integer)) and not any(
-            isinstance(v, (float, np.floating)) for v in raw_list if v is not None
-        ):
+        elif isinstance(sample, (int, np.integer)) and not any(isinstance(v, (float, np.floating)) for v in non_null):
+            if not all(isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)) for v in non_null):
+                raise ValueError(
+                    f"Mixed types in integer column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
             int_type_map = {
                 np.int8: (TYPE_I8, "<i1"),
                 np.int16: (TYPE_I16, "<i2"),
@@ -703,7 +772,7 @@ def infer_and_pack_columns(
                 np.uint64: (TYPE_U64, "<u8"),
             }
             sample_cls = type(sample)
-            if sample_cls in int_type_map and all(v is None or type(v) is sample_cls for v in raw_list):
+            if sample_cls in int_type_map and all(type(v) is sample_cls for v in non_null):
                 tid, np_dt = int_type_map[sample_cls]
             else:
                 tid, np_dt = TYPE_I64, "<i8"
@@ -732,7 +801,14 @@ def infer_and_pack_columns(
                 }
             )
         elif isinstance(sample, (int, np.integer, float, np.floating)):
-            is_f32 = all(isinstance(v, np.float32) for v in raw_list if v is not None)
+            if not all(
+                isinstance(v, (int, np.integer, float, np.floating)) and not isinstance(v, (bool, np.bool_))
+                for v in non_null
+            ):
+                raise ValueError(
+                    f"Mixed types in numeric column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
+            is_f32 = all(isinstance(v, np.float32) for v in non_null)
             tid = TYPE_F32 if is_f32 else TYPE_F64
             arr = np.asarray([0.0 if v is None else float(v) for v in raw_list], dtype="<f4" if is_f32 else "<f8")
             rust_inputs.append(
@@ -759,10 +835,14 @@ def infer_and_pack_columns(
                 }
             )
         elif isinstance(sample, str):
+            if not all(isinstance(v, str) for v in non_null):
+                raise ValueError(
+                    f"Mixed types in string column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
             offsets = [0]
             buf = bytearray()
             for v in raw_list:
-                b = b"" if v is None else str(v).encode("utf-8")
+                b = b"" if v is None else v.encode("utf-8")
                 buf.extend(b)
                 offsets.append(len(buf))
             rust_inputs.append(
@@ -790,6 +870,10 @@ def infer_and_pack_columns(
                 }
             )
         elif isinstance(sample, (bytes, bytearray, memoryview)):
+            if not all(isinstance(v, (bytes, bytearray, memoryview)) for v in non_null):
+                raise ValueError(
+                    f"Mixed types in binary column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
             offsets = [0]
             buf = bytearray()
             for v in raw_list:
@@ -821,11 +905,22 @@ def infer_and_pack_columns(
                 }
             )
         elif isinstance(sample, RawTypedTensor):
+            if not all(isinstance(v, RawTypedTensor) for v in non_null):
+                raise ValueError(
+                    f"Mixed types in raw tensor column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
             elem_tid = int(sample.elem_dtype_id)
-            shapes = [v.shape for v in raw_list if v is not None]
+            if any(int(v.elem_dtype_id) != elem_tid for v in non_null):
+                raise ValueError(
+                    f"Mixed elem_dtype_id in raw tensor column {name!r}: "
+                    f"{sorted({int(v.elem_dtype_id) for v in non_null})}"
+                )
+            shapes = [v.shape for v in non_null]
             if len(set(shapes)) == 1 and all(d > 0 for d in shapes[0]):
                 fixed_shape = [int(d) for d in shapes[0]]
                 row_nbytes = len(sample.raw_bytes)
+                if any(len(v.raw_bytes) != row_nbytes for v in non_null):
+                    raise ValueError(f"Inconsistent raw_bytes lengths in fixed tensor column {name!r}")
                 zero_row = b"\x00" * row_nbytes
                 buf = bytearray(row_nbytes * num_rows)
                 for i, v in enumerate(raw_list):
@@ -901,9 +996,18 @@ def infer_and_pack_columns(
                     }
                 )
         elif isinstance(sample, np.ndarray):
+            if not all(isinstance(v, np.ndarray) for v in non_null):
+                raise ValueError(
+                    f"Mixed types in ndarray column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
             # Check if 0-D scalar ndarrays, fixed shape across all non-null rows, or variable shape
-            shapes = [v.shape for v in raw_list if v is not None]
+            shapes = [v.shape for v in non_null]
             first_dtype = sample.dtype.newbyteorder("=")
+            if any(v.dtype.newbyteorder("=") != first_dtype for v in non_null):
+                raise ValueError(
+                    f"Mixed ndarray dtypes in column {name!r}: "
+                    f"{sorted({str(v.dtype.newbyteorder('=')) for v in non_null})}"
+                )
             tid = NP_DTYPE_TO_TYPE_ID.get(first_dtype)
             if tid is None:
                 raise ValueError(f"Unsupported tensor dtype {first_dtype} for column {name!r}")
@@ -1010,8 +1114,10 @@ def infer_and_pack_columns(
                     }
                 )
         elif isinstance(sample, list):
+            if not all(isinstance(v, list) for v in non_null):
+                raise ValueError(f"Mixed types in list column {name!r}: {sorted({type(v).__name__ for v in non_null})}")
             # Inspect all elements across rows to pick the exact safe element type (never truncating floats or int64!).
-            all_elems = [x for v in raw_list if v is not None for x in v]
+            all_elems = [x for v in non_null for x in v]
             has_none_elem = any(x is None for x in all_elems)
             non_none_elems = [x for x in all_elems if x is not None]
             if has_none_elem or any(isinstance(x, (dict, list, tuple)) for x in non_none_elems):
@@ -1148,7 +1254,14 @@ def infer_and_pack_columns(
                         "shape": [],
                     }
                 )
-            elif non_none_elems and any(isinstance(x, (float, np.floating)) for x in non_none_elems):
+            elif (
+                non_none_elems
+                and all(
+                    isinstance(x, (int, np.integer, float, np.floating)) and not isinstance(x, (bool, np.bool_))
+                    for x in non_none_elems
+                )
+                and any(isinstance(x, (float, np.floating)) for x in non_none_elems)
+            ):
                 all_f32 = all(isinstance(x, np.float32) for x in non_none_elems)
                 elem_tid = TYPE_F32 if all_f32 else TYPE_F64
                 np_dt = "<f4" if all_f32 else "<f8"
@@ -1184,13 +1297,12 @@ def infer_and_pack_columns(
                         "shape": [],
                     }
                 )
-            else:
-                # Ragged 1D list of ints (use TYPE_I32 when all values fit signed 32-bit, else TYPE_I64!)
-                fits_i32 = all(
-                    isinstance(x, (int, np.integer)) and -2147483648 <= int(x) <= 2147483647 for x in non_none_elems
-                ) and not any(isinstance(x, (np.int64, np.uint64, np.uint32)) for x in non_none_elems)
-                elem_tid = TYPE_I32 if fits_i32 else TYPE_I64
-                np_dt = "<i4" if fits_i32 else "<i8"
+            elif not non_none_elems or all(
+                isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)) for x in non_none_elems
+            ):
+                # Default ragged 1D list[int] to TYPE_I64 (consistent with scalar int across chunks).
+                elem_tid = TYPE_I64
+                np_dt = "<i8"
                 offsets = [0]
                 flat_ints: list[int] = []
                 for v in raw_list:
@@ -1225,6 +1337,10 @@ def infer_and_pack_columns(
                     # All rows had empty lists `[]` — allow subsequent chunks to lock the real element type.
                     sd_entry["_all_null"] = True
                 schema_descs.append(sd_entry)
+            else:
+                raise ValueError(
+                    f"Mixed element types in list column {name!r}: {sorted({type(x).__name__ for x in non_none_elems})}"
+                )
         else:
             # Fallback: JSON-encoded UTF-8
             offsets = [0]
@@ -1294,10 +1410,23 @@ def decode_default_value_bytes(col_meta: dict[str, Any], num_rows: int) -> Any:
         shape = [int(d) for d in col_meta.get("shape", [])]
         one = _decode_fixed_array(edtype, raw)
         if edtype not in _SUB_BYTE_4BIT_TYPES:
+            expected_elems = 1
+            for d in shape:
+                expected_elems *= d
+            if len(one) != expected_elems:
+                raise ValueError(
+                    f"default_value_bytes length mismatch for fixed tensor column {col_meta.get('name')!r}: "
+                    f"decoded {len(one)} elements, expected {expected_elems} for shape {shape}"
+                )
             one = one.reshape(shape)
         return np.repeat(one[np.newaxis, ...], num_rows, axis=0)
     if ltype in TYPE_ID_TO_NP_DTYPE or ltype == TYPE_BF16 or ltype in _FP8_RAW_BYTE_TYPES:
         one = _decode_fixed_array(ltype, raw)
+        if len(one) != 1:
+            raise ValueError(
+                f"default_value_bytes length mismatch for scalar column {col_meta.get('name')!r}: "
+                f"decoded {len(one)} elements, expected 1"
+            )
         return np.repeat(one, num_rows)
     return [None] * num_rows
 

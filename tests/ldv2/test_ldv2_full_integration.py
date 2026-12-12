@@ -256,34 +256,49 @@ def test_streaming_dataloader_ldv2_elastic_and_same_topology_resume(tmp_path: Pa
 
     # Full uninterrupted reference (1 worker -> deterministic set of all 128 ids)
     ds_ref = StreamingDataset(str(repo_dir), shuffle=True, seed=42, columns=["id", "label"])
-    dl_ref = StreamingDataLoader(ds_ref, batch_size=8, num_workers=2, backend=backend)
-    ref_ids = [int(x) for b in dl_ref for x in b["id"].tolist()]
-    assert sorted(ref_ids) == list(range(128))
+    try:
+        dl_ref = StreamingDataLoader(ds_ref, batch_size=8, num_workers=2, backend=backend)
+        ref_ids = [int(x) for b in dl_ref for x in b["id"].tolist()]
+        assert sorted(ref_ids) == list(range(128))
+    finally:
+        ds_ref._backend.close()
 
     # Same-topology resume: stop after 6 batches (48 samples), resume with num_workers=2, batch_size=8
     ds_a = StreamingDataset(str(repo_dir), shuffle=True, seed=42, columns=["id", "label"])
-    dl_a = StreamingDataLoader(ds_a, batch_size=8, num_workers=2, backend=backend)
-    it_a = iter(dl_a)
-    first_ids = [int(x) for _ in range(6) for x in next(it_a)["id"].tolist()]
-    ckpt = dl_a.state_dict()
-    assert len(first_ids) == 48
+    it_a = None
+    try:
+        dl_a = StreamingDataLoader(ds_a, batch_size=8, num_workers=2, backend=backend)
+        it_a = iter(dl_a)
+        first_ids = [int(x) for _ in range(6) for x in next(it_a)["id"].tolist()]
+        ckpt = dl_a.state_dict()
+        assert len(first_ids) == 48
+    finally:
+        if it_a is not None:
+            it_a.close()
+        ds_a._backend.close()
 
     ds_same = StreamingDataset(str(repo_dir), shuffle=True, seed=42, columns=["id", "label"])
-    dl_same = StreamingDataLoader(ds_same, batch_size=8, num_workers=2, backend=backend)
-    dl_same.load_state_dict(ckpt)
-    rest_same = [int(x) for b in dl_same for x in b["id"].tolist()]
-    assert sorted(first_ids + rest_same) == list(range(128))
-    assert len(first_ids + rest_same) == 128
+    try:
+        dl_same = StreamingDataLoader(ds_same, batch_size=8, num_workers=2, backend=backend)
+        dl_same.load_state_dict(ckpt)
+        rest_same = [int(x) for b in dl_same for x in b["id"].tolist()]
+        assert sorted(first_ids + rest_same) == list(range(128))
+        assert len(first_ids + rest_same) == 128
+    finally:
+        ds_same._backend.close()
 
     # Elastic topology resize: num_workers 2 -> 4, batch_size 8 -> 4!
     ds_elastic = StreamingDataset(str(repo_dir), shuffle=True, seed=42, columns=["id", "label"])
-    dl_elastic = StreamingDataLoader(ds_elastic, batch_size=4, num_workers=4, backend=backend)
-    dl_elastic.load_state_dict(ckpt)
-    rest_elastic = [int(x) for b in dl_elastic for x in b["id"].tolist()]
-    assert sorted(first_ids + rest_elastic) == list(range(128)), (
-        f"LDV2 StreamingDataLoader elastic resize (nw 2->4, bs 8->4, backend={backend}) had duplicates or skips!"
-    )
-    assert len(first_ids + rest_elastic) == 128
+    try:
+        dl_elastic = StreamingDataLoader(ds_elastic, batch_size=4, num_workers=4, backend=backend)
+        dl_elastic.load_state_dict(ckpt)
+        rest_elastic = [int(x) for b in dl_elastic for x in b["id"].tolist()]
+        assert sorted(first_ids + rest_elastic) == list(range(128)), (
+            f"LDV2 StreamingDataLoader elastic resize (nw 2->4, bs 8->4, backend={backend}) had duplicates or skips!"
+        )
+        assert len(first_ids + rest_elastic) == 128
+    finally:
+        ds_elastic._backend.close()
 
 
 # ---------------------------------------------------------------------------
@@ -300,48 +315,59 @@ def test_combined_streaming_dataset_elastic_lanes_and_weight_scheduler(tmp_path:
     # Elastic lane CombinedStreamingDataset + LinearWeightScheduler + checkpoint/resume across worker resize!
     ds1 = StreamingDataset(str(d1), shuffle=True, seed=1, columns=["id", "text"])
     ds2 = StreamingDataset(str(d2), shuffle=True, seed=2, columns=["id", "text"])
-    comb = CombinedStreamingDataset(
-        [ds1, ds2],
-        weights=[0.8, 0.2],
-        num_lanes=8,
-        seed=42,
-        iterate_over_all=True,
-    )
-    sched = LinearWeightScheduler(comb, end_weights=[0.2, 0.8], total_iters=20)
-    dl = StreamingDataLoader(comb, batch_size=4, num_workers=2, backend="thread")
-    it = iter(dl)
-    seen_prefix = []
-    for _ in range(10):
-        b = next(it)
-        sched.step()
-        for tid, txt in zip(b["id"].tolist(), b["text"]):
-            seen_prefix.append((txt.split()[0], int(tid)))
-    ckpt = dl.state_dict()
-    assert len(seen_prefix) == 40
+    it = None
+    try:
+        comb = CombinedStreamingDataset(
+            [ds1, ds2],
+            weights=[0.8, 0.2],
+            num_lanes=8,
+            seed=42,
+            iterate_over_all=True,
+        )
+        sched = LinearWeightScheduler(comb, end_weights=[0.2, 0.8], total_iters=20)
+        dl = StreamingDataLoader(comb, batch_size=4, num_workers=2, backend="thread")
+        it = iter(dl)
+        seen_prefix = []
+        for _ in range(10):
+            b = next(it)
+            sched.step()
+            for tid, txt in zip(b["id"].tolist(), b["text"]):
+                seen_prefix.append((txt.split()[0], int(tid)))
+        ckpt = dl.state_dict()
+        assert len(seen_prefix) == 40
+    finally:
+        if it is not None:
+            it.close()
+        ds1._backend.close()
+        ds2._backend.close()
 
     # Resume with different num_workers (2 -> 4)!
     ds1_r = StreamingDataset(str(d1), shuffle=True, seed=1, columns=["id", "text"])
     ds2_r = StreamingDataset(str(d2), shuffle=True, seed=2, columns=["id", "text"])
-    comb_r = CombinedStreamingDataset(
-        [ds1_r, ds2_r],
-        weights=[0.8, 0.2],
-        num_lanes=8,
-        seed=42,
-        iterate_over_all=True,
-    )
-    sched_r = LinearWeightScheduler(comb_r, end_weights=[0.2, 0.8], total_iters=20)
-    dl_r = StreamingDataLoader(comb_r, batch_size=4, num_workers=4, backend="thread")
-    dl_r.load_state_dict(ckpt)
-    seen_rest = []
-    for b in dl_r:
-        sched_r.step()
-        for tid, txt in zip(b["id"].tolist(), b["text"]):
-            seen_rest.append((txt.split()[0], int(tid)))
+    try:
+        comb_r = CombinedStreamingDataset(
+            [ds1_r, ds2_r],
+            weights=[0.8, 0.2],
+            num_lanes=8,
+            seed=42,
+            iterate_over_all=True,
+        )
+        sched_r = LinearWeightScheduler(comb_r, end_weights=[0.2, 0.8], total_iters=20)
+        dl_r = StreamingDataLoader(comb_r, batch_size=4, num_workers=4, backend="thread")
+        dl_r.load_state_dict(ckpt)
+        seen_rest = []
+        for b in dl_r:
+            sched_r.step()
+            for tid, txt in zip(b["id"].tolist(), b["text"]):
+                seen_rest.append((txt.split()[0], int(tid)))
 
-    all_seen = seen_prefix + seen_rest
-    expected = {("alpha", i) for i in range(80)} | {("beta", i) for i in range(80)}
-    assert set(all_seen) == expected
-    assert len(all_seen) == 160
+        all_seen = seen_prefix + seen_rest
+        expected = {("alpha", i) for i in range(80)} | {("beta", i) for i in range(80)}
+        assert set(all_seen) == expected
+        assert len(all_seen) == 160
+    finally:
+        ds1_r._backend.close()
+        ds2_r._backend.close()
 
 
 def test_parallel_streaming_dataset_ldv2(tmp_path: Path) -> None:
@@ -548,7 +574,7 @@ def test_ldv2_resolve_dir_bypasses_fuse_and_refreshes_creds(monkeypatch: pytest.
     assert len(calls) == before
 
     # 5. Temp-bucket credentials wiring for R2 (fake test-secret values!)
-    def fake_temp_creds(dc_id: str, *, force_refresh: bool = False) -> dict[str, Any]:
+    def fake_temp_creds(dc_id: str) -> dict[str, Any]:
         return {
             "accessKeyId": "test-secret-r2-access-key",
             "secretAccessKey": "test-secret-r2-secret-key",
@@ -557,8 +583,12 @@ def test_ldv2_resolve_dir_bypasses_fuse_and_refreshes_creds(monkeypatch: pytest.
             "expiresAt": "2099-01-01T00:00:00Z",
         }
 
-    monkeypatch.setattr(streaming_client, "_login_and_get_temp_bucket_credentials", fake_temp_creds)
-    opts, refresh_at, hard_expiry = r1._build_store_options()
+    streaming_client.clear_temp_bucket_credentials_cache()
+    monkeypatch.setattr(streaming_client, "_fetch_temp_bucket_credentials", fake_temp_creds)
+    try:
+        opts, refresh_at, hard_expiry = r1._build_store_options()
+    finally:
+        streaming_client.clear_temp_bucket_credentials_cache()
     assert opts["aws_access_key_id"] == "test-secret-r2-access-key"
     assert opts["endpoint"] == "https://test-account-123.r2.cloudflarestorage.com"
     assert opts["region"] == "auto"

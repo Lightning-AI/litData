@@ -25,15 +25,14 @@ import logging
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from litdata.constants import _INDEX_FILENAME
 from litdata.streaming.item_loader import BaseItemLoader
 from litdata.streaming.resolver import Dir, _resolve_dir
 from litdata.streaming.sampler import ChunkedIndex
 from litdata.utilities.format import _is_absolute_cache_size, _parse_max_cache_size
-from litdata.utilities.uri import CLOUD_SCHEMES, LDV2_CLOUD_SCHEMES, normalize_local_uri
+from litdata.utilities.uri import CLOUD_SCHEMES, LDV2_CLOUD_SCHEMES, normalize_local_uri, resolve_teamspace_uri
 
 if TYPE_CHECKING:
     from litdata.streaming.dataset import StreamingDataset
@@ -75,49 +74,37 @@ def detect_dataset_format(
     if not isinstance(raw_uri, str):
         return ("v2", input_dir) if ldv2_explicit else ("v1", input_dir)
 
-    stripped = raw_uri[len("local:") :] if raw_uri.startswith("local:") else raw_uri
-    resolved_probe: Dir | None = None
-    local_probe = stripped
-
-    if not stripped.startswith(CLOUD_SCHEMES):
-        local_probe = normalize_local_uri(stripped)
-        abs_probe = str(Path(local_probe).absolute().resolve())
-        if abs_probe.startswith("/.project"):
-            abs_probe = os.path.abspath(local_probe)
-        in_this_studio = local_probe.startswith("/teamspace/studios/this_studio") or abs_probe.startswith(
-            "/teamspace/studios/this_studio"
-        )
-        if not in_this_studio and (local_probe.startswith("/teamspace/") or abs_probe.startswith("/teamspace/")):
-            resolved_probe = _resolve_dir(abs_probe)
-            if resolved_probe.url:
-                stripped = resolved_probe.url
+    resolved_uri, data_connection_id = resolve_teamspace_uri(input_dir)
+    local_probe = resolved_uri if resolved_uri.startswith(CLOUD_SCHEMES) else normalize_local_uri(resolved_uri)
 
     if ldv2_explicit:
-        if resolved_probe is not None and resolved_probe.url:
-            target: Any = resolved_probe
-        elif stripped.startswith("file://"):
+        if isinstance(input_dir, Dir) and getattr(input_dir, "data_connection_id", None):
+            target: Any = input_dir
+        elif data_connection_id and resolved_uri.startswith(CLOUD_SCHEMES):
+            target = Dir(path=None, url=resolved_uri, data_connection_id=data_connection_id)
+        elif not resolved_uri.startswith(CLOUD_SCHEMES):
             target = local_probe
         else:
-            target = stripped
+            target = resolved_uri
         return "v2", target
 
-    if "://" not in stripped or stripped.startswith("file://"):
+    if not resolved_uri.startswith(CLOUD_SCHEMES) and ("://" not in resolved_uri or resolved_uri.startswith("file://")):
         if os.path.isfile(os.path.join(local_probe, "refs", "branches", "main")):
             return "v2", local_probe
         return "v1", input_dir
 
-    if stripped.startswith(LDV2_CLOUD_SCHEMES):
+    if resolved_uri.startswith(LDV2_CLOUD_SCHEMES):
         from litdata._rust import get_rust_module as _get_rs
 
         if _get_rs() is not None:
             from litdata.ldv2.repo import DatasetRepo as _ProbeRepo
 
-            if resolved_probe is not None and resolved_probe.url:
-                probe_target: Any = resolved_probe
-            elif isinstance(input_dir, Dir) and getattr(input_dir, "data_connection_id", None):
-                probe_target = input_dir
+            if isinstance(input_dir, Dir) and getattr(input_dir, "data_connection_id", None):
+                probe_target: Any = input_dir
+            elif data_connection_id:
+                probe_target = Dir(path=None, url=resolved_uri, data_connection_id=data_connection_id)
             else:
-                probe_target = stripped
+                probe_target = resolved_uri
             try:
                 probe_repo = _ProbeRepo(probe_target, storage_options=storage_options)
                 if probe_repo._get_store().head("refs/branches/main") is not None:
@@ -142,26 +129,26 @@ def is_complete_dataset_dir(
     storage_options: dict[str, Any] | None = None,
 ) -> bool:
     """Return True when ``input_dir`` has a v1 ``index.json`` or an initialized LDV2 repository."""
-    dir_obj: Dir | None = None
-    if isinstance(input_dir, Dir):
-        dir_obj = input_dir
-    else:
-        stripped = normalize_local_uri(os.fspath(input_dir))
-        if not stripped.startswith(CLOUD_SCHEMES):
-            if os.path.isfile(os.path.join(stripped, _INDEX_FILENAME)):
-                return True
-            branches_dir = os.path.join(stripped, "refs", "branches")
-            if os.path.isdir(branches_dir) and os.path.isdir(os.path.join(stripped, "snapshots")):
-                with os.scandir(branches_dir) as it:
-                    if any(e.is_file() for e in it):
-                        return True
-            abs_probe = str(Path(stripped).absolute().resolve())
-            if abs_probe.startswith("/.project"):
-                abs_probe = os.path.abspath(stripped)
-            if stripped.startswith("/teamspace/") or abs_probe.startswith("/teamspace/"):
-                dir_obj = _resolve_dir(abs_probe)
-        else:
-            dir_obj = Dir(path=None, url=stripped)
+    if isinstance(input_dir, Dir) and not input_dir.url and not input_dir.path:
+        return False
+
+    resolved_uri, dc_id = resolve_teamspace_uri(input_dir)
+    if not resolved_uri.startswith(CLOUD_SCHEMES):
+        local_dir = normalize_local_uri(resolved_uri)
+        if os.path.isfile(os.path.join(local_dir, _INDEX_FILENAME)):
+            return True
+        branches_dir = os.path.join(local_dir, "refs", "branches")
+        if os.path.isdir(branches_dir) and os.path.isdir(os.path.join(local_dir, "snapshots")):
+            with os.scandir(branches_dir) as it:
+                if any(e.is_file() for e in it):
+                    return True
+        return False
+
+    dir_obj = (
+        input_dir
+        if isinstance(input_dir, Dir) and input_dir.url == resolved_uri
+        else Dir(path=None, url=resolved_uri, data_connection_id=dc_id)
+    )
 
     if dir_obj is not None and dir_obj.url:
         from litdata._rust import get_rust_module as _get_rs
@@ -402,10 +389,7 @@ def create_dataset_backend(
             item_loader=item_loader,
             allow_pickle=allow_pickle,
         )
-        if isinstance(target, str) and target.startswith(("memory://", "http://", "https://")):
-            ds.input_dir = Dir(url=target)
-        else:
-            ds.input_dir = _resolve_dir(target)
+        ds.input_dir = _resolve_dir(repo_target)
         ds.cache_dir = _resolve_dir(os.fspath(cache_dir) if isinstance(cache_dir, os.PathLike) else cache_dir)
         ds.subsampled_files = []
         ds.region_of_interest = []
@@ -428,9 +412,9 @@ def create_dataset_backend(
         session_options=session_options,
         index_path=index_path,
         window_direct_io=window_direct_io,
-        batch_decode=batch_decode,
+        batch_decode=cast(Any, batch_decode),
         allow_pickle=allow_pickle,
-        max_cache_size=max_cache_size,
+        max_cache_size=cast(Any, max_cache_size),
     )
 
 

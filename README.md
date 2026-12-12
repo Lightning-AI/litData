@@ -1949,6 +1949,8 @@ dataset = ld.StreamingDataset(
 )
 
 # Read Data from AWS S3 with Unsigned Request using boto3
+import botocore.config
+
 aws_storage_options = {
     "config": botocore.config.Config(
         retries={"max_attempts": 1000, "mode": "adaptive"},  # Configure retries for S3 operations
@@ -1962,8 +1964,6 @@ aws_storage_options = {
     "AWS_SECRET_ACCESS_KEY": os.environ["AWS_SECRET_ACCESS_KEY"],
     "S3_ENDPOINT_URL": os.environ["AWS_ENDPOINT_URL"],  # Required only for custom endpoints
 }
-dataset = ld.StreamingDataset("s3://my-bucket/my-data", storage_options=aws_storage_options)
-
 dataset = ld.StreamingDataset("s3://my-bucket/my-data", storage_options=aws_storage_options)
 
 
@@ -2469,16 +2469,16 @@ if __name__ == "__main__":
 
 ### Shared queue vs ordered (skewed local files)
 
-`scripts/bench/bench_node_queue.py --files 4000 --workers 8` (first 500 files are 1 MiB). On `main`, unordered optimize sat on a 200s empty-queue timeout after work finished.
+`scripts/bench/bench_node_queue.py --files 4000 --workers 8` (first 500 files are 1 MiB). Previously, unordered optimize sat on a 200s empty-queue timeout after work finished.
 
-| Tree | Mode | Time | Throughput |
-|------|------|-----:|-----------:|
-| `main` (old default) | `keep_data_ordered=True` | 23.7s | 169 files/s |
-| `main` | `keep_data_ordered=False` | 223.6s | 18 files/s |
-| this tree | `keep_data_ordered=True` | 22.9s | 175 files/s |
-| this tree (**new default**) | `keep_data_ordered=False` | **18.8s** | 213 files/s |
+| Implementation | Mode | Time | Throughput |
+|----------------|------|-----:|-----------:|
+| Legacy (old default) | `keep_data_ordered=True` | 23.7s | 169 files/s |
+| Legacy | `keep_data_ordered=False` | 223.6s | 18 files/s |
+| Current | `keep_data_ordered=True` | 22.9s | 175 files/s |
+| Current (**default**) | `keep_data_ordered=False` | **18.8s** | 213 files/s |
 
-Shared-queue **before → after: ~12×**. New default vs old ordered default: **1.22×**.
+Shared-queue **before → after: ~12×**. Shared-queue default vs previous ordered default: **1.22×**.
 
 ### Local / remote input × output
 

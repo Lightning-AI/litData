@@ -57,17 +57,18 @@ def _load_extension() -> ModuleType | None:
         return cached
     with _LOAD_LOCK:
         if _CACHED_MOD is _UNSET:
-            last_exc: ImportError | None = None
+            first_exc: ImportError | None = None
             for mod_name in ("litdata._litdata_rs", "_litdata_rs"):
                 try:
                     _CACHED_MOD = importlib.import_module(mod_name)
                     _IMPORT_ERROR = None
                     break
                 except ImportError as exc:
-                    last_exc = exc
+                    if first_exc is None:
+                        first_exc = exc
             else:
                 _CACHED_MOD = None
-                _IMPORT_ERROR = last_exc
+                _IMPORT_ERROR = first_exc
         return _CACHED_MOD
 
 
@@ -96,17 +97,19 @@ def rust_available() -> bool:
 
 def require_ldv2_rs() -> ModuleType:
     """Return the compiled ``litdata._litdata_rs`` extension required by the LitData v2 storage engine."""
+    mode = _get_mode()
     mod = get_rust_module()
     if mod is None:
+        cause = _IMPORT_ERROR if mode != "off" else None
         raise RuntimeError(
             "LitData v2 requires the compiled Rust extension ('litdata._litdata_rs'). "
             "Reinstall 'litdata' from a prebuilt wheel or unset LITDATA_USE_RUST=0."
-        ) from _IMPORT_ERROR
+        ) from cause
     return mod
 
 
 def rust_info() -> dict[str, Any]:
-    """Return diagnostic information about the optional Rust acceleration layer."""
+    """Return diagnostic information about the bundled Rust engine."""
     mode = _get_mode()
     mod = None if mode == "off" else _load_extension()
     return {

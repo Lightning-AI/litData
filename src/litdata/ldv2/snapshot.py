@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
+import threading
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +19,9 @@ from litdata.ldv2.types import (
     COL_RES_FLAG_FALLBACK_TO_BASE,
     COL_SCHEMA_FLAG_HAS_DEFAULT,
     COL_SCHEMA_FLAG_TOMBSTONED,
+    PRIM_BYTE_WIDTH,
     TYPE_FIXED_TENSOR,
+    TYPE_LIST,
     TYPE_VAR_TENSOR,
     decode_default_value_bytes,
     decode_rust_column,
@@ -43,9 +47,22 @@ class Snapshot:
         self._sidecar_layer_by_id_cache: dict[int, dict[str, Any]] = {
             int(layer["layer_id"]): layer for layer in root.get("sidecar_layers", [])
         }
+        self._cache_lock = threading.Lock()
         self._base_page_cache: dict[int, list[dict[str, Any]]] = {}
+        self._base_page_row_offsets_cache: dict[int, list[int]] = {}
         self._sidecar_page_cache: dict[tuple[str, int], list[dict[str, Any] | None]] = {}
         self._view_page_cache: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
+        self._group_layouts_cache: dict[int, dict[int, tuple[int, int, int, int]]] | None = None
+        self._total_bytes_cache: int | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_cache_lock"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._cache_lock = threading.Lock()
 
     @property
     def id(self) -> str:
@@ -78,14 +95,16 @@ class Snapshot:
     @property
     def total_bytes(self) -> int:
         """O(1) total stored base + sidecar chunk bytes from LDSM Rev 10 metadata (zero page fetches)."""
-        cached = getattr(self, "_total_bytes_cache", None)
+        with self._cache_lock:
+            cached = self._total_bytes_cache
         if cached is not None:
             return int(cached)
         meta_base = int(self._root["meta"].get("total_base_bytes", 0))
         sidecar_sum = sum(int(layer.get("total_bytes", 0)) for layer in self._root.get("sidecar_layers", []))
         if meta_base > 0 or self.total_chunks == 0:
             total = meta_base + sidecar_sum
-            self._total_bytes_cache = total
+            with self._cache_lock:
+                self._total_bytes_cache = total
             return total
         # Fallback for snapshots whose total_base_bytes was not precomputed
         total = 0
@@ -98,7 +117,8 @@ class Snapshot:
                 for slot in self._load_sidecar_page(layer, p_idx):
                     if slot is not None:
                         total += int(slot.get("chunk_bytes", 0))
-        self._total_bytes_cache = total
+        with self._cache_lock:
+            self._total_bytes_cache = total
         return total
 
     @property
@@ -146,7 +166,8 @@ class Snapshot:
         raise KeyError(f"Selection view {view_name!r} not found in snapshot {self.id!r}")
 
     def _load_base_page(self, page_idx: int) -> list[dict[str, Any]]:
-        cached = self._base_page_cache.get(page_idx)
+        with self._cache_lock:
+            cached = self._base_page_cache.get(page_idx)
         if cached is not None:
             return cached
         h_hex = _uuid_list_to_hex(self._root["base_pages"]["page_hashes"][page_idx])
@@ -157,19 +178,50 @@ class Snapshot:
         kind, entries_json = rs.ldv2_decode_dir_page(raw)
         if kind != "base":
             raise VerificationError(f"Expected base LDPG at pages/{h_hex}.ldm")
-        entries = json.loads(entries_json)
-        self._base_page_cache[page_idx] = entries
+        entries: list[dict[str, Any]] = json.loads(entries_json)
+        with self._cache_lock:
+            existing = self._base_page_cache.get(page_idx)
+            if existing is not None:
+                return existing
+            self._base_page_cache[page_idx] = entries
         return entries
+
+    def _base_page_chunk_offsets(self, page_idx: int) -> tuple[list[dict[str, Any]], list[int]]:
+        entries = self._load_base_page(page_idx)
+        with self._cache_lock:
+            offsets = self._base_page_row_offsets_cache.get(page_idx)
+        if offsets is not None:
+            return entries, offsets
+        offsets = [0]
+        acc = 0
+        for ent in entries:
+            acc += int(ent["num_rows"])
+            offsets.append(acc)
+        with self._cache_lock:
+            existing = self._base_page_row_offsets_cache.get(page_idx)
+            if existing is not None:
+                return entries, existing
+            self._base_page_row_offsets_cache[page_idx] = offsets
+        return entries, offsets
+
+    def iter_base_entries(self) -> Iterator[tuple[int, int, dict[str, Any]]]:
+        """Yield ``(page_idx, slot_idx, entry)`` across every base directory page in snapshot order."""
+        num_pages = len(self._root["base_pages"]["page_hashes"])
+        for page_idx in range(num_pages):
+            for slot_idx, entry in enumerate(self._load_base_page(page_idx)):
+                yield page_idx, slot_idx, entry
 
     def _load_sidecar_page(self, layer: dict[str, Any], page_idx: int) -> list[dict[str, Any] | None]:
         cache_key = (str(layer["layer_name"]), page_idx)
-        cached = self._sidecar_page_cache.get(cache_key)
+        with self._cache_lock:
+            cached = self._sidecar_page_cache.get(cache_key)
         if cached is not None:
             return cached
         h_hex = _uuid_list_to_hex(layer["sidecar_page_hashes"][page_idx])
         if h_hex == _ZERO_HASH_HEX:
-            self._sidecar_page_cache[cache_key] = []
-            return []
+            with self._cache_lock:
+                self._sidecar_page_cache.setdefault(cache_key, [])
+                return self._sidecar_page_cache[cache_key]
         raw = self._repo._get_immutable(
             f"sidecar_pages/{layer['layer_name']}/{h_hex}.ldm",
             f"spage:{layer['layer_name']}:{h_hex}",
@@ -182,21 +234,27 @@ class Snapshot:
         kind, slots_json = rs.ldv2_decode_dir_page(raw)
         if kind != "sidecar":
             raise VerificationError(f"Expected sidecar LDPG at sidecar_pages/{layer['layer_name']}/{h_hex}.ldm")
-        slots = json.loads(slots_json)
-        self._sidecar_page_cache[cache_key] = slots
+        slots: list[dict[str, Any] | None] = json.loads(slots_json)
+        with self._cache_lock:
+            existing = self._sidecar_page_cache.get(cache_key)
+            if existing is not None:
+                return existing
+            self._sidecar_page_cache[cache_key] = slots
         return slots
 
     def _load_view_page(
         self, view: dict[str, Any], page_idx: int, base_rows: dict[str, int]
     ) -> dict[str, dict[str, Any]]:
         cache_key = (str(view["view_name"]), page_idx)
-        cached = self._view_page_cache.get(cache_key)
+        with self._cache_lock:
+            cached = self._view_page_cache.get(cache_key)
         if cached is not None:
             return cached
         h_hex = _uuid_list_to_hex(view["view_page_hashes"][page_idx])
         if h_hex == _ZERO_HASH_HEX:
-            self._view_page_cache[cache_key] = {}
-            return {}
+            with self._cache_lock:
+                self._view_page_cache.setdefault(cache_key, {})
+                return self._view_page_cache[cache_key]
         raw = self._repo._get_immutable(
             f"selections/{view['view_name']}/{h_hex}.lds",
             f"vpage:{view['view_name']}:{h_hex}",
@@ -207,8 +265,12 @@ class Snapshot:
                 f"BLAKE3-256 mismatch for selections/{view['view_name']}/{h_hex}.lds (got {actual})"
             )
         chunks = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
-        by_uuid = {c["chunk_uuid_hex"]: c for c in chunks}
-        self._view_page_cache[cache_key] = by_uuid
+        by_uuid: dict[str, dict[str, Any]] = {c["chunk_uuid_hex"]: c for c in chunks}
+        with self._cache_lock:
+            existing = self._view_page_cache.get(cache_key)
+            if existing is not None:
+                return existing
+            self._view_page_cache[cache_key] = by_uuid
         return by_uuid
 
     def _prefetch_base_pages(self, page_indices: Iterable[int], *, concurrency: int = 32) -> None:
@@ -218,14 +280,16 @@ class Snapshot:
             return
         hashes = self._root["base_pages"]["page_hashes"]
         missing: list[tuple[int, str, str]] = []
-        for p_idx in page_indices:
-            if p_idx in self._base_page_cache:
-                continue
-            h_hex = _uuid_list_to_hex(hashes[p_idx])
-            missing.append((p_idx, h_hex, f"pages/{h_hex}.ldm"))
+        with self._cache_lock:
+            for p_idx in page_indices:
+                if p_idx in self._base_page_cache:
+                    continue
+                h_hex = _uuid_list_to_hex(hashes[p_idx])
+                missing.append((p_idx, h_hex, f"pages/{h_hex}.ldm"))
         if len(missing) <= 1:
             return
         fetched = store.get_many([rel for _, _, rel in missing], concurrency=concurrency)
+        decoded: list[tuple[int, list[dict[str, Any]]]] = []
         for (p_idx, h_hex, rel), raw in zip(missing, fetched):
             raw_b = bytes(raw)
             actual = rs.ldv2_blake3_256_hex(raw_b)
@@ -234,7 +298,10 @@ class Snapshot:
             kind, entries_json = rs.ldv2_decode_dir_page(raw_b)
             if kind != "base":
                 raise VerificationError(f"Expected base LDPG at {rel}")
-            self._base_page_cache[p_idx] = json.loads(entries_json)
+            decoded.append((p_idx, json.loads(entries_json)))
+        with self._cache_lock:
+            for p_idx, entries in decoded:
+                self._base_page_cache.setdefault(p_idx, entries)
 
     def _prefetch_view_pages(
         self,
@@ -251,25 +318,30 @@ class Snapshot:
         vname = str(view["view_name"])
         vhashes = view["view_page_hashes"]
         missing: list[tuple[int, str, str]] = []
-        for p_idx in page_indices:
-            cache_key = (vname, p_idx)
-            if cache_key in self._view_page_cache:
-                continue
-            h_hex = _uuid_list_to_hex(vhashes[p_idx])
-            if h_hex == _ZERO_HASH_HEX:
-                self._view_page_cache[cache_key] = {}
-                continue
-            missing.append((p_idx, h_hex, f"selections/{vname}/{h_hex}.lds"))
+        with self._cache_lock:
+            for p_idx in page_indices:
+                cache_key = (vname, p_idx)
+                if cache_key in self._view_page_cache:
+                    continue
+                h_hex = _uuid_list_to_hex(vhashes[p_idx])
+                if h_hex == _ZERO_HASH_HEX:
+                    self._view_page_cache[cache_key] = {}
+                    continue
+                missing.append((p_idx, h_hex, f"selections/{vname}/{h_hex}.lds"))
         if len(missing) <= 1:
             return
         fetched = store.get_many([rel for _, _, rel in missing], concurrency=concurrency)
+        decoded: list[tuple[tuple[str, int], dict[str, dict[str, Any]]]] = []
         for (p_idx, h_hex, rel), raw in zip(missing, fetched):
             raw_b = bytes(raw)
             actual = rs.ldv2_blake3_256_hex(raw_b)
             if actual != h_hex:
                 raise VerificationError(f"BLAKE3-256 mismatch for {rel} (got {actual})")
             chunks = json.loads(rs.ldv2_decode_ldsv_page(raw_b, base_rows_by_page[p_idx]))
-            self._view_page_cache[(vname, p_idx)] = {c["chunk_uuid_hex"]: c for c in chunks}
+            decoded.append(((vname, p_idx), {c["chunk_uuid_hex"]: c for c in chunks}))
+        with self._cache_lock:
+            for cache_key, by_uuid in decoded:
+                self._view_page_cache.setdefault(cache_key, by_uuid)
 
     def _open_chunk_reader(
         self,
@@ -296,7 +368,8 @@ class Snapshot:
 
     def _group_layouts_for_fp(self, schema_fp: int) -> dict[int, tuple[int, int, int, int]]:
         """Returns `{file_local_column_id: (group_id, group_field_off, phys_dtype, byte_width)}` for `schema_fp`."""
-        cache = getattr(self, "_group_layouts_cache", None)
+        with self._cache_lock:
+            cache = self._group_layouts_cache
         if cache is None:
             raw_json = self._root.get("schema", {}).get("group_layouts_json") or "{}"
             try:
@@ -305,7 +378,7 @@ class Snapshot:
                     parsed = {}
             except Exception:
                 parsed = {}
-            cache = {}
+            built: dict[int, dict[int, tuple[int, int, int, int]]] = {}
             for fp_key, gmap in parsed.items():
                 if not isinstance(gmap, dict):
                     continue
@@ -316,8 +389,11 @@ class Snapshot:
                         if len(entry) >= 4:
                             col_id, field_off, phys_dt, byte_w = entry[0], entry[1], entry[2], entry[3]
                             member_map[int(col_id)] = (gid, int(field_off), int(phys_dt), int(byte_w))
-                cache[int(fp_key)] = member_map
-            self._group_layouts_cache = cache
+                built[int(fp_key)] = member_map
+            with self._cache_lock:
+                if self._group_layouts_cache is None:
+                    self._group_layouts_cache = built
+                cache = self._group_layouts_cache
         return cache.get(int(schema_fp), {})
 
     def _read_remote_entry_columns(
@@ -341,29 +417,6 @@ class Snapshot:
             nrows_chunk = int(entry.get("num_rows", 0))
             can_zero_footer = True
             col_specs_payload: list[dict[str, Any]] = []
-            # Physical primitive byte widths for cast-widening detection on non-grouped columns
-            _PRIM_BW = {
-                1: 1,
-                2: 1,
-                3: 2,
-                4: 4,
-                5: 8,
-                6: 1,
-                7: 2,
-                8: 4,
-                9: 8,
-                10: 2,
-                11: 4,
-                12: 8,
-                13: 2,
-                14: 1,
-                15: 1,
-                16: 8,
-                27: 1,
-                28: 1,
-                33: 8,
-                34: 16,
-            }
             for logical_name, c_meta, flid in col_specs:
                 ltid = int(c_meta["logical_type_id"])
                 edid = int(c_meta.get("elem_dtype_id", 0))
@@ -371,7 +424,19 @@ class Snapshot:
                 mem = member_map.get(flid)
                 if mem is not None:
                     gid, field_off, phys_dt, byte_w = mem
-                    if (1, gid) not in span_by_key:
+                    gsp = span_by_key.get((1, gid))
+                    if gsp is None:
+                        can_zero_footer = False
+                        break
+                    # Grouped chunks cannot safely zero-footer decode promoted FIXED_TENSOR -> VAR_TENSOR,
+                    # zero-dim shapes, or empty (_all_null) spans.
+                    if ltid == TYPE_VAR_TENSOR:
+                        can_zero_footer = False
+                        break
+                    if ltid == TYPE_FIXED_TENSOR and (not shape or any(d <= 0 for d in shape)):
+                        can_zero_footer = False
+                        break
+                    if nrows_chunk > 0 and int(gsp.get("uncompressed_bytes", 0)) == 0:
                         can_zero_footer = False
                         break
                     # Use the physical dtype from group_layouts so cast_columns widening still decodes cleanly!
@@ -395,19 +460,47 @@ class Snapshot:
                     if csp is None:
                         can_zero_footer = False
                         break
-                    # Detect cast-widened non-grouped fixed/tensor column (uncompressed_bytes won't match widened dtype)
                     unc = int(csp.get("uncompressed_bytes", 0))
-                    if nrows_chunk > 0 and unc > 0:
-                        if ltid in _PRIM_BW and unc != _PRIM_BW[ltid] * nrows_chunk:
+                    # Fall back on _all_null chunks (written physically as empty varlen with unc == 0).
+                    if nrows_chunk > 0 and unc == 0:
+                        can_zero_footer = False
+                        break
+                    # Check recorded physical dtype against logical dtype (covers cast scalar, FIXED_TENSOR,
+                    # VAR_TENSOR, and LIST columns).
+                    phys_ed = int(csp.get("physical_elem_dtype_id", 0))
+                    if ltid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR, TYPE_LIST):
+                        if phys_ed != 0 and edid != 0 and phys_ed != edid:
                             can_zero_footer = False
                             break
-                        if ltid == TYPE_FIXED_TENSOR and edid in _PRIM_BW and shape:
-                            prod = 1
-                            for d in shape:
-                                prod *= d
-                            if unc != _PRIM_BW[edid] * prod * nrows_chunk:
+                    elif ltid in PRIM_BYTE_WIDTH and phys_ed != 0 and phys_ed != ltid:
+                        can_zero_footer = False
+                        break
+                    # Detect promoted FIXED_TENSOR -> VAR_TENSOR (older chunks lack var-tensor
+                    # offsets / have fixed row_stride).
+                    row_stride = int(csp.get("row_stride", 0))
+                    offsets_len = int(csp.get("offsets_len", 0))
+                    if ltid == TYPE_VAR_TENSOR and (offsets_len == 0 or row_stride > 0):
+                        can_zero_footer = False
+                        break
+                    if row_stride > 0 and shape and (0 in shape or all(d == 0 for d in shape)):
+                        can_zero_footer = False
+                        break
+                    # Detect cast-widened or malformed non-grouped fixed/tensor column via byte-width check.
+                    if nrows_chunk > 0:
+                        if ltid in PRIM_BYTE_WIDTH and unc != PRIM_BYTE_WIDTH[ltid] * nrows_chunk:
+                            can_zero_footer = False
+                            break
+                        if ltid == TYPE_FIXED_TENSOR:
+                            if not shape or any(d <= 0 for d in shape) or offsets_len > 0:
                                 can_zero_footer = False
                                 break
+                            if edid in PRIM_BYTE_WIDTH:
+                                prod = 1
+                                for d in shape:
+                                    prod *= d
+                                if unc != PRIM_BYTE_WIDTH[edid] * prod * nrows_chunk:
+                                    can_zero_footer = False
+                                    break
                     col_specs_payload.append(
                         {
                             "file_local_column_id": flid,
@@ -634,8 +727,6 @@ class Snapshot:
 
         if view is not None:
             # Map view-relative indices to (page_idx, chunk_slot, local_row_idx)
-            import bisect
-
             v_entry = self._view_entry(view)
             total_v = int(v_entry["total_selected_rows"])
             for g in idx_list:
@@ -645,7 +736,7 @@ class Snapshot:
             v_prefix = [int(x) for x in v_entry.get("view_page_row_prefix") or []]
             pos_to_loc: dict[int, tuple[int, int, dict[str, Any], int]] = {}
             if len(v_prefix) == num_pages + 1 and v_prefix[-1] == total_v:
-                # O(log P) page lookup via Rev 10 view_page_row_prefix (M7)!
+                # O(log P) page lookup via Rev 10 view_page_row_prefix (M7), O(log C) chunk lookup via bisect!
                 wanted_by_page: dict[int, list[int]] = {}
                 for g in set(idx_list):
                     p_idx = bisect.bisect_right(v_prefix, g) - 1
@@ -655,25 +746,29 @@ class Snapshot:
                     base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
                     v_chunks = self._load_view_page(v_entry, p_idx, base_rows)
                     cursor = v_prefix[p_idx]
-                    rem = set(page_wanted)
+                    chunk_offsets = [cursor]
+                    chunk_meta: list[tuple[int, dict[str, Any], list[Any]]] = []
                     for slot_idx, ent in enumerate(entries):
-                        if not rem:
-                            break
                         vc = v_chunks.get(ent["chunk_uuid_hex"])
                         if vc is None:
                             continue
                         rows = vc["rows"]
-                        n = len(rows)
-                        for g in list(rem):
-                            if cursor <= g < cursor + n:
-                                pos_to_loc[g] = (p_idx, slot_idx, ent, int(rows[g - cursor]))
-                                rem.remove(g)
-                        cursor += n
+                        if not rows:
+                            continue
+                        chunk_meta.append((slot_idx, ent, rows))
+                        cursor += len(rows)
+                        chunk_offsets.append(cursor)
+                    for g in page_wanted:
+                        ci = bisect.bisect_right(chunk_offsets, g) - 1
+                        slot_idx, ent, rows = chunk_meta[ci]
+                        pos_to_loc[g] = (p_idx, slot_idx, ent, int(rows[g - chunk_offsets[ci]]))
             else:
-                wanted = set(idx_list)
+                sorted_wanted = sorted(set(idx_list))
+                w_pos = 0
+                n_wanted = len(sorted_wanted)
                 cursor = 0
                 for p_idx in range(num_pages):
-                    if not wanted:
+                    if w_pos >= n_wanted:
                         break
                     if _uuid_list_to_hex(v_entry["view_page_hashes"][p_idx]) == _ZERO_HASH_HEX:
                         continue
@@ -681,16 +776,19 @@ class Snapshot:
                     base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
                     v_chunks = self._load_view_page(v_entry, p_idx, base_rows)
                     for slot_idx, ent in enumerate(entries):
+                        if w_pos >= n_wanted:
+                            break
                         vc = v_chunks.get(ent["chunk_uuid_hex"])
                         if vc is None:
                             continue
                         rows = vc["rows"]
                         n = len(rows)
-                        for g in list(wanted):
-                            if cursor <= g < cursor + n:
-                                pos_to_loc[g] = (p_idx, slot_idx, ent, int(rows[g - cursor]))
-                                wanted.remove(g)
-                        cursor += n
+                        chunk_end = cursor + n
+                        while w_pos < n_wanted and sorted_wanted[w_pos] < chunk_end:
+                            g = sorted_wanted[w_pos]
+                            pos_to_loc[g] = (p_idx, slot_idx, ent, int(rows[g - cursor]))
+                            w_pos += 1
+                        cursor = chunk_end
             grouped: dict[tuple[int, int], list[tuple[int, int, dict[str, Any]]]] = {}
             for out_pos, g in enumerate(idx_list):
                 p_idx, slot_idx, ent, local_r = pos_to_loc[g]
@@ -701,24 +799,15 @@ class Snapshot:
             for g in idx_list:
                 if g < 0 or g >= total:
                     raise IndexError(f"Row index {g} out of range [0, {total})")
-            # Binary search page_row_prefix per index
-            import bisect
-
-            page_cache: dict[int, list[dict[str, Any]]] = {}
+            # O(log P) page lookup + O(log C) chunk lookup via cached cumulative chunk row offsets.
             grouped = {}
             for out_pos, g in enumerate(idx_list):
                 p_idx = bisect.bisect_right(prefix, g) - 1
-                if p_idx not in page_cache:
-                    page_cache[p_idx] = self._load_base_page(p_idx)
-                entries = page_cache[p_idx]
+                entries, chunk_offsets = self._base_page_chunk_offsets(p_idx)
                 rel = g - prefix[p_idx]
-                acc = 0
-                for slot_idx, ent in enumerate(entries):
-                    nr = int(ent["num_rows"])
-                    if rel < acc + nr:
-                        grouped.setdefault((p_idx, slot_idx), []).append((out_pos, rel - acc, ent))
-                        break
-                    acc += nr
+                slot_idx = bisect.bisect_right(chunk_offsets, rel) - 1
+                ent = entries[slot_idx]
+                grouped.setdefault((p_idx, slot_idx), []).append((out_pos, rel - chunk_offsets[slot_idx], ent))
 
         result: dict[str, list[Any]] = {c: [None] * len(idx_list) for c in col_names}
         sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
@@ -742,7 +831,7 @@ class Snapshot:
         columns: list[str] | None = None,
         view: str | None = None,
     ) -> dict[str, list[Any]]:
-        limit = min(n, int(self._view_entry(view)["total_selected_rows"]) if view else self.total_rows)
+        limit = min(n, int(self._view_entry(view)["total_selected_rows"]) if view is not None else self.total_rows)
         return self.take(list(range(limit)), columns=columns, view=view)
 
     def iter_batches(

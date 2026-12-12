@@ -1380,7 +1380,12 @@ pub mod py_bindings {
                 }
                 Ok(PyList::new(py, rows)?.into_any())
             }
-            _ => {
+            other => {
+                if depth > 0 {
+                    return Err(PyValueError::new_err(format!(
+                        "Unknown nested binary tag {other}"
+                    )));
+                }
                 // Legacy JSON payload
                 let parsed: serde_json::Value = serde_json::from_slice(raw)
                     .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))?;
@@ -1555,10 +1560,12 @@ pub mod py_bindings {
                 let raw = unsafe { send.as_bytes() };
                 let slices = parse_jpeg_array_slices(raw)?;
                 if slices.len() >= 2 {
-                    slices
-                        .into_par_iter()
-                        .map(decode_jpeg_to_chw)
-                        .collect::<Result<Vec<_>, _>>()
+                    crate::ldv2::ldv2_rayon_pool().install(|| {
+                        slices
+                            .into_par_iter()
+                            .map(decode_jpeg_to_chw)
+                            .collect::<Result<Vec<_>, _>>()
+                    })
                 } else {
                     slices
                         .into_iter()
@@ -1588,13 +1595,15 @@ pub mod py_bindings {
         let decoded: Vec<(Vec<u8>, usize, usize)> = py
             .detach(|| -> Result<Vec<(Vec<u8>, usize, usize)>, String> {
                 if slices.len() >= 2 {
-                    slices
-                        .par_iter()
-                        .map(|s| {
-                            let raw = unsafe { s.as_bytes() };
-                            decode_jpeg_to_chw(raw)
-                        })
-                        .collect()
+                    crate::ldv2::ldv2_rayon_pool().install(|| {
+                        slices
+                            .par_iter()
+                            .map(|s| {
+                                let raw = unsafe { s.as_bytes() };
+                                decode_jpeg_to_chw(raw)
+                            })
+                            .collect()
+                    })
                 } else {
                     slices
                         .iter()
@@ -1783,7 +1792,8 @@ mod tests {
 
     #[test]
     fn test_jpeg_decompression_bomb_rejected() {
-        // Minimal SOF0 header claiming 65535 x 65535 pixels (> MAX_JPEG_DECODE_PIXELS)
+        // Minimal valid JPEG header (SOI + SOF0 + SOS + EOI) claiming 65535 x 65535 pixels
+        // (> MAX_JPEG_DECODE_PIXELS) so `decode_headers()` succeeds and hits the bomb guard.
         let mut blob = vec![0xFF, 0xD8, 0xFF, 0xC0];
         let sof_body: [u8; 17] = [
             0, 17, // length = 17
@@ -1796,11 +1806,27 @@ mod tests {
             3, 0x11, 1, // Cr
         ];
         blob.extend_from_slice(&sof_body);
+        // SOS marker so zune-jpeg completes `decode_headers()` before checking dimensions.
+        blob.extend_from_slice(&[0xFF, 0xDA]);
+        let sos_body: [u8; 12] = [
+            0, 12, // length = 12
+            3,  // Ns = 3 components in scan
+            1, 0x00, // Y: DC 0, AC 0
+            2, 0x11, // Cb: DC 1, AC 1
+            3, 0x11, // Cr: DC 1, AC 1
+            0, 63, 0, // Ss=0, Se=63, Ah/Al=0
+        ];
+        blob.extend_from_slice(&sos_body);
         blob.extend_from_slice(&[0xFF, 0xD9]);
-        let err = decode_jpeg_to_chw(&blob).unwrap_err();
+        let err_chw = decode_jpeg_to_chw(&blob).unwrap_err();
         assert!(
-            err.contains("pixel limit") || err.contains("header"),
-            "unexpected error: {err}"
+            err_chw.contains("decompression bomb limit"),
+            "unexpected CHW error: {err_chw}"
+        );
+        let err_hwc = decode_jpeg_to_hwc(&blob).unwrap_err();
+        assert!(
+            err_hwc.contains("decompression bomb limit"),
+            "unexpected HWC error: {err_hwc}"
         );
     }
 }

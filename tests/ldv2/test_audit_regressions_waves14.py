@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import threading
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -195,7 +196,7 @@ def test_next_batch_into_strict_slot_validation_and_uint32_direct_tensor(tmp_pat
 
 def test_ldv2_prefetcher_remote_path_and_hit() -> None:
     """#5 HIGH: Ldv2Prefetcher schedules valid `chunks/<aa>/<uuid>.ld2` path (no double prefix)."""
-    uri = f"memory://audit-prefetch-{os.getpid()}"
+    uri = f"memory://audit-prefetch-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     repo = DatasetRepo(uri)
     rows = [{"id": i, "v": np.float32(i)} for i in range(32)]
     repo.optimize(None, rows, chunk_size=8)
@@ -350,7 +351,7 @@ def test_misc_audit_fixes_negative_seed_crc32c_fp8_readonly_packop_and_nullable_
     assert not out[0].payload["input_ids"].flags.writeable
 
     # #13: Nullable packed group member over remote memory:// store decodes cleanly via 1-RTT DirSpanEntry!
-    uri = f"memory://audit-nullable-grp-{os.getpid()}"
+    uri = f"memory://audit-nullable-grp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     r_mem = DatasetRepo(uri)
     vals_a = [1, None, 3, 4, None, 6]
     vals_b = [10, 20, 30, 40, 50, 60]

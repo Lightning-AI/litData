@@ -201,7 +201,8 @@ def test_v2_backend_encryption_max_cache_state_validation_and_epoch_sync(tmp_pat
         encryption=SimpleNamespace(password="super-secret-passphrase", level="chunk"),  # type: ignore[arg-type]
     )
     ds_override.load_state_dict({"seed": 42, "shuffle": True, "epoch": 3})
-    assert ds_override.seed == 42
-    assert ds_override.shuffle is True
+    # force_override_state_dict=True keeps local constructor args (matching v1 semantics)
+    assert ds_override.seed == 99
+    assert ds_override.shuffle is False
     assert ds_override.current_epoch == 3
     assert ds_override._backend._delegate._epoch == 3

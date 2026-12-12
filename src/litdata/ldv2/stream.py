@@ -175,12 +175,26 @@ class _Ldv2StreamingDatasetBase:
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        self._snapshot_id = str(state["snapshot_id"])
-        self._view = state.get("view")
+        new_snapshot_id = str(state["snapshot_id"])
+        new_view = state.get("view")
+        snap_changed = new_snapshot_id != self._snapshot_id
+        view_changed = new_view != self._view
+        self._snapshot_id = new_snapshot_id
+        self._view = new_view
         self._epoch = int(state.get("epoch", 0))
         self._rows_yielded = int(state.get("rows_yielded", 0))
         self._resume_skip = self._rows_yielded
         self._seed = int(state.get("seed", self._seed))
+        if snap_changed or view_changed:
+            self.close_readers()
+            self._pytree_decoders.clear()
+            self._phys_matches_cache.clear()
+            self._chunk_index_cache = None
+        if snap_changed:
+            if self._reader_lease is not None and os.getpid() == self._owner_pid:
+                self._reader_lease.release()
+                self._reader_lease = None
+            self._maybe_acquire_reader_lease()
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch = int(epoch)
@@ -309,7 +323,12 @@ class _Ldv2StreamingDatasetBase:
             c0 = schema_by_name[col_names[0]]
             tid0 = int(c0["logical_type_id"])
             if pytree_meta is not None:
-                c0_codec = pytree_meta.get("col_codecs", {}).get(col_names[0])
+                c0_codec = None
+                by_uuid = pytree_meta.get("col_codecs_by_uuid")
+                if by_uuid and c0.get("column_uuid"):
+                    c0_codec = by_uuid.get(_uuid_list_to_hex(c0["column_uuid"]))
+                if c0_codec is None:
+                    c0_codec = pytree_meta.get("col_codecs", {}).get(col_names[0])
                 if c0_codec and c0_codec.get("kind") == "torch":
                     tok_torch_dtype = str(c0_codec["dtype"])
             if il_block is not None and int(il_block) > 0 and tid0 in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR):
@@ -526,13 +545,22 @@ class _Ldv2StreamingDatasetBase:
         """Return ``[[begin, begin, end, end], ...]`` intervals compatible with ``LogicalLanePlan``."""
         return [list(iv) for iv in self._ensure_chunk_index()["intervals"]]
 
-    def _get_open_reader_for_chunk(self, chunk_index: int, local_path: str) -> Any:
+    def _get_open_reader_for_chunk(
+        self,
+        chunk_index: int,
+        local_path: str,
+        *,
+        expected_uuid_hex: str | None = None,
+        expected_footer_auth_hex: str | None = None,
+    ) -> Any:
         lru = self._row_reader_lru
         reader = lru.get(chunk_index)
         if reader is not None:
             lru.move_to_end(chunk_index)
             return reader
         reader = rs.ChunkReaderV2.open_file(local_path, self._repo._dek_map, self._repo._require_encryption)
+        if expected_uuid_hex and expected_footer_auth_hex:
+            reader.verify_manifest_identity(expected_uuid_hex, expected_footer_auth_hex)
         lru[chunk_index] = reader
         if len(lru) > 8:
             lru.popitem(last=False)
@@ -611,8 +639,12 @@ class _Ldv2StreamingDatasetBase:
 
         writable = arr if arr.flags.writeable else arr.copy()
         if torch_dtype == "bfloat16":
-            # PyTorch does not support torch.from_numpy on uint16; reinterpret via int16 then view(bfloat16).
-            return torch.from_numpy(writable.view(np.int16)).view(torch.bfloat16)
+            if writable.dtype == np.float32:
+                return torch.from_numpy(writable).to(torch.bfloat16)
+            if writable.dtype.itemsize == 2:
+                # PyTorch < 2.3 does not support torch.from_numpy on uint16; reinterpret via int16 then view(bfloat16).
+                return torch.from_numpy(writable.view(np.int16)).view(torch.bfloat16)
+            return torch.from_numpy(writable).to(torch.bfloat16)
         return torch.from_numpy(writable)
 
     def read_chunk_row(
@@ -663,6 +695,7 @@ class _Ldv2StreamingDatasetBase:
         is_tokens = (
             len(col_names) == 1
             and item_loader is not None
+            and type(item_loader).__name__ == "TokensLoader"
             and col_names[0] in schema_by_name
             and int(schema_by_name[col_names[0]]["logical_type_id"]) == TYPE_FIXED_TENSOR
         )
@@ -693,7 +726,12 @@ class _Ldv2StreamingDatasetBase:
         # and the physical chunk schema (name, file_local_column_id, logical_type_id, elem_dtype_id)
         # matches the requested logical schema (no rename, column swap, or cast)!
         if local_path is not None and not meta["has_sidecars"] and not meta["is_encrypted"]:
-            reader = self._get_open_reader_for_chunk(chunk_index, local_path)
+            reader = self._get_open_reader_for_chunk(
+                chunk_index,
+                local_path,
+                expected_uuid_hex=ent.get("chunk_uuid_hex") or None,
+                expected_footer_auth_hex=ent.get("footer_auth_or_blake3_hex") or None,
+            )
             res_map = meta["snap"]._resolution_by_logical_id()
             pm_cache = self._phys_matches_cache
 
@@ -834,6 +872,7 @@ class _Ldv2StreamingDatasetBase:
         tok_torch_dtype = meta.get("tok_torch_dtype")
 
         chunks: list[tuple[str, str | None, int]] = []
+        chunk_identities: list[tuple[str, str]] = []
         chunk_row_maps_list: list[list[int] | None] = []
         meta_indices: list[int] = []
         any_row_map = False
@@ -844,6 +883,7 @@ class _Ldv2StreamingDatasetBase:
             if eff_rows <= 0:
                 continue
             chunks.append((rel, local_path, eff_rows))
+            chunk_identities.append((cu, ent.get("footer_auth_or_blake3_hex") or ""))
             chunk_row_maps_list.append(surviving)
             meta_indices.append(m_idx)
             if surviving is not None:
@@ -866,6 +906,9 @@ class _Ldv2StreamingDatasetBase:
                 probed_fps.add(fp)
                 try:
                     probe_reader = rs.ChunkReaderV2.open_file(lp, self._repo._dek_map, self._repo._require_encryption)
+                    fa_hex = ent.get("footer_auth_or_blake3_hex") or ""
+                    if fa_hex:
+                        probe_reader.verify_manifest_identity(ent["chunk_uuid_hex"], fa_hex)
                     phys_names = set(probe_reader.column_names())
                     if any(cn not in phys_names for cn in col_names):
                         has_schema_evolution = True
@@ -912,7 +955,9 @@ class _Ldv2StreamingDatasetBase:
             token_block_size = int(dyn_tokens["block_size"])
             token_shape = (token_block_size,)
             token_torch_dtype = dyn_tokens.get("torch_dtype")
-        elif len(col_names) == 1 and item_loader is not None and chunks:
+        elif (
+            len(col_names) == 1 and item_loader is not None and type(item_loader).__name__ == "TokensLoader" and chunks
+        ):
             c0 = schema_by_name.get(col_names[0])
             if c0 is not None and int(c0["logical_type_id"]) == TYPE_FIXED_TENSOR:
                 np_dt = _LDV2_ELEM_DTYPE_TO_NP.get(int(c0.get("elem_dtype_id", 0)))
@@ -1025,6 +1070,7 @@ class _Ldv2StreamingDatasetBase:
             allow_pickle=bool(getattr(self, "_allow_pickle", False)),
             projected_columns=list(self._columns) if self._columns is not None else None,
             reader_pool=_SharedReaderPool(max_entries=pool_size),
+            chunk_identities=chunk_identities,
         )
 
     def __iter__(self) -> Iterator[Any]:
@@ -1194,6 +1240,8 @@ class _SharedReaderPool:
         require_encryption: bool,
         *,
         sequential: bool = False,
+        expected_uuid_hex: str | None = None,
+        expected_footer_auth_hex: str | None = None,
     ) -> Any:
         self._reset_if_forked()
         key = (local_path, sequential)
@@ -1203,6 +1251,8 @@ class _SharedReaderPool:
                 self._cache.move_to_end(key)
                 return rdr
         rdr = rs.ChunkReaderV2.open_file(local_path, dek_map, require_encryption, sequential=sequential)
+        if expected_uuid_hex and expected_footer_auth_hex:
+            rdr.verify_manifest_identity(expected_uuid_hex, expected_footer_auth_hex)
         with self._lock:
             existing = self._cache.get(key)
             if existing is not None:
@@ -1280,6 +1330,7 @@ class Ldv2SharedPlan:
     projected_columns: list[str] | None = None
     col_shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
     reader_pool: _SharedReaderPool = field(default_factory=_SharedReaderPool, compare=False, repr=False)
+    chunk_identities: list[tuple[str, str]] | None = None
 
 
 def _ldv2_shard_order(n_chunks: int, shuffle: bool, epoch_seed: int) -> list[int]:
@@ -1628,8 +1679,11 @@ class Ldv2FastWorkerIter:
                 store = delegate._repo._get_store()
                 if not store.is_local() and hasattr(rs, "Ldv2Prefetcher"):
                     meta = delegate._ensure_chunk_index()
+                    res_by_id = meta["snap"]._resolution_by_logical_id()
                     total_base_cols = sum(
-                        1 for r in meta["snap"]._resolution_by_logical_id().values() if int(r["layer_id"]) == 0
+                        1
+                        for c in meta["snap"]._active_columns_by_name().values()
+                        if int(res_by_id.get(int(c["logical_column_id"]), {}).get("layer_id", -1)) == 0
                     )
                     if not meta["has_sidecars"] and (total_base_cols == 0 or len(plan.col_names) >= total_base_cols):
                         self._prefetcher = rs.Ldv2Prefetcher(
@@ -1675,11 +1729,20 @@ class Ldv2FastWorkerIter:
         self._logical_row_order: np.ndarray | None = None
         self._row_pos = 0
         self._row_len = 0
+        self._micro_buf.clear()
+        self._micro_pos = 0
         self._token_slab = None
         self._token_slab_cursor = 0
         self._token_slab_batches = 0
         self._token_slab_key = None
         self._token_slab_pool.clear()
+
+    def __del__(self) -> None:
+        pf = getattr(self, "_prefetcher", None)
+        if pf is not None:
+            with contextlib.suppress(Exception):
+                pf.cancel_all()
+            self._prefetcher = None
 
     def _schedule_prefetch_ahead(self) -> None:
         pf = self._prefetcher
@@ -1719,11 +1782,18 @@ class Ldv2FastWorkerIter:
                     if local_path is None:
                         continue
                     if self._open_s_idx != s_idx or self._reader is None:
+                        ident = (
+                            self._plan.chunk_identities[s_idx]
+                            if self._plan.chunk_identities is not None and s_idx < len(self._plan.chunk_identities)
+                            else None
+                        )
                         self._reader = self._plan.reader_pool.get_or_open(
                             local_path,
                             self._plan.dek_map,
                             self._plan.require_encryption,
                             sequential=False,
+                            expected_uuid_hex=ident[0] if ident else None,
+                            expected_footer_auth_hex=ident[1] if ident else None,
                         )
                         self._chunk_mv = None
                         self._open_s_idx = s_idx
@@ -1769,11 +1839,18 @@ class Ldv2FastWorkerIter:
                 continue
             if not use_del:
                 assert local_path is not None
+                ident = (
+                    self._plan.chunk_identities[s_idx]
+                    if self._plan.chunk_identities is not None and s_idx < len(self._plan.chunk_identities)
+                    else None
+                )
                 self._reader = self._plan.reader_pool.get_or_open(
                     local_path,
                     self._plan.dek_map,
                     self._plan.require_encryption,
                     sequential=not self._plan.shuffle,
+                    expected_uuid_hex=ident[0] if ident else None,
+                    expected_footer_auth_hex=ident[1] if ident else None,
                 )
             self._open_s_idx = s_idx
             rmap = row_maps[s_idx] if row_maps is not None else None
@@ -1828,6 +1905,23 @@ class Ldv2FastWorkerIter:
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
+        unyielded = max(0, len(state.get("_micro_buf", ())) - int(state.get("_micro_pos", 0)))
+        if state.get("_open_s_idx", -1) >= 0 and state.get("_row_pos", 0) < state.get("_row_len", 0):
+            eff_pos = max(0, int(state.get("_row_pos", 0)) - unyielded)
+            if state.get("_elastic_visits") is not None:
+                cur_idx = max(0, int(state.get("_shard_cursor", 1)) - 1)
+                s_idx, local_rows = state["_elastic_visits"][cur_idx]
+                rem_rows = list(local_rows[eff_pos:])
+                new_visits = list(state["_elastic_visits"])
+                new_visits[cur_idx] = (s_idx, rem_rows)
+                state["_elastic_visits"] = new_visits
+                state["_shard_cursor"] = cur_idx
+            else:
+                state["_shard_cursor"] = max(0, int(state.get("_shard_cursor", 1)) - 1)
+                state["_skip_pending"] = eff_pos
+        state["_row_pos"] = state.get("_row_len", 0)
+        state["_micro_buf"] = []
+        state["_micro_pos"] = 0
         state["_reader"] = None
         state["_chunk_mv"] = None
         state["_decoded_cols"] = None

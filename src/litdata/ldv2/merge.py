@@ -24,7 +24,8 @@ def _compute_three_way_merge(
     dst_pages = [bytes(h).hex() for h in dst["base_pages"]["page_hashes"]]
     src_pages = [bytes(h).hex() for h in src["base_pages"]["page_hashes"]]
 
-    if dst_pages[: len(lca_pages)] != lca_pages or src_pages[: len(lca_pages)] != lca_pages:
+    same_non_append_pages = dst_pages[: len(lca_pages)] != lca_pages or src_pages[: len(lca_pages)] != lca_pages
+    if same_non_append_pages:
         if dst_pages != src_pages:
             raise MergeConflictError("Conflicting CoW page modifications across branches")
         src_added_pages: list[list[int]] = []
@@ -79,15 +80,23 @@ def _compute_three_way_merge(
     src_layers = {layer["layer_name"]: layer for layer in src.get("sidecar_layers", [])}
 
     n_lca = len(lca_pages)
-    n_dst_added = len(dst_pages) - n_lca
+    n_dst_added = 0 if same_non_append_pages else max(0, len(dst_pages) - n_lca)
 
     def _align_src_page_hashes(hashes: list[list[int]]) -> list[list[int]]:
-        aligned = list(hashes[:n_lca])
-        aligned.extend([_ZERO_HASH] * n_dst_added)
-        aligned.extend(hashes[n_lca:])
+        if same_non_append_pages:
+            aligned = list(hashes[:total_pages])
+        else:
+            aligned = list(hashes[:n_lca])
+            aligned.extend([_ZERO_HASH] * n_dst_added)
+            aligned.extend(hashes[n_lca:])
         while len(aligned) < total_pages:
             aligned.append(_ZERO_HASH)
         return aligned
+
+    def _hashes_match_lca(branch_hashes: list[list[int]], lca_hashes: list[list[int]]) -> bool:
+        if same_non_append_pages:
+            return branch_hashes == lca_hashes
+        return branch_hashes[:n_lca] == lca_hashes and all(h == _ZERO_HASH for h in branch_hashes[n_lca:])
 
     next_layer_id = max((int(layer["layer_id"]) for layer in merged.get("sidecar_layers", [])), default=0) + 1
     src_layer_id_remap: dict[int, int] = {0: 0}
@@ -96,19 +105,16 @@ def _compute_three_way_merge(
             orig_dst_h = dst_layers_orig[lname]
             src_h = sl["sidecar_page_hashes"]
             if src_h != orig_dst_h:
-                if (
-                    lname in lca_layers
-                    and orig_dst_h[:n_lca] == lca_layers[lname]["sidecar_page_hashes"]
-                    and all(h == _ZERO_HASH for h in orig_dst_h[n_lca:])
-                ):
+                if lname in lca_layers and _hashes_match_lca(orig_dst_h, lca_layers[lname]["sidecar_page_hashes"]):
                     # Only src modified this layer -> fast-forward with dst-added pages aligned!
                     dst_layers[lname]["sidecar_page_hashes"] = _align_src_page_hashes(src_h)
                     dst_layers[lname]["total_bytes"] = int(sl.get("total_bytes", 0))
+                    dst_layers[lname]["base_snapshot_id"] = sl.get(
+                        "base_snapshot_id", dst_layers[lname].get("base_snapshot_id", "")
+                    )
                 elif lname not in lca_layers:
                     raise MergeConflictError(f"Both branches created sidecar layer {lname!r}")
-                elif src_h[:n_lca] != lca_layers[lname]["sidecar_page_hashes"] or any(
-                    h != _ZERO_HASH for h in src_h[n_lca:]
-                ):
+                elif not _hashes_match_lca(src_h, lca_layers[lname]["sidecar_page_hashes"]):
                     raise MergeConflictError(f"Both branches modified sidecar layer {lname!r}")
             src_layer_id_remap[int(sl["layer_id"])] = int(dst_layers[lname]["layer_id"])
         else:
@@ -131,7 +137,13 @@ def _compute_three_way_merge(
     src_views = {v["view_name"]: v for v in src.get("selection_views", [])}
 
     def _align_src_view_prefix(prefix: list[Any] | None, *, is_float: bool = False) -> list[Any]:
-        if not prefix or len(prefix) < n_lca + 1:
+        if not prefix:
+            return []
+        if same_non_append_pages:
+            if len(prefix) != total_pages + 1:
+                return []
+            return [float(x) if is_float else int(x) for x in prefix]
+        if len(prefix) < n_lca + 1:
             return []
         deltas_before = [prefix[i + 1] - prefix[i] for i in range(n_lca)]
         deltas_after = [prefix[i + 1] - prefix[i] for i in range(n_lca, len(prefix) - 1)]
@@ -148,23 +160,18 @@ def _compute_three_way_merge(
             orig_dst_vh = dst_views_orig[vname]
             src_vh = sv["view_page_hashes"]
             if src_vh != orig_dst_vh:
-                if (
-                    vname in lca_views
-                    and orig_dst_vh[:n_lca] == lca_views[vname]["view_page_hashes"]
-                    and all(h == _ZERO_HASH for h in orig_dst_vh[n_lca:])
-                ):
+                if vname in lca_views and _hashes_match_lca(orig_dst_vh, lca_views[vname]["view_page_hashes"]):
                     dst_views[vname]["view_page_hashes"] = _align_src_page_hashes(src_vh)
                     dst_views[vname]["total_selected_rows"] = sv["total_selected_rows"]
+                    dst_views[vname]["predicate_desc"] = sv.get("predicate_desc", "")
+                    dst_views[vname]["parent_view"] = sv.get("parent_view", "")
                     dst_views[vname]["view_page_row_prefix"] = _align_src_view_prefix(
                         sv.get("view_page_row_prefix"), is_float=False
                     )
                     dst_views[vname]["view_page_weight_prefix"] = _align_src_view_prefix(
                         sv.get("view_page_weight_prefix"), is_float=True
                     )
-                elif vname not in lca_views or (
-                    src_vh[:n_lca] != lca_views[vname]["view_page_hashes"]
-                    or any(h != _ZERO_HASH for h in src_vh[n_lca:])
-                ):
+                elif vname not in lca_views or not _hashes_match_lca(src_vh, lca_views[vname]["view_page_hashes"]):
                     raise MergeConflictError(f"Both branches modified selection view {vname!r}")
         else:
             new_v = json.loads(json.dumps(sv))
@@ -198,7 +205,37 @@ def _compute_three_way_merge(
     for cu, sc in src_cols.items():
         if cu not in dst_cols:
             # New column added on src! Remap logical_column_id cleanly if sidecar, check conflict if base.
-            sres = src_res_by_id[int(sc["logical_column_id"])]
+            src_is_tomb = (int(sc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0
+            sc_lcid = int(sc["logical_column_id"])
+            sres = src_res_by_id.get(sc_lcid)
+            if src_is_tomb:
+                # Preserve tombstoned column entry without requiring an active resolution or sidecar layer.
+                new_c = json.loads(json.dumps(sc))
+                new_lcid = next_cid
+                next_cid += 1
+                new_c["logical_column_id"] = new_lcid
+                merged["schema"]["columns"].append(new_c)
+                if sres is not None and int(sres["layer_id"]) in src_layer_id_remap:
+                    new_res = json.loads(json.dumps(sres))
+                    new_res["logical_column_id"] = new_lcid
+                    new_res["layer_id"] = src_layer_id_remap[int(sres["layer_id"])]
+                    fb_lid = int(new_res.get("fallback_layer_id", 0))
+                    if fb_lid > 0:
+                        if fb_lid in src_layer_id_remap:
+                            new_res["fallback_layer_id"] = src_layer_id_remap[fb_lid]
+                        else:
+                            new_res["fallback_layer_id"] = 0
+                            new_res["flags"] = 0
+                    merged["resolution"].append(new_res)
+                continue
+            if sres is None:
+                raise MergeConflictError(
+                    f"Active column {sc['name']!r} on source branch is missing resolution metadata"
+                )
+            if int(sres["layer_id"]) not in src_layer_id_remap:
+                raise MergeConflictError(
+                    f"Active column {sc['name']!r} references missing sidecar layer_id={sres['layer_id']}"
+                )
             if int(sres["layer_id"]) == 0:
                 # Base column added on src -> conflict if dst also added base columns
                 dst_new_base = [
@@ -220,6 +257,11 @@ def _compute_three_way_merge(
             new_res = json.loads(json.dumps(sres))
             new_res["logical_column_id"] = new_lcid
             new_res["layer_id"] = src_layer_id_remap[int(sres["layer_id"])]
+            fb_lid = int(new_res.get("fallback_layer_id", 0))
+            if fb_lid > 0:
+                if fb_lid not in src_layer_id_remap:
+                    raise MergeConflictError(f"Column {sc['name']!r} references missing fallback_layer_id={fb_lid}")
+                new_res["fallback_layer_id"] = src_layer_id_remap[fb_lid]
             merged["resolution"].append(new_res)
         else:
             dc = dst_cols[cu]
@@ -280,18 +322,47 @@ def _compute_three_way_merge(
                 elif src_type != lca_type and dst_type != lca_type and src_type != dst_type:
                     raise MergeConflictError(f"Conflicting dtype casts on column {dc['name']!r}")
 
-                # Propagate sidecar layer resolution updates (e.g., replace=True on src changed layer_id/flid)
-                lres = lca_res_by_id.get(int(lc["logical_column_id"]))
-                dres = dst_res_by_id.get(int(dc["logical_column_id"]))
-                sres = src_res_by_id.get(int(sc["logical_column_id"]))
-                if lres is not None and dres is not None and sres is not None:
-                    remapped_src_layer = src_layer_id_remap.get(int(sres["layer_id"]), int(sres["layer_id"]))
-                    src_res_sig = (remapped_src_layer, int(sres["file_local_column_id"]))
-                    dst_res_sig = (int(dres["layer_id"]), int(dres["file_local_column_id"]))
-                    lca_res_sig = (int(lres["layer_id"]), int(lres["file_local_column_id"]))
-                    if src_res_sig != lca_res_sig and dst_res_sig == lca_res_sig:
-                        dres["layer_id"] = remapped_src_layer
-                        dres["file_local_column_id"] = int(sres["file_local_column_id"])
+                # Propagate sidecar layer resolution updates (skip tombstoned columns & remap fallback_layer_id!)
+                if (int(dc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
+                    lres = lca_res_by_id.get(int(lc["logical_column_id"]))
+                    dres = dst_res_by_id.get(int(dc["logical_column_id"]))
+                    sres = src_res_by_id.get(int(sc["logical_column_id"]))
+                    if (
+                        lres is not None
+                        and dres is not None
+                        and sres is not None
+                        and int(sres["layer_id"]) in src_layer_id_remap
+                    ):
+                        remapped_src_layer = src_layer_id_remap[int(sres["layer_id"])]
+                        src_fb_lid = int(sres.get("fallback_layer_id", 0))
+                        remapped_src_fb_lid = src_layer_id_remap.get(src_fb_lid, src_fb_lid) if src_fb_lid > 0 else 0
+                        src_res_sig = (
+                            remapped_src_layer,
+                            int(sres["file_local_column_id"]),
+                            int(sres.get("flags", 0)),
+                            remapped_src_fb_lid,
+                            int(sres.get("fallback_file_local_column_id", 0)),
+                        )
+                        dst_res_sig = (
+                            int(dres["layer_id"]),
+                            int(dres["file_local_column_id"]),
+                            int(dres.get("flags", 0)),
+                            int(dres.get("fallback_layer_id", 0)),
+                            int(dres.get("fallback_file_local_column_id", 0)),
+                        )
+                        lca_res_sig = (
+                            int(lres["layer_id"]),
+                            int(lres["file_local_column_id"]),
+                            int(lres.get("flags", 0)),
+                            int(lres.get("fallback_layer_id", 0)),
+                            int(lres.get("fallback_file_local_column_id", 0)),
+                        )
+                        if src_res_sig != lca_res_sig and dst_res_sig == lca_res_sig:
+                            dres["layer_id"] = remapped_src_layer
+                            dres["file_local_column_id"] = int(sres["file_local_column_id"])
+                            dres["flags"] = int(sres.get("flags", 0))
+                            dres["fallback_layer_id"] = remapped_src_fb_lid
+                            dres["fallback_file_local_column_id"] = int(sres.get("fallback_file_local_column_id", 0))
 
     # Verify post-merge active column name uniqueness (catches rename vs add collisions!)
     seen_active_names: set[str] = set()

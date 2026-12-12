@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import uuid
 from typing import Any
 
@@ -40,6 +41,17 @@ logger = logging.getLogger(__name__)
 _V2_STAGING_PREFIX = "staging"
 _V2_MANIFEST_SUFFIX = ".manifest.json"
 _V2_CHECKPOINT_SUFFIX = ".checkpoint.json"
+_DEFAULT_V2_NODE_WAIT_TIMEOUT_S = 3600.0
+
+
+def _resolve_node_wait_timeout_s(timeout_s: float | None) -> float:
+    """Resolve the timeout (seconds) for waiting on multi-node LDV2 peers."""
+    if timeout_s is not None:
+        return float(timeout_s)
+    raw = os.getenv("LITDATA_V2_NODE_WAIT_TIMEOUT_S")
+    if raw is not None and raw.strip():
+        return float(raw.strip())
+    return _DEFAULT_V2_NODE_WAIT_TIMEOUT_S
 
 
 def _resolve_v2_compression_codec(
@@ -189,7 +201,8 @@ class V2ChunkSink:
         self._est_bytes = 0
         self._col_ids: dict[str, int] | None = None
         self._fixed_col_ids = False
-        self._pytree_spec_json: str = "{}"
+        self._col_ids_grew = False
+        self._pytree_spec_json: str | None = None
         if mode == "append" and self._repo.is_initialized():
             base_snap = self._repo.branch("main").snapshot()
             active_cols = base_snap._active_columns_by_name()
@@ -200,7 +213,7 @@ class V2ChunkSink:
                 if int(res_map[int(c["logical_column_id"])]["layer_id"]) == 0
             }
             self._fixed_col_ids = True
-            self._pytree_spec_json = base_snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}"
+            self._pytree_spec_json = base_snap._root.get("schema", {}).get("pytree_spec_json") or "{}"
 
         self._dir_entries: list[dict[str, Any]] = []
         self._schema_descs: list[dict[str, Any]] | None = None
@@ -217,6 +230,8 @@ class V2ChunkSink:
                     self._pytree_spec_json = str(checkpoint_config["pytree_spec_json"])
                 if checkpoint_config.get("col_ids") and self._col_ids is None:
                     self._col_ids = {str(k): int(v) for k, v in checkpoint_config["col_ids"].items()}
+                if checkpoint_config.get("col_ids_grew"):
+                    self._col_ids_grew = True
         self._last_checkpoint_chunk_count = len(self._dir_entries)
 
     def _estimate_sample_bytes(self, item: Any) -> int:
@@ -256,10 +271,26 @@ class V2ChunkSink:
             # (PyTree leaf columns `__pt_0`, `__pt_1`, ... keep exact leaf order).
             ordered_keys = batch_keys if all(k.startswith("__pt_") for k in batch_keys) else sorted(batch_keys)
             self._col_ids = {k: i for i, k in enumerate(ordered_keys)}
-        elif not self._fixed_col_ids:
+        elif self._fixed_col_ids:
+            expected_keys = set(self._col_ids.keys())
+            actual_keys = set(batch_keys)
+            extra_keys = sorted(actual_keys - expected_keys)
+            missing_keys = sorted(expected_keys - actual_keys)
+            if extra_keys or missing_keys:
+                parts: list[str] = []
+                if extra_keys:
+                    parts.append(f"unexpected columns {extra_keys}")
+                if missing_keys:
+                    parts.append(f"missing required columns {missing_keys}")
+                raise ValueError(
+                    f"Cannot append samples with incompatible schema ({'; '.join(parts)}); "
+                    f"expected columns {sorted(expected_keys)}."
+                )
+        else:
             for k in sorted(batch_keys):
                 if k not in self._col_ids:
                     self._col_ids[k] = len(self._col_ids)
+                    self._col_ids_grew = True
 
         codecs = dict.fromkeys(self._col_ids, self._codec_pair) if self._codec_pair is not None else None
         nrows, rust_cols, sdescs = infer_and_pack_columns(packed_batch, self._col_ids, codecs=codecs)
@@ -315,6 +346,8 @@ class V2ChunkSink:
             "schema_descs": self._schema_descs or [],
             "pytree_spec_json": self._pytree_spec_json,
             "col_ids": self._col_ids or {},
+            "col_ids_grew": self._col_ids_grew,
+            "codec_pair": list(self._codec_pair) if self._codec_pair is not None else None,
         }
         if inputs_done is not None:
             payload["inputs_done"] = int(inputs_done)
@@ -332,6 +365,8 @@ class V2ChunkSink:
                 "schema_descs": self._schema_descs or [],
                 "pytree_spec_json": self._pytree_spec_json,
                 "col_ids": self._col_ids or {},
+                "col_ids_grew": self._col_ids_grew,
+                "codec_pair": list(self._codec_pair) if self._codec_pair is not None else None,
             },
             "inputs_done": resolved_inputs,
             "samples_written": self._items_written,
@@ -366,7 +401,7 @@ def _reconcile_worker_manifests(
     manifests.sort(key=lambda m: (int(m.get("node_rank", 0)), int(m.get("rank", 0))))
     all_entries: list[dict[str, Any]] = []
     merged_schemas: list[dict[str, Any]] | None = None
-    merged_pytree: str = "{}"
+    merged_pytree: str | None = None
     non_empty_manifests: list[dict[str, Any]] = []
     for m in manifests:
         entries = m.get("dir_entries") or []
@@ -377,8 +412,8 @@ def _reconcile_worker_manifests(
         sdescs = m.get("schema_descs") or []
         if sdescs:
             merged_schemas = _merge_schema_descs(merged_schemas, sdescs)
-        merged_pytree = merge_pytree_specs(merged_pytree, m.get("pytree_spec_json", "{}"))
-    return all_entries, merged_schemas or [], merged_pytree, non_empty_manifests
+        merged_pytree = merge_pytree_specs(merged_pytree, m.get("pytree_spec_json"))
+    return all_entries, merged_schemas or [], merged_pytree or "{}", non_empty_manifests
 
 
 def _canonicalize_worker_chunks(
@@ -388,12 +423,14 @@ def _canonicalize_worker_chunks(
     repo: Any,
     key_id: int | None,
     base_col_ids: dict[str, int] | None = None,
+    merged_pytree: str = "{}",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Ensure every worker `.ld2` chunk uses identical canonical ``file_local_column_id``s & columns.
 
     Fast path (homogeneous schema across workers): zero I/O, returns unchanged.
-    Divergent path (heterogeneous dict keys discovered in different orders across workers):
-    rewrites only the chunks whose physical column IDs or column set diverge from the canonical schema.
+    Divergent path (heterogeneous dict keys discovered in different orders across workers, or a
+    worker whose schema grew mid-run): rewrites only the chunks whose physical column IDs or
+    column set diverge from the canonical schema, preserving codecs and ``pytree_spec``.
     """
     from litdata._rust import require_ldv2_rs
     from litdata.ldv2.types import COL_SCHEMA_FLAG_NULLABLE, decode_rust_column, infer_and_pack_columns
@@ -425,7 +462,11 @@ def _canonicalize_worker_chunks(
         if not w_col_ids:
             # Older staging manifest without explicit col_ids: derive from schema_descs.
             w_col_ids = {sd["name"]: int(sd["logical_column_id"]) for sd in (m.get("schema_descs") or [])}
-        if set(w_col_ids.keys()) != canonical_set or any(w_col_ids.get(k) != v for k, v in canonical_col_ids.items()):
+        if (
+            m.get("col_ids_grew", False)
+            or set(w_col_ids.keys()) != canonical_set
+            or any(w_col_ids.get(k) != v for k, v in canonical_col_ids.items())
+        ):
             needs_rewrite = True
             break
 
@@ -438,7 +479,7 @@ def _canonicalize_worker_chunks(
     # Rewrite only chunks belonging to workers whose physical column IDs or column set diverge.
     rs = require_ldv2_rs()
     store = repo._get_store()
-    dek = repo._dek_map.get(key_id) if key_id is not None else None
+    dek = repo._dek_map.get(key_id) if (key_id is not None and repo._dek_map) else None
     all_out_entries: list[dict[str, Any]] = []
 
     for m in manifests:
@@ -446,12 +487,21 @@ def _canonicalize_worker_chunks(
         w_col_ids = {str(k): int(v) for k, v in (m.get("col_ids") or {}).items()}
         if not w_col_ids:
             w_col_ids = {sd["name"]: int(sd["logical_column_id"]) for sd in (m.get("schema_descs") or [])}
-        worker_matches = set(w_col_ids.keys()) == canonical_set and all(
-            w_col_ids.get(k) == v for k, v in canonical_col_ids.items()
+        worker_matches = (
+            not m.get("col_ids_grew", False)
+            and set(w_col_ids.keys()) == canonical_set
+            and all(w_col_ids.get(k) == v for k, v in canonical_col_ids.items())
         )
         if worker_matches:
             all_out_entries.extend(entries)
             continue
+
+        raw_codec_pair = m.get("codec_pair")
+        manifest_codec: tuple[int, int] | None = (
+            (int(raw_codec_pair[0]), int(raw_codec_pair[1]))
+            if isinstance(raw_codec_pair, (list, tuple)) and len(raw_codec_pair) == 2
+            else None
+        )
 
         for ent in entries:
             old_hex = str(ent["chunk_uuid_hex"])
@@ -459,7 +509,8 @@ def _canonicalize_worker_chunks(
             raw_bytes, _ = store.get(old_rel)
             reader = rs.ChunkReaderV2.from_bytes(raw_bytes, repo._dek_map, repo._require_encryption)
             present_names = list(reader.column_names())
-            phys_map = {name: int(cid) for cid, name in reader.column_id_to_name().items()}
+            id_to_name = {int(cid): name for cid, name in reader.column_id_to_name().items()}
+            phys_map = {name: cid for cid, name in id_to_name.items()}
             if set(present_names) == canonical_set and all(phys_map.get(k) == v for k, v in canonical_col_ids.items()):
                 all_out_entries.append(ent)
                 continue
@@ -475,11 +526,28 @@ def _canonicalize_worker_chunks(
                     col_data[cname] = [None] * nrows
                     schema_by_name[cname]["flags"] = int(schema_by_name[cname]["flags"]) | COL_SCHEMA_FLAG_NULLABLE
 
-            _, packed_cols, _ = infer_and_pack_columns(col_data, canonical_col_ids)
+            # Preserve per-column compression codecs from existing spans (falling back to manifest codec).
+            codecs: dict[str, tuple[int, int]] = {}
+            fallback_codec = manifest_codec
+            for sp in ent.get("spans") or []:
+                sp_id = int(sp.get("id", -1))
+                sp_codec = (int(sp.get("codec_id", 0)), int(sp.get("codec_param", 0)))
+                cname_sp = id_to_name.get(sp_id)
+                if cname_sp is not None and sp_codec[0] != 0:
+                    codecs[cname_sp] = sp_codec
+                    if fallback_codec is None:
+                        fallback_codec = sp_codec
+            if fallback_codec is not None:
+                for cname in canonical_col_ids:
+                    codecs.setdefault(cname, fallback_codec)
+
+            _, packed_cols, _ = infer_and_pack_columns(col_data, canonical_col_ids, codecs=codecs or None)
             new_uuid = uuid.uuid4().hex
             w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": new_uuid}
             if key_id is not None:
                 w_opts["key_id"] = key_id
+            if merged_pytree and merged_pytree != "{}":
+                w_opts["pytree_spec"] = merged_pytree
             c_bytes, dir_json = rs.ldv2_write_chunk(packed_cols, json.dumps(w_opts), dek)
             store.put(f"chunks/{new_uuid[:2]}/{new_uuid}.ld2", c_bytes, False)
             all_out_entries.append(json.loads(dir_json))
@@ -487,6 +555,39 @@ def _canonicalize_worker_chunks(
                 store.delete(old_rel)
 
     return all_out_entries, norm_schemas
+
+
+def cleanup_v2_staging(
+    *,
+    output_dir: Dir,
+    cache_dir: str | None = None,
+    run_id: str,
+    storage_options: dict[str, Any] | None = None,
+) -> None:
+    """Clear stale LDV2 staging artifacts under ``staging/<run_id>/`` before a fresh run starts."""
+    from litdata.ldv2.repo import DatasetRepo
+
+    target_dir = _resolve_v2_target(output_dir, cache_dir)
+    repo = DatasetRepo(target_dir, storage_options=storage_options)
+    store = repo._get_store()
+    prefix = _staging_prefix(run_id)
+    try:
+        listed = json.loads(store.list_prefix(prefix))
+    except FileNotFoundError:
+        return
+    keys = [str(it["path"]) for it in listed if it.get("path")]
+    if not keys:
+        return
+    if len(keys) > 1 and hasattr(store, "delete_many"):
+        with contextlib.suppress(OSError, FileNotFoundError):
+            store.delete_many(keys, 32)
+    else:
+        for rel_key in keys:
+            with contextlib.suppress(OSError, FileNotFoundError):
+                store.delete(rel_key)
+    if store.is_local() and target_dir.path:
+        with contextlib.suppress(OSError):
+            os.rmdir(os.path.join(target_dir.path, prefix.rstrip("/")))
 
 
 def mark_v2_node_ready(
@@ -511,12 +612,15 @@ def wait_for_v2_nodes(
     run_id: str,
     storage_options: dict[str, Any] | None = None,
     poll_interval_s: float = 1.0,
+    timeout_s: float | None = None,
 ) -> None:
     """Wait until all ``num_nodes`` have published their LDV2 staging ready sentinel."""
     import time
 
     from litdata.ldv2.repo import DatasetRepo
 
+    eff_timeout = _resolve_node_wait_timeout_s(timeout_s)
+    deadline = (time.monotonic() + eff_timeout) if eff_timeout > 0 else None
     repo = DatasetRepo(output_dir, storage_options=storage_options)
     store = repo._get_store()
     expected = {f"{_staging_prefix(run_id)}node-{nr:04d}.ready" for nr in range(num_nodes)}
@@ -525,6 +629,12 @@ def wait_for_v2_nodes(
         found = {it["path"] for it in listed if it["path"].endswith(".ready")}
         if expected.issubset(found):
             break
+        if deadline is not None and time.monotonic() >= deadline:
+            missing = sorted(expected - found)
+            raise TimeoutError(
+                f"Timed out after {eff_timeout:.1f}s waiting for LDV2 peer nodes "
+                f"(run_id={run_id!r}); missing ready sentinels: {missing}."
+            )
         time.sleep(poll_interval_s)
 
 
@@ -565,6 +675,22 @@ def finalize_v2_dataset(
 
     prefix = _staging_prefix(run_id) if run_id else f"{_V2_STAGING_PREFIX}/"
     listed = json.loads(store.list_prefix(prefix))
+    found_run_ids: list[str] = []
+    if run_id is None:
+        found_run_ids = sorted(
+            {
+                parts[1]
+                for it in listed
+                for parts in (str(it["path"]).split("/"),)
+                if len(parts) >= 3 and parts[0] == _V2_STAGING_PREFIX and parts[1]
+            }
+        )
+        if len(found_run_ids) > 1:
+            raise RuntimeError(
+                f"Ambiguous LDV2 staging directory under `{target_dir.url or target_dir.path}`: "
+                f"found multiple run_ids {found_run_ids}. Pass an explicit `run_id` or remove stale "
+                f"`{_V2_STAGING_PREFIX}/<run_id>/` directories."
+            )
     manifest_keys = sorted(it["path"] for it in listed if it["path"].endswith(_V2_MANIFEST_SUFFIX))
     checkpoint_keys = sorted(it["path"] for it in listed if it["path"].endswith(_V2_CHECKPOINT_SUFFIX))
     ready_keys = sorted(it["path"] for it in listed if it["path"].endswith(".ready"))
@@ -592,9 +718,13 @@ def finalize_v2_dataset(
                 with contextlib.suppress(OSError, FileNotFoundError):
                     store.delete(rel_key)
         if store.is_local() and target_dir.path:
-            import os
-
-            for rel_d in [_staging_prefix(run_id).rstrip("/"), _V2_STAGING_PREFIX] if run_id else [_V2_STAGING_PREFIX]:
+            dirs_to_rmdir: list[str] = []
+            if run_id:
+                dirs_to_rmdir.append(_staging_prefix(run_id).rstrip("/"))
+            else:
+                dirs_to_rmdir.extend(_staging_prefix(rid).rstrip("/") for rid in found_run_ids)
+            dirs_to_rmdir.append(_V2_STAGING_PREFIX)
+            for rel_d in dirs_to_rmdir:
                 with contextlib.suppress(OSError):
                     os.rmdir(os.path.join(target_dir.path, rel_d))
 
@@ -619,6 +749,7 @@ def finalize_v2_dataset(
         repo=repo,
         key_id=key_id,
         base_col_ids=base_col_ids,
+        merged_pytree=merged_pytree,
     )
 
     if mode == "append" and repo.is_initialized():
@@ -659,6 +790,7 @@ def finalize_v2_dataset(
 __all__ = [
     "V2ChunkSink",
     "assert_v2_output_dir_ready",
+    "cleanup_v2_staging",
     "finalize_v2_dataset",
     "mark_v2_node_ready",
     "wait_for_v2_nodes",

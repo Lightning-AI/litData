@@ -13,8 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from litdata._rust import require_ldv2_rs
-from litdata.ldv2._helpers import _ZERO_HASH_HEX
+from litdata.ldv2._helpers import _ZERO_HASH_HEX, rs
 from litdata.ldv2.exceptions import GcAbortedError
 
 WRITER_HB_TTL_MS = (2 * 3600 + 15 * 60) * 1000  # 2h + 15m grace
@@ -59,6 +58,7 @@ def _evaluate_paired_writer_leases(
     writer_entries: list[dict[str, Any]],
     server_now_ms: int,
     writer_ttl_ms: int = WRITER_HB_TTL_MS,
+    store: Any = None,
 ) -> tuple[int | None, list[tuple[str, str | None, str | None]]]:
     """Evaluates paired `(<tx>.born, <tx>.hb)` writer leases strictly per Contract 2 §3.
 
@@ -87,8 +87,25 @@ def _evaluate_paired_writer_leases(
         born_ent = borns.get(tx)
         hb_ent = hbs.get(tx)
 
-        hb_unexpired = hb_ent is not None and (server_now_ms - hb_ent["last_modified_unix_ms"]) <= writer_ttl_ms
-        born_recent = born_ent is not None and (server_now_ms - born_ent["last_modified_unix_ms"]) <= writer_ttl_ms
+        eff_ttl_ms = writer_ttl_ms
+        if store is not None:
+            for meta_ent in (hb_ent, born_ent):
+                if meta_ent is None:
+                    continue
+                try:
+                    raw, _ = store.get(meta_ent["path"])
+                    obj = json.loads(raw.decode("utf-8"))
+                    eff_ttl_ms = max(eff_ttl_ms, int(float(obj.get("hb_ttl_secs", 0)) * 1000))
+                    break
+                except FileNotFoundError:
+                    continue
+                except Exception as exc:
+                    raise GcAbortedError(
+                        f"Fail-closed GC abort: unreadable writer lease {meta_ent['path']!r}: {exc}"
+                    ) from exc
+
+        hb_unexpired = hb_ent is not None and (server_now_ms - hb_ent["last_modified_unix_ms"]) <= eff_ttl_ms
+        born_recent = born_ent is not None and (server_now_ms - born_ent["last_modified_unix_ms"]) <= eff_ttl_ms
 
         # CRITICAL FAIL-CLOSED INVARIANT (Contract 2 §3):
         # An unexpired .hb without a matching .born means we lost the birth watermark -> ABORT!
@@ -131,17 +148,21 @@ def _evaluate_reader_leases(
             continue
         snap_id = parts[2]
         ttl_ms = DEFAULT_READER_TTL_MS
+        get_mtime_ms = 0
         try:
-            raw, _ = store.get(path)
+            raw, meta_json = store.get(path)
             doc = json.loads(raw.decode("utf-8"))
             if "ttl_secs" in doc:
                 ttl_ms = int(float(doc["ttl_secs"]) * 1000)
+            if meta_json:
+                get_mtime_ms = int(json.loads(meta_json).get("last_modified_unix_ms", 0))
         except FileNotFoundError:
             continue
         except Exception as exc:
             raise GcAbortedError(f"Fail-closed GC abort: unreadable reader lease {path!r}: {exc}") from exc
 
-        if (server_now_ms - ent["last_modified_unix_ms"]) <= (ttl_ms + READER_LEASE_GRACE_MS):
+        eff_mtime_ms = max(int(ent["last_modified_unix_ms"]), get_mtime_ms)
+        if (server_now_ms - eff_mtime_ms) <= (ttl_ms + READER_LEASE_GRACE_MS):
             pinned.add(snap_id)
         else:
             expired.append(path)
@@ -155,7 +176,6 @@ def _read_snapshot_root(
     require_encryption: bool,
 ) -> tuple[dict[str, Any], int]:
     """Reads & decodes `snapshots/<snapshot_id>.ldm`, returning `(snapshot_dict, last_modified_unix_ms)`."""
-    rs = require_ldv2_rs()
     raw, meta_json = store.get(f"snapshots/{snapshot_id}.ldm")
     meta = json.loads(meta_json)
     snap_json = rs.ldv2_decode_ldsm(raw, dek_map, require_encryption)
@@ -187,7 +207,7 @@ def _compute_live_snapshots_and_keys(
     writer_entries = _list_prefix(store, "leases/writers/")
     reader_entries = _list_prefix(store, "leases/readers/")
     min_active_born_ms, expired_writer_pairs = _evaluate_paired_writer_leases(
-        writer_entries, server_now_ms, writer_ttl_ms=writer_ttl_ms
+        writer_entries, server_now_ms, writer_ttl_ms=writer_ttl_ms, store=store
     )
     pinned_by_readers, expired_reader_paths = _evaluate_reader_leases(store, reader_entries, server_now_ms)
 
@@ -220,14 +240,16 @@ def _compute_live_snapshots_and_keys(
     # --- STEP C: BFS with visited set to compute live snapshots ---
     retention_ms = int(retention_hours * 3600 * 1000)
     live_snapshots: set[str] = set()
-    decoded_cache: dict[str, dict[str, Any]] = {}
+    decoded_cache: dict[str, tuple[dict[str, Any], int]] = {}
+    seq_by_sid: dict[str, int] = {}
 
     def _load(sid: str) -> tuple[dict[str, Any], int] | None:
         if sid in decoded_cache:
-            return decoded_cache[sid], 0
+            return decoded_cache[sid]
         try:
             snap, mtime_ms = _read_snapshot_root(store, sid, dek_map, require_encryption)
-            decoded_cache[sid] = snap
+            decoded_cache[sid] = (snap, mtime_ms)
+            seq_by_sid[sid] = int(snap["meta"]["seq"])
             return snap, mtime_ms
         except FileNotFoundError:
             return None
@@ -246,39 +268,39 @@ def _compute_live_snapshots_and_keys(
     # 2. Branch heads + ancestors within retention_hours OR shortest-path min_retained_snapshots hops
     for head_sid in branch_roots:
         visited: set[str] = set()
-        queue: deque[tuple[str, int]] = deque([(head_sid, 0)])
+        queue: deque[tuple[str, int, int | None]] = deque([(head_sid, 0, None)])
         while queue:
-            sid, depth = queue.popleft()
-            if sid in visited:
-                continue
-            visited.add(sid)
-            try:
-                snap, mtime_ms = _read_snapshot_root(store, sid, dek_map, require_encryption)
-            except FileNotFoundError:
+            sid, depth, expected_lt_seq = queue.popleft()
+            res = _load(sid)
+            if res is None:
                 # Historical ancestor already pruned in an earlier GC cycle -> normal termination
                 if depth == 0:
                     raise GcAbortedError(f"Fail-closed GC abort: branch head snapshot {sid!r} is missing")
                 continue
-            except Exception as exc:
-                raise GcAbortedError(f"Fail-closed GC abort: corrupted snapshot {sid!r}: {exc}") from exc
+            snap, mtime_ms = res
+            child_seq = int(snap["meta"]["seq"])
+            if expected_lt_seq is not None and child_seq >= expected_lt_seq:
+                raise GcAbortedError(
+                    f"Fail-closed GC abort: snapshot DAG cycle or non-monotonic seq at {sid!r} "
+                    f"(seq={child_seq} >= child_seq={expected_lt_seq})"
+                )
+            if sid in visited:
+                continue
+            visited.add(sid)
 
-            decoded_cache[sid] = snap
             within_hops = depth < max(1, min_retained_snapshots)
             within_time = (server_now_ms - mtime_ms) <= retention_ms
             if depth == 0 or within_hops or within_time:
                 live_snapshots.add(sid)
-                child_seq = int(snap["meta"]["seq"])
                 for parent_sid in snap["meta"].get("parent_snapshot_ids", []):
+                    # Check parent_seq >= child_seq BEFORE `if parent_sid not in visited:` so
+                    # cycles like A -> B -> A are always detected immediately!
+                    if parent_sid in seq_by_sid and seq_by_sid[parent_sid] >= child_seq:
+                        raise GcAbortedError(f"Fail-closed GC abort: snapshot DAG cycle at {sid!r} -> {parent_sid!r}")
                     if parent_sid not in visited:
-                        # Cycle defense: parent must have strictly smaller seq when loaded
-                        if parent_sid in decoded_cache and int(decoded_cache[parent_sid]["meta"]["seq"]) >= child_seq:
-                            raise GcAbortedError(
-                                f"Fail-closed GC abort: snapshot DAG cycle at {sid!r} -> {parent_sid!r}"
-                            )
-                        queue.append((parent_sid, depth + 1))
+                        queue.append((parent_sid, depth + 1, child_seq))
 
     # --- STEP D: Collect all reachable object keys across every live snapshot ---
-    rs = require_ldv2_rs()
     live_keys: set[str] = set()
     seen_base_pages: set[str] = set()
     seen_sidecar_pages: set[str] = set()
@@ -287,7 +309,7 @@ def _compute_live_snapshots_and_keys(
         if heartbeat_cb is not None:
             heartbeat_cb()
         live_keys.add(f"snapshots/{sid}.ldm")
-        snap = decoded_cache[sid]
+        snap, _ = decoded_cache[sid]
 
         # Base directory pages -> base chunks
         for h_bytes in snap["base_pages"]["page_hashes"]:
@@ -362,7 +384,6 @@ def _compute_live_snapshots_and_keys(
 
 def _acquire_or_takeover_gc_lock(store: Any, gc_tx: str, server_now_ms: int) -> tuple[str | None, str | None, float]:
     """Acquires CAS-fenced `gc/lock`, taking over an expired lock ONLY after 30 min (`GC_LOCK_TAKEOVER_MS`)."""
-    rs = require_ldv2_rs()
     payload = json.dumps({"gc_tx": gc_tx, "acquired_at_unix_ms": server_now_ms}).encode("utf-8")
     for _attempt in range(2):
         try:
@@ -401,7 +422,6 @@ def _renew_gc_lock(
     last_ack_mono: float,
 ) -> tuple[str | None, str | None, float]:
     """Renews `gc/lock` via CAS and enforces the monotonic zombie-GC fence (`<= 10 min`)."""
-    rs = require_ldv2_rs()
     elapsed = time.monotonic() - last_ack_mono
     if elapsed > GC_LOCK_ZOMBIE_LIMIT_SECS:
         raise GcAbortedError(
@@ -469,6 +489,11 @@ def run_gc(
             if born_p:
                 report.deleted_leases.append(born_p)
         report.deleted_leases.extend(exp_readers)
+        for tmp_prefix in (".cas_probe/", "refs/.tmp/"):
+            for ent in _list_prefix(cur_store, tmp_prefix):
+                if (server_now_ms - int(ent["last_modified_unix_ms"])) > orphan_grace_ms:
+                    report.deleted_temp_files.append(ent["path"])
+                    report.bytes_reclaimed += int(ent.get("size", 0))
         return report
 
     # === Full Two-Phase Execution ===
@@ -637,6 +662,7 @@ def run_gc(
                 if (server_now_3 - int(ent["last_modified_unix_ms"])) > orphan_grace_ms:
                     cur_store.delete(ent["path"])
                     report.deleted_temp_files.append(ent["path"])
+                    report.bytes_reclaimed += int(ent.get("size", 0))
 
         return report
     finally:

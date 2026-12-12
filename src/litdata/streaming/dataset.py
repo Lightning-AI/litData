@@ -1186,11 +1186,11 @@ class StreamingDataset(IterableDataset):
             raise ValueError("max_concurrent_reads must be a positive integer.")
         if self.serializers:
             raise ValueError("Window reads require the built-in array serializers.")
-        if index >= len(self):
+        delegate = self._backend._delegate
+        if index >= len(delegate):
             raise IndexError("Unknown record index.")
         if fields is not None and len(fields) == 0:
             return {}
-        delegate = self._backend._delegate
         meta = delegate._ensure_chunk_index()
         pytree_spec = meta.get("pytree_spec_json", "{}")
         selected_fields = list(fields) if fields is not None else None

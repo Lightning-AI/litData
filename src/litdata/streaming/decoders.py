@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import warnings
+import weakref
 from pathlib import Path
 from typing import Any, Literal
 
@@ -77,8 +78,25 @@ _FORK_GEN = 0
 
 
 def _on_fork_child() -> None:
-    global _FORK_GEN
+    global _FORK_GEN, _NATIVE_LOCK
     _FORK_GEN += 1
+    _NATIVE_LOCK = threading.Lock()
+    if "FusedJPEGDecoder" in globals():
+        FusedJPEGDecoder._CLONE_LOCK = threading.Lock()
+
+
+def _retire_thread_counter(
+    decoder_ref: weakref.ReferenceType[FusedJPEGDecoder],
+    cell: list[int],
+    reset_gen: int,
+) -> None:
+    dec = decoder_ref()
+    if dec is None or dec._pid != os.getpid():
+        return
+    with dec._counter_lock:
+        if dec._reset_gen == reset_gen and cell[0]:
+            dec._retired_counter += cell[0]
+            cell[0] = 0
 
 
 if hasattr(os, "register_at_fork"):
@@ -853,7 +871,8 @@ class FusedJPEGDecoder(Serializer):
         self._base_seed = (seed_int & _MASK64) if seed_int is not None else int.from_bytes(os.urandom(8), "little")
         self._counter_lock = threading.Lock()
         self._thread_state = threading.local()
-        self._thread_counters: list[list[int]] = []
+        self._thread_counters: weakref.WeakKeyDictionary[threading.Thread, list[int]] = weakref.WeakKeyDictionary()
+        self._retired_counter = 0
         self._thread_seq = 0
         self._reset_gen = 0
         self._worker_mixed = False
@@ -896,19 +915,47 @@ class FusedJPEGDecoder(Serializer):
             return dict(_EMPTY_BACKEND_INFO)
         return dict(_NATIVE_INFO)
 
+    def _ensure_fork_safe_counter_lock(self) -> int:
+        cur_pid = os.getpid()
+        if self._pid != cur_pid:
+            # Fork child: parent's lock may be held by another thread that vanished across fork.
+            # Recreate the lock BEFORE acquiring it so the child can never deadlock.
+            self._counter_lock = threading.Lock()
+        return cur_pid
+
+    def _prune_dead_thread_counters_locked(self) -> None:
+        dead = [(th, cell) for th, cell in list(self._thread_counters.items()) if not th.is_alive()]
+        for th, cell in dead:
+            self._thread_counters.pop(th, None)
+            if cell[0]:
+                self._retired_counter += cell[0]
+                cell[0] = 0
+
     @property
     def _counter(self) -> int:
+        cur_pid = self._ensure_fork_safe_counter_lock()
         with self._counter_lock:
-            return sum(cell[0] for cell in self._thread_counters)
+            if self._pid != cur_pid:
+                self._pid = cur_pid
+                self._thread_seq = 0
+                self._thread_counters = weakref.WeakKeyDictionary()
+                self._retired_counter = 0
+                self._worker_mixed = False
+            else:
+                self._prune_dead_thread_counters_locked()
+            return self._retired_counter + sum(cell[0] for cell in self._thread_counters.values())
 
     @_counter.setter
     def _counter(self, value: int) -> None:
+        cur_pid = self._ensure_fork_safe_counter_lock()
         with self._counter_lock:
-            self._thread_counters.clear()
+            self._pid = cur_pid
+            for cell in list(self._thread_counters.values()):
+                cell[0] = 0
+            self._thread_counters = weakref.WeakKeyDictionary()
+            self._retired_counter = int(value)
             self._thread_seq = 0
             self._reset_gen += 1
-            if value != 0:
-                self._thread_counters.append([int(value)])
 
     def _get_thread_rng_state(self) -> Any:
         """Return lock-free per-thread ``(base_seed, counter)`` state, re-seeding cleanly on fork."""
@@ -916,15 +963,18 @@ class FusedJPEGDecoder(Serializer):
         fgen = _FORK_GEN
         rgen = self._reset_gen
         if getattr(tl, "fork_gen", -1) != fgen or getattr(tl, "reset_gen", -1) != rgen:
-            cur_pid = os.getpid()
+            cur_pid = self._ensure_fork_safe_counter_lock()
             with self._counter_lock:
                 rgen = self._reset_gen
                 pid_changed = self._pid != cur_pid
                 if pid_changed:
                     self._pid = cur_pid
                     self._thread_seq = 0
-                    self._thread_counters.clear()
+                    self._thread_counters = weakref.WeakKeyDictionary()
+                    self._retired_counter = 0
                     self._worker_mixed = False
+                else:
+                    self._prune_dead_thread_counters_locked()
                 thread_idx = self._thread_seq
                 self._thread_seq += 1
                 base = self._base_seed
@@ -943,8 +993,14 @@ class FusedJPEGDecoder(Serializer):
                     self._worker_mixed = True
                 if thread_idx > 0:
                     base = _splitmix64(base ^ ((thread_idx * 0x9E3779B97F4A7C15) & _MASK64))
+                cur_thread = threading.current_thread()
+                prev_cell = self._thread_counters.get(cur_thread)
+                if prev_cell is not None and prev_cell[0]:
+                    self._retired_counter += prev_cell[0]
+                    prev_cell[0] = 0
                 cell = [0]
-                self._thread_counters.append(cell)
+                self._thread_counters[cur_thread] = cell
+                weakref.finalize(cur_thread, _retire_thread_counter, weakref.ref(self), cell, rgen)
             tl.fork_gen = fgen
             tl.reset_gen = rgen
             tl.base_seed = base
@@ -973,6 +1029,62 @@ class FusedJPEGDecoder(Serializer):
             z = np.uint64(base & _MASK64) + (np.uint64(seq0 & _MASK64) + idx) * np.uint64(0x9E3779B97F4A7C15)
             return (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
 
+    def _validate_batch_dst(self, dst: torch.Tensor, count: int) -> None:
+        expected = (count, *self.output_shape)
+        if dst.dtype != torch.uint8 or dst.device.type != "cpu" or tuple(dst.shape) != expected:
+            raise ValueError(
+                f"`dst` must be a CPU uint8 tensor with shape {expected}, "
+                f"got dtype={dst.dtype}, device={dst.device}, shape={tuple(dst.shape)}."
+            )
+        if dst.layout != torch.strided or not dst.is_contiguous():
+            raise ValueError("`dst` must be a contiguous strided tensor in memory.")
+        if dst.is_inference() and not torch.is_inference_mode_enabled():
+            raise ValueError("Cannot write into an inference tensor outside `torch.inference_mode()`.")
+        if not dst.numpy().flags.writeable:
+            raise ValueError("`dst` must be backed by a writable buffer.")
+
+    def _dispatch_native_batch(
+        self,
+        lib: Any,
+        ptrs: np.ndarray,
+        lens: np.ndarray,
+        count: int,
+        dst: torch.Tensor,
+        seeds: np.ndarray,
+        rc_out: np.ndarray,
+        num_threads: int,
+    ) -> int:
+        ex, ey, ew, eh = self.crop_box if self.crop_box is not None else (0, 0, 0, 0)
+        scale_min = self.crop_ratio if self._mode_id == 1 else self.scale[0]
+        stride = int(self.out_h) * int(self.out_w) * 3
+        eff_threads = int(num_threads) if num_threads > 1 else 1
+        args = (
+            int(ptrs.ctypes.data),
+            int(lens.ctypes.data),
+            count,
+            int(dst.data_ptr()),
+            stride,
+            self.out_h,
+            self.out_w,
+            self._layout_id,
+            self._mode_id,
+            ex,
+            ey,
+            ew,
+            eh,
+            scale_min,
+            self.scale[1],
+            self.ratio[0],
+            self.ratio[1],
+            int(seeds.ctypes.data),
+            1 if self.use_roi_accel else 0,
+            1 if self.fast_mode else 0,
+            int(rc_out.ctypes.data),
+        )
+        if eff_threads > 1 and hasattr(lib, "decode_jpeg_batch_mt"):
+            return int(lib.decode_jpeg_batch_mt(*args, eff_threads))
+        return int(lib.decode_jpeg_batch(*args))
+
     def decode_batch_ptrs_into(
         self,
         ptrs: np.ndarray,
@@ -989,18 +1101,20 @@ class FusedJPEGDecoder(Serializer):
         """
         if count <= 0:
             return dst
-        expected = (count, *self.output_shape)
-        if dst.dtype != torch.uint8 or dst.device.type != "cpu" or tuple(dst.shape) != expected:
+        self._validate_batch_dst(dst, count)
+        if not isinstance(ptrs, np.ndarray) or not isinstance(lens, np.ndarray):
+            raise ValueError("`ptrs` and `lens` must be 1-D C-contiguous uintp NumPy arrays.")
+        if ptrs.ndim != 1 or lens.ndim != 1:
+            raise ValueError(f"`ptrs` and `lens` must be 1-D arrays, got ndim={ptrs.ndim} and {lens.ndim}.")
+        if not ptrs.flags.c_contiguous or not lens.flags.c_contiguous:
+            raise ValueError("`ptrs` and `lens` must be C-contiguous NumPy arrays.")
+        ptr_size = ctypes.sizeof(ctypes.c_void_p)
+        valid_dtypes = (np.dtype(np.uintp), np.dtype(np.uint64)) if ptr_size == 8 else (np.dtype(np.uintp),)
+        if ptrs.dtype not in valid_dtypes or lens.dtype not in valid_dtypes:
             raise ValueError(
-                f"`dst` must be a CPU uint8 tensor with shape {expected}, "
-                f"got dtype={dst.dtype}, device={dst.device}, shape={tuple(dst.shape)}."
+                f"`ptrs` and `lens` must have pointer-width unsigned integer dtype (uintp), "
+                f"got {ptrs.dtype} and {lens.dtype}."
             )
-        if dst.layout != torch.strided or not dst.is_contiguous():
-            raise ValueError("`dst` must be a contiguous strided tensor in memory.")
-        if dst.is_inference() and not torch.is_inference_mode_enabled():
-            raise ValueError("Cannot write into an inference tensor outside `torch.inference_mode()`.")
-        if not dst.numpy().flags.writeable:
-            raise ValueError("`dst` must be backed by a writable buffer.")
         if len(ptrs) < count or len(lens) < count:
             raise ValueError("`ptrs` and `lens` must have length >= `count`.")
 
@@ -1015,64 +1129,7 @@ class FusedJPEGDecoder(Serializer):
 
         seeds = self._next_seeds_u64(count)
         rc_out = np.empty(count, dtype=np.int32)
-        ex, ey, ew, eh = self.crop_box if self.crop_box is not None else (0, 0, 0, 0)
-        scale_min = self.crop_ratio if self._mode_id == 1 else self.scale[0]
-        stride = int(self.out_h) * int(self.out_w) * 3
-        eff_threads = int(num_threads) if num_threads > 1 else 1
-
-        if eff_threads > 1 and hasattr(lib, "decode_jpeg_batch_mt"):
-            non_zero = int(
-                lib.decode_jpeg_batch_mt(
-                    int(ptrs.ctypes.data),
-                    int(lens.ctypes.data),
-                    count,
-                    int(dst.data_ptr()),
-                    stride,
-                    self.out_h,
-                    self.out_w,
-                    self._layout_id,
-                    self._mode_id,
-                    ex,
-                    ey,
-                    ew,
-                    eh,
-                    scale_min,
-                    self.scale[1],
-                    self.ratio[0],
-                    self.ratio[1],
-                    int(seeds.ctypes.data),
-                    1 if self.use_roi_accel else 0,
-                    1 if self.fast_mode else 0,
-                    int(rc_out.ctypes.data),
-                    eff_threads,
-                )
-            )
-        else:
-            non_zero = int(
-                lib.decode_jpeg_batch(
-                    int(ptrs.ctypes.data),
-                    int(lens.ctypes.data),
-                    count,
-                    int(dst.data_ptr()),
-                    stride,
-                    self.out_h,
-                    self.out_w,
-                    self._layout_id,
-                    self._mode_id,
-                    ex,
-                    ey,
-                    ew,
-                    eh,
-                    scale_min,
-                    self.scale[1],
-                    self.ratio[0],
-                    self.ratio[1],
-                    int(seeds.ctypes.data),
-                    1 if self.use_roi_accel else 0,
-                    1 if self.fast_mode else 0,
-                    int(rc_out.ctypes.data),
-                )
-            )
+        non_zero = self._dispatch_native_batch(lib, ptrs, lens, count, dst, seeds, rc_out, num_threads)
 
         if non_zero > 0:
             for i in range(count):
@@ -1116,18 +1173,7 @@ class FusedJPEGDecoder(Serializer):
         count = len(buffers)
         if count == 0:
             return dst
-        expected = (count, *self.output_shape)
-        if dst.dtype != torch.uint8 or dst.device.type != "cpu" or tuple(dst.shape) != expected:
-            raise ValueError(
-                f"`dst` must be a CPU uint8 tensor with shape {expected}, "
-                f"got dtype={dst.dtype}, device={dst.device}, shape={tuple(dst.shape)}."
-            )
-        if dst.layout != torch.strided or not dst.is_contiguous():
-            raise ValueError("`dst` must be a contiguous strided tensor in memory.")
-        if dst.is_inference() and not torch.is_inference_mode_enabled():
-            raise ValueError("Cannot write into an inference tensor outside `torch.inference_mode()`.")
-        if not dst.numpy().flags.writeable:
-            raise ValueError("`dst` must be backed by a writable buffer.")
+        self._validate_batch_dst(dst, count)
 
         lib = self._lib
         if lib is None or not hasattr(lib, "decode_jpeg_batch"):
@@ -1153,64 +1199,7 @@ class FusedJPEGDecoder(Serializer):
 
         seeds = self._next_seeds_u64(count)
         rc_out = np.empty(count, dtype=np.int32)
-        ex, ey, ew, eh = self.crop_box if self.crop_box is not None else (0, 0, 0, 0)
-        scale_min = self.crop_ratio if self._mode_id == 1 else self.scale[0]
-        stride = int(self.out_h) * int(self.out_w) * 3
-        eff_threads = int(num_threads) if num_threads > 1 else 1
-
-        if eff_threads > 1 and hasattr(lib, "decode_jpeg_batch_mt"):
-            non_zero = int(
-                lib.decode_jpeg_batch_mt(
-                    int(ptrs.ctypes.data),
-                    int(lens.ctypes.data),
-                    count,
-                    int(dst.data_ptr()),
-                    stride,
-                    self.out_h,
-                    self.out_w,
-                    self._layout_id,
-                    self._mode_id,
-                    ex,
-                    ey,
-                    ew,
-                    eh,
-                    scale_min,
-                    self.scale[1],
-                    self.ratio[0],
-                    self.ratio[1],
-                    int(seeds.ctypes.data),
-                    1 if self.use_roi_accel else 0,
-                    1 if self.fast_mode else 0,
-                    int(rc_out.ctypes.data),
-                    eff_threads,
-                )
-            )
-        else:
-            non_zero = int(
-                lib.decode_jpeg_batch(
-                    int(ptrs.ctypes.data),
-                    int(lens.ctypes.data),
-                    count,
-                    int(dst.data_ptr()),
-                    stride,
-                    self.out_h,
-                    self.out_w,
-                    self._layout_id,
-                    self._mode_id,
-                    ex,
-                    ey,
-                    ew,
-                    eh,
-                    scale_min,
-                    self.scale[1],
-                    self.ratio[0],
-                    self.ratio[1],
-                    int(seeds.ctypes.data),
-                    1 if self.use_roi_accel else 0,
-                    1 if self.fast_mode else 0,
-                    int(rc_out.ctypes.data),
-                )
-            )
+        non_zero = self._dispatch_native_batch(lib, ptrs, lens, count, dst, seeds, rc_out, num_threads)
         del keepalive
         if non_zero > 0:
             for i in range(count):
@@ -1352,7 +1341,8 @@ class FusedJPEGDecoder(Serializer):
         clone.__dict__.update(self.__dict__)
         clone._counter_lock = threading.Lock()
         clone._thread_state = threading.local()
-        clone._thread_counters = []
+        clone._thread_counters = weakref.WeakKeyDictionary()
+        clone._retired_counter = 0
         clone._thread_seq = 0
         clone._reset_gen = 0
         clone._worker_mixed = False
@@ -1371,14 +1361,16 @@ class FusedJPEGDecoder(Serializer):
         state["_lib"] = None
         state["_counter_lock"] = None
         state["_thread_state"] = None
-        state["_thread_counters"] = []
+        state["_thread_counters"] = None
+        state["_retired_counter"] = 0
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._counter_lock = threading.Lock()
         self._thread_state = threading.local()
-        self._thread_counters = []
+        self._thread_counters = weakref.WeakKeyDictionary()
+        self._retired_counter = 0
         self._thread_seq = 0
         self._reset_gen = 0
         self._worker_mixed = False

@@ -1,7 +1,7 @@
 //! Contract 3 §1.2 Cloud Range Planner & Post-Coalescing Physical-Byte Collapse Ratio (`R`).
 //!
-//! Coalesces requested byte spans across gaps `<= coalesce_gap` (default `64 KiB`) up to
-//! `max_merged_range` (default `8 MiB`), computes post-coalescing `R = sum(merged_lens) / chunk_bytes`,
+//! Coalesces requested byte spans across gaps `<= coalesce_gap` (default `256 KiB` cloud / `64 KiB` NVMe) up to
+//! `max_merged_range` (default `16 MiB`), computes post-coalescing `R = sum(merged_lens) / chunk_bytes`,
 //! and collapses to a single full-object `GetObject` iff `merged.len() > 1 && R >= collapse_threshold`
 //! (default `0.70`), strictly preserving single-range projections (`merged.len() == 1`).
 

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -14,7 +13,7 @@ import numpy as np
 
 from litdata._rust import require_ldv2_rs
 from litdata.ldv2.exceptions import SchemaEvolutionError, VerificationError
-from litdata.ldv2.types import TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR
+from litdata.ldv2.types import SNAPSHOT_ID_RE, TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR
 
 
 class _LazyLdv2Rs:
@@ -29,7 +28,7 @@ class _LazyLdv2Rs:
 
 rs: Any = _LazyLdv2Rs()
 
-_SNAPSHOT_ID_RE = re.compile(r"^v\d{8}-[0-9a-f]{32}$")
+_SNAPSHOT_ID_RE = SNAPSHOT_ID_RE
 _ZERO_HASH = [0] * 32
 _ZERO_HASH_HEX = "0" * 64
 
@@ -88,15 +87,18 @@ def _merge_schema_descs(
         inc_tid = int(sd["logical_type_id"])
         cur_ed = int(cur["elem_dtype_id"])
         inc_ed = int(sd["elem_dtype_id"])
+        cur_ld = int(cur.get("list_depth", 0))
+        inc_ld = int(sd.get("list_depth", 0))
         cur_shape = list(cur.get("shape", []))
         inc_shape = list(sd.get("shape", []))
-        if cur_tid != inc_tid or cur_ed != inc_ed or cur_shape != inc_shape:
+        if cur_tid != inc_tid or cur_ed != inc_ed or cur_ld != inc_ld or cur_shape != inc_shape:
             # Allow FIXED_TENSOR with different shapes of the same rank + elem_dtype to promote to VAR_TENSOR,
             # and allow VAR_TENSOR + FIXED_TENSOR of same rank + elem_dtype to stay VAR_TENSOR.
             if (
                 cur_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR)
                 and inc_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR)
                 and cur_ed == inc_ed
+                and cur_ld == inc_ld
                 and len(cur_shape) == len(inc_shape)
                 and len(cur_shape) > 0
             ):
@@ -105,8 +107,8 @@ def _merge_schema_descs(
                 continue
             raise SchemaEvolutionError(
                 f"Incompatible column schema across chunks for {sd['name']!r}: "
-                f"(type={cur_tid}, elem={cur_ed}, shape={cur_shape}) vs "
-                f"(type={inc_tid}, elem={inc_ed}, shape={inc_shape})"
+                f"(type={cur_tid}, elem={cur_ed}, list_depth={cur_ld}, shape={cur_shape}) vs "
+                f"(type={inc_tid}, elem={inc_ed}, list_depth={inc_ld}, shape={inc_shape})"
             )
     return accumulated
 
@@ -207,11 +209,6 @@ class VerifyReport:
     chunks_checked: int = 0
     sidecar_chunks_checked: int = 0
     ok: bool = True
-
-
-# =============================================================================
-# Snapshot (Immutable, Read-Only)
-# =============================================================================
 
 
 def _estimate_row_bytes(rec: dict[str, Any]) -> int:

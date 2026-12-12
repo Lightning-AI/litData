@@ -90,9 +90,32 @@ class V2DatasetBackend(DatasetBackend):
         nw = max(1, int(num_workers or ds.num_workers or 1))
         if ds.drop_last and bs > 1:
             return self.get_num_batches(nw, bs) * bs
-        total = len(self._delegate)
         ws = max(1, int(ds.distributed_env.world_size))
-        return total // ws if ws > 1 else total
+        if ws <= 1:
+            return len(self._delegate)
+        plan = self._shared_plan or self._delegate.build_shared_plan(
+            serializers=getattr(ds, "serializers", None),
+            item_loader=getattr(ds, "item_loader", None),
+            transform=getattr(ds, "transform", None),
+        )
+        gr = max(0, int(ds.distributed_env.global_rank))
+        from litdata.ldv2.repo import _ldv2_compute_worker_slices
+
+        chunk_lengths = [int(c[2]) for c in plan.chunks]
+        epoch_seed = plan.seed + ds.current_epoch * 0x9E37_79B9
+        total_rank_items = 0
+        for w in range(nw):
+            slices = _ldv2_compute_worker_slices(
+                chunk_lengths,
+                shuffle=plan.shuffle,
+                epoch_seed=epoch_seed,
+                world_size=ws,
+                global_rank=gr,
+                num_workers=nw,
+                worker_id=w,
+            )
+            total_rank_items += sum(end - start for _, start, end in slices)
+        return total_rank_items
 
     def get_num_batches(self, num_workers: int, batch_size: int) -> int:
         ds = self._ds
@@ -293,7 +316,7 @@ class V2DatasetBackend(DatasetBackend):
         if isinstance(index, str):
             return ds.get_by_key(index)
         if isinstance(index, slice):
-            start, stop, step = index.indices(len(ds))
+            start, stop, step = index.indices(len(self._delegate))
             return [ds[i] for i in range(start, stop, step)]
         if isinstance(index, ChunkedIndex):
             if index.chunk_index is not None:
@@ -398,49 +421,60 @@ class V2DatasetBackend(DatasetBackend):
         ds = self._ds
         if not state_dict:
             return
+        state = dict(state_dict)
         force_override = bool(getattr(ds, "_force_override_state_dict", False))
-        if not force_override:
-            if "seed" in state_dict and int(state_dict["seed"]) != int(ds.seed):
+        if "seed" in state and int(state["seed"]) != int(ds.seed):
+            if not force_override:
                 raise ValueError(
-                    f"State dict seed ({state_dict['seed']}) does not match dataset seed ({ds.seed}). "
+                    f"State dict seed ({state['seed']}) does not match dataset seed ({ds.seed}). "
                     "Pass `force_override_state_dict=True` to override."
                 )
-            if "shuffle" in state_dict and bool(state_dict["shuffle"]) != bool(ds.shuffle):
+            logger.warning(
+                "Overriding state seed %s to %s; this may lead to repeated or skipped datapoints within an epoch.",
+                state["seed"],
+                ds.seed,
+            )
+            state["seed"] = ds.seed
+        if "shuffle" in state and bool(state["shuffle"]) != bool(ds.shuffle):
+            if not force_override:
                 raise ValueError(
-                    f"State dict shuffle ({state_dict['shuffle']}) does not match dataset shuffle ({ds.shuffle}). "
+                    f"State dict shuffle ({state['shuffle']}) does not match dataset shuffle ({ds.shuffle}). "
                     "Pass `force_override_state_dict=True` to override."
                 )
-            if "drop_last" in state_dict and bool(state_dict["drop_last"]) != bool(ds.drop_last):
+            logger.warning(
+                "Overriding state shuffle %s to %s; this may lead to repeated or skipped datapoints within an epoch.",
+                state["shuffle"],
+                ds.shuffle,
+            )
+            state["shuffle"] = ds.shuffle
+        if "drop_last" in state and bool(state["drop_last"]) != bool(ds.drop_last):
+            if not force_override:
                 raise ValueError(
-                    f"State dict drop_last ({state_dict['drop_last']}) does not match dataset drop_last "
+                    f"State dict drop_last ({state['drop_last']}) does not match dataset drop_last "
                     f"({ds.drop_last}). Pass `force_override_state_dict=True` to override."
                 )
-        else:
-            if "seed" in state_dict:
-                ds.seed = int(state_dict["seed"])
-                self._delegate._seed = ds.seed
-            if "shuffle" in state_dict:
-                ds.shuffle = bool(state_dict["shuffle"])
-                self._delegate._shuffle = ds.shuffle
-            if "drop_last" in state_dict:
-                ds.drop_last = bool(state_dict["drop_last"])
-            self._shared_plan = None
+            logger.warning(
+                "Overriding state drop_last %s to %s; this may lead to repeated or skipped datapoints within an epoch.",
+                state["drop_last"],
+                ds.drop_last,
+            )
+            state["drop_last"] = ds.drop_last
 
-        if "snapshot_id" in state_dict:
-            self._delegate.load_state_dict(state_dict)
+        if "snapshot_id" in state:
+            self._delegate.load_state_dict(state)
             self._shared_plan = None
-        if "current_epoch" in state_dict:
-            ds.current_epoch = int(state_dict["current_epoch"])
+        if "current_epoch" in state:
+            ds.current_epoch = int(state["current_epoch"])
             self._delegate.set_epoch(ds.current_epoch)
-        elif "epoch" in state_dict:
-            ds.current_epoch = int(state_dict["epoch"])
+        elif "epoch" in state:
+            ds.current_epoch = int(state["epoch"])
             self._delegate.set_epoch(ds.current_epoch)
         if (
-            int(state_dict.get("num_samples_yielded", 0)) > 0
-            or int(state_dict.get("sample_in_epoch", 0)) > 0
-            or state_dict.get("resume_mode") == "elastic"
+            int(state.get("num_samples_yielded", 0)) > 0
+            or int(state.get("sample_in_epoch", 0)) > 0
+            or state.get("resume_mode") == "elastic"
         ):
-            ds._state_dict = dict(state_dict)
+            ds._state_dict = state
             self._delegate._resume_skip = 0
 
     def reset(self) -> None:
@@ -468,6 +502,9 @@ class V2DatasetBackend(DatasetBackend):
 
     def _clone_with_selection(self, selection: list[tuple[int, list[int] | None]]) -> StreamingDataset:
         clone = copy.copy(self._ds)
+        clone._key_index = None
+        if isinstance(getattr(clone, "transform", None), list):
+            clone.transform = list(clone.transform)
         del_clone = self._delegate.clone_for_worker()
         del_clone._subsample = 1.0
         del_clone._chunk_row_selection = selection

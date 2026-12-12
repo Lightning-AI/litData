@@ -305,7 +305,9 @@ impl BatchPlan {
 
         if n >= 128 {
             // Coarse chunks keep Rayon overhead minimal while saturating DDR5 bandwidth.
-            (0..n).into_par_iter().with_min_len(64).for_each(write_bin);
+            crate::ldv2::ldv2_rayon_pool().install(|| {
+                (0..n).into_par_iter().with_min_len(64).for_each(write_bin);
+            });
         } else {
             for idx in 0..n {
                 write_bin(idx);
@@ -1233,7 +1235,7 @@ pub mod py_bindings {
         obj.extract::<Vec<u64>>()
     }
 
-    #[pyclass(name = "RustSequencePacker", module = "_litdata_rs")]
+    #[pyclass(name = "RustSequencePacker", module = "litdata._litdata_rs")]
     pub struct RustSequencePacker {
         inner: Mutex<SequencePackerCore>,
     }

@@ -471,11 +471,7 @@ class _SlotReleaseHandle:
             if self._released:
                 return
             self._released = True
-            if ring._generation == self._generation and ring._in_use[self._slot_idx]:
-                ring._in_use[self._slot_idx] = False
-                ring._events[self._slot_idx] = h2d_done_event
-                ring._free.append(self._slot_idx)
-                ring._not_empty.notify()
+            ring._release_for_generation_locked(self._slot_idx, h2d_done_event, self._generation)
         if self._on_released is not None:
             self._on_released()
 
@@ -613,6 +609,22 @@ class PinnedBatchRing:
         check_aliases: bool = False,
     ) -> tuple[int, Any]:
         """Acquire a free ring slot and wait for any pending H2D DMA event before returning it."""
+        slot_idx, _gen, slot = self.acquire_for_write_with_generation(timeout=timeout, check_aliases=check_aliases)
+        return slot_idx, slot
+
+    def acquire_for_write_with_generation(
+        self,
+        timeout: float | None = None,
+        *,
+        check_aliases: bool = False,
+    ) -> tuple[int, int, Any]:
+        """Acquire a free ring slot and return ``(slot_idx, generation, slot)``.
+
+        If the ring generation advances (via :meth:`reset_for_new_epoch`) while waiting on DMA
+        synchronization or alias checks, allocates an orphan slot outside ``_state_lock`` and
+        returns ``(-1, -1, orphan_slot)`` so callers never overwrite or release a slot belonging
+        to the new generation.
+        """
         if not self._initialized:
             raise RuntimeError("PinnedBatchRing has not been initialized with a tensor spec yet.")
         # Single lock acquisition for pop + state transition (eliminates queue.Queue double-locking).
@@ -640,26 +652,36 @@ class PinnedBatchRing:
             if ev is not None:
                 ev.synchronize()
                 ev_synced = True
-            if check_aliases and _has_external_tensor_ref(self._slots[slot_idx]):
-                new_slot = _alloc_from_spec(
-                    self._spec,
-                    pin_memory=self._use_pin,
-                    pin_memory_device=self._pin_memory_device,
-                    cuda_device=self._cuda_device_index,
-                )
+            orphan_candidate: Any = None
+            if check_aliases:
                 with self._state_lock:
-                    if self._generation == gen:
-                        self._slots[slot_idx] = new_slot
-                    self._alias_replacements += 1
-            with self._state_lock:
-                if self._generation != gen:
-                    return slot_idx, _alloc_from_spec(
+                    stale = self._generation != gen
+                if not stale and _has_external_tensor_ref(self._slots[slot_idx]):
+                    new_slot = _alloc_from_spec(
                         self._spec,
                         pin_memory=self._use_pin,
                         pin_memory_device=self._pin_memory_device,
                         cuda_device=self._cuda_device_index,
                     )
-                return slot_idx, self._slots[slot_idx]
+                    with self._state_lock:
+                        if self._generation == gen:
+                            self._slots[slot_idx] = new_slot
+                            self._alias_replacements += 1
+                        else:
+                            orphan_candidate = new_slot
+            with self._state_lock:
+                if self._generation == gen:
+                    return slot_idx, gen, self._slots[slot_idx]
+                spec = self._spec
+            if orphan_candidate is not None:
+                return -1, -1, orphan_candidate
+            orphan_slot = _alloc_from_spec(
+                spec,
+                pin_memory=self._use_pin,
+                pin_memory_device=self._pin_memory_device,
+                cuda_device=self._cuda_device_index,
+            )
+            return -1, -1, orphan_slot
         except BaseException:
             fresh_slot = None
             if not ev_synced and ev is not None and self._spec is not None:
@@ -679,7 +701,9 @@ class PinnedBatchRing:
             raise
 
     def release(self, slot_idx: int, h2d_done_event: Any | None = None) -> None:
-        """Release ``slot_idx`` back to the ring, optionally gated on an H2D completion ``torch.cuda.Event``."""
+        """Release ``slot_idx`` back to the ring (``slot_idx < 0`` is a clean no-op)."""
+        if slot_idx < 0:
+            return
         with self._state_lock:
             if not self._in_use[slot_idx]:
                 return
@@ -688,44 +712,73 @@ class PinnedBatchRing:
             self._free.append(slot_idx)
             self._not_empty.notify()
 
-    def _release_for_generation(self, slot_idx: int, h2d_done_event: Any | None, generation: int) -> None:
+    def release_for_generation(self, slot_idx: int, generation: int, h2d_done_event: Any | None = None) -> None:
+        """Release ``slot_idx`` only if the ring is still on ``generation`` (``slot_idx < 0`` is a no-op)."""
+        if slot_idx < 0:
+            return
         with self._state_lock:
-            if self._generation != generation or not self._in_use[slot_idx]:
-                return
-            self._in_use[slot_idx] = False
-            self._events[slot_idx] = h2d_done_event
-            self._free.append(slot_idx)
-            self._not_empty.notify()
+            self._release_for_generation_locked(slot_idx, h2d_done_event, generation)
+
+    def _release_for_generation_locked(self, slot_idx: int, h2d_done_event: Any | None, generation: int) -> None:
+        if slot_idx < 0 or self._generation != generation or not self._in_use[slot_idx]:
+            return
+        self._in_use[slot_idx] = False
+        self._events[slot_idx] = h2d_done_event
+        self._free.append(slot_idx)
+        self._not_empty.notify()
 
     def reset_for_new_epoch(self) -> None:
         """Reclaim all ring slots for a new epoch, replacing any slots still held by abandoned consumers."""
-        with self._init_lock, self._state_lock:
-            if not self._initialized:
-                return
+        with self._init_lock:
             replacements: dict[int, Any] = {}
-            if self._spec is not None:
-                for idx in range(self.ring_size):
-                    if self._in_use[idx]:
-                        replacements[idx] = _alloc_from_spec(
-                            self._spec,
-                            pin_memory=self._use_pin,
-                            pin_memory_device=self._pin_memory_device,
-                            cuda_device=self._cuda_device_index,
-                        )
-            self._generation += 1
-            self._free.clear()
-            for idx in range(self.ring_size):
-                if idx in replacements:
-                    self._slots[idx] = replacements[idx]
-                self._events[idx] = None
-                self._in_use[idx] = False
-                self._free.append(idx)
-            self._not_empty.notify_all()
+            while True:
+                with self._state_lock:
+                    if not self._initialized:
+                        return
+                    spec = self._spec
+                    missing = (
+                        [
+                            idx
+                            for idx in range(self.ring_size)
+                            if (self._in_use[idx] or self._events[idx] is not None) and idx not in replacements
+                        ]
+                        if spec is not None
+                        else []
+                    )
+                    if not missing:
+                        self._generation += 1
+                        self._free.clear()
+                        for idx in range(self.ring_size):
+                            if idx in replacements:
+                                self._slots[idx] = replacements[idx]
+                            self._events[idx] = None
+                            self._in_use[idx] = False
+                            self._free.append(idx)
+                        self._not_empty.notify_all()
+                        return
+                # Allocate replacement pinned buffers outside _state_lock so concurrent
+                # readers/releasers are never blocked on cudaHostAlloc / pin_memory.
+                for idx in missing:
+                    replacements[idx] = _alloc_from_spec(
+                        spec,
+                        pin_memory=self._use_pin,
+                        pin_memory_device=self._pin_memory_device,
+                        cuda_device=self._cuda_device_index,
+                    )
 
     def make_release_callback(
-        self, slot_idx: int, on_released: Callable[[], None] | None = None
+        self,
+        slot_idx: int,
+        on_released: Callable[[], None] | None = None,
+        *,
+        generation: int | None = None,
     ) -> Callable[[Any | None], None]:
-        """Return a one-shot callback that releases ``slot_idx`` and invokes ``on_released``."""
-        with self._state_lock:
-            generation = self._generation
+        """Return a one-shot callback that releases ``slot_idx`` and invokes ``on_released``.
+
+        When ``slot_idx < 0`` (e.g. an orphan slot returned after a generation advance),
+        the callback treats slot release as a no-op while still firing ``on_released`` once.
+        """
+        if generation is None:
+            with self._state_lock:
+                generation = self._generation
         return _SlotReleaseHandle(self, slot_idx, generation, on_released)

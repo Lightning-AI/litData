@@ -593,8 +593,6 @@ def test_tar_ingest_roundtrip_readable_by_streaming_dataset(
         for name, payload in expected:
             ti = tarfile.TarInfo(name=name)
             ti.size = len(payload)
-            import io
-
             tf.addfile(ti, io.BytesIO(payload))
 
     if tar_kind == "plain":
@@ -605,7 +603,9 @@ def test_tar_ingest_roundtrip_readable_by_streaming_dataset(
             gz.write(plain_tar.read_bytes())
     else:
         src_tar = tmp_path / "src.tar.zst"
-        zstd_mod = importlib.import_module("compression.zstd" if sys.version_info >= (3, 14) else "zstd")
+        zstd_mod = (
+            importlib.import_module("compression.zstd") if sys.version_info >= (3, 14) else pytest.importorskip("zstd")
+        )
         src_tar.write_bytes(zstd_mod.compress(plain_tar.read_bytes()))
 
     # Direct parallel tar reader parity

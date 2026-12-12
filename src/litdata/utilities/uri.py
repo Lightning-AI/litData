@@ -49,14 +49,23 @@ LDV2_CLOUD_SCHEMES: tuple[str, ...] = (
 
 
 def normalize_local_uri(uri: str) -> str:
-    """Convert ``file://`` (including RFC 8089 Windows ``file:///C:/...`` & ``%20``) and ``local:`` URIs to OS paths."""
+    """Convert ``file://`` (including Windows ``file:///C:/...``, UNC, & ``%20``) and ``local:`` URIs to OS paths."""
     if uri.startswith("local:"):
-        uri = uri[len("local:") :]
+        rest = uri[len("local:") :]
+        if rest.startswith(CLOUD_SCHEMES):
+            raise ValueError(f"Invalid URI {uri!r}: 'local:' prefix cannot be combined with a remote cloud scheme.")
+        uri = rest
     if uri.startswith("file://"):
         parsed = urllib.parse.urlparse(uri)
         path_part = urllib.request.url2pathname(parsed.path)
         if parsed.netloc and parsed.netloc.lower() != "localhost":
-            return f"//{parsed.netloc}{path_part}"
+            if os.name == "nt":
+                sep = "" if path_part.startswith("\\") else "\\"
+                return f"\\\\{parsed.netloc}{sep}{path_part}"
+            sep = "" if path_part.startswith("/") else "/"
+            return f"//{parsed.netloc}{sep}{path_part}"
+        if os.name == "nt" and path_part.startswith("\\\\\\"):
+            return "\\\\" + path_part.lstrip("\\")
         return path_part
     return uri
 

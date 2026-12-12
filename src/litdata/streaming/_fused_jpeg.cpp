@@ -311,6 +311,20 @@ struct JpegApi {
 std::mutex g_api_mu;
 std::atomic<bool> g_api_ready{false};
 JpegApi g_api;
+pthread_once_t g_api_atfork_once = PTHREAD_ONCE_INIT;
+
+void api_atfork_prepare() {
+    g_api_mu.lock();
+}
+void api_atfork_parent() {
+    g_api_mu.unlock();
+}
+void api_atfork_child() {
+    g_api_mu.unlock();
+}
+void register_api_atfork() {
+    pthread_atfork(api_atfork_prepare, api_atfork_parent, api_atfork_child);
+}
 
 struct JpegErrorMgr {
     LjErrorMgr pub;
@@ -545,6 +559,13 @@ int decode_jpeg_impl(
     if (out_w <= 0 || out_h <= 0 || out_w > 65535 || out_h > 65535 ||
         static_cast<uint64_t>(out_w) * static_cast<uint64_t>(out_h) > kMaxImagePixels ||
         (layout != 0 && layout != 1)) {
+        return -1;
+    }
+    if (crop_mode == 2 &&
+        !(std::isfinite(scale_min) && std::isfinite(scale_max) &&
+          std::isfinite(ratio_min) && std::isfinite(ratio_max) &&
+          scale_min > 0.0 && scale_max >= scale_min &&
+          ratio_min > 0.0 && ratio_max >= ratio_min)) {
         return -1;
     }
 
@@ -925,6 +946,7 @@ extern "C" {
 int fused_jpeg_init(const char* lib_path) {
     if (!lib_path || !*lib_path) return -1;
     if (g_api_ready.load(std::memory_order_acquire)) return 0;
+    pthread_once(&g_api_atfork_once, register_api_atfork);
     std::lock_guard<std::mutex> lk(g_api_mu);
     if (g_api_ready.load(std::memory_order_relaxed)) return 0;
 
@@ -1111,6 +1133,10 @@ int decode_jpeg_batch(
     int fast_mode,
     int* rc_out
 ) {
+    if (!g_api_ready.load(std::memory_order_acquire) || count < 0 ||
+        (count > 0 && (!jpeg_ptrs || !jpeg_lens || !out_base || !seeds || !rc_out))) {
+        return -1;
+    }
     int non_zero = 0;
     for (int i = 0; i < count; ++i) {
         const uint8_t* ptr = reinterpret_cast<const uint8_t*>(jpeg_ptrs[i]);
@@ -1299,6 +1325,10 @@ int decode_jpeg_batch_mt(
     int* rc_out,
     int num_threads
 ) {
+    if (!g_api_ready.load(std::memory_order_acquire) || count < 0 ||
+        (count > 0 && (!jpeg_ptrs || !jpeg_lens || !out_base || !seeds || !rc_out))) {
+        return -1;
+    }
     if (num_threads <= 1 || count <= 4) {
         return decode_jpeg_batch(
             jpeg_ptrs, jpeg_lens, count, out_base, out_stride,

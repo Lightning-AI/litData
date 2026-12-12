@@ -4,7 +4,7 @@ Full reference: `CONTRIBUTING.md`. Repo contributor summary: root `CLAUDE.md` an
 
 ## Environment setup
 
-Requires Python ≥ 3.10 and `make`. LitData uses `uv` for installs.
+Requires Python ≥ 3.10, `make`, and the Rust stable toolchain (`rustup`, with `rustfmt` and `clippy` components) to compile `rust/litdata-rs/`. LitData uses `uv` for installs and `maturin` for building the mixed Python/Rust package.
 
 Optional — install the LitData agent skill in another checkout/tooling:
 
@@ -16,12 +16,14 @@ On **Lightning Studio**, the checkout often lives under `/teamspace/studios/this
 
 ```bash
 make setup            # install-dependencies + install-pre-commit (recommended one-shot)
+maturin develop --release  # build and install litdata._litdata_rs into the active venv
 ```
 
 Or manually:
 
 ```bash
-uv pip install -e ".[extras]" -r requirements/test.txt
+uv pip install -e ".[extras]" -r requirements/test.txt "maturin>=1.7,<2.0"
+maturin develop --release
 pre-commit install
 ```
 
@@ -69,11 +71,17 @@ pytest tests/path/test_x.py::test_name -v --capture=no  # see testing.md
 **`ci-testing.yml`** — job `pytester` (matrix, `fail-fast: false`):
 
 - OS: `ubuntu-24.04`, `macos-26`, `windows-2025`. Python: `3.10–3.14` (see `.github/workflows/ci-testing.yml` for OS/torch combinations driven by `.github/torch-support.json`).
-- Single xdist run: `pytest tests -n 4 --cov=litdata --durations=0 --timeout=120 --capture=no --verbose`.
+- Installs Rust + `maturin develop --release`, then runs one xdist pass: `pytest tests -n 4 --cov=litdata --durations=25 --timeout=120 --timeout-method=thread --capture=no --verbose` (`-n 2` on macOS).
 - FFmpeg installed for video tests; `UV_TORCH_BACKEND=cpu`.
 - `testing-guardian` job is the required gate — fails the PR if any leg fails.
 
-**`ci-checks.yml`** — reusable Lightning workflows: `check-typing` (mypy), `check-schema`, `check-package` (import test across `ubuntu-24.04`, `macos-26`, `windows-2025`), `check-docs`, `check-md-links`.
+**`ci-rust.yml`** — Rust engine & cross-platform wheel suite (path-triggered on `rust/litdata-rs/**`, LDV2/streaming/CLI modules, `pyproject.toml`, and requirements):
+
+- `rust-checks`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (pure Rust and `--features python`), and `cargo test`.
+- `build-linux-wheels` / `test-linux-wheels` / `test-linux-aarch64-wheels`: manylinux `2_28` wheels across `x86_64` and `aarch64` for CPython `3.10–3.14` and free-threaded `3.14t`, plus full Rust parity & v2 pytest suites (`LITDATA_USE_RUST=1` and `LITDATA_USE_RUST=0`).
+- `build-and-test-native`: native macOS arm64 and Windows x64 wheels and tests.
+
+**`ci-checks.yml`** — runs local `_check-package.yml` (`build-sdist`, `check-wheel` across `ubuntu-24.04`, `macos-26`, `windows-2025` verifying CLI help, lazy no-torch `litdata repo --help`, `.pyi`/`.cpp` wheel assets, sdist rebuild, and required gate `check-package / pkg-guardian`) alongside reusable Lightning workflows (`check-typing` mypy, `check-schema`, `check-docs`, `check-md-links`).
 
 **pre-commit.ci** runs hooks on the PR and auto-fixes: `ruff`, `ruff-format`, `codespell`, `mdformat` (`mdformat-gfm`, `mdformat_frontmatter`, `--number`), `prettier` (`json`/`yml`/`yaml`/`toml`), `pyproject-fmt`, `validate-pyproject`, large-file guard (`--maxkb=350`).
 

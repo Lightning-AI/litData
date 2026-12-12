@@ -13,16 +13,19 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::ldv2::codecs::{
-    bitpack_encoded_len_param, compress_frame, decompress_frame, BitpackParam,
+    checked_bitpack_encoded_len_param, decompress_frame, f16_to_f32, zstd_compress_tls,
+    BitpackParam,
 };
 use crate::ldv2::crypto::{compute_ldsm_auth_tag, verify_ldsm_auth_tag, KeyRing};
 use crate::ldv2::format::{
-    align_up_usize, is_known_column_codec, is_valid_stripe_shift, primitive_byte_width,
-    tensor_row_byte_width, uuid_to_hex, Ldv2Error, Ldv2Result, TlvRecordHeader, BLOB_REF_ROW_SIZE,
-    CODEC_BITPACK, CODEC_NONE, CODEC_ZSTD, COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN,
-    COL_FLAG_ZONE_HAS_NULLS, ENC_BLOB_REF, ENC_FIXED_WIDTH, ENC_PACKED_GROUP_MEMBER,
-    ENC_VIDEO_SEGMENT, FORMAT_MAJOR, FORMAT_MINOR, FORMAT_VERSION_U16, STRIPE_SHIFT_INLINE,
-    TLV_FLAG_REQUIRED, TYPE_BOOL, TYPE_FIXED_TENSOR, VIDEO_SEGMENT_ROW_SIZE,
+    align_up_usize, decode_hex_into, encode_hex, is_known_column_codec, is_valid_stripe_shift,
+    primitive_byte_width, tensor_row_byte_width, uuid_to_hex, Ldv2Error, Ldv2Result,
+    TlvRecordHeader, BLOB_REF_ROW_SIZE, CODEC_BITPACK, CODEC_NONE, CODEC_ZSTD,
+    COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN, COL_FLAG_ZONE_HAS_NULLS, ENC_BLOB_REF,
+    ENC_FIXED_WIDTH, ENC_PACKED_GROUP_MEMBER, ENC_VIDEO_SEGMENT, FILE_HEADER_INCOMPAT_MASK,
+    FILE_HEADER_KNOWN_FLAGS, FLAG_ENCRYPTED_AES_256_GCM, FORMAT_MAJOR, FORMAT_MINOR,
+    FORMAT_VERSION_U16, STRIPE_SHIFT_INLINE, TLV_FLAG_REQUIRED, TYPE_BOOL, TYPE_FIXED_TENSOR,
+    VIDEO_SEGMENT_ROW_SIZE,
 };
 use crate::ldv2::writer::WrittenChunk;
 
@@ -104,26 +107,13 @@ pub fn blake3_256(bytes: &[u8]) -> [u8; 32] {
 
 /// Formats a 32-byte BLAKE3-256 digest as 64 lowercase hex characters.
 pub fn hex_hash32(h: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in h {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    encode_hex(h)
 }
 
 /// Parses a 64-character hex string into a 32-byte BLAKE3-256 digest.
 pub fn parse_hex_hash32(s: &str) -> Ldv2Result<[u8; 32]> {
-    if s.len() != 64 {
-        return Err(Ldv2Error::InvalidArgument(format!(
-            "expected 64 hex chars for BLAKE3-256 hash, got {}",
-            s.len()
-        )));
-    }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-            .map_err(|_| Ldv2Error::InvalidArgument("invalid hex in BLAKE3-256 hash".into()))?;
-    }
+    decode_hex_into(s, &mut out)?;
     Ok(out)
 }
 
@@ -199,6 +189,11 @@ impl LdsmHeader {
         let format_major = u16::from_le_bytes(buf[4..6].try_into().unwrap());
         let format_minor = u16::from_le_bytes(buf[6..8].try_into().unwrap());
         let min_reader_ver = u16::from_le_bytes(buf[8..10].try_into().unwrap());
+        if format_major != FORMAT_MAJOR {
+            return Err(Ldv2Error::UnsupportedFeature(format!(
+                "unsupported LDSM format_major {format_major} (expected {FORMAT_MAJOR})"
+            )));
+        }
         if min_reader_ver > FORMAT_VERSION_U16 {
             return Err(Ldv2Error::UnsupportedFeature(format!(
                 "LDSM min_reader_ver {min_reader_ver:#06x} > supported {FORMAT_VERSION_U16:#06x}"
@@ -398,7 +393,9 @@ pub fn encode_ldsm(snap: &SnapshotRoot, auth: Option<(u32, &[u8; 32])>) -> Ldv2R
     // TLV 0x0002 LOGICAL_SCHEMA
     {
         let mut b = Vec::new();
-        b.extend_from_slice(&(snap.schema.columns.len() as u32).to_le_bytes());
+        let col_count = u32::try_from(snap.schema.columns.len())
+            .map_err(|_| Ldv2Error::InvalidArgument("schema column count exceeds u32".into()))?;
+        b.extend_from_slice(&col_count.to_le_bytes());
         for c in &snap.schema.columns {
             b.extend_from_slice(&c.column_uuid);
             b.extend_from_slice(&c.logical_column_id.to_le_bytes());
@@ -407,11 +404,16 @@ pub fn encode_ldsm(snap: &SnapshotRoot, auth: Option<(u32, &[u8; 32])>) -> Ldv2R
             b.extend_from_slice(&c.elem_dtype_id.to_le_bytes());
             b.extend_from_slice(&c.flags.to_le_bytes());
             b.push(c.list_depth);
-            b.push(c.shape.len() as u8);
+            let shape_len = u8::try_from(c.shape.len())
+                .map_err(|_| Ldv2Error::InvalidArgument("column shape ndim exceeds u8".into()))?;
+            b.push(shape_len);
             for &d in &c.shape {
                 b.extend_from_slice(&d.to_le_bytes());
             }
-            b.extend_from_slice(&(c.default_value_bytes.len() as u32).to_le_bytes());
+            let def_len = u32::try_from(c.default_value_bytes.len()).map_err(|_| {
+                Ldv2Error::InvalidArgument("column default_value_bytes exceeds u32".into())
+            })?;
+            b.extend_from_slice(&def_len.to_le_bytes());
             b.extend_from_slice(&c.default_value_bytes);
         }
         write_len_str(&mut b, &snap.schema.group_layouts_json)?;
@@ -1029,50 +1031,6 @@ fn build_spans_and_zone_maps(
             });
         }
         if c.encoding_id == ENC_PACKED_GROUP_MEMBER {
-            // Nullable packed group members store their validity bitmap outside the group region;
-            // emit a validity-only DirSpanEntry (row_stride=0) so 1-RTT planners fetch it too.
-            if c.is_nullable() && c.validity_len > 0 {
-                let mut vflags = DIR_SPAN_NULLABLE;
-                if c.is_encrypted() {
-                    vflags |= DIR_SPAN_ENCRYPTED;
-                }
-                if c.align_4k() {
-                    vflags |= DIR_SPAN_ALIGN_4K;
-                }
-                let phys_dtype = if c.logical_type_id == TYPE_FIXED_TENSOR {
-                    c.elem_dtype_id
-                } else {
-                    c.logical_type_id
-                };
-                spans.push(DirSpanEntry {
-                    id: c.column_id,
-                    kind: SPAN_KIND_COLUMN,
-                    codec_id: c.codec_id,
-                    codec_param: c.codec_param,
-                    stripe_shift: 0,
-                    flags: vflags,
-                    physical_elem_dtype_id: phys_dtype,
-                    encoding_id: ENC_PACKED_GROUP_MEMBER as u8,
-                    list_depth: 0,
-                    shape_ndim: c.shape_ndim,
-                    reserved0: 0,
-                    row_stride: 0,
-                    null_count: c.null_count,
-                    region_off: c.validity_off,
-                    region_len: c.validity_len,
-                    offsets_rel_off: 0,
-                    offsets_len: 0,
-                    data_rel_off: 0,
-                    data_len: 0,
-                    frame_table_rel_off: 0,
-                    total_elements: c.total_elements,
-                    uncompressed_bytes: c.uncompressed_bytes,
-                    validity_crc32c: c.validity_crc32c,
-                    offsets_crc32c: 0,
-                    frame_table_crc32c: 0,
-                    frame_count: 0,
-                });
-            }
             continue;
         }
         let mut flags = 0u16;
@@ -1233,12 +1191,19 @@ fn compute_dir_span_row_stride(
                 }
                 if c.codec_id == CODEC_BITPACK && !c.is_framed() {
                     let bp = BitpackParam::from_wire(c.codec_param)?;
-                    Ok(bitpack_encoded_len_param(elems, bp) as u32)
+                    let bp_len = checked_bitpack_encoded_len_param(elems, bp).ok_or_else(|| {
+                        Ldv2Error::InvalidArgument("BITPACK row stride overflow".into())
+                    })?;
+                    u32::try_from(bp_len).map_err(|_| {
+                        Ldv2Error::InvalidArgument("BITPACK row stride exceeds u32".into())
+                    })
                 } else {
                     let w = tensor_row_byte_width(c.elem_dtype_id, elems).ok_or_else(|| {
                         Ldv2Error::InvalidArgument("bad tensor elem_dtype_id or overflow".into())
                     })?;
-                    Ok(w as u32)
+                    u32::try_from(w).map_err(|_| {
+                        Ldv2Error::InvalidArgument("tensor row stride exceeds u32".into())
+                    })
                 }
             } else if c.codec_id == CODEC_NONE {
                 Ok(primitive_byte_width(c.logical_type_id).unwrap_or(0) as u32)
@@ -1443,7 +1408,8 @@ pub fn decode_dir_page(bytes: &[u8]) -> Ldv2Result<DecodedDirPage> {
     let omits_spans = header.omits_spans();
 
     let cc = header.chunk_count as usize;
-    let offs_start = header.entry_offsets_off as usize;
+    let offs_start = usize::try_from(header.entry_offsets_off)
+        .map_err(|_| Ldv2Error::InvalidFormat("LDPG entry_offsets_off overflow".into()))?;
     if offs_start != DIR_PAGE_HEADER_SIZE {
         return Err(Ldv2Error::InvalidFormat(format!(
             "LDPG entry_offsets_off {offs_start} != {DIR_PAGE_HEADER_SIZE}"
@@ -1460,7 +1426,8 @@ pub fn decode_dir_page(bytes: &[u8]) -> Ldv2Result<DecodedDirPage> {
         .ok_or_else(|| Ldv2Error::InvalidFormat("LDPG entries_off align overflow".into()))?;
     let page_body_end = bytes.len() - 4;
     let stream_end = if header.trailing_tlv_off != 0 {
-        let t_off = header.trailing_tlv_off as usize;
+        let t_off = usize::try_from(header.trailing_tlv_off)
+            .map_err(|_| Ldv2Error::InvalidFormat("LDPG trailing_tlv_off overflow".into()))?;
         if t_off < expected_entries_off || t_off > page_body_end {
             return Err(Ldv2Error::InvalidFormat(
                 "LDPG trailing_tlv_off out of bounds".into(),
@@ -1471,7 +1438,9 @@ pub fn decode_dir_page(bytes: &[u8]) -> Ldv2Result<DecodedDirPage> {
     } else {
         page_body_end
     };
-    if header.entries_off as usize != expected_entries_off || expected_entries_off > stream_end {
+    let entries_off = usize::try_from(header.entries_off)
+        .map_err(|_| Ldv2Error::InvalidFormat("LDPG entries_off overflow".into()))?;
+    if entries_off != expected_entries_off || expected_entries_off > stream_end {
         return Err(Ldv2Error::InvalidFormat("LDPG entries_off invalid".into()));
     }
     // Reject non-zero padding between entry_offsets and entries_off
@@ -1747,31 +1716,48 @@ pub fn encode_ldsv_page_with_codec(
     }
 
     let entries_start = LDSV_HEADER_SIZE;
-    let data_start = entries_start + active.len() * CHUNK_SEL_ENTRY_SIZE;
+    let data_start = entries_start
+        .checked_add(
+            active
+                .len()
+                .checked_mul(CHUNK_SEL_ENTRY_SIZE)
+                .ok_or_else(|| Ldv2Error::InvalidArgument("LDSV entries size overflow".into()))?,
+        )
+        .ok_or_else(|| Ldv2Error::InvalidArgument("LDSV data_start overflow".into()))?;
     let mut entries = Vec::with_capacity(active.len());
     let mut data_buf = Vec::new();
     let mut total_rows = 0u64;
     let mut total_weight = 0.0f64;
 
     for ch in active {
-        let surv = ch.bitmap.len() as u32;
+        let surv = u32::try_from(ch.bitmap.len()).map_err(|_| {
+            Ldv2Error::InvalidArgument("LDSV chunk surviving rows exceed u32".into())
+        })?;
         total_rows += surv as u64;
 
-        let bitmap_off = (data_start + data_buf.len()) as u64;
+        let bitmap_off = data_start
+            .checked_add(data_buf.len())
+            .ok_or_else(|| Ldv2Error::InvalidArgument("LDSV bitmap_off overflow".into()))?
+            as u64;
         let mut bm_bytes = Vec::new();
         ch.bitmap
             .serialize_into(&mut bm_bytes)
             .map_err(|e| Ldv2Error::Io(format!("Roaring serialize failed: {e}")))?;
-        let bitmap_len = bm_bytes.len() as u32;
+        let bitmap_len = u32::try_from(bm_bytes.len())
+            .map_err(|_| Ldv2Error::InvalidArgument("LDSV bitmap_len exceeds u32".into()))?;
         data_buf.extend_from_slice(&bm_bytes);
 
         let (weights_off, weights_len, chunk_weight_sum) = if has_weights {
-            let pad = align_up_usize(data_start + data_buf.len(), 4).unwrap()
-                - (data_start + data_buf.len());
+            let cur_pos = data_start
+                .checked_add(data_buf.len())
+                .ok_or_else(|| Ldv2Error::InvalidArgument("LDSV weights offset overflow".into()))?;
+            let aligned_pos = align_up_usize(cur_pos, 4)
+                .ok_or_else(|| Ldv2Error::InvalidArgument("LDSV weights align overflow".into()))?;
+            let pad = aligned_pos - cur_pos;
             if pad > 0 {
                 data_buf.resize(data_buf.len() + pad, 0u8);
             }
-            let woff = (data_start + data_buf.len()) as u64;
+            let woff = aligned_pos as u64;
             let ws = ch.weights.as_ref().unwrap();
             let (encoded_bytes, sum): (Vec<u8>, f64) = match weights_codec {
                 LDSV_WEIGHTS_F32 => {
@@ -1788,7 +1774,7 @@ pub fn encode_ldsv_page_with_codec(
                     let mut s = 0.0f64;
                     for &w in ws {
                         let bits = f32_to_f16_bits(w);
-                        let q = f16_bits_to_f32(bits);
+                        let q = f16_to_f32(bits);
                         if !q.is_finite() || q < 0.0 {
                             return Err(Ldv2Error::InvalidArgument(
                                 "LDSV weight overflows IEEE f16".into(),
@@ -1811,15 +1797,8 @@ pub fn encode_ldsv_page_with_codec(
                         s += w as f64;
                         raw.extend_from_slice(&w.to_le_bytes());
                     }
-                    let (_fc, _fp, comp) = compress_frame(CODEC_ZSTD, 3, None, &raw)?;
-                    // Always store ZSTD payload unconditionally so decoder uses weights_codec=3 directly.
-                    let zstd_bytes = if _fc == CODEC_ZSTD {
-                        comp
-                    } else {
-                        zstd::bulk::compress(&raw, 3).map_err(|e| {
-                            Ldv2Error::Io(format!("ZSTD weights compress failed: {e}"))
-                        })?
-                    };
+                    let zstd_bytes = zstd_compress_tls(&raw, 3)
+                        .map_err(|e| Ldv2Error::Io(format!("ZSTD weights compress failed: {e}")))?;
                     (zstd_bytes, s)
                 }
                 _ => unreachable!(),
@@ -1845,7 +1824,10 @@ pub fn encode_ldsv_page_with_codec(
         });
     }
 
-    let total_size = data_start + data_buf.len() + 4;
+    let total_size = data_start
+        .checked_add(data_buf.len())
+        .and_then(|n| n.checked_add(4))
+        .ok_or_else(|| Ldv2Error::InvalidArgument("LDSV total size overflow".into()))?;
     if total_size > MAX_LDSV_PAGE_BYTES {
         return Err(Ldv2Error::InvalidArgument(format!(
             "LDSV page size {total_size} exceeds MAX_LDSV_PAGE_BYTES ({MAX_LDSV_PAGE_BYTES})"
@@ -1914,7 +1896,9 @@ pub fn decode_ldsv_page(
                 .into(),
         ));
     }
-    if header.entries_off as usize != LDSV_HEADER_SIZE {
+    let entries_off = usize::try_from(header.entries_off)
+        .map_err(|_| Ldv2Error::InvalidFormat("LDSV entries_off overflow".into()))?;
+    if entries_off != LDSV_HEADER_SIZE {
         return Err(Ldv2Error::InvalidFormat(format!(
             "LDSV entries_off {} != {LDSV_HEADER_SIZE}",
             header.entries_off
@@ -1930,7 +1914,8 @@ pub fn decode_ldsv_page(
         .ok_or_else(|| Ldv2Error::InvalidFormat("LDSV entries_end overflow".into()))?;
     let page_body_end = bytes.len() - 4;
     let payload_end = if header.trailing_tlv_off != 0 {
-        let t_off = header.trailing_tlv_off as usize;
+        let t_off = usize::try_from(header.trailing_tlv_off)
+            .map_err(|_| Ldv2Error::InvalidFormat("LDSV trailing_tlv_off overflow".into()))?;
         if t_off < entries_end || t_off > page_body_end {
             return Err(Ldv2Error::InvalidFormat(
                 "LDSV trailing_tlv_off out of bounds".into(),
@@ -2031,7 +2016,7 @@ pub fn decode_ldsv_page(
             let nrows = e.chunk_surviving_rows as usize;
             let ws: Vec<f32> = match header.weights_codec {
                 LDSV_WEIGHTS_F32 => {
-                    if wslice.len() != nrows.saturating_mul(4) {
+                    if nrows.checked_mul(4) != Some(wslice.len()) {
                         return Err(Ldv2Error::InvalidFormat(
                             "LDSV F32 weights_len mismatch".into(),
                         ));
@@ -2049,14 +2034,14 @@ pub fn decode_ldsv_page(
                     out
                 }
                 LDSV_WEIGHTS_F16 => {
-                    if wslice.len() != nrows.saturating_mul(2) {
+                    if nrows.checked_mul(2) != Some(wslice.len()) {
                         return Err(Ldv2Error::InvalidFormat(
                             "LDSV F16 weights_len mismatch".into(),
                         ));
                     }
                     let mut out = Vec::with_capacity(nrows);
                     for c in wslice.as_chunks::<2>().0 {
-                        let v = f16_bits_to_f32(u16::from_le_bytes(*c));
+                        let v = f16_to_f32(u16::from_le_bytes(*c));
                         if !v.is_finite() || v < 0.0 {
                             return Err(Ldv2Error::InvalidFormat(
                                 "LDSV f16 weight is non-finite or negative".into(),
@@ -2076,6 +2061,11 @@ pub fn decode_ldsv_page(
                     if !v.is_finite() || v < 0.0 {
                         return Err(Ldv2Error::InvalidFormat(
                             "LDSV uniform weight is non-finite or negative".into(),
+                        ));
+                    }
+                    if nrows.checked_mul(4).is_none_or(|n| n > MAX_LDSV_PAGE_BYTES) {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "LDSV UNIFORM_F32 expanded weights exceed MAX_LDSV_PAGE_BYTES".into(),
                         ));
                     }
                     vec![v; nrows]
@@ -2647,32 +2637,6 @@ fn f32_to_f16_bits(v: f32) -> u16 {
     sign | combined
 }
 
-/// Converts IEEE 754 binary16 bits to `f32`.
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1F) as u32;
-    let mant = (bits & 0x03FF) as u32;
-    let out = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (((e + 127) as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(out)
-}
-
 fn write_dir_page_header(out: &mut Vec<u8>, h: &DirPageHeader) {
     let start = out.len();
     out.extend_from_slice(&h.magic);
@@ -2706,6 +2670,11 @@ fn read_dir_page_header(buf: &[u8]) -> Ldv2Result<DirPageHeader> {
     let format_major = u16::from_le_bytes(buf[4..6].try_into().unwrap());
     let format_minor = u16::from_le_bytes(buf[6..8].try_into().unwrap());
     let min_reader_ver = u16::from_le_bytes(buf[8..10].try_into().unwrap());
+    if format_major != FORMAT_MAJOR {
+        return Err(Ldv2Error::UnsupportedFeature(format!(
+            "unsupported LDPG format_major {format_major} (expected {FORMAT_MAJOR})"
+        )));
+    }
     if min_reader_ver > FORMAT_VERSION_U16 {
         return Err(Ldv2Error::UnsupportedFeature(format!(
             "unsupported LDPG min_reader_ver {min_reader_ver:#06x} > {FORMAT_VERSION_U16:#06x}"
@@ -2767,20 +2736,45 @@ fn read_chunk_dir_header(buf: &[u8], strict_v1_0: bool) -> Ldv2Result<ChunkDirHe
             "non-zero reserved in ChunkDirHeader".into(),
         ));
     }
+    let num_rows = u32::from_le_bytes(buf[72..76].try_into().unwrap());
+    if num_rows == u32::MAX {
+        return Err(Ldv2Error::InvalidFormat(
+            "ChunkDirHeader num_rows == u32::MAX violates contract invariant".into(),
+        ));
+    }
+    let key_id = u32::from_le_bytes(buf[76..80].try_into().unwrap());
+    let format_major = u16::from_le_bytes(buf[96..98].try_into().unwrap());
+    if format_major != FORMAT_MAJOR {
+        return Err(Ldv2Error::UnsupportedFeature(format!(
+            "unsupported ChunkDirHeader format_major {format_major} (expected {FORMAT_MAJOR})"
+        )));
+    }
+    let file_flags = u16::from_le_bytes(buf[98..100].try_into().unwrap());
+    if (file_flags & FILE_HEADER_INCOMPAT_MASK) & !FILE_HEADER_KNOWN_FLAGS != 0 {
+        return Err(Ldv2Error::UnsupportedFeature(format!(
+            "unknown ChunkDirHeader incompat file_flags: {file_flags:#06x}"
+        )));
+    }
+    let encrypted = (file_flags & FLAG_ENCRYPTED_AES_256_GCM) != 0;
+    if encrypted != (key_id != 0) {
+        return Err(Ldv2Error::InvalidFormat(
+            "ChunkDirHeader key_id inconsistent with FLAG_ENCRYPTED_AES_256_GCM".into(),
+        ));
+    }
     Ok(ChunkDirHeader {
         chunk_uuid: buf[0..16].try_into().unwrap(),
         footer_auth_or_blake3: buf[16..48].try_into().unwrap(),
         schema_fingerprint: u64::from_le_bytes(buf[48..56].try_into().unwrap()),
         chunk_bytes: u64::from_le_bytes(buf[56..64].try_into().unwrap()),
         footer_off: u64::from_le_bytes(buf[64..72].try_into().unwrap()),
-        num_rows: u32::from_le_bytes(buf[72..76].try_into().unwrap()),
-        key_id: u32::from_le_bytes(buf[76..80].try_into().unwrap()),
+        num_rows,
+        key_id,
         footer_len: u32::from_le_bytes(buf[80..84].try_into().unwrap()),
         footer_crc32c: u32::from_le_bytes(buf[84..88].try_into().unwrap()),
         span_count: u32::from_le_bytes(buf[88..92].try_into().unwrap()),
         zone_map_count: u32::from_le_bytes(buf[92..96].try_into().unwrap()),
-        format_major: u16::from_le_bytes(buf[96..98].try_into().unwrap()),
-        file_flags: u16::from_le_bytes(buf[98..100].try_into().unwrap()),
+        format_major,
+        file_flags,
         reserved,
     })
 }
@@ -2818,6 +2812,31 @@ fn read_sidecar_chunk_dir_header(
             "non-zero reserved in SidecarChunkDirHeader".into(),
         ));
     }
+    let num_rows = u32::from_le_bytes(buf[88..92].try_into().unwrap());
+    if num_rows == u32::MAX {
+        return Err(Ldv2Error::InvalidFormat(
+            "SidecarChunkDirHeader num_rows == u32::MAX violates contract invariant".into(),
+        ));
+    }
+    let key_id = u32::from_le_bytes(buf[92..96].try_into().unwrap());
+    let format_major = u16::from_le_bytes(buf[112..114].try_into().unwrap());
+    if format_major != FORMAT_MAJOR {
+        return Err(Ldv2Error::UnsupportedFeature(format!(
+            "unsupported SidecarChunkDirHeader format_major {format_major} (expected {FORMAT_MAJOR})"
+        )));
+    }
+    let file_flags = u16::from_le_bytes(buf[114..116].try_into().unwrap());
+    if (file_flags & FILE_HEADER_INCOMPAT_MASK) & !FILE_HEADER_KNOWN_FLAGS != 0 {
+        return Err(Ldv2Error::UnsupportedFeature(format!(
+            "unknown SidecarChunkDirHeader incompat file_flags: {file_flags:#06x}"
+        )));
+    }
+    let encrypted = (file_flags & FLAG_ENCRYPTED_AES_256_GCM) != 0;
+    if encrypted != (key_id != 0) {
+        return Err(Ldv2Error::InvalidFormat(
+            "SidecarChunkDirHeader key_id inconsistent with FLAG_ENCRYPTED_AES_256_GCM".into(),
+        ));
+    }
     Ok(SidecarChunkDirHeader {
         sidecar_uuid: buf[0..16].try_into().unwrap(),
         base_chunk_uuid: buf[16..32].try_into().unwrap(),
@@ -2825,14 +2844,14 @@ fn read_sidecar_chunk_dir_header(
         schema_fingerprint: u64::from_le_bytes(buf[64..72].try_into().unwrap()),
         chunk_bytes: u64::from_le_bytes(buf[72..80].try_into().unwrap()),
         footer_off: u64::from_le_bytes(buf[80..88].try_into().unwrap()),
-        num_rows: u32::from_le_bytes(buf[88..92].try_into().unwrap()),
-        key_id: u32::from_le_bytes(buf[92..96].try_into().unwrap()),
+        num_rows,
+        key_id,
         footer_len: u32::from_le_bytes(buf[96..100].try_into().unwrap()),
         footer_crc32c: u32::from_le_bytes(buf[100..104].try_into().unwrap()),
         span_count: u32::from_le_bytes(buf[104..108].try_into().unwrap()),
         zone_map_count: u32::from_le_bytes(buf[108..112].try_into().unwrap()),
-        format_major: u16::from_le_bytes(buf[112..114].try_into().unwrap()),
-        file_flags: u16::from_le_bytes(buf[114..116].try_into().unwrap()),
+        format_major,
+        file_flags,
         reserved,
     })
 }
@@ -3004,6 +3023,11 @@ fn read_ldsv_header(buf: &[u8]) -> Ldv2Result<LdsvHeader> {
     let format_major = u16::from_le_bytes(buf[4..6].try_into().unwrap());
     let format_minor = u16::from_le_bytes(buf[6..8].try_into().unwrap());
     let min_reader_ver = u16::from_le_bytes(buf[8..10].try_into().unwrap());
+    if format_major != FORMAT_MAJOR {
+        return Err(Ldv2Error::UnsupportedFeature(format!(
+            "unsupported LDSV format_major {format_major} (expected {FORMAT_MAJOR})"
+        )));
+    }
     if min_reader_ver > FORMAT_VERSION_U16 {
         return Err(Ldv2Error::UnsupportedFeature(format!(
             "unsupported LDSV min_reader_ver {min_reader_ver:#06x} > {FORMAT_VERSION_U16:#06x}"

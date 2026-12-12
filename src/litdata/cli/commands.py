@@ -11,11 +11,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from argparse import _SubParsersAction
+import argparse
+from argparse import Namespace, _SubParsersAction
 
 from litdata.cli import LitFormatter
-from litdata.cli.handler.cache import clear_cache, show_cache_path
-from litdata.cli.handler.optimize import optimize_dataset
+
+
+def _run_clear_cache(args: Namespace) -> None:
+    from litdata.cli.handler.cache import clear_cache
+
+    clear_cache(args)
+
+
+def _run_show_cache_path(args: Namespace) -> None:
+    from litdata.cli.handler.cache import show_cache_path
+
+    show_cache_path(args)
+
+
+def _run_optimize_dataset(args: Namespace) -> None:
+    from litdata.cli.handler.optimize import optimize_dataset
+
+    optimize_dataset(args)
 
 
 def register_cache_subcommand(subparser: _SubParsersAction) -> None:
@@ -25,7 +42,7 @@ def register_cache_subcommand(subparser: _SubParsersAction) -> None:
         "Cache related commands for managing the default cache used by StreamingDataset and other utilities."
     )
 
-    # register the `list` & `clear` commands under the cache subparser
+    # register the `clear` & `path` commands under the cache subparser
 
     # Clear cache command
     cache_subparser = cache_parser.add_subparsers(
@@ -38,7 +55,7 @@ def register_cache_subcommand(subparser: _SubParsersAction) -> None:
         description="Clear the default cache used for StreamingDataset and other utilities.",
         formatter_class=LitFormatter,
     )
-    clear_parser.set_defaults(func=clear_cache)
+    clear_parser.set_defaults(func=_run_clear_cache)
 
     # Show cache path command
     path_parser = cache_subparser.add_parser(
@@ -47,7 +64,7 @@ def register_cache_subcommand(subparser: _SubParsersAction) -> None:
         description="Show the path to the default cache directory.",
         formatter_class=LitFormatter,
     )
-    path_parser.set_defaults(func=show_cache_path)
+    path_parser.set_defaults(func=_run_show_cache_path)
 
 
 def register_optimize_subcommand(subparser: _SubParsersAction) -> None:
@@ -61,15 +78,11 @@ def register_optimize_subcommand(subparser: _SubParsersAction) -> None:
         required=True,
         help="Path to the dataset to optimize.",
     )
-    optimize_parser.set_defaults(func=optimize_dataset)
+    optimize_parser.set_defaults(func=_run_optimize_dataset)
 
 
 def register_repo_subcommand(subparser: _SubParsersAction) -> None:
     """Add the LDV2 ``repo`` subcommand group to the main ``litdata`` CLI."""
-    import argparse
-
-    from litdata.ldv2 import cli as ldv2_cli
-
     repo_parser = subparser.add_parser(
         "repo",
         add_help=False,
@@ -83,6 +96,8 @@ def register_repo_subcommand(subparser: _SubParsersAction) -> None:
     )
 
     def _run_repo(args: argparse.Namespace) -> None:
+        from litdata.ldv2 import cli as ldv2_cli
+
         raw = list(getattr(args, "repo_args", []) or [])
         if not raw or raw[0] in ("-h", "--help"):
             ldv2_cli.build_parser().print_help()

@@ -195,6 +195,40 @@ def test_ldv2_lazy_import_does_not_load_torch():
     assert proc.stdout.strip() == "OK"
 
 
+def test_cli_help_and_repo_help_without_torch():
+    res_main = subprocess.run(
+        [sys.executable, "-m", "litdata", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "usage:" in res_main.stdout.lower()
+
+    res_repo = subprocess.run(
+        [sys.executable, "-m", "litdata", "repo", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "usage:" in res_repo.stdout.lower()
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, litdata.__main__ as m; "
+            "sys.argv = ['litdata', 'repo', '--help']; "
+            "m.app(); "
+            "assert 'torch' not in sys.modules, 'torch leaked during litdata repo --help!'; "
+            "print('CLI_NO_TORCH_OK')",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "CLI_NO_TORCH_OK" in proc.stdout
+
+
 @pytest.mark.skipif(rs is None, reason="_litdata_rs not installed")
 def test_ldv2_add_columns_preserves_float32_parallel_and_subset(tmp_path):
     repo = DatasetRepo(str(tmp_path / "repo"))

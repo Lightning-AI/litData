@@ -422,6 +422,134 @@ pub const fn bitmap_bytes(num_rows: u32) -> usize {
     (num_rows as usize).div_ceil(8)
 }
 
+/// Validates Contract 1 compatibility between a column's `encoding_id`,
+/// `logical_type_id`, `elem_dtype_id`, `list_depth`, and `shape_ndim`.
+pub(crate) fn validate_column_type_encoding_combo(c: &ColumnDescriptor) -> Ldv2Result<()> {
+    match c.encoding_id {
+        ENC_PACKED_GROUP_MEMBER | ENC_FIXED_WIDTH => {
+            if c.list_depth != 0 {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "column {} encoding {} requires list_depth == 0, got {}",
+                    c.column_id, c.encoding_id, c.list_depth
+                )));
+            }
+            if is_primitive_scalar(c.logical_type_id) {
+                if c.shape_ndim != 0 || c.elem_dtype_id != 0 {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "scalar column {} encoding {} requires shape_ndim == 0 and elem_dtype_id == 0",
+                        c.column_id, c.encoding_id
+                    )));
+                }
+            } else if c.logical_type_id == TYPE_FIXED_TENSOR {
+                if !is_valid_tensor_elem_dtype(c.elem_dtype_id)
+                    || c.shape_ndim == 0
+                    || c.shape_ndim > 8
+                {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "FIXED_TENSOR column {} has invalid elem_dtype_id={} or shape_ndim={}",
+                        c.column_id, c.elem_dtype_id, c.shape_ndim
+                    )));
+                }
+            } else {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "column {} encoding {} incompatible with logical_type_id {}",
+                    c.column_id, c.encoding_id, c.logical_type_id
+                )));
+            }
+        }
+        ENC_VARLEN => {
+            if !matches!(c.logical_type_id, TYPE_UTF8 | TYPE_BINARY)
+                || c.elem_dtype_id != 0
+                || c.list_depth != 0
+                || c.shape_ndim != 0
+            {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "VARLEN column {} incompatible with logical_type_id={} elem_dtype_id={} list_depth={} shape_ndim={}",
+                    c.column_id, c.logical_type_id, c.elem_dtype_id, c.list_depth, c.shape_ndim
+                )));
+            }
+        }
+        ENC_LIST_VARLEN => {
+            if c.logical_type_id != TYPE_LIST
+                || !(1..=4).contains(&c.list_depth)
+                || !is_valid_list_elem_dtype(c.elem_dtype_id)
+                || c.shape_ndim != 0
+            {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "LIST_VARLEN column {} has invalid logical_type_id={} elem_dtype_id={} list_depth={} shape_ndim={}",
+                    c.column_id, c.logical_type_id, c.elem_dtype_id, c.list_depth, c.shape_ndim
+                )));
+            }
+        }
+        ENC_VAR_TENSOR => {
+            if c.logical_type_id != TYPE_VAR_TENSOR
+                || !is_valid_tensor_elem_dtype(c.elem_dtype_id)
+                || !(1..=8).contains(&c.shape_ndim)
+                || c.list_depth != 0
+            {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "VAR_TENSOR column {} has invalid logical_type_id={} elem_dtype_id={} shape_ndim={} list_depth={}",
+                    c.column_id, c.logical_type_id, c.elem_dtype_id, c.shape_ndim, c.list_depth
+                )));
+            }
+        }
+        ENC_BLOB_REF => {
+            if c.logical_type_id != TYPE_BLOB_REF
+                || c.elem_dtype_id != 0
+                || c.list_depth != 0
+                || c.shape_ndim != 0
+            {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "BLOB_REF column {} incompatible with logical_type_id={} elem_dtype_id={} list_depth={} shape_ndim={}",
+                    c.column_id, c.logical_type_id, c.elem_dtype_id, c.list_depth, c.shape_ndim
+                )));
+            }
+        }
+        ENC_VIDEO_SEGMENT => {
+            if c.logical_type_id != TYPE_VIDEO_SEGMENT
+                || c.elem_dtype_id != 0
+                || c.list_depth != 0
+                || c.shape_ndim != 0
+            {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "VIDEO_SEGMENT column {} incompatible with logical_type_id={} elem_dtype_id={} list_depth={} shape_ndim={}",
+                    c.column_id, c.logical_type_id, c.elem_dtype_id, c.list_depth, c.shape_ndim
+                )));
+            }
+        }
+        ENC_TEMPORAL_ARRAY => {
+            if c.logical_type_id != TYPE_TEMPORAL_ARRAY
+                || !is_valid_list_elem_dtype(c.elem_dtype_id)
+                || c.list_depth > 1
+                || c.shape_ndim != 0
+            {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "TEMPORAL_ARRAY column {} has invalid logical_type_id={} elem_dtype_id={} list_depth={} shape_ndim={}",
+                    c.column_id, c.logical_type_id, c.elem_dtype_id, c.list_depth, c.shape_ndim
+                )));
+            }
+        }
+        ENC_ARROW_PASSTHROUGH => {
+            if c.logical_type_id != TYPE_ARROW_PASSTHROUGH
+                || c.elem_dtype_id != 0
+                || c.list_depth != 0
+                || c.shape_ndim != 0
+            {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "ARROW_PASSTHROUGH column {} incompatible with logical_type_id={} elem_dtype_id={} list_depth={} shape_ndim={}",
+                    c.column_id, c.logical_type_id, c.elem_dtype_id, c.list_depth, c.shape_ndim
+                )));
+            }
+        }
+        other => {
+            return Err(Ldv2Error::UnsupportedFeature(format!(
+                "unknown encoding_id {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Binary #[repr(C)] Structures
 // =============================================================================
@@ -1687,33 +1815,45 @@ pub fn generate_uuid_v4() -> Ldv2Result<[u8; 16]> {
     Ok(bytes)
 }
 
-/// Formats a 16-byte UUID as lowercase 32-char hex string.
-pub fn uuid_to_hex(uuid: &[u8; 16]) -> String {
+/// Encodes `bytes` as a lowercase hexadecimal string using a single pre-sized buffer.
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(32);
-    for &b in uuid {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
         s.push(HEX[(b >> 4) as usize] as char);
         s.push(HEX[(b & 0x0F) as usize] as char);
     }
     s
 }
 
+/// Decodes a hexadecimal ASCII string into `out` without slicing on UTF-8 char boundaries.
+pub(crate) fn decode_hex_into(hex: &str, out: &mut [u8]) -> Ldv2Result<()> {
+    let bytes = hex.as_bytes();
+    let expected = out.len() * 2;
+    if bytes.len() != expected {
+        return Err(Ldv2Error::InvalidArgument(format!(
+            "expected {expected} hex chars, got {} bytes",
+            bytes.len()
+        )));
+    }
+    for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(())
+}
+
+/// Formats a 16-byte UUID as lowercase 32-char hex string.
+pub fn uuid_to_hex(uuid: &[u8; 16]) -> String {
+    encode_hex(uuid)
+}
+
 /// Parses a 32-char lowercase/uppercase hex string into `[u8; 16]`.
 pub fn hex_to_uuid(hex: &str) -> Ldv2Result<[u8; 16]> {
     let clean = hex.replace('-', "");
-    if clean.len() != 32 {
-        return Err(Ldv2Error::InvalidArgument(format!(
-            "expected 32 hex chars for UUID, got {}",
-            clean.len()
-        )));
-    }
-    let bytes = clean.as_bytes();
     let mut out = [0u8; 16];
-    for i in 0..16 {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-    }
+    decode_hex_into(&clean, &mut out)?;
     Ok(out)
 }
 

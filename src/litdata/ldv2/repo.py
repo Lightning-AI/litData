@@ -17,7 +17,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from litdata.ldv2._helpers import (
-    _SNAPSHOT_ID_RE,
     _ZERO_HASH_HEX,
     DiffReport,
     VerifyReport,
@@ -65,7 +64,9 @@ from litdata.ldv2.stream import (
 )
 from litdata.ldv2.types import (
     COL_SCHEMA_FLAG_TOMBSTONED,
+    SNAPSHOT_ID_RE,
     TYPE_FIXED_TENSOR,
+    TYPE_VAR_TENSOR,
     infer_and_pack_columns,
     parse_ref_expr,
     validate_ref_name,
@@ -114,11 +115,10 @@ class DatasetRepo:
         self._single_writer = single_writer
 
         # Lazily created per-PID & thread-safe so DatasetRepo is 100% fork- and free-threading-safe!
-        self._store: Any = None
+        # Single atomic tuple `(store, refresh_at, hard_expiry)` eliminates torn lock-free reads.
+        self._store_state: tuple[Any, float | None, float | None] = (None, None, None)
         self._store_pid: int | None = os.getpid()
         self._store_lock: threading.Lock = threading.Lock()
-        self._store_creds_refresh_at: float | None = None
-        self._store_creds_hard_expiry: float | None = None
         self._cas_verified = False
 
     def _resolve_input_uri(self, uri: Any) -> str:
@@ -135,9 +135,8 @@ class DatasetRepo:
         if self._data_connection_id:
             from litdata.streaming.client import get_lightning_bucket_credentials
 
-            eff_force = force_refresh or (
-                self._store_creds_refresh_at is not None and time.monotonic() >= self._store_creds_refresh_at
-            )
+            _, cur_refresh_at, _ = self._store_state
+            eff_force = force_refresh or (cur_refresh_at is not None and time.monotonic() >= cur_refresh_at)
             creds, refresh_at, hard_expiry = get_lightning_bucket_credentials(
                 self._data_connection_id, force_refresh=eff_force
             )
@@ -204,42 +203,36 @@ class DatasetRepo:
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
-        state["_store"] = None
+        state["_store_state"] = (None, None, None)
         state["_store_pid"] = None
         state["_store_lock"] = None
-        state["_store_creds_refresh_at"] = None
-        state["_store_creds_hard_expiry"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
-        self._store = None
+        self._store_state = (None, None, None)
         self._store_pid = os.getpid()
         self._store_lock = threading.Lock()
-        self._store_creds_refresh_at = None
-        self._store_creds_hard_expiry = None
 
     def _get_store(self) -> Any:
         pid = os.getpid()
         if self._store_pid != pid or self._store_lock is None:
             # Post-fork child starts single-threaded; allocate a fresh lock to avoid inheriting a locked parent mutex.
             self._store_lock = threading.Lock()
-            self._store = None
+            self._store_state = (None, None, None)
             self._store_pid = pid
-            self._store_creds_refresh_at = None
-            self._store_creds_hard_expiry = None
 
         now_mono = time.monotonic()
-        store = self._store
-        refresh_at = self._store_creds_refresh_at
+        store, refresh_at, _ = self._store_state
         if store is not None and (refresh_at is None or now_mono < refresh_at):
             return store
 
         with self._store_lock:
             now_mono = time.monotonic()
-            needs_refresh = self._store_creds_refresh_at is not None and now_mono >= self._store_creds_refresh_at
-            if self._store is not None and not needs_refresh:
-                return self._store
+            store, refresh_at, hard_expiry = self._store_state
+            needs_refresh = refresh_at is not None and now_mono >= refresh_at
+            if store is not None and not needs_refresh:
+                return store
             try:
                 store_opts, new_refresh_at, new_hard_expiry = self._build_store_options(force_refresh=needs_refresh)
                 new_store = rs.Ldv2Store(
@@ -250,22 +243,16 @@ class DatasetRepo:
                     cache_block_size=self._cache_block_size,
                     cache_max_bytes=self._cache_max_bytes,
                 )
-                # Publish refresh timestamps BEFORE swapping `_store` so lock-free readers never see
-                # a newly built store paired with an expired refresh timestamp.
-                self._store_creds_hard_expiry = new_hard_expiry
-                self._store_creds_refresh_at = new_refresh_at
                 self._store_pid = pid
-                self._store = new_store
+                self._store_state = (new_store, new_refresh_at, new_hard_expiry)
+                return new_store
             except Exception as exc:
                 # Fall back to the existing store while its credentials are still valid if proactive refresh fails.
-                if self._store is not None and (
-                    self._store_creds_hard_expiry is None or now_mono < self._store_creds_hard_expiry - 30.0
-                ):
+                if store is not None and (hard_expiry is None or now_mono < hard_expiry - 30.0):
                     _LOGGER.warning("LDV2 credential refresh failed (%s); keeping active store briefly", exc)
-                    self._store_creds_refresh_at = now_mono + 30.0
-                    return self._store
+                    self._store_state = (store, now_mono + 30.0, hard_expiry)
+                    return store
                 raise
-            return self._store
 
     def _ensure_cas_verified(self) -> None:
         store = self._get_store()
@@ -356,7 +343,7 @@ class DatasetRepo:
             snap = self.snapshot(base)
         else:
             # Validate unqualified ref name unless it is a raw snapshot ID (`v00000001-<32hex>`).
-            is_snap_id = bool(_SNAPSHOT_ID_RE.match(base))
+            is_snap_id = bool(SNAPSHOT_ID_RE.match(base))
             if not is_snap_id:
                 validate_ref_name(base, kind="ref")
                 # Unqualified ref: probe branches/<base> and tags/<base> IN PARALLEL (1 RTT)!
@@ -569,6 +556,7 @@ class DatasetRepo:
                 author=author,
                 metadata=metadata,
                 key_id=key_id,
+                columnar_batches=columnar_batches,
             )
 
         existing_ref: tuple[dict[str, Any], dict[str, Any]] | None = None
@@ -804,6 +792,8 @@ class DatasetRepo:
 
     def log(self, ref: str = "main", *, limit: int = 20) -> list[Snapshot]:
         """Walks first-parent lineage (`parent_snapshot_ids[0]`) from `ref`."""
+        if limit <= 0:
+            return []
         cur = self.ref(ref)
         out = [cur]
         while len(out) < limit and cur.parent_ids:
@@ -857,9 +847,9 @@ class DatasetRepo:
                     rep.columns_renamed.append((ca["name"], cb["name"]))
                 if int(ca["logical_type_id"]) != int(cb["logical_type_id"]):
                     rep.columns_cast.append((cb["name"], int(ca["logical_type_id"]), int(cb["logical_type_id"])))
-                elif int(ca["logical_type_id"]) == TYPE_FIXED_TENSOR and int(ca.get("elem_dtype_id", 0)) != int(
-                    cb.get("elem_dtype_id", 0)
-                ):
+                elif int(ca["logical_type_id"]) in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) and int(
+                    ca.get("elem_dtype_id", 0)
+                ) != int(cb.get("elem_dtype_id", 0)):
                     rep.columns_cast.append(
                         (cb["name"], int(ca.get("elem_dtype_id", 0)), int(cb.get("elem_dtype_id", 0)))
                     )
@@ -903,9 +893,113 @@ class DatasetRepo:
 
     def verify(self, ref: str = "main", *, deep: bool = False) -> VerifyReport:
         """Verifies LDSM integrity/auth, BLAKE3-256 page hashes, sidecar bindings, and optionally every chunk."""
-        snap = self.ref(ref)
-        rep = VerifyReport(snapshot_id=snap.id, deep=deep)
+        qualifier, base, steps = parse_ref_expr(ref)
         store = self._get_store()
+        expected_crc32c: int | None = None
+        snap_id: str
+
+        if steps == 0:
+            if qualifier == "branch":
+                ref_doc, _ = self._read_branch_ref(base)
+                snap_id = str(ref_doc["snapshot_id"])
+                expected_crc32c = ref_doc.get("snapshot_crc32c")
+            elif qualifier == "tag":
+                ref_doc, _ = self._read_tag_ref(base)
+                snap_id = str(ref_doc["snapshot_id"])
+                expected_crc32c = ref_doc.get("snapshot_crc32c")
+            elif qualifier == "snapshot" or SNAPSHOT_ID_RE.match(base):
+                snap_id = base
+            else:
+                validate_ref_name(base, kind="ref")
+
+                def _probe(path: str) -> bytes | None:
+                    try:
+                        data, _ = store.get(path)
+                        return data
+                    except FileNotFoundError:
+                        return None
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_br = pool.submit(_probe, f"refs/branches/{base}")
+                    f_tg = pool.submit(_probe, f"refs/tags/{base}")
+                    b_raw, t_raw = f_br.result(), f_tg.result()
+
+                if b_raw is not None and t_raw is not None:
+                    raise AmbiguousRefError(
+                        f"Ref {base!r} matches both a branch and a tag; "
+                        f"disambiguate with 'branch:{base}' or 'tag:{base}'"
+                    )
+                if b_raw is not None:
+                    try:
+                        ref_doc = _validate_ref_doc(json.loads(b_raw.decode("utf-8")), "branch", base)
+                    except VerificationError:
+                        raise
+                    except Exception as exc:
+                        raise VerificationError(f"Corrupt branch ref refs/branches/{base}: {exc}") from exc
+                    snap_id = str(ref_doc["snapshot_id"])
+                    expected_crc32c = ref_doc.get("snapshot_crc32c")
+                elif t_raw is not None:
+                    try:
+                        ref_doc = _validate_ref_doc(json.loads(t_raw.decode("utf-8")), "tag", base)
+                    except VerificationError:
+                        raise
+                    except Exception as exc:
+                        raise VerificationError(f"Corrupt tag ref refs/tags/{base}: {exc}") from exc
+                    snap_id = str(ref_doc["snapshot_id"])
+                    expected_crc32c = ref_doc.get("snapshot_crc32c")
+                else:
+                    if "/" in base or ".." in base:
+                        raise RefNotFoundError(f"Ref {ref!r} not found in {self.uri!r}")
+                    try:
+                        store.head(f"snapshots/{base}.ldm")
+                    except FileNotFoundError as exc:
+                        raise RefNotFoundError(f"Ref {ref!r} not found in {self.uri!r}") from exc
+                    snap_id = base
+        else:
+            try:
+                resolved = self.ref(ref)
+            except (
+                AmbiguousRefError,
+                BranchNotFoundError,
+                RefNotFoundError,
+                SnapshotGarbageCollectedError,
+                SnapshotNotFoundError,
+                TagNotFoundError,
+                VerificationError,
+            ):
+                raise
+            except Exception as exc:
+                raise VerificationError(f"Failed to decode snapshot while resolving {ref!r}: {exc}") from exc
+            snap_id = resolved.id
+
+        if "/" in snap_id or ".." in snap_id:
+            raise VerificationError(f"Invalid snapshot_id {snap_id!r}")
+
+        store = self._get_store()
+        try:
+            raw_ldsm, _ = store.get(f"snapshots/{snap_id}.ldm")
+        except FileNotFoundError as exc:
+            if expected_crc32c is not None:
+                raise VerificationError(f"Missing snapshot manifest snapshots/{snap_id}.ldm for ref {ref!r}") from exc
+            raise SnapshotNotFoundError(f"Snapshot {snap_id!r} not found") from exc
+
+        if expected_crc32c is not None:
+            actual_crc32c = int(rs.ldv2_crc32c(raw_ldsm)) & 0xFFFFFFFF
+            if actual_crc32c != (int(expected_crc32c) & 0xFFFFFFFF):
+                raise VerificationError(
+                    f"CRC32C mismatch on snapshots/{snap_id}.ldm for ref {ref!r}: "
+                    f"expected {int(expected_crc32c) & 0xFFFFFFFF}, got {actual_crc32c}"
+                )
+
+        try:
+            snap_root = json.loads(rs.ldv2_decode_ldsm(raw_ldsm, self._dek_map, self._require_encryption))
+        except VerificationError:
+            raise
+        except Exception as exc:
+            raise VerificationError(f"Corrupt snapshot manifest snapshots/{snap_id}.ldm: {exc}") from exc
+
+        snap = Snapshot(self, snap_root)
+        rep = VerifyReport(snapshot_id=snap.id, deep=deep)
 
         num_pages = len(snap._root["base_pages"]["page_hashes"])
         base_entries_by_page: list[list[dict[str, Any]]] = []
@@ -918,10 +1012,15 @@ class DatasetRepo:
                 raise VerificationError(f"Missing base page pages/{h_hex}.ldm") from exc
             if rs.ldv2_blake3_256_hex(raw) != h_hex:
                 raise VerificationError(f"BLAKE3-256 mismatch on pages/{h_hex}.ldm")
-            kind, ej = rs.ldv2_decode_dir_page(raw)
+            try:
+                kind, ej = rs.ldv2_decode_dir_page(raw)
+                entries = json.loads(ej)
+            except VerificationError:
+                raise
+            except Exception as exc:
+                raise VerificationError(f"Corrupt base page pages/{h_hex}.ldm: {exc}") from exc
             if kind != "base":
                 raise VerificationError(f"Expected base page at pages/{h_hex}.ldm")
-            entries = json.loads(ej)
             base_entries_by_page.append(entries)
             rep.pages_checked += 1
             for ent in entries:
@@ -940,11 +1039,20 @@ class DatasetRepo:
                         store.head(c_path)
                 except FileNotFoundError as exc:
                     raise VerificationError(f"Missing chunk file {c_path}") from exc
+                except VerificationError:
+                    raise
+                except Exception as exc:
+                    raise VerificationError(f"Corrupt chunk file {c_path}: {exc}") from exc
                 rep.chunks_checked += 1
 
         for layer in snap._root.get("sidecar_layers", []):
             lname = layer["layer_name"]
-            for p_idx, h_bytes in enumerate(layer["sidecar_page_hashes"]):
+            sp_hashes = layer["sidecar_page_hashes"]
+            if len(sp_hashes) != num_pages:
+                raise VerificationError(
+                    f"Sidecar layer {lname!r} has {len(sp_hashes)} page hashes, expected {num_pages}"
+                )
+            for p_idx, h_bytes in enumerate(sp_hashes):
                 store = self._get_store()
                 h_hex = _uuid_list_to_hex(h_bytes)
                 if h_hex == _ZERO_HASH_HEX:
@@ -955,10 +1063,15 @@ class DatasetRepo:
                     raise VerificationError(f"Missing sidecar page sidecar_pages/{lname}/{h_hex}.ldm") from exc
                 if rs.ldv2_blake3_256_hex(raw) != h_hex:
                     raise VerificationError(f"BLAKE3-256 mismatch on sidecar_pages/{lname}/{h_hex}.ldm")
-                kind, sj = rs.ldv2_decode_dir_page(raw)
+                try:
+                    kind, sj = rs.ldv2_decode_dir_page(raw)
+                    slots = json.loads(sj)
+                except VerificationError:
+                    raise
+                except Exception as exc:
+                    raise VerificationError(f"Corrupt sidecar page sidecar_pages/{lname}/{h_hex}.ldm: {exc}") from exc
                 if kind != "sidecar":
                     raise VerificationError(f"Expected sidecar page at sidecar_pages/{lname}/{h_hex}.ldm")
-                slots = json.loads(sj)
                 rep.sidecar_pages_checked += 1
                 base_entries = base_entries_by_page[p_idx]
                 if len(slots) != len(base_entries):
@@ -990,11 +1103,20 @@ class DatasetRepo:
                             store.head(s_path)
                     except FileNotFoundError as exc:
                         raise VerificationError(f"Missing sidecar chunk {s_path}") from exc
+                    except VerificationError:
+                        raise
+                    except Exception as exc:
+                        raise VerificationError(f"Corrupt sidecar chunk {s_path}: {exc}") from exc
                     rep.sidecar_chunks_checked += 1
 
         for view in snap._root.get("selection_views", []):
             vname = view["view_name"]
-            for p_idx, h_bytes in enumerate(view["view_page_hashes"]):
+            vp_hashes = view["view_page_hashes"]
+            if len(vp_hashes) != num_pages:
+                raise VerificationError(
+                    f"Selection view {vname!r} has {len(vp_hashes)} page hashes, expected {num_pages}"
+                )
+            for p_idx, h_bytes in enumerate(vp_hashes):
                 store = self._get_store()
                 h_hex = _uuid_list_to_hex(h_bytes)
                 if h_hex == _ZERO_HASH_HEX:
@@ -1006,7 +1128,12 @@ class DatasetRepo:
                 if rs.ldv2_blake3_256_hex(raw) != h_hex:
                     raise VerificationError(f"BLAKE3-256 mismatch on selections/{vname}/{h_hex}.lds")
                 base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in base_entries_by_page[p_idx]}
-                rs.ldv2_decode_ldsv_page(raw, base_rows)
+                try:
+                    rs.ldv2_decode_ldsv_page(raw, base_rows)
+                except VerificationError:
+                    raise
+                except Exception as exc:
+                    raise VerificationError(f"Corrupt view page selections/{vname}/{h_hex}.lds: {exc}") from exc
                 rep.view_pages_checked += 1
 
         return rep
@@ -1046,6 +1173,7 @@ class DatasetRepo:
         codecs: dict[str, tuple[int, int]] | None,
         key_id: int | None,
         columnar_batches: bool = False,
+        nullable_cols: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, list[str]]:
         enc_key_id = key_id if key_id is not None else self._default_key_id
         dek = self._dek_map[enc_key_id] if (enc_key_id and self._dek_map) else None
@@ -1057,53 +1185,90 @@ class DatasetRepo:
         total_rows = 0
         inferred_col_ids = dict(col_ids) if col_ids is not None else None
         fixed_col_ids = col_ids is not None
+        allowed_missing_cols: set[str] = set(nullable_cols) if nullable_cols is not None else set()
         max_rows = chunk_size if chunk_size is not None else 100_000
-        store = self._get_store()
-        has_fused_put = hasattr(store, "write_and_put_chunk")
-        async_upload = not store.is_local()
         env_w = os.environ.get("LITDATA_LDV2_WRITE_WORKERS", "").strip()
         write_workers = int(env_w) if env_w.isdigit() and int(env_w) >= 1 else min(8, max(1, os.cpu_count() or 1))
+        used_stores_lock = threading.Lock()
+        used_stores: list[Any] = []
+        used_store_ids: set[int] = set()
 
-        def _register_keys(batch_or_rows: Any) -> dict[str, int]:
+        def _track_store(st: Any) -> Any:
+            sid = id(st)
+            with used_stores_lock:
+                if sid not in used_store_ids:
+                    used_store_ids.add(sid)
+                    used_stores.append(st)
+            return st
+
+        def _prepare_batch(batch_or_rows: Any) -> tuple[Any, dict[str, int]]:
             nonlocal inferred_col_ids
+            is_dict = isinstance(batch_or_rows, dict)
             batch_keys = (
-                list(batch_or_rows.keys())
-                if isinstance(batch_or_rows, dict)
-                else list(dict.fromkeys(k for r in batch_or_rows for k in r))
+                list(batch_or_rows.keys()) if is_dict else list(dict.fromkeys(k for r in batch_or_rows for k in r))
             )
             if inferred_col_ids is None:
                 inferred_col_ids = {k: i for i, k in enumerate(batch_keys)}
-            elif not fixed_col_ids:
-                for k in batch_keys:
-                    if k not in inferred_col_ids:
-                        inferred_col_ids[k] = len(inferred_col_ids)
             else:
                 unknown = set(batch_keys) - set(inferred_col_ids.keys())
                 if unknown:
-                    raise SchemaEvolutionError(f"Appended records contain unknown column(s): {sorted(unknown)}")
-            return dict(inferred_col_ids)
+                    if fixed_col_ids:
+                        raise SchemaEvolutionError(f"Appended records contain unknown column(s): {sorted(unknown)}")
+                    raise SchemaEvolutionError(
+                        f"Subsequent chunk introduced column(s) absent from earlier chunks: {sorted(unknown)}"
+                    )
+                missing = [k for k in inferred_col_ids if k not in batch_keys]
+                if missing:
+                    if fixed_col_ids:
+                        missing_required = [k for k in missing if k not in allowed_missing_cols]
+                        if missing_required:
+                            raise SchemaEvolutionError(
+                                f"Appended records are missing required base column(s): {sorted(missing_required)}"
+                            )
+                    # Pad missing optional/nullable columns with None so every committed chunk contains
+                    # every declared schema column (and schema merge marks them nullable).
+                    if is_dict:
+                        nrows_b = len(batch_or_rows[batch_keys[0]]) if batch_keys else 0
+                        padded_dict = dict(batch_or_rows)
+                        for mk in missing:
+                            padded_dict[mk] = [None] * nrows_b
+                        batch_or_rows = padded_dict
+                    else:
+                        nrows_b = len(batch_or_rows)
+                        padded_cols: dict[str, list[Any]] = {
+                            k: [r.get(k) for r in batch_or_rows] for k in inferred_col_ids
+                        }
+                        for mk in missing:
+                            padded_cols[mk] = [None] * nrows_b
+                        batch_or_rows = padded_cols
+            return batch_or_rows, dict(inferred_col_ids)
 
         def _encode_and_put(
             batch_or_rows: Any, col_ids_snap: dict[str, int]
         ) -> tuple[int, list[dict[str, Any]], dict[str, Any]]:
             nrows, rust_cols, sdescs = infer_and_pack_columns(batch_or_rows, col_ids_snap, codecs=codecs)
+            if nrows == 0:
+                return 0, [], {}
             chunk_uuid = uuid.uuid4().hex
             w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": chunk_uuid}
             if enc_key_id is not None:
                 w_opts["key_id"] = enc_key_id
             chunk_rel = f"chunks/{chunk_uuid[:2]}/{chunk_uuid}.ld2"
-            if has_fused_put:
-                dir_json = store.write_and_put_chunk(
-                    chunk_rel, rust_cols, json.dumps(w_opts), dek, async_upload=async_upload
+            cur_store = _track_store(self._get_store())
+            if hasattr(cur_store, "write_and_put_chunk"):
+                dir_json = cur_store.write_and_put_chunk(
+                    chunk_rel, rust_cols, json.dumps(w_opts), dek, async_upload=not cur_store.is_local()
                 )
             else:
                 c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
-                store.put(chunk_rel, c_bytes, False)
+                cur_store.put(chunk_rel, c_bytes, False)
             return nrows, sdescs, json.loads(dir_json)
 
         def _record_result(res: tuple[int, list[dict[str, Any]], dict[str, Any]]) -> None:
             nonlocal schema_descs, total_rows
             nrows, sdescs, entry = res
+            if nrows == 0:
+                return
             schema_descs = _merge_schema_descs(schema_descs or None, sdescs)
             dir_entries.append(entry)
             total_rows += nrows
@@ -1114,13 +1279,21 @@ class DatasetRepo:
 
         def _submit_batch(batch_or_rows: Any) -> None:
             nonlocal pool, first_pending
-            col_ids_snap = _register_keys(batch_or_rows)
+            if isinstance(batch_or_rows, dict):
+                if not batch_or_rows:
+                    return
+                first_col = next(iter(batch_or_rows.values()))
+                if hasattr(first_col, "__len__") and len(first_col) == 0:
+                    return
+            elif not batch_or_rows:
+                return
+            prepared_batch, col_ids_snap = _prepare_batch(batch_or_rows)
             if write_workers <= 1:
-                _record_result(_encode_and_put(batch_or_rows, col_ids_snap))
+                _record_result(_encode_and_put(prepared_batch, col_ids_snap))
                 return
             if pool is None:
                 if first_pending is None:
-                    first_pending = (batch_or_rows, col_ids_snap)
+                    first_pending = (prepared_batch, col_ids_snap)
                     return
                 pool = ThreadPoolExecutor(max_workers=write_workers)
                 b0, c0 = first_pending
@@ -1128,8 +1301,9 @@ class DatasetRepo:
                 inflight.append(pool.submit(_encode_and_put, b0, c0))
             while len(inflight) >= write_workers:
                 _record_result(inflight.popleft().result())
-            inflight.append(pool.submit(_encode_and_put, batch_or_rows, col_ids_snap))
+            inflight.append(pool.submit(_encode_and_put, prepared_batch, col_ids_snap))
 
+        had_error = False
         try:
             if columnar_batches:
                 for batch in records:
@@ -1155,12 +1329,20 @@ class DatasetRepo:
                 _record_result(_encode_and_put(b0, c0))
             while inflight:
                 _record_result(inflight.popleft().result())
+        except BaseException:
+            had_error = True
+            raise
         finally:
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
+            for st in used_stores:
+                if hasattr(st, "flush_uploads"):
+                    if had_error:
+                        with contextlib.suppress(Exception):
+                            st.flush_uploads()
+                    else:
+                        st.flush_uploads()
 
-        if hasattr(store, "flush_uploads"):
-            store.flush_uploads()
         return dir_entries, schema_descs, total_rows, []
 
     def _pack_and_upload_base_pages(
@@ -1302,12 +1484,17 @@ class DatasetRepo:
                 continue
             out[s.id] = (d, s)
             for pid in s.parent_ids:
+                if pid in out:
+                    if out[pid][1].seq >= s.seq:
+                        raise VerificationError(
+                            f"Snapshot DAG cycle: {s.id} (seq={s.seq}) -> {pid} (seq={out[pid][1].seq})"
+                        )
+                    continue
                 try:
                     ps = self.snapshot(pid)
                     if ps.seq >= s.seq:
                         raise VerificationError(f"Snapshot DAG cycle: {s.id} (seq={s.seq}) -> {pid} (seq={ps.seq})")
-                    if pid not in out:
-                        queue.append((ps, d + 1))
+                    queue.append((ps, d + 1))
                 except SnapshotNotFoundError:
                     continue
         return out

@@ -1,8 +1,11 @@
 # Copyright The Lightning AI team.
 # Licensed under the Apache License, Version 2.0 (the "License");
-"""LDV2 Storage & Data-Delivery Engine (`ld.DatasetRepo`, `ld.col`, & Contract 1–3 APIs)."""
+"""LDV2 Storage & Data-Delivery Engine (`ld.DatasetRepo`, `ld.col`)."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from litdata.ldv2.stream import Ldv2StreamingDataset
 
 from litdata.ldv2.exceptions import (
     AmbiguousMergeBaseError,
@@ -93,11 +96,10 @@ __all__ = [
 
 def __getattr__(name: str) -> Any:
     if name == "Ldv2StreamingDataset":
-        from litdata.ldv2 import repo as _repo_mod
+        from litdata.ldv2.stream import Ldv2StreamingDataset
 
-        cls = _repo_mod.Ldv2StreamingDataset
-        globals()["Ldv2StreamingDataset"] = cls
-        return cls
+        globals()["Ldv2StreamingDataset"] = Ldv2StreamingDataset
+        return Ldv2StreamingDataset
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

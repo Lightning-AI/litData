@@ -1,4 +1,4 @@
-//! `_litdata_rs`: Optional GIL-free Rust acceleration layer for `Lightning-AI/litData`.
+//! `litdata._litdata_rs`: GIL-free Rust storage and acceleration engine bundled in `Lightning-AI/litdata`.
 //!
 //! Exports:
 //! - Component #1 (`chunk_reader`): `ChunkReader`, `read_tokens_batch_into`, `read_tokens_batch`,
@@ -29,7 +29,7 @@ mod py_module {
 
     #[pyfunction]
     fn rayon_num_threads() -> usize {
-        rayon::current_num_threads()
+        crate::ldv2::ldv2_rayon_pool().current_num_threads()
     }
 
     #[pymodule(name = "_litdata_rs", gil_used = false)]

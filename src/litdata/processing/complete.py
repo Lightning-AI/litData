@@ -29,7 +29,7 @@ def is_complete_dataset(input_dir: str | os.PathLike[str] | Any) -> bool:
     return is_complete_dataset_dir(input_dir)
 
 
-def complete_dataset(input_dir: str) -> str:
+def complete_dataset(input_dir: str, *, run_id: str | None = None) -> str:
     """Merge worker/node index shards into ``index.json`` if needed.
 
     ``optimize()`` already does this. Use this when you write chunks yourself
@@ -53,7 +53,7 @@ def complete_dataset(input_dir: str) -> str:
             output_dir=Dir(path=input_dir),
             cache_dir=input_dir,
             mode=None,
-            run_id=None,
+            run_id=run_id,
             message="litdata.complete_dataset",
         )
         if summary.get("snapshot_id") is not None:

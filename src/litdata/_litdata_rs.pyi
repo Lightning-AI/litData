@@ -11,12 +11,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PEP 484 type stubs for the compiled ``_litdata_rs`` PyO3 extension module."""
+"""PEP 484 type stubs for the compiled ``litdata._litdata_rs`` PyO3 extension module."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
+
+_PytreeColumn = (
+    tuple[Literal["int", "float", "bool", "bytes", "raw", "str", "ragged_tensor", "ragged_numpy"], Any]
+    | tuple[Literal["uniform_tensor", "uniform_numpy"], int, tuple[int, ...], bytearray]
+)
 
 class Ldv2CasConflictError(Exception): ...
 
@@ -63,7 +68,7 @@ class ChunkReader:
         sample_zstd: bool = False,
         expect_framed: bool = False,
         expected_num_items: int | None = None,
-    ) -> list[tuple[str, Any]] | None: ...
+    ) -> list[_PytreeColumn] | None: ...
     def read_pytree_batch_into(
         self,
         path: str,
@@ -110,15 +115,15 @@ class ChunkReaderV2:
     def verify(self, deep: bool) -> None: ...
     def read_column(self, name: str) -> dict[str, Any]: ...
     def read_columns(self, names: Sequence[str], fast_py: bool = False) -> list[dict[str, Any]]: ...
-    def take_column_rows(self, name: str, row_indices: Sequence[int]) -> dict[str, Any]: ...
+    def take_column_rows(self, name: str, row_indices: Any) -> dict[str, Any]: ...
     def take_columns_rows(
-        self, names: Sequence[str], row_indices: Sequence[int], fast_py: bool = False
+        self, names: Sequence[str], row_indices: Any, fast_py: bool = False
     ) -> list[dict[str, Any]]: ...
-    def take_fixed_bytes_batch(self, name: str, row_indices: Sequence[int]) -> bytearray | None: ...
+    def take_fixed_bytes_batch(self, name: str, row_indices: Any) -> bytearray | None: ...
     def take_fixed_bytes_into(
         self,
         name: str,
-        row_indices: Sequence[int],
+        row_indices: Any,
         dst_buf: Any,
         dst_row_offset: int = 0,
         expected_row_bytes: int | None = None,
@@ -126,25 +131,25 @@ class ChunkReaderV2:
     def take_fixed_columns_into(
         self,
         col_names: Sequence[str],
-        row_indices: Sequence[int],
+        row_indices: Any,
         dst_bufs: Sequence[Any],
         dst_row_offset: int = 0,
         expected_row_bytes: Sequence[int] | None = None,
     ) -> bool: ...
     def column_total_elements(self, name: str) -> int | None: ...
-    def column_rows_elements(self, name: str, row_indices: Sequence[int]) -> int | None: ...
-    def take_bytes_slices(self, name: str, row_indices: Sequence[int]) -> list[Ldv2BufferSlice] | None: ...
+    def column_rows_elements(self, name: str, row_indices: Any) -> int | None: ...
+    def take_bytes_slices(self, name: str, row_indices: Any) -> list[Ldv2BufferSlice] | None: ...
     def take_bytes_slices_and_i32(
         self,
         bytes_col: str,
         i32_col: str,
-        row_indices: Sequence[int],
+        row_indices: Any,
     ) -> tuple[list[Ldv2BufferSlice], list[int]] | None: ...
     def take_bytes_slices_and_i32_into(
         self,
         bytes_col: str,
         i32_col: str,
-        row_indices: Sequence[int],
+        row_indices: Any,
         dst_lbl_buf: Any,
         dst_row_offset: int = 0,
         label_itemsize: int = 8,
@@ -153,7 +158,7 @@ class ChunkReaderV2:
         self,
         bytes_col: str,
         i32_col: str,
-        row_indices: Sequence[int],
+        row_indices: Any,
         dst_ptrs_buf: Any,
         dst_lens_buf: Any,
         dst_lbl_buf: Any,
@@ -166,7 +171,7 @@ class ChunkReaderV2:
         id_col: str,
         text_col: str,
         images_col: str,
-        row_indices: Sequence[int],
+        row_indices: Any,
         copy_bytes: bool = False,
         chunk_mv: memoryview | None = None,
     ) -> list[dict[str, Any]] | None: ...
@@ -174,7 +179,7 @@ class ChunkReaderV2:
         self,
         str_cols: Sequence[str],
         i64_cols: Sequence[str],
-        row_indices: Sequence[int],
+        row_indices: Any,
     ) -> list[dict[str, Any]] | None: ...
 
 class Ldv2Store:
@@ -259,7 +264,7 @@ class Ldv2Store:
     def write_and_put_chunk(
         self,
         rel_path: str,
-        columns: Sequence[dict[str, Any]],
+        columns: list[dict[str, Any]],
         opts_json: str,
         dek: bytes | None = None,
         async_upload: bool = False,
@@ -285,7 +290,18 @@ class Ldv2Prefetcher:
 
 class RustSequencePacker:
     seq_len: int
-    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __init__(
+        self,
+        seq_len: int,
+        *,
+        strategy: str = "wrap",
+        pad_token_id: int = 0,
+        eos_token_id: int | None = None,
+        num_bins: int = 16,
+        drop_remainder: bool = False,
+        truncate_long: bool = False,
+        homogeneity: str = "none",
+    ) -> None: ...
     def active_tags(self) -> list[int]: ...
     def clear(self) -> None: ...
     def flush_lane(self, lane_id: int = 0, *, is_lane_end: bool = True) -> list[Any]: ...
@@ -323,7 +339,7 @@ def read_pytree_items(
     sample_zstd: bool = False,
     expect_framed: bool = False,
     expected_num_items: int | None = None,
-) -> list[tuple[str, Any]] | None: ...
+) -> list[_PytreeColumn] | None: ...
 def read_pytree_batch_into(
     path: str,
     item_indices: Sequence[int],
@@ -339,8 +355,12 @@ def read_pytree_batch_into(
 ) -> bool: ...
 def feistel_permute(idx: int, n: int, seed: int) -> int: ...
 def feistel_permute_inverse(val: int, n: int, seed: int) -> int: ...
-def feistel_permute_batch(indices: Any, n: int, seed: int, out: Any = None, inverse: bool = False) -> Any: ...
-def feistel_permute_range(start: int, count: int, n: int, seed: int, out: Any = None, inverse: bool = False) -> Any: ...
+def feistel_permute_batch(
+    indices: Any, n: int, seed: int, out: Any = None, inverse: bool = False
+) -> bytearray | None: ...
+def feistel_permute_range(
+    start: int, count: int, n: int, seed: int, out: Any = None, inverse: bool = False
+) -> bytearray | None: ...
 def read_tar_entries_parallel(tar_paths: Sequence[str]) -> list[tuple[str, bytes]]: ...
 def write_chunks_from_files(
     file_paths: Sequence[str],
@@ -366,13 +386,13 @@ def write_chunks_from_tar(
     rank: int = 0,
 ) -> dict[str, Any]: ...
 def ldv2_write_chunk(
-    columns: Sequence[dict[str, Any]],
+    columns: list[dict[str, Any]],
     options_json: str,
     dek: bytes | None = None,
 ) -> tuple[bytes, str]: ...
 def ldv2_write_chunk_file(
     path: str,
-    columns: Sequence[dict[str, Any]],
+    columns: list[dict[str, Any]],
     options_json: str,
     dek: bytes | None = None,
 ) -> str: ...
@@ -421,20 +441,20 @@ def ldv2_zone_map_can_prune(
     min_bytes: bytes,
     max_bytes: bytes,
     op: str,
-    value: int | float,
+    value: int | float | None,
     negated: bool,
 ) -> bool: ...
 def nested_dumps(obj: Any) -> bytes: ...
 def nested_loads(data: Any) -> Any: ...
-def nested_dumps_batch(items: Sequence[Any]) -> list[bytes]: ...
-def nested_loads_batch(items: Sequence[Any]) -> list[Any]: ...
+def nested_dumps_batch(items: list[Any]) -> list[bytes]: ...
+def nested_loads_batch(items: list[Any]) -> list[Any]: ...
 def jpeg_has_exif_app1(data: Any) -> bool: ...
 def jpeg_exif_orientation(data: Any) -> int: ...
 def estimate_jpeg_quality(data: Any) -> int | None: ...
 def decode_jpeg_chw(data: Any) -> tuple[bytearray, int, int]: ...
 def decode_jpeg_hwc(data: Any) -> tuple[bytearray, int, int]: ...
-def decode_jpeg_array_chw(data: Any) -> Any: ...
-def decode_jpeg_batch_chw(items: Sequence[Any]) -> list[tuple[bytearray, int, int]]: ...
+def decode_jpeg_array_chw(data: Any) -> list[tuple[bytearray, int, int]]: ...
+def decode_jpeg_batch_chw(items: list[Any]) -> list[tuple[bytearray, int, int]]: ...
 def graph_pack_v3(fields: Sequence[tuple[str, int, Any]]) -> bytes: ...
 def graph_unpack(data: Any) -> list[tuple[str, int, bytes]]: ...
 def parse_tensor_header(data: Any) -> tuple[int, list[int], int]: ...

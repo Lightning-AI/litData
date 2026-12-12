@@ -100,7 +100,6 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           test -n "${TORCH_SPEC}" || { echo "::error::TORCH_SPEC is empty, the torch-support job exported no spec"; exit 1; }
-          uv pip install -U lightning-sdk
           uv pip install -r requirements.txt -r requirements/extras.txt -r requirements/test.txt "torch==${TORCH_SPEC}" "maturin>=1.7,<2.0" -U -q
           maturin develop --release
           uv pip list
@@ -114,8 +113,12 @@ jobs:
 
       - name: Run tests in parallel
         run: |
+          PYTEST_WORKERS=4
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            PYTEST_WORKERS=2
+          fi
           pytest tests \
-              -n 4 --cov=litdata --durations=0 --timeout=120 --capture=no --verbose
+              -n "${PYTEST_WORKERS}" --cov=litdata --durations=25 --timeout=120 --timeout-method=thread --capture=no --verbose
 
       - name: Statistics
         continue-on-error: true

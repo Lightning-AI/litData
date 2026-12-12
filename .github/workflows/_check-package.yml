@@ -106,13 +106,29 @@ jobs:
         run: |
           uv venv --python "${{ matrix.python-version }}" .pkg-check-venv
           if [ "${{ runner.os }}" = "Windows" ]; then
-            VENV_PY="${PWD}/.pkg-check-venv/Scripts/python.exe"
+            VENV_PY="$(python -c 'import os; print(os.path.abspath(".pkg-check-venv/Scripts/python.exe").replace("\\", "/"))')"
+            VENV_CLI="$(python -c 'import os; print(os.path.abspath(".pkg-check-venv/Scripts/litdata.exe").replace("\\", "/"))')"
           else
-            VENV_PY="${PWD}/.pkg-check-venv/bin/python"
+            VENV_PY="$(python -c 'import os; print(os.path.abspath(".pkg-check-venv/bin/python"))')"
+            VENV_CLI="$(python -c 'import os; print(os.path.abspath(".pkg-check-venv/bin/litdata"))')"
           fi
           uv pip install --python "${VENV_PY}" dist/litdata-*.whl
           cd "${RUNNER_TEMP}"
+          "${VENV_CLI}" --help >/dev/null
+          "${VENV_CLI}" repo --help >/dev/null
           "${VENV_PY}" - <<'PY'
+          import sys
+          import litdata.__main__ as cli_main
+
+          sys.argv = ["litdata", "repo", "--help"]
+          try:
+              cli_main.app()
+          except SystemExit as exc:
+              assert exc.code in (0, None), f"Unexpected exit code from litdata repo --help: {exc.code}"
+          assert "torch" not in sys.modules, "Expected litdata repo --help not to import torch"
+          PY
+          "${VENV_PY}" - <<'PY'
+          from pathlib import Path
           import litdata
           import litdata._litdata_rs as rs
           from litdata import DatasetRepo, StreamingDataset, optimize
@@ -122,6 +138,11 @@ jobs:
           assert get_rust_module() is rs
           assert litdata.__version__ == rs.version(), f"{litdata.__version__} != {rs.version()}"
           assert DatasetRepo is not None and StreamingDataset is not None and optimize is not None
+          pkg_root = Path(litdata.__file__).resolve().parent
+          assert (pkg_root / "_litdata_rs.pyi").is_file(), f"Missing _litdata_rs.pyi in {pkg_root}"
+          assert (pkg_root / "streaming" / "_fused_jpeg.cpp").is_file(), (
+              f"Missing streaming/_fused_jpeg.cpp in {pkg_root}"
+          )
           print("Unified litdata wheel smoke test PASSED:", litdata.__version__, rs.__file__)
           PY
 

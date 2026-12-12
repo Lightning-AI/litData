@@ -1,5 +1,5 @@
 //! Domain-separated `AES-256-GCM`, `HKDF-SHA256`, `FooterAuthTag`, and `LDSMAuthTag`
-//! cryptography matching Contract 1 §4.2 and Contract 2 §4.1 Rev 9.
+//! cryptography matching Contract 1 §4.2 and Contract 2 §4.1 Rev 10.
 
 use std::collections::HashMap;
 use std::fmt;

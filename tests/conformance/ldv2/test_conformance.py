@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import struct
 from pathlib import Path
 from typing import Any
@@ -293,8 +294,11 @@ def test_contract1_exact_1008b_worked_example_and_golden() -> None:
     # Check against checked-in golden fixture
     GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
     golden_1008 = GOLDEN_DIR / "contract1_worked_1008b.ld2"
-    if not golden_1008.exists():
+    if os.environ.get("LITDATA_UPDATE_GOLDENS") == "1":
         golden_1008.write_bytes(chunk_bytes)
+    assert golden_1008.exists(), (
+        f"Missing golden fixture {golden_1008}. Run with LITDATA_UPDATE_GOLDENS=1 to regenerate."
+    )
     assert golden_1008.read_bytes() == chunk_bytes, "Golden 1008-byte .ld2 fixture diverged!"
 
     # Independent pure-Python verification!
@@ -331,8 +335,9 @@ def test_contract1_encrypted_chunk_independent_hmac_and_golden() -> None:
 
     GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
     golden_enc = GOLDEN_DIR / "contract1_encrypted_k7.ld2"
-    if not golden_enc.exists():
+    if os.environ.get("LITDATA_UPDATE_GOLDENS") == "1":
         golden_enc.write_bytes(chunk_bytes)
+    assert golden_enc.exists(), f"Missing golden fixture {golden_enc}. Run with LITDATA_UPDATE_GOLDENS=1 to regenerate."
     assert golden_enc.read_bytes() == chunk_bytes
 
     # Pure-Python HKDF + HMAC-SHA256 verification of FooterAuthTag!

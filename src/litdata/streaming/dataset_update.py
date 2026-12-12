@@ -11,11 +11,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""In-place keyed updates for optimized LitData datasets.
+"""In-place keyed updates for optimized LitData datasets (v1 and LDV2).
 
 Requires a ``keys/`` sidecar (``keys/shard-*.parquet``) produced by
 ``optimize(..., key_fn=...)`` or ``build_keys_index``.
-Only local dataset directories are supported in v1.
+Currently supports local dataset directories (including ``lightning_storage`` FUSE paths).
 """
 
 from __future__ import annotations
@@ -48,7 +48,13 @@ _CHUNK_NAME_RE = re.compile(
 )
 
 
-def dataset_update(input_dir: str) -> DatasetUpdate:
+def dataset_update(
+    input_dir: str,
+    *,
+    encryption: Any | None = None,
+    dek_map: dict[int, bytes] | None = None,
+    storage_options: dict[str, Any] | None = None,
+) -> DatasetUpdate:
     """Open a keyed update session for an optimized dataset.
 
     Example::
@@ -57,7 +63,12 @@ def dataset_update(input_dir: str) -> DatasetUpdate:
             update["sample-id"] = {"x": 1, "y": 2}
             update.commit()
     """
-    return DatasetUpdate(input_dir)
+    return DatasetUpdate(
+        input_dir,
+        encryption=encryption,
+        dek_map=dek_map,
+        storage_options=storage_options,
+    )
 
 
 class DatasetUpdate:
@@ -68,7 +79,14 @@ class DatasetUpdate:
     After a successful commit, the session is closed for further writes.
     """
 
-    def __init__(self, input_dir: str) -> None:
+    def __init__(
+        self,
+        input_dir: str,
+        *,
+        encryption: Any | None = None,
+        dek_map: dict[int, bytes] | None = None,
+        storage_options: dict[str, Any] | None = None,
+    ) -> None:
         resolved = _resolve_dir(input_dir)
         # Studio ``lightning_storage`` paths often resolve with both a local FUSE
         # ``path`` and a remote ``url``. Prefer the local path so commits write
@@ -83,9 +101,12 @@ class DatasetUpdate:
             raise FileNotFoundError(f"Dataset directory not found: {input_dir}")
 
         self._dir = resolved.path
+        self._encryption = encryption
+        self._dek_map = dict(dek_map) if dek_map is not None else None
+        self._storage_options = dict(storage_options) if storage_options is not None else None
         from litdata.streaming.backend import detect_dataset_format
 
-        detected_fmt, _ = detect_dataset_format(self._dir)
+        detected_fmt, _ = detect_dataset_format(self._dir, storage_options=self._storage_options)
         self._is_v2 = detected_fmt == "v2"
         self._index: dict[str, Any] = {}
         self._v2_repo: Any = None
@@ -96,13 +117,13 @@ class DatasetUpdate:
             index_path = os.path.join(self._dir, _INDEX_FILENAME)
             if not os.path.isfile(index_path):
                 raise FileNotFoundError(f"Missing {_INDEX_FILENAME} in {self._dir}. Did you run optimize()?")
-        if not has_keys_index(self._dir):
+        if not has_keys_index(self._dir, storage_options=self._storage_options):
             raise FileNotFoundError(
                 f"Missing {_KEYS_DIRNAME}/ key index in {self._dir}. "
                 "Re-run optimize(..., key_fn=...) or call build_keys_index(dir, key_fn)."
             )
 
-        self._key_index = KeyIndex(self._dir)
+        self._key_index = KeyIndex(self._dir, storage_options=self._storage_options)
         self._pending: dict[str | int, Any] = {}
         self._entered = False
         self._committed = False
@@ -112,8 +133,24 @@ class DatasetUpdate:
         start = 0
         if self._is_v2:
             from litdata.ldv2.repo import DatasetRepo
+            from litdata.ldv2.types import extract_v2_dek_map
 
-            self._v2_repo = DatasetRepo(self._dir)
+            eff_dek_map: dict[int, bytes] | None = dict(self._dek_map) if self._dek_map is not None else None
+            default_key_id: int | None = None
+            if self._encryption is not None:
+                enc_map, enc_key_id = extract_v2_dek_map(self._encryption)
+                if enc_map:
+                    eff_dek_map = {**enc_map, **(eff_dek_map or {})}
+                    default_key_id = enc_key_id
+            elif eff_dek_map:
+                default_key_id = max(eff_dek_map)
+
+            self._v2_repo = DatasetRepo(
+                self._dir,
+                storage_options=self._storage_options,
+                dek_map=eff_dek_map,
+                default_key_id=default_key_id,
+            )
             self._v2_snap = self._v2_repo.branch("main").snapshot()
             num_pages = len(self._v2_snap._root["base_pages"]["page_hashes"])
             for p_idx in range(num_pages):
@@ -232,9 +269,11 @@ class DatasetUpdate:
             raise NotImplementedError("dataset_update() does not yet support LDV2 datasets with sidecar layers.")
         if snap._root.get("selection_views"):
             raise NotImplementedError("dataset_update() does not yet support LDV2 datasets with selection views.")
+        if int(snap._root.get("meta", {}).get("total_deleted_rows", 0)) > 0:
+            raise NotImplementedError("dataset_update() does not yet support LDV2 datasets with deleted rows.")
 
         enc_key_id = repo._default_key_id
-        enc_dek = repo._dek_map.get(enc_key_id) if enc_key_id is not None else None
+        enc_dek = repo._dek_map.get(enc_key_id) if (enc_key_id is not None and repo._dek_map) else None
 
         active_cols = snap._active_columns_by_name()
         res_map = snap._resolution_by_logical_id()
@@ -280,38 +319,39 @@ class DatasetUpdate:
                     nrows, rust_cols, sdescs = infer_and_pack_columns(packed_batch, col_ids)
                     for sd in sdescs:
                         bc = base_cols[sd["name"]]
-                        b_tid = int(bc["logical_type_id"])
-                        i_tid = int(sd["logical_type_id"])
-                        if (
-                            b_tid == TYPE_FIXED_TENSOR
-                            and i_tid == TYPE_FIXED_TENSOR
-                            and int(bc["elem_dtype_id"]) == int(sd["elem_dtype_id"])
-                            and list(bc.get("shape", [])) != list(sd.get("shape", []))
-                        ):
-                            b_shape = list(bc.get("shape", []))
-                            s_shape = list(sd.get("shape", []))
-                            if len(b_shape) != len(s_shape):
-                                raise ValueError(
-                                    f"Updated sample column {sd['name']!r} rank mismatch "
-                                    f"(expected ndim={len(b_shape)}, got {len(s_shape)})."
-                                )
-                            for rc in new_root["schema"]["columns"]:
-                                if rc["name"] == sd["name"]:
-                                    rc["logical_type_id"] = TYPE_VAR_TENSOR
-                                    rc["shape"] = [0] * len(b_shape)
-                        elif {b_tid, i_tid} == {TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR} and int(bc["elem_dtype_id"]) == int(
-                            sd["elem_dtype_id"]
-                        ):
-                            if b_tid == TYPE_FIXED_TENSOR and i_tid == TYPE_VAR_TENSOR:
+                        if not sd.get("_all_null"):
+                            b_tid = int(bc["logical_type_id"])
+                            i_tid = int(sd["logical_type_id"])
+                            if (
+                                b_tid == TYPE_FIXED_TENSOR
+                                and i_tid == TYPE_FIXED_TENSOR
+                                and int(bc["elem_dtype_id"]) == int(sd["elem_dtype_id"])
+                                and list(bc.get("shape", [])) != list(sd.get("shape", []))
+                            ):
+                                b_shape = list(bc.get("shape", []))
+                                s_shape = list(sd.get("shape", []))
+                                if len(b_shape) != len(s_shape):
+                                    raise ValueError(
+                                        f"Updated sample column {sd['name']!r} rank mismatch "
+                                        f"(expected ndim={len(b_shape)}, got {len(s_shape)})."
+                                    )
                                 for rc in new_root["schema"]["columns"]:
                                     if rc["name"] == sd["name"]:
                                         rc["logical_type_id"] = TYPE_VAR_TENSOR
-                                        rc["shape"] = [0] * len(rc.get("shape", []))
-                        elif b_tid != i_tid and b_tid not in SAFE_WIDENINGS.get(i_tid, set()):
-                            raise ValueError(
-                                f"Updated sample column {sd['name']!r} is incompatible with dataset schema "
-                                f"(expected type_id={b_tid}, got {i_tid})."
-                            )
+                                        rc["shape"] = [0] * len(b_shape)
+                            elif {b_tid, i_tid} == {TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR} and int(
+                                bc["elem_dtype_id"]
+                            ) == int(sd["elem_dtype_id"]):
+                                if b_tid == TYPE_FIXED_TENSOR and i_tid == TYPE_VAR_TENSOR:
+                                    for rc in new_root["schema"]["columns"]:
+                                        if rc["name"] == sd["name"]:
+                                            rc["logical_type_id"] = TYPE_VAR_TENSOR
+                                            rc["shape"] = [0] * len(rc.get("shape", []))
+                            elif b_tid != i_tid and b_tid not in SAFE_WIDENINGS.get(i_tid, set()):
+                                raise ValueError(
+                                    f"Updated sample column {sd['name']!r} is incompatible with dataset schema "
+                                    f"(expected type_id={b_tid}, got {i_tid})."
+                                )
                         if int(sd["flags"]) & COL_SCHEMA_FLAG_NULLABLE:
                             for rc in new_root["schema"]["columns"]:
                                 if rc["name"] == sd["name"]:
@@ -428,7 +468,12 @@ class DatasetUpdate:
         chunk_size = int(chunk_info["chunk_size"])
         global_start = self._chunk_starts[chunk_i]
 
-        cache = Cache(self._dir, chunk_bytes=1)
+        cache = Cache(
+            self._dir,
+            chunk_bytes=1,
+            encryption=self._encryption,
+            storage_options=self._storage_options,
+        )
         samples: list[Any]
         try:
             samples = [cache[global_start + i] for i in range(chunk_size)]
@@ -457,6 +502,7 @@ class DatasetUpdate:
                 compression=compression,
                 compression_level=compression_level,
                 compression_batch_size=config.get("compression_batch_size"),
+                encryption=self._encryption,
                 chunk_index=chunk_index,
             )
             writer._rank = rank

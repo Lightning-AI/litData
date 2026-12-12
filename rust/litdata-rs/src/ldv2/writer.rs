@@ -1,19 +1,20 @@
 //! Contract 1 Streaming Reference Writer for `.ld2` and `.col.ld2` chunks.
 //!
 //! Enforces canonical tight region packing, 64B / 4KiB alignment with `0x00` padding,
-//! auto-packed `ColumnGroup 0`, dual-bounded framing, 4 MiB stripe CRCs, scalar ZoneMaps,
-//! domain-separated `AES-256-GCM` + `FooterAuthTag`, and canonical `xxHash3-64`
+//! auto-packed `ColumnGroup 0`, dual-bounded framing, configurable stripe CRCs (default 256 KiB),
+//! scalar ZoneMaps, domain-separated `AES-256-GCM` + `FooterAuthTag`, and canonical `xxHash3-64`
 //! `schema_fingerprint`.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt;
 use std::io::Write;
 use std::path::Path;
 
 use rayon::prelude::*;
 
 use crate::ldv2::codecs::{
-    bitpack_encode_into, bitpack_encoded_len_param, choose_stripe_shift, compress_frame,
+    bitpack_encode_into, checked_bitpack_encoded_len_param, choose_stripe_shift, compress_frame,
     compute_scalar_zone_map, compute_stripe_crcs_with_shift, BitpackParam, ZoneMapStats,
 };
 use crate::ldv2::crypto::{
@@ -21,7 +22,7 @@ use crate::ldv2::crypto::{
     STREAM_KIND_COLUMN_VALIDITY, STREAM_KIND_GROUP_DATA, STREAM_KIND_GROUP_FRAME_TABLE,
 };
 use crate::ldv2::format::{
-    align_up_u64, align_up_usize, bitmap_bytes, compute_schema_fingerprint, generate_uuid_v4,
+    align_up_usize, bitmap_bytes, compute_schema_fingerprint, generate_uuid_v4,
     is_integer_or_timestamp, is_primitive_scalar, is_sub_byte_dtype, is_valid_list_elem_dtype,
     is_valid_tensor_elem_dtype, primitive_byte_width, tensor_row_byte_width, BlobRefRow,
     BlobRefTables, ColumnDescriptor, ColumnGroupDescriptor, FileHeader, FileTrailer, FooterHeader,
@@ -162,7 +163,7 @@ impl ColumnInput {
 }
 
 /// Chunk-level write configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ChunkWriteOptions {
     pub chunk_uuid: Option<[u8; 16]>,
     pub file_kind: u32,
@@ -206,6 +207,44 @@ impl Default for ChunkWriteOptions {
             blob_ref_tables: None,
             extra_tlvs: Vec::new(),
             sync_file: true,
+        }
+    }
+}
+
+impl fmt::Debug for ChunkWriteOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let enc_display = self
+            .encryption
+            .as_ref()
+            .map(|(key_id, _)| (*key_id, "<REDACTED>"));
+        f.debug_struct("ChunkWriteOptions")
+            .field("chunk_uuid", &self.chunk_uuid)
+            .field("file_kind", &self.file_kind)
+            .field("align_4k", &self.align_4k)
+            .field("enable_stripe_crcs", &self.enable_stripe_crcs)
+            .field("stripe_shift", &self.stripe_shift)
+            .field("encryption", &enc_display)
+            .field("allow_plaintext_zone_maps", &self.allow_plaintext_zone_maps)
+            .field("max_frame_rows", &self.max_frame_rows)
+            .field(
+                "max_frame_uncompressed_bytes",
+                &self.max_frame_uncompressed_bytes,
+            )
+            .field("group_codecs", &self.group_codecs)
+            .field("pytree_spec", &self.pytree_spec)
+            .field("sidecar_provenance", &self.sidecar_provenance)
+            .field("user_metadata", &self.user_metadata)
+            .field("blob_ref_tables", &self.blob_ref_tables)
+            .field("extra_tlvs", &self.extra_tlvs)
+            .field("sync_file", &self.sync_file)
+            .finish()
+    }
+}
+
+impl Drop for ChunkWriteOptions {
+    fn drop(&mut self) {
+        if let Some((_, ref mut key)) = self.encryption {
+            zeroize::Zeroize::zeroize(key);
         }
     }
 }
@@ -838,16 +877,30 @@ pub fn write_chunk_to_vec(
             let (width, m_align) =
                 packed_member_width_and_align(&columns_in[col_idx].payload)?.unwrap();
             max_align = max_align.max(m_align);
-            row_off = align_up_usize(row_off, m_align).unwrap();
+            row_off = align_up_usize(row_off, m_align).ok_or_else(|| {
+                Ldv2Error::InvalidArgument("packed group field offset overflow".into())
+            })?;
+            let field_off_u32 = u32::try_from(row_off).map_err(|_| {
+                Ldv2Error::InvalidArgument("packed group field offset exceeds u32".into())
+            })?;
             member_layouts.push((col_idx, row_off, width));
             col_descs[col_idx].group_id = gid_u32;
-            col_descs[col_idx].group_field_off = row_off as u32;
+            col_descs[col_idx].group_field_off = field_off_u32;
             col_descs[col_idx].data_len = width as u64;
             col_descs[col_idx].codec_id = group_codec_id;
             col_descs[col_idx].codec_param = group_codec_param;
-            row_off += width;
+            row_off = row_off.checked_add(width).ok_or_else(|| {
+                Ldv2Error::InvalidArgument("packed group row_off overflow".into())
+            })?;
         }
-        let row_stride = align_up_usize(row_off, max_align).unwrap();
+        let row_stride = align_up_usize(row_off, max_align)
+            .ok_or_else(|| Ldv2Error::InvalidArgument("packed group row_stride overflow".into()))?;
+        let row_stride_u32 = u32::try_from(row_stride).map_err(|_| {
+            Ldv2Error::InvalidArgument("packed group row_stride exceeds u32".into())
+        })?;
+        let member_count_u32 = u32::try_from(member_indices.len()).map_err(|_| {
+            Ldv2Error::InvalidArgument("packed group member_count exceeds u32".into())
+        })?;
 
         // Populate member ZoneMaps (when num_rows > 0 and (!encrypted || allow_plaintext_zone_maps)).
         for &(col_idx, _, _) in &member_layouts {
@@ -877,8 +930,8 @@ pub fn write_chunk_to_vec(
                 }),
             codec_id: group_codec_id,
             codec_param: group_codec_param,
-            row_stride: row_stride as u32,
-            member_count: member_indices.len() as u32,
+            row_stride: row_stride_u32,
+            member_count: member_count_u32,
             ..Default::default()
         };
 
@@ -888,7 +941,9 @@ pub fn write_chunk_to_vec(
         }
 
         // Pack row-interleaved bytes for this group.
-        let total_uncomp = (num_rows as usize) * row_stride;
+        let total_uncomp = (num_rows as usize).checked_mul(row_stride).ok_or_else(|| {
+            Ldv2Error::InvalidArgument("packed group uncompressed size overflow".into())
+        })?;
         gdesc.uncompressed_bytes = total_uncomp as u64;
         let mut packed = vec![0u8; total_uncomp];
         for r in 0..num_rows as usize {
@@ -946,7 +1001,7 @@ pub fn write_chunk_to_vec(
                         &stored,
                     )?;
                 }
-                let stored_u32 = u32::try_from(stored.len()).map_err(|_| {
+                let _ = u32::try_from(stored.len()).map_err(|_| {
                     Ldv2Error::InvalidArgument("compressed group frame exceeds u32".into())
                 })?;
                 let crc = crc32c::crc32c(&stored);
@@ -957,7 +1012,7 @@ pub fn write_chunk_to_vec(
                     codec_param: fp,
                     uncomp_len: slice_u32,
                     crc32c_stored: crc,
-                    stored: stored_u32_checked(stored, stored_u32)?,
+                    stored,
                 })
             };
             let encoded_frames: Vec<EncodedFrame> =
@@ -1069,6 +1124,10 @@ pub fn write_chunk_to_vec(
         if col_group_assignment[idx].is_some() {
             continue;
         }
+
+        // Validate codec legality against Contract 1 §3.2 even for 0-row chunks.
+        validate_column_codec(&col_descs[idx], col.codec_id, col.codec_param)?;
+
         if num_rows == 0 {
             continue;
         }
@@ -1082,9 +1141,6 @@ pub fn write_chunk_to_vec(
         } else {
             align
         };
-
-        // Validate codec legality against Contract 1 §3.2
-        validate_column_codec(d, codec_id, codec_param)?;
 
         pad_to(&mut out, col_align);
         let region_off = out.len() as u64;
@@ -1258,7 +1314,10 @@ pub fn write_chunk_to_vec(
                         let elems_per_row = checked_shape_product(shape)?;
                         let elem_w = primitive_byte_width(*elem_dtype_id).unwrap();
                         let row_native = elems_per_row * elem_w;
-                        let packed_row = bitpack_encoded_len_param(elems_per_row, bp);
+                        let packed_row = checked_bitpack_encoded_len_param(elems_per_row, bp)
+                            .ok_or_else(|| {
+                                Ldv2Error::InvalidArgument("BITPACK row size overflow".into())
+                            })?;
                         let n_rows = num_rows as usize;
                         let total_packed = n_rows.checked_mul(packed_row).ok_or_else(|| {
                             Ldv2Error::InvalidArgument("BITPACK encoded size overflow".into())
@@ -1411,7 +1470,7 @@ pub fn write_chunk_to_vec(
                         &stored,
                     )?;
                 }
-                let stored_u32 = u32::try_from(stored.len()).map_err(|_| {
+                let _ = u32::try_from(stored.len()).map_err(|_| {
                     Ldv2Error::InvalidArgument("compressed column frame exceeds u32".into())
                 })?;
                 let crc = crc32c::crc32c(&stored);
@@ -1422,7 +1481,7 @@ pub fn write_chunk_to_vec(
                     codec_param: fp,
                     uncomp_len: raw_u32,
                     crc32c_stored: crc,
-                    stored: stored_u32_checked(stored, stored_u32)?,
+                    stored,
                 })
             };
 
@@ -1999,9 +2058,11 @@ fn build_column_raw_frames<'a>(
             data,
         } => {
             if *logical_type_id == TYPE_BOOL {
+                let max_bool_rows = max_bytes.saturating_mul(8).clamp(1, u32::MAX as usize) as u32;
+                let rpf = max_rows.max(1).min(max_bool_rows);
                 let mut first = 0u32;
                 while first < num_rows {
-                    let rc = (num_rows - first).min(max_rows);
+                    let rc = (num_rows - first).min(rpf);
                     let packed = pack_bool_bitmap(&data[first as usize..(first + rc) as usize]);
                     frames.push((first, rc, Cow::Owned(packed)));
                     first += rc;
@@ -2204,11 +2265,6 @@ fn build_column_raw_frames<'a>(
     Ok(frames)
 }
 
-#[inline]
-fn stored_u32_checked(stored: Vec<u8>, _len: u32) -> Ldv2Result<Vec<u8>> {
-    Ok(stored)
-}
-
 fn estimate_list_frame_bytes(
     levels: &[Vec<u64>],
     start: usize,
@@ -2291,10 +2347,4 @@ fn encode_list_frame_slices(
     pad_to(&mut buf, 8);
     buf.extend_from_slice(&data[lo * elem_w..hi * elem_w]);
     Ok(buf)
-}
-
-/// Helper to align `offset` up to `align` (exposed for tests/planners).
-#[allow(dead_code)]
-pub(crate) fn checked_align_u64(val: u64, align: u64) -> Ldv2Result<u64> {
-    align_up_u64(val, align).ok_or_else(|| Ldv2Error::InvalidFormat("offset overflow".into()))
 }

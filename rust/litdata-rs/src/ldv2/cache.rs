@@ -14,13 +14,13 @@
 //! - Full telemetry counters (`CacheStats`).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(not(target_os = "linux"))]
 use std::sync::{Mutex, OnceLock};
@@ -99,10 +99,12 @@ fn local_stripe_mutexes() -> &'static [Mutex<()>] {
 pub struct StripeLockGuard {
     #[cfg(target_os = "linux")]
     _fd: File,
-    #[cfg(not(target_os = "linux"))]
-    _guards: Vec<std::sync::MutexGuard<'static, ()>>,
+    // Declare `_files` before `_guards`: Rust drops struct fields in declaration order, so
+    // cross-process `flock` handles release BEFORE the in-process `MutexGuard`s (strict LIFO).
     #[cfg(not(target_os = "linux"))]
     _files: Vec<File>,
+    #[cfg(not(target_os = "linux"))]
+    _guards: Vec<std::sync::MutexGuard<'static, ()>>,
 }
 
 fn stripe_index(key_hash: &[u8; 16]) -> u16 {
@@ -112,21 +114,23 @@ fn stripe_index(key_hash: &[u8; 16]) -> u16 {
 
 #[cfg(target_os = "linux")]
 fn acquire_stripes(flight_lock_path: &Path, mut stripes: Vec<u16>) -> Ldv2Result<StripeLockGuard> {
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+
     // Strictly ascending deduplicated stripe_idx ordering -> deadlock-free!
     stripes.sort_unstable();
     stripes.dedup();
 
-    // Linux F_OFD_SETLK (37): non-blocking open-file-description lock with jittered exponential
+    // Linux `libc::F_OFD_SETLK`: non-blocking open-file-description lock with jittered exponential
     // backoff (Contract 3 §2.1: avoids signal-interrupted kernel sleep queues while guaranteeing
     // kernel auto-release on close()/SIGKILL and full cross-thread + cross-process exclusion).
-    const F_OFD_SETLK: libc::c_int = 37;
-
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(flight_lock_path)?;
     let fd = file.as_raw_fd();
-    let tid_seed = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tid_seed = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ seq.wrapping_mul(0x94D0_49BB_1331_11EB);
     for stripe in stripes {
         let fl = libc::flock {
             l_type: libc::F_WRLCK as i16,
@@ -138,7 +142,7 @@ fn acquire_stripes(flight_lock_path: &Path, mut stripes: Vec<u16>) -> Ldv2Result
         let mut backoff_us: u64 = 1_000; // 1 ms initial, capped at 50 ms
         let mut attempt: u64 = 0;
         loop {
-            let rc = unsafe { libc::fcntl(fd, F_OFD_SETLK, &fl) };
+            let rc = unsafe { libc::fcntl(fd, libc::F_OFD_SETLK, &fl) };
             if rc == 0 {
                 break;
             }
@@ -188,8 +192,8 @@ fn acquire_stripes(lock_dir: &Path, stripes: Vec<u16>) -> Ldv2Result<StripeLockG
         files.push(file);
     }
     Ok(StripeLockGuard {
-        _guards: guards,
         _files: files,
+        _guards: guards,
     })
 }
 
@@ -202,8 +206,8 @@ pub struct NodeCache {
     pub stats: Arc<CacheStats>,
     approx_bytes: Arc<AtomicU64>,
     write_ops: AtomicU64,
-    evict_in_flight: Arc<AtomicBool>,
-    evict_owner_pid: AtomicU32,
+    /// Packed `(owner_pid << 1) | in_flight` state guarding background eviction across threads and forks.
+    evict_state: Arc<AtomicU64>,
 }
 
 impl NodeCache {
@@ -265,8 +269,7 @@ impl NodeCache {
             stats: Arc::new(CacheStats::default()),
             approx_bytes: Arc::new(AtomicU64::new(0)),
             write_ops: AtomicU64::new(0),
-            evict_in_flight: Arc::new(AtomicBool::new(false)),
-            evict_owner_pid: AtomicU32::new(std::process::id()),
+            evict_state: Arc::new(AtomicU64::new((std::process::id() as u64) << 1)),
         })
     }
 
@@ -372,7 +375,41 @@ impl NodeCache {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
-        if let Err(e) = fs::rename(&tmp_path, path) {
+        let rename_res = {
+            #[cfg(windows)]
+            {
+                let mut last_err = None;
+                let mut ok = false;
+                for attempt in 0..8u32 {
+                    match fs::rename(&tmp_path, path) {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            last_err = Some(e);
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                10 * (attempt as u64 + 1),
+                            ));
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    Ok(())
+                } else {
+                    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(&tmp_path, path)
+            }
+        };
+        if let Err(e) = rename_res {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }
@@ -385,25 +422,48 @@ impl NodeCache {
             if self.max_bytes < 1024 * 1024 || approx > self.max_bytes.saturating_mul(2) {
                 let _ = self.evict_preserving(None, Some(path));
             } else {
-                let cur_pid = std::process::id();
-                if self.evict_owner_pid.swap(cur_pid, Ordering::AcqRel) != cur_pid {
-                    // Process forked: any background eviction thread from the parent is gone.
-                    self.evict_in_flight.store(false, Ordering::Release);
-                }
-                if self
-                    .evict_in_flight
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
+                let cur_pid = std::process::id() as u64;
+                let running = (cur_pid << 1) | 1;
+                let acquired = self
+                    .evict_state
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
+                        let prev_pid = prev >> 1;
+                        let in_flight = (prev & 1) != 0;
+                        if prev_pid == cur_pid && in_flight {
+                            None
+                        } else {
+                            Some(running)
+                        }
+                    })
+                    .is_ok();
+                if acquired {
+                    struct EvictFlightGuard {
+                        state: Arc<AtomicU64>,
+                        expected: u64,
+                    }
+                    impl Drop for EvictFlightGuard {
+                        fn drop(&mut self) {
+                            let _ = self.state.compare_exchange(
+                                self.expected,
+                                self.expected & !1,
+                                Ordering::Release,
+                                Ordering::Relaxed,
+                            );
+                        }
+                    }
+                    let guard = EvictFlightGuard {
+                        state: Arc::clone(&self.evict_state),
+                        expected: running,
+                    };
                     let root = self.root.clone();
                     let budget = self.max_bytes;
                     let preserve_owned = path.to_path_buf();
                     let approx_ref = Arc::clone(&self.approx_bytes);
                     let stats_ref = Arc::clone(&self.stats);
-                    let flag_ref = Arc::clone(&self.evict_in_flight);
                     let spawned = std::thread::Builder::new()
                         .name("ldv2-cache-evict".into())
                         .spawn(move || {
+                            let _guard = guard;
                             let _ = evict_dir_preserving(
                                 &root,
                                 budget,
@@ -411,10 +471,8 @@ impl NodeCache {
                                 &approx_ref,
                                 &stats_ref,
                             );
-                            flag_ref.store(false, Ordering::Release);
                         });
                     if spawned.is_err() {
-                        self.evict_in_flight.store(false, Ordering::Release);
                         let _ = self.evict_preserving(None, Some(path));
                     }
                 }
@@ -442,9 +500,9 @@ impl NodeCache {
         }
     }
 
-    /// Zero-copy `mmap` lookup for immutable full-chunk `.ldcb` entries whose payload integrity is
-    /// verified by `ChunkReaderV2` (Header + Footer CRC32C/HMAC + per-frame/stripe CRCs/AEAD).
-    /// Avoids a 64 MB heap allocation and 64 MB `xxh3_64` re-hash on every cache hit!
+    /// Zero-copy `mmap` lookup for immutable full-chunk `.ldcb` entries.
+    /// Verifies the trailing `LDCB` footer and `xxh3_64` digest directly over the mapped payload
+    /// (evicting corrupt entries automatically) while avoiding a 64 MB heap allocation and copy.
     #[cfg(unix)]
     pub fn try_mmap_verified_entry(
         &self,
@@ -885,13 +943,4 @@ fn evict_dir_preserving(
     approx_bytes.store(total, Ordering::Relaxed);
     stats.eviction_bytes.fetch_add(evicted, Ordering::Relaxed);
     Ok(evicted)
-}
-
-/// Helper to read an exact range directly from an open local file without mutating its cursor.
-#[allow(dead_code)]
-pub fn pread_exact(file: &mut File, offset: u64, len: usize) -> Ldv2Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf)?;
-    Ok(buf)
 }

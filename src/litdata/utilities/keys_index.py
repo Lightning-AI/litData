@@ -64,6 +64,7 @@ from litdata.constants import (
     _RANK_KEYS_SUFFIX,
     _SUPPORTED_PROVIDERS,
 )
+from litdata.utilities.uri import CLOUD_SCHEMES
 
 
 def _require_polars() -> Any:
@@ -129,7 +130,7 @@ def key_shard(key: Any, num_shards: int) -> int:
 
 
 def _is_remote_uri(path: str) -> bool:
-    return parse.urlparse(path).scheme in _SUPPORTED_PROVIDERS
+    return path.startswith(CLOUD_SCHEMES) or parse.urlparse(path).scheme in _SUPPORTED_PROVIDERS
 
 
 def _join_uri(base: str, *parts: str) -> str:
@@ -165,6 +166,22 @@ def keys_path(dataset_dir: str) -> str:
 
 def has_keys_index(dataset_dir: str, storage_options: dict[str, Any] | None = None) -> bool:
     if _is_remote_uri(dataset_dir):
+        scheme = parse.urlparse(dataset_dir).scheme
+        if scheme not in _SUPPORTED_PROVIDERS:
+            from litdata._rust import get_rust_module as _get_rs
+
+            if _get_rs() is not None:
+                try:
+                    from litdata.ldv2.repo import DatasetRepo
+
+                    store = DatasetRepo(dataset_dir, storage_options=storage_options)._get_store()
+                    return (
+                        store.head(f"{_KEYS_DIRNAME}/{shard_filename(0)}") is not None
+                        or store.head(_KEYS_FILENAME) is not None
+                    )
+                except Exception:
+                    return False
+            return False
         from litdata.streaming.fs_provider import _get_fs_provider
 
         fs = _get_fs_provider(dataset_dir, storage_options)
@@ -203,6 +220,8 @@ def read_keys_config(dataset_dir: str, storage_options: dict[str, Any] | None = 
     """Read the ``keys`` section from ``index.json`` (local or remote)."""
     index_path = _join_uri(dataset_dir, _INDEX_FILENAME)
     if _is_remote_uri(dataset_dir):
+        if parse.urlparse(dataset_dir).scheme not in _SUPPORTED_PROVIDERS:
+            return None
         from litdata.streaming.fs_provider import _get_fs_provider
 
         fs = _get_fs_provider(dataset_dir, storage_options)
@@ -296,6 +315,20 @@ def _resolve_remote_key_paths(dataset_url: str, storage_options: dict[str, Any] 
             import logging
 
             logging.getLogger(__name__).debug("LDV2 key shard listing fallback for %s (%s)", dataset_url, exc)
+
+    if parse.urlparse(dataset_url).scheme not in _SUPPORTED_PROVIDERS:
+        if _get_rs() is not None:
+            try:
+                from litdata.ldv2.repo import DatasetRepo
+
+                store = DatasetRepo(dataset_url, storage_options=storage_options)._get_store()
+                if store.head(_KEYS_FILENAME) is not None:
+                    return [_join_uri(dataset_url, _KEYS_FILENAME)], 1, "none"
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).debug("LDV2 legacy key lookup fallback for %s (%s)", dataset_url, exc)
+        raise FileNotFoundError(f"No key index under {dataset_url!r} (expected {_KEYS_DIRNAME}/ or {_KEYS_FILENAME})")
 
     fs = _get_fs_provider(dataset_url, storage_options)
     shard0_url = shard_path(dataset_url, 0)
@@ -814,9 +847,11 @@ def iter_key_indexes(
 
     detected_fmt, _ = detect_dataset_format(resolved.path)
     if detected_fmt == "v2":
-        from litdata.streaming.dataset import StreamingDataset
+        from litdata.ldv2.repo import DatasetRepo
+        from litdata.ldv2.stream import Ldv2StreamingDataset
 
-        ds = StreamingDataset(resolved.path, shuffle=False)
+        repo = DatasetRepo(resolved.path)
+        ds = Ldv2StreamingDataset(repo, shuffle=False, leases=False)
         total = len(ds)
         pbar: Any = None
         if verbose and _TQDM_AVAILABLE:
@@ -825,15 +860,16 @@ def iter_key_indexes(
             pbar = _tqdm(total=total, desc="Building keys index", unit="sample")
         global_index = 0
         try:
-            for sample in ds:
-                yield normalize_key(key_fn(sample)), global_index
+            for idx in range(total):
+                sample = ds.read_global_index(idx)
+                yield normalize_key(key_fn(sample)), idx
                 global_index += 1
                 if pbar is not None:
                     pbar.update(1)
         finally:
             if pbar is not None:
                 pbar.close()
-            ds._backend.close()
+            ds.close()
         if global_index != total:
             raise RuntimeError(f"Key scan produced {global_index} samples but dataset reports {total}.")
         return
@@ -933,15 +969,18 @@ def build_keys_index(
     return out
 
 
-def _v2_chunk_layout_for_keys(dataset_dir: str) -> dict[str, Any] | None:
+def _v2_chunk_layout_for_keys(
+    dataset_dir: str,
+    storage_options: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Build a minimal ``{"chunks": [{"chunk_size": N}, ...]}`` map from an LDV2 snapshot."""
     from litdata.streaming.backend import detect_dataset_format
 
-    if detect_dataset_format(dataset_dir)[0] != "v2":
+    if detect_dataset_format(dataset_dir, storage_options=storage_options)[0] != "v2":
         return None
     from litdata.ldv2.repo import DatasetRepo
 
-    repo = DatasetRepo(dataset_dir)
+    repo = DatasetRepo(dataset_dir, storage_options=storage_options)
     if not repo.is_initialized():
         return None
     snap = repo.branch("main").snapshot()

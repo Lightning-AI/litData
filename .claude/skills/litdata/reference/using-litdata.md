@@ -241,6 +241,12 @@ ______________________________________________________________________
 | `item_shuffle_window`                 | `None` (`"auto"` → 256)     | In-chunk shuffle block size (`0` / `"full"` = full permutation)                                |
 | `window_direct_io`                    | `False`                     | Linux NFS `O_DIRECT` window reads (`read_window`/`aread_window` only)                          |
 | `allow_pickle`                        | `False` (kw-only)           | Opt in for trusted pickle-serialized datasets / pickle-backed graph metadata only              |
+| `branch` / `tag` / `snapshot` / `ref` | `None`                      | LDV2 ref selectors (activates LDV2 reader): branch name, release tag, snapshot ID, or ref str  |
+| `columns`                             | `None`                      | Optional column subset for LDV2 zero-copy column projection                                    |
+| `view`                                | `None`                      | Optional LDV2 Roaring selection view name to filter rows                                       |
+| `format`                              | `"auto"`                    | `"auto"` (detects LDV2 via `refs/branches/main`), `"v1"`, or `"v2"`                            |
+| `leases`                              | `"auto"`                    | LDV2 rank-0 reader lease mode (`"auto"`, `True`, or `False`)                                   |
+| `dek_map`                             | `None`                      | Optional `dict[int, bytes]` (`key_id -> 32-byte DEK`) for encrypted LDV2 datasets              |
 
 ______________________________________________________________________
 
@@ -538,10 +544,11 @@ Uniform schema; index schemes today: local / s3 / gs / hf (**not** r2/azure). Lo
 
 **Stream**
 
-| Source                    | Auto-index?                             | Auto `ParquetLoader`?       |
-| ------------------------- | --------------------------------------- | --------------------------- |
-| `hf://...`                | Yes (if no `index_path`)                | Yes                         |
-| local / `s3://` / `gs://` | No — call `index_parquet_dataset` first | No — pass `ParquetLoader()` |
+| Source             | Auto-index?                             | Auto `ParquetLoader`?                        |
+| ------------------ | --------------------------------------- | -------------------------------------------- |
+| `hf://...`         | Yes (if no `index_path`)                | Yes                                          |
+| local Parquet dir  | Yes (auto-generates `index.json`)       | Yes (from generated `index.json`)            |
+| `s3://` / `gs://`  | No — call `index_parquet_dataset` first | No — pass `ParquetLoader()` (unless indexed) |
 
 ```python
 # HF

@@ -91,7 +91,6 @@ class ReaderLease:
         background_heartbeat: bool = False,
     ) -> None:
         self._store_factory = store if callable(store) else (lambda: store)
-        self._store = self._store_factory()
         self.snapshot_id = snapshot_id
         self.job_id = job_id or f"job-{uuid.uuid4().hex}"
         self.ttl_secs = ttl_secs
@@ -103,7 +102,7 @@ class ReaderLease:
         self._state_lock = threading.Lock()
         self._last_ack_mono = 0.0
         self._stop_evt = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._thread: _LeaseHeartbeatThread | None = None
         self._acquired = False
 
     def _payload(self) -> bytes:
@@ -124,21 +123,23 @@ class ReaderLease:
             self._last_ack_mono = time.monotonic()
             self._acquired = True
 
-        # Peterson barrier check #1: list gc/tombstone-*
-        if self.snapshot_id in _list_tombstoned_snapshots(st):
-            self.release()
-            raise SnapshotBeingGarbageCollectedError(f"Snapshot {self.snapshot_id!r} is in an active GC tombstone")
-
-        # Peterson barrier check #2: HEAD snapshots/<S>.ldm
-        snap_path = f"snapshots/{self.snapshot_id}.ldm"
         try:
-            st.head(snap_path)
-        except FileNotFoundError as exc:
-            self.release()
-            raise SnapshotNotFoundError(f"Snapshot {self.snapshot_id!r} not found") from exc
+            # Peterson barrier check #1: list gc/tombstone-*
+            if self.snapshot_id in _list_tombstoned_snapshots(st):
+                raise SnapshotBeingGarbageCollectedError(f"Snapshot {self.snapshot_id!r} is in an active GC tombstone")
 
-        if self._background_heartbeat:
-            self._start_heartbeat()
+            # Peterson barrier check #2: HEAD snapshots/<S>.ldm
+            snap_path = f"snapshots/{self.snapshot_id}.ldm"
+            try:
+                st.head(snap_path)
+            except FileNotFoundError as exc:
+                raise SnapshotNotFoundError(f"Snapshot {self.snapshot_id!r} not found") from exc
+
+            if self._background_heartbeat:
+                self._start_heartbeat()
+        except BaseException:
+            self.release()
+            raise
         return self
 
     def assert_valid_before_mutation(self) -> None:
@@ -174,8 +175,10 @@ class ReaderLease:
                 if lease is None:
                     return
                 try:
-                    lease._store_factory().put(lease.path, lease._payload(), True)
                     with lease._state_lock:
+                        if stop_evt.is_set() or not lease._acquired or os.getpid() != owner_pid:
+                            return
+                        lease._store_factory().put(lease.path, lease._payload(), True)
                         lease._last_ack_mono = time.monotonic()
                     backoff = 1.0
                 except Exception:
@@ -190,15 +193,14 @@ class ReaderLease:
 
     def release(self) -> None:
         self._stop_evt.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
         with self._state_lock:
             should_delete = self._acquired and os.getpid() == self._owner_pid
             if should_delete:
                 self._acquired = False
-        if should_delete:
-            with contextlib.suppress(Exception):
-                self._store_factory().delete(self.path)
+                with contextlib.suppress(Exception):
+                    self._store_factory().delete(self.path)
+        if self._thread is not None:
+            self._thread.stop()
 
     def __enter__(self) -> ReaderLease:
         return self.acquire()
@@ -227,7 +229,6 @@ class WriterLease:
         background_heartbeat: bool = True,
     ) -> None:
         self._store_factory = store if callable(store) else (lambda: store)
-        self._store = self._store_factory()
         self.tx_id = tx_id or uuid.uuid4().hex
         self.base_snapshot_id = base_snapshot_id
         self.hb_ttl_secs = hb_ttl_secs
@@ -240,7 +241,7 @@ class WriterLease:
         self._state_lock = threading.Lock()
         self._last_hb_ack_mono = 0.0
         self._stop_evt = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._thread: _LeaseHeartbeatThread | None = None
         self._base_reader_lease: ReaderLease | None = None
         self._acquired = False
 
@@ -375,8 +376,8 @@ class WriterLease:
                 if hb_deleted:
                     with contextlib.suppress(Exception):
                         self._store_factory().delete(self.born_path)
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
+        if self._thread is not None:
+            self._thread.stop()
         if self._base_reader_lease is not None:
             self._base_reader_lease.release()
             self._base_reader_lease = None

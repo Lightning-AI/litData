@@ -9,8 +9,6 @@ import json
 import sys
 from collections.abc import Sequence
 
-from litdata.ldv2.repo import DatasetRepo
-
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="litdata repo", description="LitData LDV2 dataset CLI")
@@ -74,6 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_gc.add_argument("--retention-hours", type=float, default=24.0)
     s_gc.add_argument("--min-retained-snapshots", type=int, default=5)
     s_gc.add_argument("--orphan-grace-hours", type=float, default=6.0)
+    s_gc.add_argument("--cooldown-secs", type=float, default=900.0)
     s_gc.add_argument("--dry-run", action="store_true")
 
     # inspect
@@ -89,6 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    from litdata.ldv2.repo import DatasetRepo
+
     repo = DatasetRepo(args.uri)
 
     if args.command == "info":
@@ -147,6 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             retention_hours=args.retention_hours,
             min_retained_snapshots=args.min_retained_snapshots,
             orphan_grace_hours=args.orphan_grace_hours,
+            cooldown_secs=args.cooldown_secs,
             dry_run=args.dry_run,
         )
         print(

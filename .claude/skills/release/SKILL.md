@@ -45,12 +45,12 @@ Confirm both sdist and wheel parse cleanly with the exact new version and `twine
 
 1. Run `pre-commit run --files src/litdata/__about__.py src/litdata/CHANGELOG.md` (or `ruff check .`).
 2. Commit, push the branch, and open a PR against `main`. Wait for **all** required CI checks (`testing-guardian`, `check-package`, `check-typing`, `check-docs`, `check-md-links`, `pre-commit.ci`) to pass and merge the PR.
-3. Pull merged `origin/main` and publish a GitHub Release tagged `v<X.Y.Z>` targeting the merged commit (this triggers `.github/workflows/ci-publish.yml` via PyPI OIDC Trusted Publishing):
+3. Pull merged `origin/main` and publish a GitHub Release tagged `v<X.Y.Z>` targeting the merged commit (this triggers `.github/workflows/release-pypi.yml` via PyPI OIDC Trusted Publishing):
    ```bash
    gh release create v<X.Y.Z> --target main --title "Release v<X.Y.Z>" --notes "<release notes>"
    ```
 4. Watch the publish workflow until green and verify the new version is live on PyPI:
    ```bash
-   gh run list --workflow=ci-publish.yml --limit 3
+   gh run list --workflow=release-pypi.yml --limit 3
    pip index versions litdata
    ```
