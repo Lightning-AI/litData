@@ -19,6 +19,10 @@ use crate::ldv2::codecs::{
     zone_map_can_prune, SimpleZoneOp, ZoneMapStats, ZonePredicate, ZoneValue,
 };
 use crate::ldv2::crypto::KeyRing;
+use crate::ldv2::dlpack::{
+    py::{export_py_capsule, PyLdv2DlpackView},
+    validate_tensor_layout, AlignedBuffer, DlpackSource, K_DL_CPU,
+};
 use crate::ldv2::format::{
     generate_uuid_v4, hex_to_uuid, uuid_to_hex, BlobRefRow, BlobRefTables, InitSegmentEntry,
     Ldv2Error, Ldv2Result, SidecarProvenance, VideoSegmentRow, CODEC_NONE, COL_FLAG_HAS_ZONE_MAP,
@@ -921,6 +925,11 @@ impl PyLdv2BufferSlice {
         view: *mut pyo3::ffi::Py_buffer,
         flags: c_int,
     ) -> PyResult<()> {
+        if view.is_null() {
+            return Err(pyo3::exceptions::PyBufferError::new_err(
+                "Py_buffer view is null",
+            ));
+        }
         let this = slf.borrow();
         let slice = &this.backing.as_slice()[this.offset..this.offset + this.len];
         let ptr = slice.as_ptr() as *mut std::ffi::c_void;
@@ -937,66 +946,76 @@ impl PyLdv2BufferSlice {
         }
         Ok(())
     }
-}
 
-const OWNED_BUF_READER_SHIFT: u32 = usize::BITS / 2;
-const OWNED_BUF_EXPORT_MASK: usize = (1usize << OWNED_BUF_READER_SHIFT) - 1;
-const OWNED_BUF_READER_STEP: usize = 1usize << OWNED_BUF_READER_SHIFT;
-const OWNED_BUF_READER_MASK: usize = !OWNED_BUF_EXPORT_MASK;
+    #[pyo3(signature = (dtype_id, shape, byte_offset=0))]
+    fn view(
+        &self,
+        dtype_id: u16,
+        shape: Vec<i64>,
+        byte_offset: usize,
+    ) -> PyResult<PyLdv2DlpackView> {
+        PyLdv2DlpackView::new(
+            DlpackSource::ReadOnlySlice {
+                backing: self.backing.clone(),
+                offset: self.offset,
+                len: self.len,
+            },
+            dtype_id,
+            &shape,
+            byte_offset,
+            true,
+        )
+    }
 
-/// Zero-copy writable buffer owning a decoded Rust `Vec<u8>`, exposed to NumPy via PEP 3118
-/// (`np.frombuffer(buf, dtype=...)` yields a writable array with ZERO extra copies).
-///
-/// Uses raw heap ownership (`NonNull<u8>` + `len` + `cap`) instead of `Box<[u8]>` so handing out
-/// a writable pointer (`readonly = 0`) to NumPy/PyTorch never aliases an immutable `&[u8]`
-/// reference (sound under Stacked/Tree Borrows and free-threaded Py3.14t).
-#[pyclass(frozen, name = "Ldv2OwnedBuffer", module = "litdata._litdata_rs")]
-pub struct PyLdv2OwnedBuffer {
-    ptr: std::ptr::NonNull<u8>,
-    len: usize,
-    cap: usize,
-    /// Packed reader/writer state: upper half counts active `tobytes()` readers (`OWNED_BUF_READER_STEP`),
-    /// lower half (`OWNED_BUF_EXPORT_MASK`) counts active writable PEP 3118 buffer exports.
-    state: std::sync::atomic::AtomicUsize,
-}
+    fn __dlpack_device__(&self) -> (i32, i32) {
+        (K_DL_CPU, 0)
+    }
 
-// SAFETY: `PyLdv2OwnedBuffer` uniquely owns its heap allocation `(ptr, len, cap)` transferred from
-// `Vec<u8>`. Active `tobytes()` readers and writable PEP 3118 exports are kept strictly mutually
-// exclusive via atomic CAS transitions on `state`; `Drop` runs only after Python releases all
-// buffer views (each holding a reference to `slf`).
-#[allow(unsafe_code)]
-unsafe impl Send for PyLdv2OwnedBuffer {}
-#[allow(unsafe_code)]
-unsafe impl Sync for PyLdv2OwnedBuffer {}
-
-impl PyLdv2OwnedBuffer {
-    pub fn from_vec(v: Vec<u8>) -> Self {
-        let mut md = std::mem::ManuallyDrop::new(v);
-        let len = md.len();
-        let cap = md.capacity();
-        let ptr = if cap == 0 {
-            std::ptr::NonNull::dangling()
-        } else {
-            std::ptr::NonNull::new(md.as_mut_ptr()).expect("non-empty Vec pointer must be non-null")
+    #[pyo3(signature = (*, stream=None, max_version=None, dl_device=None, copy=None))]
+    fn __dlpack__<'py>(
+        &self,
+        py: Python<'py>,
+        stream: Option<&Bound<'py, PyAny>>,
+        max_version: Option<(i64, i64)>,
+        dl_device: Option<(i32, i32)>,
+        copy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let dim = i64::try_from(self.len)
+            .map_err(|_| PyValueError::new_err("Ldv2BufferSlice length exceeds i64::MAX"))?;
+        let layout = validate_tensor_layout(self.len, TYPE_U8, &[dim], 0)?;
+        let src = DlpackSource::ReadOnlySlice {
+            backing: self.backing.clone(),
+            offset: self.offset,
+            len: self.len,
         };
-        Self {
-            ptr,
-            len,
-            cap,
-            state: std::sync::atomic::AtomicUsize::new(0),
-        }
+        export_py_capsule(
+            py,
+            &src,
+            &layout,
+            true,
+            stream,
+            max_version,
+            dl_device,
+            copy,
+        )
     }
 }
 
-impl Drop for PyLdv2OwnedBuffer {
-    fn drop(&mut self) {
-        if self.cap > 0 {
-            // SAFETY: `(ptr, len, cap)` came from `ManuallyDrop::new(Vec<u8>)` in `from_vec`,
-            // and `Drop` runs only after all PEP 3118 views referencing `slf` have been released.
-            #[allow(unsafe_code)]
-            unsafe {
-                drop(Vec::from_raw_parts(self.ptr.as_ptr(), self.len, self.cap));
-            }
+/// Zero-copy writable buffer owning a decoded Rust `Vec<u8>`, exposed to NumPy via PEP 3118
+/// (`np.frombuffer(buf, dtype=...)` yields a writable array with ZERO extra copies) and to
+/// PyTorch/NumPy/JAX via zero-copy DLPack (`__dlpack__` / `__dlpack_device__` / `.view(...)`).
+///
+/// Backed by a pure-Rust `Arc<AlignedBuffer>` so exported DLPack tensors remain 100% memory-safe
+/// and GIL-free to deallocate even after the Python `Ldv2OwnedBuffer` wrapper is garbage-collected.
+#[pyclass(frozen, name = "Ldv2OwnedBuffer", module = "litdata._litdata_rs")]
+pub struct PyLdv2OwnedBuffer {
+    inner: Arc<AlignedBuffer>,
+}
+
+impl PyLdv2OwnedBuffer {
+    pub fn from_vec(v: Vec<u8>) -> Self {
+        Self {
+            inner: Arc::new(AlignedBuffer::from_vec(v)),
         }
     }
 }
@@ -1004,46 +1023,59 @@ impl Drop for PyLdv2OwnedBuffer {
 #[pymethods]
 impl PyLdv2OwnedBuffer {
     fn __len__(&self) -> usize {
-        self.len
+        self.inner.len()
     }
 
     fn tobytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let mut cur = self.state.load(std::sync::atomic::Ordering::Acquire);
-        loop {
-            if (cur & OWNED_BUF_EXPORT_MASK) != 0 {
-                return Err(pyo3::exceptions::PyBufferError::new_err(
-                    "cannot call tobytes() while writable buffer views are exported",
-                ));
-            }
-            let Some(next) = cur.checked_add(OWNED_BUF_READER_STEP) else {
-                return Err(pyo3::exceptions::PyBufferError::new_err(
-                    "tobytes() reader count overflow",
-                ));
-            };
-            match self.state.compare_exchange_weak(
-                cur,
-                next,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-        struct ReaderGuard<'a>(&'a std::sync::atomic::AtomicUsize);
-        impl Drop for ReaderGuard<'_> {
-            fn drop(&mut self) {
-                self.0
-                    .fetch_sub(OWNED_BUF_READER_STEP, std::sync::atomic::Ordering::Release);
-            }
-        }
-        let _guard = ReaderGuard(&self.state);
-        // SAFETY: `ReaderGuard` guarantees `(state & OWNED_BUF_EXPORT_MASK) == 0` and blocks any
-        // concurrent `__getbuffer__` export until `PyBytes::new` completes; `ptr..ptr+len` is valid
-        // initialized memory owned by `self` (or dangling for `len == 0`).
-        #[allow(unsafe_code)]
-        let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
-        Ok(PyBytes::new(py, slice))
+        let guard = self.inner.acquire_reader()?;
+        Ok(PyBytes::new(py, guard.as_slice()))
+    }
+
+    #[pyo3(signature = (dtype_id, shape, byte_offset=0, readonly=false))]
+    fn view(
+        &self,
+        dtype_id: u16,
+        shape: Vec<i64>,
+        byte_offset: usize,
+        readonly: bool,
+    ) -> PyResult<PyLdv2DlpackView> {
+        PyLdv2DlpackView::new(
+            DlpackSource::Owned(Arc::clone(&self.inner)),
+            dtype_id,
+            &shape,
+            byte_offset,
+            readonly,
+        )
+    }
+
+    fn __dlpack_device__(&self) -> (i32, i32) {
+        (K_DL_CPU, 0)
+    }
+
+    #[pyo3(signature = (*, stream=None, max_version=None, dl_device=None, copy=None))]
+    fn __dlpack__<'py>(
+        &self,
+        py: Python<'py>,
+        stream: Option<&Bound<'py, PyAny>>,
+        max_version: Option<(i64, i64)>,
+        dl_device: Option<(i32, i32)>,
+        copy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let len = self.inner.len();
+        let dim = i64::try_from(len)
+            .map_err(|_| PyValueError::new_err("Ldv2OwnedBuffer length exceeds i64::MAX"))?;
+        let layout = validate_tensor_layout(len, TYPE_U8, &[dim], 0)?;
+        let src = DlpackSource::Owned(Arc::clone(&self.inner));
+        export_py_capsule(
+            py,
+            &src,
+            &layout,
+            false,
+            stream,
+            max_version,
+            dl_device,
+            copy,
+        )
     }
 
     #[allow(unsafe_code)]
@@ -1058,40 +1090,18 @@ impl PyLdv2OwnedBuffer {
             ));
         }
         let this = slf.borrow();
-        let mut cur = this.state.load(std::sync::atomic::Ordering::Acquire);
-        loop {
-            if (cur & OWNED_BUF_READER_MASK) != 0 {
-                return Err(pyo3::exceptions::PyBufferError::new_err(
-                    "cannot export writable buffer view while tobytes() is reading",
-                ));
-            }
-            if (cur & OWNED_BUF_EXPORT_MASK) == OWNED_BUF_EXPORT_MASK {
-                return Err(pyo3::exceptions::PyBufferError::new_err(
-                    "writable buffer view export count overflow",
-                ));
-            }
-            match this.state.compare_exchange_weak(
-                cur,
-                cur + 1,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-        let ptr = this.ptr.as_ptr() as *mut std::ffi::c_void;
+        this.inner.acquire_writable_export()?;
+        let ptr = this.inner.as_mut_ptr() as *mut std::ffi::c_void;
         let rc = pyo3::ffi::PyBuffer_FillInfo(
             view,
             slf.as_ptr(),
             ptr,
-            this.len as isize,
+            this.inner.len() as isize,
             0, // writable: uniquely owned raw allocation with active-export tracking
             flags,
         );
         if rc != 0 {
-            this.state
-                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            this.inner.release_writable_export();
             return Err(PyErr::fetch(slf.py()));
         }
         Ok(())
@@ -1102,18 +1112,7 @@ impl PyLdv2OwnedBuffer {
         if view.is_null() {
             return;
         }
-        let mut cur = self.state.load(std::sync::atomic::Ordering::Acquire);
-        while (cur & OWNED_BUF_EXPORT_MASK) > 0 {
-            match self.state.compare_exchange_weak(
-                cur,
-                cur - 1,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        self.inner.release_writable_export();
     }
 }
 
@@ -3574,6 +3573,7 @@ pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_class::<PyLdv2BufferSlice>()?;
     m.add_class::<PyLdv2OwnedBuffer>()?;
+    m.add_class::<PyLdv2DlpackView>()?;
     m.add_class::<PyChunkReaderV2>()?;
     m.add_class::<PyLdv2Store>()?;
     m.add_class::<PyLdv2Prefetcher>()?;

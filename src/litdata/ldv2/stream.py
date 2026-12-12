@@ -24,6 +24,7 @@ from litdata.ldv2.leases import ReaderLease
 from litdata.ldv2.pytree_codec import PyTreeRowDecoder, parse_pytree_spec
 from litdata.ldv2.types import (
     COL_SCHEMA_FLAG_TOMBSTONED,
+    DLPACK_SUPPORTED_TYPE_IDS,
     TYPE_BINARY,
     TYPE_F16,
     TYPE_F32,
@@ -40,6 +41,7 @@ from litdata.ldv2.types import (
     TYPE_U64,
     TYPE_UTF8,
     TYPE_VAR_TENSOR,
+    decode_dlpack_view,
     decode_rust_column,
 )
 
@@ -637,7 +639,21 @@ class _Ldv2StreamingDatasetBase:
         return dec
 
     @staticmethod
-    def _wrap_token_block(arr: np.ndarray, torch_dtype: str | None) -> Any:
+    def _wrap_token_block(arr: Any, torch_dtype: str | None) -> Any:
+        torch_mod = sys.modules.get("torch")
+        is_torch_tensor = torch_mod is not None and isinstance(arr, torch_mod.Tensor)
+        if not isinstance(arr, np.ndarray) and (is_torch_tensor or hasattr(arr, "__dlpack__")):
+            if torch_dtype is None:
+                return arr if is_torch_tensor else np.from_dlpack(arr)
+            import torch
+
+            t = arr if is_torch_tensor else torch.from_dlpack(arr)
+            target = getattr(torch, torch_dtype, None)
+            if isinstance(target, torch.dtype) and t.dtype != target:
+                if target == torch.bfloat16 and t.element_size() == 2 and not t.is_floating_point():
+                    return t.view(torch.bfloat16)
+                return t.to(target)
+            return t
         if torch_dtype is None:
             return arr
         import torch
@@ -651,6 +667,105 @@ class _Ldv2StreamingDatasetBase:
                 return torch.from_numpy(writable.view(np.int16)).view(torch.bfloat16)
             return torch.from_numpy(writable).to(torch.bfloat16)
         return torch.from_numpy(writable)
+
+    def read_chunk_columns_dlpack(
+        self,
+        chunk_index: int,
+        columns: Sequence[str] | None = None,
+        *,
+        row_indices: Sequence[int] | None = None,
+        readonly: bool | None = None,
+    ) -> dict[str, Any]:
+        """Read non-nullable fixed-width columns from a local chunk as zero-copy ``Ldv2DlpackView`` objects.
+
+        Pass each returned view directly to ``torch.from_dlpack(...)`` or ``np.from_dlpack(...)``
+        for zero-copy tensor ingestion (including native ``bfloat16`` and ``float8_*`` dtypes)
+        without eagerly importing ``torch``.
+        """
+        meta = self._ensure_chunk_index()
+        entries = meta["entries"]
+        if chunk_index < 0 or chunk_index >= len(entries):
+            raise IndexError(f"chunk_index {chunk_index} out of range (0..{len(entries)})")
+        _, _, ent, surviving, local_path = entries[chunk_index]
+        if local_path is None:
+            raise ValueError(f"Chunk {chunk_index} is not locally available for direct DLPack read")
+        if meta["has_sidecars"]:
+            raise ValueError("read_chunk_columns_dlpack does not support chunks with sidecar column overlays")
+        if meta.get("dynamic_tokens") is not None:
+            if surviving is not None:
+                raise ValueError("read_chunk_columns_dlpack does not support dynamic_tokens block re-chunking mode")
+            entry_view_rows = meta.get("entry_view_rows")
+            if entry_view_rows is not None and chunk_index < len(entry_view_rows):
+                surviving = entry_view_rows[chunk_index]
+
+        req_cols = list(columns) if columns is not None else list(meta["col_names"])
+        schema_by_name = meta["schema_by_name"]
+        for cn in req_cols:
+            lc = schema_by_name.get(cn)
+            if lc is None:
+                raise KeyError(f"Unknown column {cn!r} in snapshot schema")
+            expected_ltype = int(lc["logical_type_id"])
+            if expected_ltype == TYPE_FIXED_TENSOR:
+                expected_edtype = int(lc.get("elem_dtype_id", 0))
+                if expected_edtype not in DLPACK_SUPPORTED_TYPE_IDS:
+                    raise ValueError(
+                        f"Tensor column {cn!r} has unsupported elem_dtype_id {expected_edtype} for zero-copy DLPack"
+                    )
+            elif expected_ltype not in DLPACK_SUPPORTED_TYPE_IDS:
+                raise ValueError(f"Column {cn!r} has unsupported logical_type_id {expected_ltype} for zero-copy DLPack")
+
+        row_limit = len(surviving) if surviving is not None else int(ent["num_rows"])
+        effective_rows: Any
+        if row_indices is not None:
+            resolved_rows: list[int] = []
+            for raw_idx in row_indices:
+                idx = int(raw_idx)
+                if idx < 0 or idx >= row_limit:
+                    raise IndexError(f"row_index {idx} out of range for chunk {chunk_index} (0..{row_limit})")
+                resolved_rows.append(int(surviving[idx]) if surviving is not None else idx)
+            effective_rows = resolved_rows
+        else:
+            effective_rows = surviving
+
+        if not req_cols:
+            return {}
+
+        res_map = meta["snap"]._resolution_by_logical_id()
+        reader = self._get_open_reader_for_chunk(
+            chunk_index,
+            local_path,
+            expected_uuid_hex=ent.get("chunk_uuid_hex") or None,
+            expected_footer_auth_hex=ent.get("footer_auth_or_blake3_hex") or None,
+        )
+        id_to_name = reader.column_id_to_name()
+        phys_names: list[str] = []
+        for cn in req_cols:
+            lc = schema_by_name[cn]
+            flid = int(res_map[int(lc["logical_column_id"])]["file_local_column_id"])
+            phys_names.append(id_to_name.get(flid, cn))
+
+        raw_cols = (
+            reader.read_columns(phys_names, fast_py=False)
+            if effective_rows is None
+            else reader.take_columns_rows(phys_names, effective_rows, fast_py=False)
+        )
+        out: dict[str, Any] = {}
+        for cn, raw_col in zip(req_cols, raw_cols):
+            lc = schema_by_name[cn]
+            expected_ltype = int(lc["logical_type_id"])
+            actual_ltype = int(raw_col["logical_type_id"])
+            if actual_ltype != expected_ltype:
+                raise ValueError(
+                    f"Column {cn!r} requires dtype conversion ({actual_ltype} -> {expected_ltype}) "
+                    "and cannot be exposed zero-copy via DLPack"
+                )
+            if expected_ltype == TYPE_FIXED_TENSOR and int(raw_col["elem_dtype_id"]) != int(lc.get("elem_dtype_id", 0)):
+                raise ValueError(
+                    f"Tensor column {cn!r} requires elem_dtype conversion "
+                    f"({raw_col['elem_dtype_id']} -> {lc.get('elem_dtype_id', 0)}) and cannot be zero-copy DLPack"
+                )
+            out[cn] = decode_dlpack_view(raw_col, readonly=readonly)
+        return out
 
     def read_chunk_row(
         self,

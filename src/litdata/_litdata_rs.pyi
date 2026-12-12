@@ -25,14 +25,62 @@ _PytreeColumn = (
 
 class Ldv2CasConflictError(Exception): ...
 
+class Ldv2DlpackView:
+    shape: tuple[int, ...]
+    dtype_id: int
+    byte_offset: int
+    nbytes: int
+    readonly: bool
+    def __len__(self) -> int: ...
+    def __dlpack__(
+        self,
+        *,
+        stream: Any = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any: ...
+    def __dlpack_device__(self) -> tuple[int, int]: ...
+
 class Ldv2BufferSlice:
     def __len__(self) -> int: ...
     def __getitem__(self, key: int) -> int: ...
     def tobytes(self) -> bytes: ...
+    def view(
+        self,
+        dtype_id: int,
+        shape: Sequence[int],
+        byte_offset: int = 0,
+    ) -> Ldv2DlpackView: ...
+    def __dlpack__(
+        self,
+        *,
+        stream: Any = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any: ...
+    def __dlpack_device__(self) -> tuple[int, int]: ...
 
 class Ldv2OwnedBuffer:
     def __len__(self) -> int: ...
     def tobytes(self) -> bytes: ...
+    def view(
+        self,
+        dtype_id: int,
+        shape: Sequence[int],
+        byte_offset: int = 0,
+        readonly: bool = False,
+    ) -> Ldv2DlpackView: ...
+    def __dlpack__(
+        self,
+        *,
+        stream: Any = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any: ...
+    def __dlpack_device__(self) -> tuple[int, int]: ...
 
 class ChunkReader:
     def __init__(
