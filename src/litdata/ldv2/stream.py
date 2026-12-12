@@ -989,7 +989,7 @@ class _Ldv2StreamingDatasetBase:
         if env_pool.isdigit() and int(env_pool) >= 1:
             pool_size = int(env_pool)
         else:
-            pool_size = min(256, max(64, int(num_workers) * 2))
+            pool_size = min(256, max(128, int(num_workers) * 2))
 
         return Ldv2SharedPlan(
             snapshot_id=self._snapshot_id,

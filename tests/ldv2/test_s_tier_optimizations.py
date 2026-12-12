@@ -130,9 +130,15 @@ def test_s1c_shared_reader_pool_dynamic_sizing(tmp_path: Path, monkeypatch: pyte
     repo = DatasetRepo(str(tmp_path / "pool_repo"), allow_unsafe_local_fs=True)
     repo.optimize(None, [{"x": np.arange(16, dtype=np.int64)}], columnar_batches=True)
 
-    ds = StreamingDataset(str(tmp_path / "pool_repo"))
-    plan = ds.prepare_shared_plan(num_workers=64, batch_size=4, keep_reader=True)
-    assert plan.reader_pool._max_entries == 128
+    ds_small = StreamingDataset(str(tmp_path / "pool_repo"))
+    plan_small = ds_small.prepare_shared_plan(num_workers=4, batch_size=4, keep_reader=True)
+    assert plan_small.reader_pool._max_entries == 128
+    ds_mid = StreamingDataset(str(tmp_path / "pool_repo"))
+    plan = ds_mid.prepare_shared_plan(num_workers=96, batch_size=4, keep_reader=True)
+    assert plan.reader_pool._max_entries == 192
+    ds_cap = StreamingDataset(str(tmp_path / "pool_repo"))
+    plan_cap = ds_cap.prepare_shared_plan(num_workers=200, batch_size=4, keep_reader=True)
+    assert plan_cap.reader_pool._max_entries == 256
 
     monkeypatch.setenv("LITDATA_LDV2_READER_POOL_SIZE", "96")
     ds2 = StreamingDataset(str(tmp_path / "pool_repo"))
