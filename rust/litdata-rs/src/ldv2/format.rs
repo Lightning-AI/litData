@@ -1836,7 +1836,8 @@ pub(crate) fn decode_hex_into(hex: &str, out: &mut [u8]) -> Ldv2Result<()> {
             bytes.len()
         )));
     }
-    for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (slot, chunk) in out.iter_mut().zip(pairs) {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         *slot = (hi << 4) | lo;

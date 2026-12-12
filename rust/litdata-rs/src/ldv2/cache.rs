@@ -424,18 +424,23 @@ impl NodeCache {
             } else {
                 let cur_pid = std::process::id() as u64;
                 let running = (cur_pid << 1) | 1;
-                let acquired = self
-                    .evict_state
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
-                        let prev_pid = prev >> 1;
-                        let in_flight = (prev & 1) != 0;
-                        if prev_pid == cur_pid && in_flight {
-                            None
-                        } else {
-                            Some(running)
-                        }
-                    })
-                    .is_ok();
+                let mut prev = self.evict_state.load(Ordering::Acquire);
+                let acquired = loop {
+                    let prev_pid = prev >> 1;
+                    let in_flight = (prev & 1) != 0;
+                    if prev_pid == cur_pid && in_flight {
+                        break false;
+                    }
+                    match self.evict_state.compare_exchange_weak(
+                        prev,
+                        running,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break true,
+                        Err(actual) => prev = actual,
+                    }
+                };
                 if acquired {
                     struct EvictFlightGuard {
                         state: Arc<AtomicU64>,
