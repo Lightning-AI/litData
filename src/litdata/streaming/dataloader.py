@@ -2261,6 +2261,8 @@ class StreamingDataLoader(DataLoader):
             *args,
             batch_size=batch_size,
             num_workers=num_workers,
+            # A weighted stream can end mid-batch even when its component streams are batch-aligned.
+            drop_last=bool(drop_last) and isinstance(dataset, CombinedStreamingDataset),
             prefetch_factor=self._prefetch_factor,
             collate_fn=collate_fn,
             **super_kwargs,

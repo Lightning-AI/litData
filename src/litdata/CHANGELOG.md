@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [unreleased] - YYYY-MM-DD
 
+### Fixed
+
+- Honor `StreamingDataLoader(drop_last=True)` when a weighted combined stream ends partway through a batch. ([#199](https://github.com/Lightning-AI/litData/issues/199))
+
 ## [0.2.78] - 2026-12-09
 
 ### Added

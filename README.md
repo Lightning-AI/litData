@@ -1022,6 +1022,8 @@ for batch in tqdm(train_dataloader):
 | `iterate_over_all=True` (default) | Iterate until **all** datasets are exhausted. Do **not** pass `weights` — LitData derives them from dataset lengths (raises `ValueError` if you pass both). |
 | `iterate_over_all=False` | Stop when **any** dataset is exhausted. Pass explicit `weights` for your mixture (e.g. TinyLlama). Length may be `None` (variable). |
 
+With `StreamingDataLoader(drop_last=True)`, each worker drops its final incomplete batch from the combined stream.
+
 **Batching Methods** (`batching_method`)
 
 **Stratified** (default): each batch mixes samples from multiple datasets according to the weights.
