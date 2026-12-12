@@ -2509,3 +2509,287 @@ fn test_rev10_ldsv_weights_codecs_and_forged_weight_sum_rejection() {
         assert_eq!(parsed, Some(784_111_777_000));
     }
 }
+
+#[test]
+fn test_s_tier_per_stripe_verify_direct_decode_and_cache_self_heal() {
+    // 1. S2: Per-stripe CRC32C verification on sparse take() + full-read corruption detection.
+    // Build a 1 MiB standalone fixed-width column (>= 8 stripes at 128 KiB) + varlen column.
+    let n_rows = 131_072usize;
+    let mut fixed_bytes = Vec::with_capacity(n_rows * 8);
+    let mut vl_offsets = Vec::with_capacity(n_rows + 1);
+    let mut vl_data = Vec::with_capacity(n_rows * 12);
+    vl_offsets.push(0u64);
+    for i in 0..n_rows {
+        fixed_bytes.extend_from_slice(&(i as i64).to_le_bytes());
+        let s = format!("row-{i:08}");
+        vl_data.extend_from_slice(s.as_bytes());
+        vl_offsets.push(vl_data.len() as u64);
+    }
+    let cols = vec![
+        ColumnInput {
+            column_id: 0,
+            name: "id".to_string(),
+            payload: ColumnPayload::Scalar {
+                logical_type_id: TYPE_I64,
+                data: fixed_bytes.clone(),
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: false,
+        },
+        ColumnInput {
+            column_id: 1,
+            name: "txt".to_string(),
+            payload: ColumnPayload::VarLen {
+                is_utf8: true,
+                offsets: vl_offsets,
+                data: vl_data,
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: false,
+        },
+    ];
+    let opts = ChunkWriteOptions {
+        chunk_uuid: Some([0x51; 16]),
+        ..Default::default()
+    };
+    let w = write_chunk_to_vec(n_rows as u32, cols, &opts).unwrap();
+    let entry = build_base_chunk_dir_entry(&w).unwrap();
+    let reader_ok = ChunkReaderV2::open_bytes_with_options(w.bytes.clone(), None, false).unwrap();
+    let col0_desc = &reader_ok.columns[0];
+    assert!(
+        col0_desc.has_stripe_crcs(),
+        "expected stripe CRCs on uncompressed column"
+    );
+    let stripe_size = 1usize << col0_desc.stripe_shift;
+    assert!(col0_desc.data_len as usize >= stripe_size * 4);
+
+    // Flip 1 byte in stripe #3 of column 0.
+    let mut corrupted = w.bytes.clone();
+    let corrupt_stripe = 3usize;
+    let corrupt_off = col0_desc.data_off as usize + corrupt_stripe * stripe_size + 16;
+    let corrupt_row = ((corrupt_stripe * stripe_size + 16) / 8) as u32;
+    corrupted[corrupt_off] ^= 0xFF;
+
+    let reader_bad = ChunkReaderV2::open_bytes_with_options(corrupted, None, false).unwrap();
+    // Sparse take on untouched stripe #0 MUST SUCCEED (proves only touched stripes are verified!).
+    let take_ok = reader_bad.take_column_rows("id", &[0, 1, 2]).unwrap();
+    match &take_ok.values {
+        DecodedValues::Fixed { data, .. } => {
+            assert_eq!(i64::from_le_bytes(data[0..8].try_into().unwrap()), 0);
+            assert_eq!(i64::from_le_bytes(data[8..16].try_into().unwrap()), 1);
+            assert_eq!(i64::from_le_bytes(data[16..24].try_into().unwrap()), 2);
+        }
+        _ => panic!("expected fixed"),
+    }
+    // Sparse take touching the corrupted stripe MUST FAIL with Corruption!
+    assert!(
+        matches!(
+            reader_bad.take_column_rows("id", &[corrupt_row]),
+            Err(Ldv2Error::Corruption(_))
+        ),
+        "corrupted stripe must fail sparse take"
+    );
+    // Full read_column MUST FAIL with Corruption!
+    assert!(
+        matches!(reader_bad.read_column("id"), Err(Ldv2Error::Corruption(_))),
+        "corrupted stripe must fail full column read"
+    );
+
+    // 2. S4a: Direct-write parallel Rayon frame decode for multi-frame encrypted + compressed codecs.
+    let dek = [0x42u8; 32];
+    let mut key_ring = KeyRing::new();
+    key_ring.insert(7u32, dek).unwrap();
+    let n_enc = 16_384usize;
+    let mut f32_bytes = Vec::with_capacity(n_enc * 4);
+    let mut i64_bytes = Vec::with_capacity(n_enc * 8);
+    for i in 0..n_enc {
+        f32_bytes.extend_from_slice(&((i % 97) as f32 * 0.5).to_le_bytes());
+        i64_bytes.extend_from_slice(&(10_000i64 + (i % 63) as i64).to_le_bytes());
+    }
+    let mk_col = |cid: u32, name: &str, tid: u16, data: Vec<u8>, codec_id: u8, codec_param: u8| {
+        ColumnInput {
+            column_id: cid,
+            name: name.to_string(),
+            payload: ColumnPayload::Scalar {
+                logical_type_id: tid,
+                data,
+            },
+            validity: None,
+            codec_id,
+            codec_param,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: false,
+        }
+    };
+    let enc_cols = vec![
+        mk_col(0, "raw", TYPE_F32, f32_bytes.clone(), CODEC_NONE, 0),
+        mk_col(1, "lz4", TYPE_F32, f32_bytes.clone(), CODEC_LZ4, 0),
+        mk_col(2, "zstd", TYPE_F32, f32_bytes.clone(), CODEC_ZSTD, 1),
+        mk_col(3, "bp", TYPE_I64, i64_bytes.clone(), CODEC_BITPACK, 0),
+    ];
+    let enc_opts = ChunkWriteOptions {
+        chunk_uuid: Some([0x52; 16]),
+        encryption: Some((7, dek)),
+        max_frame_uncompressed_bytes: 16 * 1024, // >= 4 frames per column -> exercises parallel decode_into!
+        ..Default::default()
+    };
+    let enc_w = write_chunk_to_vec(n_enc as u32, enc_cols, &enc_opts).unwrap();
+    let enc_reader =
+        ChunkReaderV2::open_bytes_with_options(enc_w.bytes, Some(&key_ring), true).unwrap();
+    for cname in ["raw", "lz4", "zstd"] {
+        match &enc_reader.read_column(cname).unwrap().values {
+            DecodedValues::Fixed { data, .. } => {
+                assert_eq!(data, &f32_bytes, "mismatch on {cname}")
+            }
+            _ => panic!("expected fixed for {cname}"),
+        }
+    }
+    match &enc_reader.read_column("bp").unwrap().values {
+        DecodedValues::Fixed { data, .. } => assert_eq!(data, &i64_bytes, "mismatch on bp"),
+        _ => panic!("expected fixed for bp"),
+    }
+
+    // 3. S5a: NodeCache magic-only warm read + bit-rot self-healing retry in zero-footer path.
+    #[cfg(feature = "cloud")]
+    {
+        use crate::ldv2::cache::NodeCache;
+        use crate::ldv2::reader::{DirChunkMeta, DirColumnSpec};
+        use crate::ldv2::store::Ldv2Store;
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("node_cache");
+        let uri = format!(
+            "memory://s5a-self-heal-{}",
+            uuid_to_hex(&generate_uuid_v4().unwrap())
+        );
+        let cache =
+            Arc::new(NodeCache::open(&cache_dir, &uri, 64 * 1024, 64 * 1024 * 1024).unwrap());
+        let store_cache_root = cache.root().to_path_buf();
+        let store = Ldv2Store::open(&uri, &HashMap::new(), true, Some(cache)).unwrap();
+        store
+            .put("chunks/51/test.ld2", w.bytes.clone(), false)
+            .unwrap();
+
+        let meta = DirChunkMeta::from(&entry.header);
+        let specs = vec![DirColumnSpec {
+            file_local_column_id: 0,
+            name: "id".to_string(),
+            logical_type_id: TYPE_I64,
+            elem_dtype_id: 0,
+            list_depth: 0,
+            shape: vec![],
+            group_id: None,
+            group_field_off: 0,
+            byte_width: 8,
+        }];
+        let pick = [0u32, 42, (n_rows - 1) as u32];
+
+        // Cold read populates NodeCache.
+        let (cols1, _, reqs1) = store
+            .read_chunk_columns_zero_footer(
+                "chunks/51/test.ld2",
+                "chunk:s5a",
+                &meta,
+                &entry.spans,
+                &specs,
+                Some(&pick),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(reqs1 >= 1);
+        assert_eq!(cols1.len(), 1);
+
+        // Warm read hits NodeCache with 0 remote HTTP requests.
+        let (_, _, reqs2) = store
+            .read_chunk_columns_zero_footer(
+                "chunks/51/test.ld2",
+                "chunk:s5a",
+                &meta,
+                &entry.spans,
+                &specs,
+                Some(&pick),
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(reqs2, 0);
+
+        // Flip 1 byte in EVERY cached `.ldcb` file's payload (leaving the 16B LDCB magic trailer intact!).
+        let mut flipped = 0usize;
+        for dir_ent in std::fs::read_dir(store_cache_root).unwrap() {
+            let p = dir_ent.unwrap().path();
+            if p.is_dir() {
+                for sub in std::fs::read_dir(&p).unwrap() {
+                    let fp = sub.unwrap().path();
+                    if fp.extension().and_then(|s| s.to_str()) == Some("ldcb") {
+                        let mut b = std::fs::read(&fp).unwrap();
+                        if b.len() > 32 {
+                            b[8] ^= 0xFF;
+                            std::fs::write(&fp, &b).unwrap();
+                            flipped += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(flipped >= 1, "expected cached .ldcb files in node_cache");
+
+        // Next read MUST detect LDV2 CRC32C failure, evict corrupted cache blocks, retry remote, and succeed!
+        let (cols3, _, reqs3) = store
+            .read_chunk_columns_zero_footer(
+                "chunks/51/test.ld2",
+                "chunk:s5a",
+                &meta,
+                &entry.spans,
+                &specs,
+                Some(&pick),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(
+            reqs3 >= 1,
+            "expected remote retry after corrupted cache eviction"
+        );
+        match &cols3[0].values {
+            DecodedValues::Fixed { data, .. } => {
+                assert_eq!(i64::from_le_bytes(data[0..8].try_into().unwrap()), 0);
+                assert_eq!(i64::from_le_bytes(data[8..16].try_into().unwrap()), 42);
+                assert_eq!(
+                    i64::from_le_bytes(data[16..24].try_into().unwrap()),
+                    (n_rows - 1) as i64
+                );
+            }
+            _ => panic!("expected fixed"),
+        }
+
+        // Subsequent warm read hits the healed cache with 0 remote requests!
+        let (_, _, reqs4) = store
+            .read_chunk_columns_zero_footer(
+                "chunks/51/test.ld2",
+                "chunk:s5a",
+                &meta,
+                &entry.spans,
+                &specs,
+                Some(&pick),
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            reqs4, 0,
+            "healed cache should serve warm read with 0 HTTP requests"
+        );
+    }
+}

@@ -445,6 +445,7 @@ class Snapshot:
                     row_indices=local_row_indices,
                     dek_map=self._repo._dek_map,
                     require_encryption=self._repo._require_encryption,
+                    fast_py=True,
                 )
                 return list(raw_cols)
 
@@ -564,9 +565,9 @@ class Snapshot:
                 id_to_name = reader.column_id_to_name()
                 phys_names = [id_to_name.get(flid, logical_name) for logical_name, _, flid in base_cols_to_read]
                 raw_cols = (
-                    reader.read_columns(phys_names)
+                    reader.read_columns(phys_names, fast_py=True)
                     if local_row_indices is None
-                    else reader.take_columns_rows(phys_names, local_row_indices)
+                    else reader.take_columns_rows(phys_names, local_row_indices, fast_py=True)
                 )
             else:
                 raw_cols = self._read_remote_entry_columns(
@@ -597,9 +598,9 @@ class Snapshot:
                 s_id_to_name = s_reader.column_id_to_name()
                 s_phys_names = [s_id_to_name.get(flid, logical_name) for logical_name, _, flid in col_specs]
                 s_raw_cols = (
-                    s_reader.read_columns(s_phys_names)
+                    s_reader.read_columns(s_phys_names, fast_py=True)
                     if local_row_indices is None
-                    else s_reader.take_columns_rows(s_phys_names, local_row_indices)
+                    else s_reader.take_columns_rows(s_phys_names, local_row_indices, fast_py=True)
                 )
             else:
                 s_raw_cols = self._read_remote_entry_columns(

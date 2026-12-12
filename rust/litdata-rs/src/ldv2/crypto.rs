@@ -251,6 +251,61 @@ impl ChunkKeys {
         Ok(buf)
     }
 
+    /// Decrypts a stream frame directly into a caller-provided slice `dst` without allocating an
+    /// intermediate ciphertext `Vec`. `dst.len()` MUST equal `ciphertext_with_tag.len() - 16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt_stream_into(
+        &self,
+        format_major: u16,
+        stream_kind: u16,
+        stream_id: u32,
+        frame_id: u32,
+        first_row: u32,
+        row_count: u32,
+        codec_id: u8,
+        codec_param: u8,
+        uncomp_len: u32,
+        ciphertext_with_tag: &[u8],
+        dst: &mut [u8],
+    ) -> Ldv2Result<()> {
+        if ciphertext_with_tag.len() < GCM_TAG_SIZE {
+            return Err(Ldv2Error::Crypto(
+                "ciphertext shorter than 16-byte GCM tag".into(),
+            ));
+        }
+        let plain_len = ciphertext_with_tag.len() - GCM_TAG_SIZE;
+        if dst.len() != plain_len {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "decrypt_stream_into dst len {} != plaintext len {plain_len}",
+                dst.len()
+            )));
+        }
+        let nonce_bytes = self.derive_nonce(stream_kind, stream_id, frame_id);
+        let nonce = RingNonce::assume_unique_for_key(nonce_bytes);
+        let aad = self.build_aad(
+            format_major,
+            stream_kind,
+            stream_id,
+            frame_id,
+            first_row,
+            row_count,
+            codec_id,
+            codec_param,
+            uncomp_len,
+        );
+        let (ct, tag_bytes) = ciphertext_with_tag.split_at(plain_len);
+        dst.copy_from_slice(ct);
+        let tag = ring::aead::Tag::from(<[u8; GCM_TAG_SIZE]>::try_from(tag_bytes).unwrap());
+        self.cipher
+            .open_in_place_separate_tag(nonce, Aad::from(&aad), tag, dst, 0..)
+            .map_err(|_| {
+                Ldv2Error::Crypto(format!(
+                    "AES-256-GCM authentication failed (stream_kind={stream_kind}, stream_id={stream_id}, frame_id={frame_id})"
+                ))
+            })?;
+        Ok(())
+    }
+
     /// Computes 32-byte `FooterAuthTag`:
     /// `HMAC-SHA256(footer_mac_key, FileHeader[0..60] || Footer[0..footer_len] || footer_len_le || trailer_flags_le)`.
     pub fn compute_footer_auth_tag(

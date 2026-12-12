@@ -532,6 +532,64 @@ impl NodeCache {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Fast cached entry lookup that validates the 16-byte `LDCB` magic/version trailer but skips
+    /// `xxh3_64` hashing. ONLY safe when the caller immediately verifies every returned byte
+    /// against an authenticated LDV2 CRC32C / BLAKE3 / AES-256-GCM tag and evicts + re-fetches
+    /// on mismatch.
+    pub fn try_get_magic_checked(&self, cache_key: &str) -> Ldv2Result<Option<Vec<u8>>> {
+        let key_hash = cache_key_hash16(cache_key.as_bytes());
+        let path = self.entry_path(&key_hash);
+        let mut f = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Ldv2Error::Io(e.to_string())),
+        };
+        let meta = f.metadata()?;
+        let len = meta.len() as usize;
+        if len < CACHE_FOOTER_SIZE {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let payload_len = len - CACHE_FOOTER_SIZE;
+        let mut buf = vec![0u8; len];
+        if f.read_exact(&mut buf).is_err() {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        drop(f);
+        let footer = &buf[payload_len..];
+        let magic = &footer[0..4];
+        let ver_flags = u32::from_le_bytes(footer[4..8].try_into().unwrap());
+        if magic != CACHE_FOOTER_MAGIC || ver_flags != CACHE_FOOTER_VER_FLAGS {
+            let _ = fs::remove_file(&path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        if let Ok(mt) = meta.modified() {
+            let now = SystemTime::now();
+            if now.duration_since(mt).unwrap_or_default() >= Duration::from_secs(60) {
+                if let Ok(wf) = OpenOptions::new().write(true).open(&path) {
+                    let _ = wf.set_modified(now);
+                }
+            }
+        }
+        buf.truncate(payload_len);
+        self.stats
+            .cache_hit_bytes
+            .fetch_add(payload_len as u64, Ordering::Relaxed);
+        Ok(Some(buf))
+    }
+
     /// Lock-free verified lookup of a cached entry without fetching on miss.
     pub fn try_get_exact(&self, cache_key: &str) -> Ldv2Result<Option<Vec<u8>>> {
         let key_hash = cache_key_hash16(cache_key.as_bytes());

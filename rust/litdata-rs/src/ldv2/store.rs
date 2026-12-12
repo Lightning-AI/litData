@@ -2360,75 +2360,31 @@ impl Ldv2Store {
         let mut http_reqs: usize = 0;
         let mut segments: Vec<(u64, Bytes)> = Vec::new();
         let mut unverified_cache_spans: Vec<(String, Bytes)> = Vec::new();
+        let mut cache_hit_keys: Vec<String> = Vec::new();
+        let mut use_cache_reads = true;
 
-        match row_indices {
-            None => {
-                // Full-column projection: 1 RTT data spans ONLY (zero Header, zero Footer!)
-                let plan = plan_full_projection(&needed_spans, chunk_bytes, planner_cfg);
-                if plan.collapsed_to_full_object {
-                    return fetch_full_verified();
-                }
-                let mut misses: Vec<ByteRange> = Vec::new();
-                let mut uncached_keys: Vec<(ByteRange, String)> = Vec::new();
-                for r in &plan.ranges {
-                    let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
-                    if let Some(cache) = &self.cache {
-                        if let Some(hit) = cache.try_get_exact(&sk)? {
-                            segments.push((r.start, Bytes::from(hit)));
-                            continue;
-                        }
-                    }
-                    misses.push(*r);
-                    uncached_keys.push((*r, sk));
-                }
-                if !misses.is_empty() {
-                    let mplan = plan_ranges(&misses, chunk_bytes, planner_cfg);
-                    if mplan.collapsed_to_full_object {
+        'attempt: loop {
+            segments.clear();
+            unverified_cache_spans.clear();
+            cache_hit_keys.clear();
+            match row_indices {
+                None => {
+                    // Full-column projection: 1 RTT data spans ONLY (zero Header, zero Footer!)
+                    let plan = plan_full_projection(&needed_spans, chunk_bytes, planner_cfg);
+                    if plan.collapsed_to_full_object {
                         return fetch_full_verified();
                     }
-                    http_reqs += mplan.ranges.len();
-                    let bufs = self.get_ranges_bytes(rel, &mplan.ranges)?;
-                    let mut fetched_segs: Vec<(u64, Bytes)> = Vec::with_capacity(bufs.len());
-                    for (r, b) in mplan.ranges.iter().zip(bufs) {
-                        bytes_fetched += b.len() as u64;
-                        fetched_segs.push((r.start, b));
-                    }
-                    for (sr, sk) in &uncached_keys {
-                        for (seg_start, seg_buf) in &fetched_segs {
-                            let seg_end = seg_start.saturating_add(seg_buf.len() as u64);
-                            if *seg_start <= sr.start && sr.end <= seg_end {
-                                let lo = (sr.start - *seg_start) as usize;
-                                let hi = (sr.end - *seg_start) as usize;
-                                unverified_cache_spans.push((sk.clone(), seg_buf.slice(lo..hi)));
-                                break;
-                            }
-                        }
-                    }
-                    segments.extend(fetched_segs);
-                }
-            }
-            Some(rows) => {
-                // Random-row targeted read: 1 RTT for unframed fixed, 2 RTT for framed/varlen/encrypted!
-                let mut rtt1_req: Vec<ByteRange> = Vec::new();
-                let mut needs_rtt2 = false;
-                for sp in &needed_spans {
-                    let (p, n2) = plan_random_rows_rtt1(sp, rows, chunk_bytes, planner_cfg);
-                    rtt1_req.extend(p.ranges);
-                    needs_rtt2 |= n2;
-                }
-                let rtt1_plan = plan_ranges(&rtt1_req, chunk_bytes, planner_cfg);
-                if rtt1_plan.collapsed_to_full_object {
-                    return fetch_full_verified();
-                }
-                if !rtt1_plan.ranges.is_empty() {
                     let mut misses: Vec<ByteRange> = Vec::new();
                     let mut uncached_keys: Vec<(ByteRange, String)> = Vec::new();
-                    for r in &rtt1_plan.ranges {
+                    for r in &plan.ranges {
                         let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
-                        if let Some(cache) = &self.cache {
-                            if let Some(hit) = cache.try_get_exact(&sk)? {
-                                segments.push((r.start, Bytes::from(hit)));
-                                continue;
+                        if use_cache_reads {
+                            if let Some(cache) = &self.cache {
+                                if let Some(hit) = cache.try_get_magic_checked(&sk)? {
+                                    cache_hit_keys.push(sk);
+                                    segments.push((r.start, Bytes::from(hit)));
+                                    continue;
+                                }
                             }
                         }
                         misses.push(*r);
@@ -2461,62 +2417,156 @@ impl Ldv2Store {
                         segments.extend(fetched_segs);
                     }
                 }
-                if needs_rtt2 {
-                    let meta_reader = ChunkReaderV2::open_from_dir_spans(
-                        meta,
-                        dir_spans,
-                        col_specs,
-                        segments.clone(),
-                        key_ring,
-                        require_encryption,
-                    )?;
-                    let rtt2_req = meta_reader.plan_sparse_random_rows_rtt2(&col_names, rows)?;
-                    let rtt2_plan = plan_ranges(&rtt2_req, chunk_bytes, planner_cfg);
-                    if !rtt2_plan.ranges.is_empty() {
+                Some(rows) => {
+                    // Random-row targeted read: 1 RTT for unframed fixed, 2 RTT for framed/varlen/encrypted!
+                    let mut rtt1_req: Vec<ByteRange> = Vec::new();
+                    let mut needs_rtt2 = false;
+                    for sp in &needed_spans {
+                        let (p, n2) = plan_random_rows_rtt1(sp, rows, chunk_bytes, planner_cfg);
+                        rtt1_req.extend(p.ranges);
+                        needs_rtt2 |= n2;
+                    }
+                    let rtt1_plan = plan_ranges(&rtt1_req, chunk_bytes, planner_cfg);
+                    if rtt1_plan.collapsed_to_full_object {
+                        return fetch_full_verified();
+                    }
+                    if !rtt1_plan.ranges.is_empty() {
                         let mut misses: Vec<ByteRange> = Vec::new();
                         let mut uncached_keys: Vec<(ByteRange, String)> = Vec::new();
-                        for r in &rtt2_plan.ranges {
+                        for r in &rtt1_plan.ranges {
                             let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
-                            if let Some(cache) = &self.cache {
-                                if let Some(hit) = cache.try_get_exact(&sk)? {
-                                    segments.push((r.start, Bytes::from(hit)));
-                                    continue;
+                            if use_cache_reads {
+                                if let Some(cache) = &self.cache {
+                                    if let Some(hit) = cache.try_get_magic_checked(&sk)? {
+                                        cache_hit_keys.push(sk);
+                                        segments.push((r.start, Bytes::from(hit)));
+                                        continue;
+                                    }
                                 }
                             }
                             misses.push(*r);
                             uncached_keys.push((*r, sk));
                         }
                         if !misses.is_empty() {
-                            http_reqs += misses.len();
-                            let bufs = self.get_ranges_bytes(rel, &misses)?;
-                            for ((_, sk), (r, b)) in
-                                uncached_keys.iter().zip(misses.iter().zip(bufs))
-                            {
+                            let mplan = plan_ranges(&misses, chunk_bytes, planner_cfg);
+                            if mplan.collapsed_to_full_object {
+                                return fetch_full_verified();
+                            }
+                            http_reqs += mplan.ranges.len();
+                            let bufs = self.get_ranges_bytes(rel, &mplan.ranges)?;
+                            let mut fetched_segs: Vec<(u64, Bytes)> =
+                                Vec::with_capacity(bufs.len());
+                            for (r, b) in mplan.ranges.iter().zip(bufs) {
                                 bytes_fetched += b.len() as u64;
-                                unverified_cache_spans.push((sk.clone(), b.clone()));
-                                segments.push((r.start, b));
+                                fetched_segs.push((r.start, b));
+                            }
+                            for (sr, sk) in &uncached_keys {
+                                for (seg_start, seg_buf) in &fetched_segs {
+                                    let seg_end = seg_start.saturating_add(seg_buf.len() as u64);
+                                    if *seg_start <= sr.start && sr.end <= seg_end {
+                                        let lo = (sr.start - *seg_start) as usize;
+                                        let hi = (sr.end - *seg_start) as usize;
+                                        unverified_cache_spans
+                                            .push((sk.clone(), seg_buf.slice(lo..hi)));
+                                        break;
+                                    }
+                                }
+                            }
+                            segments.extend(fetched_segs);
+                        }
+                    }
+                    if needs_rtt2 {
+                        let meta_reader = match ChunkReaderV2::open_from_dir_spans(
+                            meta,
+                            dir_spans,
+                            col_specs,
+                            segments.clone(),
+                            key_ring,
+                            require_encryption,
+                        )
+                        .and_then(|mr| mr.plan_sparse_random_rows_rtt2(&col_names, rows))
+                        {
+                            Ok(r) => r,
+                            Err(Ldv2Error::Corruption(_) | Ldv2Error::Crypto(_))
+                                if use_cache_reads && !cache_hit_keys.is_empty() =>
+                            {
+                                if let Some(cache) = &self.cache {
+                                    for sk in &cache_hit_keys {
+                                        cache.remove_exact(sk);
+                                    }
+                                }
+                                use_cache_reads = false;
+                                continue 'attempt;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let rtt2_plan = plan_ranges(&meta_reader, chunk_bytes, planner_cfg);
+                        if !rtt2_plan.ranges.is_empty() {
+                            let mut misses: Vec<ByteRange> = Vec::new();
+                            let mut uncached_keys: Vec<(ByteRange, String)> = Vec::new();
+                            for r in &rtt2_plan.ranges {
+                                let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
+                                if use_cache_reads {
+                                    if let Some(cache) = &self.cache {
+                                        if let Some(hit) = cache.try_get_magic_checked(&sk)? {
+                                            cache_hit_keys.push(sk);
+                                            segments.push((r.start, Bytes::from(hit)));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                misses.push(*r);
+                                uncached_keys.push((*r, sk));
+                            }
+                            if !misses.is_empty() {
+                                http_reqs += misses.len();
+                                let bufs = self.get_ranges_bytes(rel, &misses)?;
+                                for ((_, sk), (r, b)) in
+                                    uncached_keys.iter().zip(misses.iter().zip(bufs))
+                                {
+                                    bytes_fetched += b.len() as u64;
+                                    unverified_cache_spans.push((sk.clone(), b.clone()));
+                                    segments.push((r.start, b));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        let reader = ChunkReaderV2::open_from_dir_spans(
-            meta,
-            dir_spans,
-            col_specs,
-            segments,
-            key_ring,
-            require_encryption,
-        )?;
-        let cols = decode_from_reader(&reader)?;
-        if let Some(cache) = &self.cache {
-            for (sk, buf) in unverified_cache_spans {
-                let _ = cache.put_verified_exact(&sk, &buf);
+            let decode_res = ChunkReaderV2::open_from_dir_spans(
+                meta,
+                dir_spans,
+                col_specs,
+                std::mem::take(&mut segments),
+                key_ring,
+                require_encryption,
+            )
+            .and_then(|reader| decode_from_reader(&reader));
+
+            match decode_res {
+                Ok(cols) => {
+                    if let Some(cache) = &self.cache {
+                        for (sk, buf) in unverified_cache_spans {
+                            let _ = cache.put_verified_exact(&sk, &buf);
+                        }
+                    }
+                    return Ok((cols, bytes_fetched, http_reqs));
+                }
+                Err(Ldv2Error::Corruption(_) | Ldv2Error::Crypto(_))
+                    if use_cache_reads && !cache_hit_keys.is_empty() =>
+                {
+                    if let Some(cache) = &self.cache {
+                        for sk in &cache_hit_keys {
+                            cache.remove_exact(sk);
+                        }
+                    }
+                    use_cache_reads = false;
+                    continue 'attempt;
+                }
+                Err(e) => return Err(e),
             }
         }
-        Ok((cols, bytes_fetched, http_reqs))
     }
 
     /// Opens and verifies a ready `ChunkReaderV2` from `NodeCache` or remote storage,

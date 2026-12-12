@@ -969,15 +969,25 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         with self._error_lock:
             self._worker_error = None
 
+        env_jpeg_t = os.environ.get("LITDATA_FUSED_JPEG_THREADS", "").strip()
+        if env_jpeg_t.isdigit() and int(env_jpeg_t) >= 1:
+            jpeg_intra_threads = int(env_jpeg_t)
+        elif self._ring is not None and 0 < self._pinned_ring_size < self._num_workers:
+            jpeg_intra_threads = min(4, max(1, self._num_workers // self._pinned_ring_size))
+        else:
+            jpeg_intra_threads = 1
+
         if self._is_streaming_ds:
             assert isinstance(loader.dataset, StreamingDataset)
             self._shared_reader = loader.dataset.prepare_shared_plan(
                 self._num_workers, self._batch_size, keep_reader=True
             )
             for w in range(self._num_workers):
-                self._epoch_datasets[w] = loader.dataset._make_thread_worker_dataset(
+                wds = loader.dataset._make_thread_worker_dataset(
                     w, self._num_workers, shared_reader=self._shared_reader
                 )
+                wds._ldv2_jpeg_intra_threads = jpeg_intra_threads
+                self._epoch_datasets[w] = wds
         elif isinstance(loader.dataset, CombinedStreamingDataset):
             datasets_list = loader.dataset._datasets
             if len(datasets_list) > 2:

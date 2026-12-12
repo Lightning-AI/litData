@@ -1058,9 +1058,14 @@ class DatasetRepo:
         inferred_col_ids = dict(col_ids) if col_ids is not None else None
         fixed_col_ids = col_ids is not None
         max_rows = chunk_size if chunk_size is not None else 100_000
+        store = self._get_store()
+        has_fused_put = hasattr(store, "write_and_put_chunk")
+        async_upload = not store.is_local()
+        env_w = os.environ.get("LITDATA_LDV2_WRITE_WORKERS", "").strip()
+        write_workers = int(env_w) if env_w.isdigit() and int(env_w) >= 1 else min(8, max(1, os.cpu_count() or 1))
 
-        def _write_packed(batch_or_rows: Any) -> None:
-            nonlocal inferred_col_ids, schema_descs, total_rows
+        def _register_keys(batch_or_rows: Any) -> dict[str, int]:
+            nonlocal inferred_col_ids
             batch_keys = (
                 list(batch_or_rows.keys())
                 if isinstance(batch_or_rows, dict)
@@ -1076,47 +1081,84 @@ class DatasetRepo:
                 unknown = set(batch_keys) - set(inferred_col_ids.keys())
                 if unknown:
                     raise SchemaEvolutionError(f"Appended records contain unknown column(s): {sorted(unknown)}")
-            nrows, rust_cols, sdescs = infer_and_pack_columns(batch_or_rows, inferred_col_ids, codecs=codecs)
-            schema_descs = _merge_schema_descs(schema_descs or None, sdescs)
+            return dict(inferred_col_ids)
+
+        def _encode_and_put(
+            batch_or_rows: Any, col_ids_snap: dict[str, int]
+        ) -> tuple[int, list[dict[str, Any]], dict[str, Any]]:
+            nrows, rust_cols, sdescs = infer_and_pack_columns(batch_or_rows, col_ids_snap, codecs=codecs)
             chunk_uuid = uuid.uuid4().hex
             w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": chunk_uuid}
             if enc_key_id is not None:
                 w_opts["key_id"] = enc_key_id
-            store = self._get_store()
             chunk_rel = f"chunks/{chunk_uuid[:2]}/{chunk_uuid}.ld2"
-            if hasattr(store, "write_and_put_chunk"):
+            if has_fused_put:
                 dir_json = store.write_and_put_chunk(
-                    chunk_rel, rust_cols, json.dumps(w_opts), dek, async_upload=not store.is_local()
+                    chunk_rel, rust_cols, json.dumps(w_opts), dek, async_upload=async_upload
                 )
             else:
                 c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
                 store.put(chunk_rel, c_bytes, False)
-            dir_entries.append(json.loads(dir_json))
+            return nrows, sdescs, json.loads(dir_json)
+
+        def _record_result(res: tuple[int, list[dict[str, Any]], dict[str, Any]]) -> None:
+            nonlocal schema_descs, total_rows
+            nrows, sdescs, entry = res
+            schema_descs = _merge_schema_descs(schema_descs or None, sdescs)
+            dir_entries.append(entry)
             total_rows += nrows
 
-        if columnar_batches:
-            for batch in records:
-                _write_packed(batch)
-            store = self._get_store()
-            if hasattr(store, "flush_uploads"):
-                store.flush_uploads()
-            return dir_entries, schema_descs, total_rows, []
+        pool: ThreadPoolExecutor | None = None
+        inflight: deque[Any] = deque()
+        first_pending: tuple[Any, dict[str, int]] | None = None
 
-        def _flush() -> None:
-            nonlocal est_bytes
-            if not buf:
+        def _submit_batch(batch_or_rows: Any) -> None:
+            nonlocal pool, first_pending
+            col_ids_snap = _register_keys(batch_or_rows)
+            if write_workers <= 1:
+                _record_result(_encode_and_put(batch_or_rows, col_ids_snap))
                 return
-            _write_packed(buf)
-            buf.clear()
-            est_bytes = 0
+            if pool is None:
+                if first_pending is None:
+                    first_pending = (batch_or_rows, col_ids_snap)
+                    return
+                pool = ThreadPoolExecutor(max_workers=write_workers)
+                b0, c0 = first_pending
+                first_pending = None
+                inflight.append(pool.submit(_encode_and_put, b0, c0))
+            while len(inflight) >= write_workers:
+                _record_result(inflight.popleft().result())
+            inflight.append(pool.submit(_encode_and_put, batch_or_rows, col_ids_snap))
 
-        for rec in records:
-            buf.append(rec)
-            est_bytes += _estimate_row_bytes(rec)
-            if len(buf) >= max_rows or (chunk_bytes > 0 and est_bytes >= chunk_bytes):
-                _flush()
-        _flush()
-        store = self._get_store()
+        try:
+            if columnar_batches:
+                for batch in records:
+                    _submit_batch(batch)
+            else:
+                for rec in records:
+                    buf.append(rec)
+                    est_bytes += _estimate_row_bytes(rec)
+                    if len(buf) >= max_rows or (chunk_bytes > 0 and est_bytes >= chunk_bytes):
+                        chunk_rows = buf
+                        buf = []
+                        est_bytes = 0
+                        _submit_batch(chunk_rows)
+                if buf:
+                    chunk_rows = buf
+                    buf = []
+                    est_bytes = 0
+                    _submit_batch(chunk_rows)
+
+            if first_pending is not None:
+                b0, c0 = first_pending
+                first_pending = None
+                _record_result(_encode_and_put(b0, c0))
+            while inflight:
+                _record_result(inflight.popleft().result())
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+
         if hasattr(store, "flush_uploads"):
             store.flush_uploads()
         return dir_entries, schema_descs, total_rows, []

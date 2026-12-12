@@ -5,15 +5,15 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::ldv2::codecs::{
-    bitpack_decode_into, bitpack_encoded_len_param, decompress_frame,
+    bitpack_decode_into, bitpack_encoded_len_param, decompress_frame, decompress_frame_into,
     verify_stripe_crcs_with_shift, BitpackParam,
 };
 use crate::ldv2::crypto::{
@@ -292,6 +292,51 @@ pub enum DecodedValues {
     ArrowPassthrough(Vec<(u32, Vec<u8>)>),
 }
 
+/// Per-column / per-group lock-free atomic bitset tracking which 256 KiB data stripes have
+/// already passed CRC32C verification. Allows sparse `take_column_rows()` to verify ONLY the
+/// stripes actually touched by `row_indices` (0 redundant CRC work) while guaranteeing every
+/// byte returned to the caller is verified before use.
+struct StripeVerifyState {
+    table_verified: AtomicBool,
+    all_verified: AtomicBool,
+    stripe_bits: Box<[AtomicU64]>,
+}
+
+impl StripeVerifyState {
+    fn new(has_stripe_crcs: bool, stripe_shift: u8, frame_count: u32) -> Self {
+        let words = if has_stripe_crcs && stripe_shift != STRIPE_SHIFT_INLINE && frame_count > 0 {
+            (frame_count as usize).div_ceil(64)
+        } else {
+            0
+        };
+        Self {
+            table_verified: AtomicBool::new(false),
+            all_verified: AtomicBool::new(false),
+            stripe_bits: (0..words)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_stripe_verified(&self, st: usize) -> bool {
+        let w = st >> 6;
+        if w >= self.stripe_bits.len() {
+            return false;
+        }
+        ((self.stripe_bits[w].load(Ordering::Acquire) >> (st & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn mark_stripe_verified(&self, st: usize) {
+        let w = st >> 6;
+        if w < self.stripe_bits.len() {
+            self.stripe_bits[w].fetch_or(1u64 << (st & 63), Ordering::Release);
+        }
+    }
+}
+
 /// Zero-copy validated `.ld2` / `.col.ld2` chunk reader.
 pub struct ChunkReaderV2 {
     backing: Backing,
@@ -314,8 +359,11 @@ pub struct ChunkReaderV2 {
     chunk_keys: Option<ChunkKeys>,
     max_frame_alloc: usize,
     verified_offsets_crc: Box<[AtomicBool]>,
-    verified_col_stripes: Box<[AtomicBool]>,
-    verified_group_stripes: Box<[AtomicBool]>,
+    verified_col_stripes: Box<[StripeVerifyState]>,
+    verified_group_stripes: Box<[StripeVerifyState]>,
+    fast_fixed_cache: Box<[OnceLock<Option<FastFixedLayout>>]>,
+    fast_varlen_cache: Box<[OnceLock<Option<FastVarLenLayout>>]>,
+    fast_list_binary_cache: Box<[OnceLock<Option<FastListBinaryLayout>>]>,
     advise_dontneed_on_drop: bool,
 }
 
@@ -705,7 +753,16 @@ impl ChunkReaderV2 {
         }
 
         let num_cols = columns.len();
-        let num_groups = groups.len();
+        let verified_col_stripes: Box<[StripeVerifyState]> = columns
+            .iter()
+            .map(|c| StripeVerifyState::new(c.has_stripe_crcs(), c.stripe_shift, c.frame_count))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let verified_group_stripes: Box<[StripeVerifyState]> = groups
+            .iter()
+            .map(|g| StripeVerifyState::new(g.has_stripe_crcs(), g.stripe_shift, g.frame_count))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Ok(Self {
             backing: Backing::Sparse(Arc::new(SparseBacking::from_bytes_segments(
                 meta.chunk_bytes,
@@ -729,8 +786,11 @@ impl ChunkReaderV2 {
             chunk_keys,
             max_frame_alloc: DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
             verified_offsets_crc: (0..num_cols).map(|_| AtomicBool::new(false)).collect(),
-            verified_col_stripes: (0..num_cols).map(|_| AtomicBool::new(false)).collect(),
-            verified_group_stripes: (0..num_groups).map(|_| AtomicBool::new(false)).collect(),
+            verified_col_stripes,
+            verified_group_stripes,
+            fast_fixed_cache: (0..num_cols).map(|_| OnceLock::new()).collect(),
+            fast_varlen_cache: (0..num_cols).map(|_| OnceLock::new()).collect(),
+            fast_list_binary_cache: (0..num_cols).map(|_| OnceLock::new()).collect(),
             advise_dontneed_on_drop: false,
         })
     }
@@ -1528,12 +1588,27 @@ impl ChunkReaderV2 {
             .map(|_| AtomicBool::new(false))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let verified_col_stripes: Box<[AtomicBool]> = (0..columns.len())
-            .map(|_| AtomicBool::new(false))
+        let verified_col_stripes: Box<[StripeVerifyState]> = columns
+            .iter()
+            .map(|c| StripeVerifyState::new(c.has_stripe_crcs(), c.stripe_shift, c.frame_count))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let verified_group_stripes: Box<[AtomicBool]> = (0..groups.len())
-            .map(|_| AtomicBool::new(false))
+        let verified_group_stripes: Box<[StripeVerifyState]> = groups
+            .iter()
+            .map(|g| StripeVerifyState::new(g.has_stripe_crcs(), g.stripe_shift, g.frame_count))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let fast_fixed_cache: Box<[OnceLock<Option<FastFixedLayout>>]> = (0..columns.len())
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let fast_varlen_cache: Box<[OnceLock<Option<FastVarLenLayout>>]> = (0..columns.len())
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let fast_list_binary_cache: Box<[OnceLock<Option<FastListBinaryLayout>>]> = (0..columns
+            .len())
+            .map(|_| OnceLock::new())
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
@@ -1559,6 +1634,9 @@ impl ChunkReaderV2 {
             verified_offsets_crc,
             verified_col_stripes,
             verified_group_stripes,
+            fast_fixed_cache,
+            fast_varlen_cache,
+            fast_list_binary_cache,
             advise_dontneed_on_drop: false,
         })
     }
@@ -1691,13 +1769,13 @@ impl ChunkReaderV2 {
 
                 if !g.is_framed() {
                     let raw = self.slice_range(g.data_off, g.data_len)?;
-                    self.verify_group_stripes_once(gi, g, raw)?;
                     let buf_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
                         Ldv2Error::InvalidFormat("output buffer size overflow".into())
                     })?;
                     let mut buf = Vec::with_capacity(buf_cap);
                     for &r in row_indices {
                         let base = (r as usize) * stride + field_off;
+                        self.verify_group_stripes_for_range(gi, g, raw, base, base + width)?;
                         let slice = &raw[base..base + width];
                         if is_bool {
                             validate_bool_bytes(slice)?;
@@ -2021,13 +2099,13 @@ impl ChunkReaderV2 {
             let width = desc.data_len as usize;
             if !g.is_framed() {
                 let raw = self.slice_range(g.data_off, g.data_len)?;
-                self.verify_group_stripes_once(gi, g, raw)?;
                 let out_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
                     Ldv2Error::InvalidFormat("output buffer size overflow".into())
                 })?;
                 let mut out = Vec::with_capacity(out_cap);
                 for &r in row_indices {
                     let base = (r as usize) * stride + field_off;
+                    self.verify_group_stripes_for_range(gi, g, raw, base, base + width)?;
                     let slice = &raw[base..base + width];
                     if desc.logical_type_id == TYPE_BOOL
                         || (desc.logical_type_id == TYPE_FIXED_TENSOR
@@ -2110,11 +2188,12 @@ impl ChunkReaderV2 {
 
         if !desc.is_framed() && desc.encoding_id == ENC_FIXED_WIDTH && desc.codec_id == CODEC_NONE {
             let raw = self.slice_range(desc.data_off, desc.data_len)?;
-            self.verify_col_stripes_once(idx, desc, raw)?;
             if desc.logical_type_id == TYPE_BOOL {
                 let mut out = Vec::with_capacity(row_indices.len());
                 for &r in row_indices {
-                    out.push((raw[(r as usize) >> 3] >> ((r as usize) & 7)) & 1);
+                    let byte_idx = (r as usize) >> 3;
+                    self.verify_col_stripes_for_range(idx, desc, raw, byte_idx, byte_idx + 1)?;
+                    out.push((raw[byte_idx] >> ((r as usize) & 7)) & 1);
                 }
                 return Ok(DecodedColumn {
                     column_id: desc.column_id,
@@ -2138,6 +2217,7 @@ impl ChunkReaderV2 {
             let mut out = Vec::with_capacity(out_cap);
             for &r in row_indices {
                 let base = (r as usize) * width;
+                self.verify_col_stripes_for_range(idx, desc, raw, base, base + width)?;
                 let slice = &raw[base..base + width];
                 if desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL {
                     validate_bool_bytes(slice)?;
@@ -2175,7 +2255,6 @@ impl ChunkReaderV2 {
             if elems_per_row >= 8 {
                 let packed_row = bitpack_encoded_len_param(elems_per_row, bp);
                 let data = self.slice_range(desc.data_off, desc.data_len)?;
-                self.verify_col_stripes_once(idx, desc, data)?;
                 let expected_packed = (self.header.num_rows as usize)
                     .checked_mul(packed_row)
                     .ok_or_else(|| Ldv2Error::InvalidFormat("BITPACK data_len overflow".into()))?;
@@ -2190,10 +2269,13 @@ impl ChunkReaderV2 {
                 let mut out = vec![0u8; out_len];
                 for (i, &r) in row_indices.iter().enumerate() {
                     let ri = r as usize;
+                    let rs = ri * packed_row;
+                    let re = (ri + 1) * packed_row;
+                    self.verify_col_stripes_for_range(idx, desc, data, rs, re)?;
                     bitpack_decode_into(
                         dtype,
                         bp,
-                        &data[ri * packed_row..(ri + 1) * packed_row],
+                        &data[rs..re],
                         elems_per_row,
                         &mut out[i * row_w..(i + 1) * row_w],
                     )?;
@@ -2308,7 +2390,6 @@ impl ChunkReaderV2 {
             out_offs.push(0u64);
             let mut out_data = Vec::new();
             if let Ok(data_raw) = self.slice_range(desc.data_off, desc.data_len) {
-                self.verify_col_stripes_once(idx, desc, data_raw)?;
                 for &r in row_indices {
                     let ri = r as usize;
                     let s = u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap());
@@ -2320,6 +2401,7 @@ impl ChunkReaderV2 {
                             "VARLEN offset out of bounds".into(),
                         ));
                     }
+                    self.verify_col_stripes_for_range(idx, desc, data_raw, s as usize, e as usize)?;
                     let slice = &data_raw[s as usize..e as usize];
                     if is_utf8 && std::str::from_utf8(slice).is_err() {
                         return Err(Ldv2Error::InvalidFormat(
@@ -2429,7 +2511,6 @@ impl ChunkReaderV2 {
             let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
             self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "LIST")?;
             let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
-            self.verify_col_stripes_once(idx, desc, data_raw)?;
             let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
             let total_elems = (data_raw.len() / elem_w) as u64;
             let expected_offs_len = (self.header.num_rows as usize + 1) * 8;
@@ -2448,7 +2529,10 @@ impl ChunkReaderV2 {
                             "LIST_VARLEN offset out of bounds".into(),
                         ));
                     }
-                    let slice = &data_raw[(s as usize) * elem_w..(e as usize) * elem_w];
+                    let bs = (s as usize) * elem_w;
+                    let be = (e as usize) * elem_w;
+                    self.verify_col_stripes_for_range(idx, desc, data_raw, bs, be)?;
+                    let slice = &data_raw[bs..be];
                     if desc.elem_dtype_id == TYPE_BOOL {
                         validate_bool_bytes(slice)?;
                     }
@@ -2477,7 +2561,6 @@ impl ChunkReaderV2 {
             let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
             self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "VAR_TENSOR")?;
             let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
-            self.verify_col_stripes_once(idx, desc, data_raw)?;
             let ndim = shape.len();
             let sub_byte = is_sub_byte_dtype(desc.elem_dtype_id);
             let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap_or(0);
@@ -2565,6 +2648,7 @@ impl ChunkReaderV2 {
                     } else {
                         ((s as usize) * elem_w, (e as usize) * elem_w)
                     };
+                    self.verify_col_stripes_for_range(idx, desc, data_raw, bs, be)?;
                     let slice = &data_raw[bs..be];
                     if desc.elem_dtype_id == TYPE_BOOL {
                         validate_bool_bytes(slice)?;
@@ -3004,6 +3088,156 @@ impl ChunkReaderV2 {
         )
     }
 
+    fn decode_group_frame_into(
+        &self,
+        g: &ColumnGroupDescriptor,
+        frame_idx: usize,
+        fd: &FrameDescriptor,
+        dst: &mut [u8],
+    ) -> Ldv2Result<()> {
+        let raw = self.slice_range(g.data_off + fd.comp_off, fd.comp_len as u64)?;
+        if crc32c::crc32c(raw) != fd.crc32c_stored {
+            return Err(Ldv2Error::Corruption(format!(
+                "group {} frame {frame_idx} CRC32C mismatch",
+                g.group_id
+            )));
+        }
+        let expected = (fd.row_count as usize) * (g.row_stride as usize);
+        if dst.len() != expected || (fd.uncomp_len as usize) != expected {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "group {} frame {frame_idx} decoded bytes {} != expected {expected}",
+                g.group_id, fd.uncomp_len
+            )));
+        }
+        let fc = fd.frame_codec_id();
+        let fp = fd.frame_codec_param();
+        if g.is_encrypted() {
+            let keys = self.chunk_keys.as_ref().unwrap();
+            if fc == CODEC_NONE {
+                if fp != 0 {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "CODEC_NONE frame must have codec_param == 0, got {fp}"
+                    )));
+                }
+                if raw.len() != expected + GCM_TAG_SIZE {
+                    return Err(Ldv2Error::Corruption(format!(
+                        "NONE encrypted frame len mismatch: stored={}, expected={}",
+                        raw.len(),
+                        expected + GCM_TAG_SIZE
+                    )));
+                }
+                return keys.decrypt_stream_into(
+                    self.header.format_major,
+                    STREAM_KIND_GROUP_DATA,
+                    g.group_id,
+                    frame_idx as u32,
+                    fd.first_row,
+                    fd.row_count,
+                    fc,
+                    fp,
+                    fd.uncomp_len,
+                    raw,
+                    dst,
+                );
+            }
+            let dec = keys.decrypt_stream(
+                self.header.format_major,
+                STREAM_KIND_GROUP_DATA,
+                g.group_id,
+                frame_idx as u32,
+                fd.first_row,
+                fd.row_count,
+                fc,
+                fp,
+                fd.uncomp_len,
+                raw,
+            )?;
+            decompress_frame_into(fc, fp, None, &dec, dst, self.max_frame_alloc)
+        } else {
+            decompress_frame_into(fc, fp, None, raw, dst, self.max_frame_alloc)
+        }
+    }
+
+    fn decode_column_frame_into(
+        &self,
+        desc: &ColumnDescriptor,
+        frame_idx: usize,
+        fd: &FrameDescriptor,
+        dst: &mut [u8],
+    ) -> Ldv2Result<()> {
+        let raw = self.slice_range(desc.data_off + fd.comp_off, fd.comp_len as u64)?;
+        if crc32c::crc32c(raw) != fd.crc32c_stored {
+            return Err(Ldv2Error::Corruption(format!(
+                "column {} frame {frame_idx} CRC32C mismatch",
+                desc.column_id
+            )));
+        }
+        let expected = fd.uncomp_len as usize;
+        if dst.len() != expected {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "column {} frame {frame_idx} dst len {} != expected {expected}",
+                desc.column_id,
+                dst.len()
+            )));
+        }
+        let fc = fd.frame_codec_id();
+        let fp = fd.frame_codec_param();
+        let bp_dtype = if fc == CODEC_BITPACK {
+            Some(if desc.logical_type_id == TYPE_FIXED_TENSOR {
+                desc.elem_dtype_id
+            } else {
+                desc.logical_type_id
+            })
+        } else {
+            None
+        };
+        if desc.is_encrypted() {
+            let keys = self.chunk_keys.as_ref().unwrap();
+            if fc == CODEC_NONE {
+                if fp != 0 {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "CODEC_NONE frame must have codec_param == 0, got {fp}"
+                    )));
+                }
+                if raw.len() != expected + GCM_TAG_SIZE {
+                    return Err(Ldv2Error::Corruption(format!(
+                        "NONE encrypted frame len mismatch: stored={}, expected={}",
+                        raw.len(),
+                        expected + GCM_TAG_SIZE
+                    )));
+                }
+                return keys.decrypt_stream_into(
+                    self.header.format_major,
+                    STREAM_KIND_COLUMN_DATA,
+                    desc.column_id,
+                    frame_idx as u32,
+                    fd.first_row,
+                    fd.row_count,
+                    fc,
+                    fp,
+                    fd.uncomp_len,
+                    raw,
+                    dst,
+                );
+            }
+            let dec = keys.decrypt_stream(
+                self.header.format_major,
+                STREAM_KIND_COLUMN_DATA,
+                desc.column_id,
+                frame_idx as u32,
+                fd.first_row,
+                fd.row_count,
+                fc,
+                fp,
+                fd.uncomp_len,
+                raw,
+            )?;
+            decompress_frame_into(fc, fp, bp_dtype, &dec, dst, self.max_frame_alloc)
+        } else {
+            decompress_frame_into(fc, fp, bp_dtype, raw, dst, self.max_frame_alloc)
+        }
+    }
+
     fn decode_group_full(&self, gi: usize) -> Ldv2Result<Vec<u8>> {
         Ok(self.decode_group_cow(gi)?.into_owned())
     }
@@ -3028,10 +3262,49 @@ impl ChunkReaderV2 {
         }
 
         let frames = self.read_group_frame_table(g)?;
+        let stride = g.row_stride as usize;
         let total_bytes = num_rows
-            .checked_mul(g.row_stride as usize)
+            .checked_mul(stride)
             .ok_or_else(|| Ldv2Error::InvalidFormat("group decoded size overflow".into()))?;
         let max_safe_alloc = frames.len().saturating_mul(self.max_frame_alloc);
+        let can_direct_write = total_bytes <= max_safe_alloc
+            && frames.iter().try_fold(0usize, |acc, fd| {
+                let b = (fd.row_count as usize).checked_mul(stride)?;
+                if b == (fd.uncomp_len as usize) && b <= self.max_frame_alloc {
+                    acc.checked_add(b)
+                } else {
+                    None
+                }
+            }) == Some(total_bytes);
+
+        if can_direct_write {
+            let mut out = vec![0u8; total_bytes];
+            let mut slices: Vec<&mut [u8]> = Vec::with_capacity(frames.len());
+            let mut rest = out.as_mut_slice();
+            for fd in &frames {
+                let len = (fd.row_count as usize) * stride;
+                let (head, tail) = rest.split_at_mut(len);
+                slices.push(head);
+                rest = tail;
+            }
+            if frames.len() >= 2 && total_bytes >= 64 * 1024 {
+                ldv2_rayon_pool().install(|| {
+                    frames
+                        .par_iter()
+                        .enumerate()
+                        .zip(slices.into_par_iter())
+                        .try_for_each(|((fi, fd), dst)| {
+                            self.decode_group_frame_into(g, fi, fd, dst)
+                        })
+                })?;
+            } else {
+                for ((fi, fd), dst) in frames.iter().enumerate().zip(slices) {
+                    self.decode_group_frame_into(g, fi, fd, dst)?;
+                }
+            }
+            return Ok(Cow::Owned(out));
+        }
+
         let mut out = Vec::with_capacity(total_bytes.min(max_safe_alloc));
         if frames.len() >= 2 && total_bytes >= 64 * 1024 {
             let decoded: Ldv2Result<Vec<Vec<u8>>> = ldv2_rayon_pool().install(|| {
@@ -3053,34 +3326,188 @@ impl ChunkReaderV2 {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_stripes_all(
+        &self,
+        state: &StripeVerifyState,
+        has_stripe_crcs: bool,
+        stripe_shift: u8,
+        frame_table_off: u64,
+        frame_count: u32,
+        frame_table_crc32c: u32,
+        data: &[u8],
+        label: &str,
+    ) -> Ldv2Result<()> {
+        if !has_stripe_crcs || state.all_verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if stripe_shift == STRIPE_SHIFT_INLINE {
+            verify_stripe_crcs_with_shift(data, STRIPE_SHIFT_INLINE, &[], frame_table_crc32c)?;
+            state.all_verified.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let stripe_size = stripe_size_for_shift(stripe_shift).ok_or_else(|| {
+            Ldv2Error::InvalidFormat(format!("invalid stripe_shift {stripe_shift}"))
+        })?;
+        let sb = self.slice_range(frame_table_off, (frame_count as u64) * 4)?;
+        if !state.table_verified.load(Ordering::Acquire) {
+            if crc32c::crc32c(sb) != frame_table_crc32c {
+                return Err(Ldv2Error::Corruption(format!(
+                    "{label} stripe table CRC32C mismatch"
+                )));
+            }
+            state.table_verified.store(true, Ordering::Release);
+        }
+        let expected_count = data.len().div_ceil(stripe_size);
+        if (frame_count as usize) != expected_count {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "stripe CRC count {frame_count} != expected {expected_count} (shift={stripe_shift})"
+            )));
+        }
+        if data.len() >= 2 * 1024 * 1024 && expected_count >= 4 {
+            ldv2_rayon_pool().install(|| {
+                data.par_chunks(stripe_size)
+                    .enumerate()
+                    .try_for_each(|(i, stripe)| {
+                        if state.is_stripe_verified(i) {
+                            return Ok(());
+                        }
+                        let stored = u32::from_le_bytes(sb[i * 4..i * 4 + 4].try_into().unwrap());
+                        let computed = crc32c::crc32c(stripe);
+                        if computed != stored {
+                            return Err(Ldv2Error::Corruption(format!(
+                                "stripe {i} CRC32C mismatch: stored={stored:#010x}, computed={computed:#010x}"
+                            )));
+                        }
+                        state.mark_stripe_verified(i);
+                        Ok(())
+                    })
+            })?;
+        } else {
+            for (i, stripe) in data.chunks(stripe_size).enumerate() {
+                if state.is_stripe_verified(i) {
+                    continue;
+                }
+                let stored = u32::from_le_bytes(sb[i * 4..i * 4 + 4].try_into().unwrap());
+                let computed = crc32c::crc32c(stripe);
+                if computed != stored {
+                    return Err(Ldv2Error::Corruption(format!(
+                        "stripe {i} CRC32C mismatch: stored={stored:#010x}, computed={computed:#010x}"
+                    )));
+                }
+                state.mark_stripe_verified(i);
+            }
+        }
+        state.all_verified.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_stripes_for_byte_range(
+        &self,
+        state: &StripeVerifyState,
+        has_stripe_crcs: bool,
+        stripe_shift: u8,
+        frame_table_off: u64,
+        frame_count: u32,
+        frame_table_crc32c: u32,
+        data: &[u8],
+        byte_start: usize,
+        byte_end: usize,
+        label: &str,
+    ) -> Ldv2Result<()> {
+        if !has_stripe_crcs || byte_start >= byte_end || state.all_verified.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if stripe_shift == STRIPE_SHIFT_INLINE {
+            verify_stripe_crcs_with_shift(data, STRIPE_SHIFT_INLINE, &[], frame_table_crc32c)?;
+            state.all_verified.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let stripe_size = stripe_size_for_shift(stripe_shift).ok_or_else(|| {
+            Ldv2Error::InvalidFormat(format!("invalid stripe_shift {stripe_shift}"))
+        })?;
+        let sb = self.slice_range(frame_table_off, (frame_count as u64) * 4)?;
+        if !state.table_verified.load(Ordering::Acquire) {
+            if crc32c::crc32c(sb) != frame_table_crc32c {
+                return Err(Ldv2Error::Corruption(format!(
+                    "{label} stripe table CRC32C mismatch"
+                )));
+            }
+            state.table_verified.store(true, Ordering::Release);
+        }
+        let expected_count = data.len().div_ceil(stripe_size);
+        if (frame_count as usize) != expected_count {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "stripe CRC count {frame_count} != expected {expected_count} (shift={stripe_shift})"
+            )));
+        }
+        let clamped_end = byte_end.min(data.len());
+        if byte_start >= clamped_end {
+            return Ok(());
+        }
+        let first_st = byte_start >> stripe_shift;
+        let last_st = (clamped_end - 1) >> stripe_shift;
+        for st in first_st..=last_st {
+            if state.is_stripe_verified(st) {
+                continue;
+            }
+            let s_off = st << stripe_shift;
+            let s_end = (s_off + stripe_size).min(data.len());
+            let stored = u32::from_le_bytes(sb[st * 4..st * 4 + 4].try_into().unwrap());
+            let computed = crc32c::crc32c(&data[s_off..s_end]);
+            if computed != stored {
+                return Err(Ldv2Error::Corruption(format!(
+                    "{label} stripe {st} CRC32C mismatch: stored={stored:#010x}, computed={computed:#010x}"
+                )));
+            }
+            state.mark_stripe_verified(st);
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn verify_group_stripes_once(
         &self,
         gi: usize,
         g: &ColumnGroupDescriptor,
         raw: &[u8],
     ) -> Ldv2Result<()> {
-        if !g.has_stripe_crcs() || self.verified_group_stripes[gi].load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if g.stripe_shift == STRIPE_SHIFT_INLINE {
-            verify_stripe_crcs_with_shift(raw, STRIPE_SHIFT_INLINE, &[], g.frame_table_crc32c)?;
-        } else {
-            let stripe_bytes = self.slice_range(g.frame_table_off, (g.frame_count as u64) * 4)?;
-            if crc32c::crc32c(stripe_bytes) != g.frame_table_crc32c {
-                return Err(Ldv2Error::Corruption(format!(
-                    "group {gi} stripe table CRC32C mismatch"
-                )));
-            }
-            let crcs: Vec<u32> = stripe_bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c))
-                .collect();
-            verify_stripe_crcs_with_shift(raw, g.stripe_shift, &crcs, 0)?;
-        }
-        self.verified_group_stripes[gi].store(true, Ordering::Release);
-        Ok(())
+        self.verify_stripes_all(
+            &self.verified_group_stripes[gi],
+            g.has_stripe_crcs(),
+            g.stripe_shift,
+            g.frame_table_off,
+            g.frame_count,
+            g.frame_table_crc32c,
+            raw,
+            "group",
+        )
+    }
+
+    #[inline]
+    fn verify_group_stripes_for_range(
+        &self,
+        gi: usize,
+        g: &ColumnGroupDescriptor,
+        raw: &[u8],
+        byte_start: usize,
+        byte_end: usize,
+    ) -> Ldv2Result<()> {
+        self.verify_stripes_for_byte_range(
+            &self.verified_group_stripes[gi],
+            g.has_stripe_crcs(),
+            g.stripe_shift,
+            g.frame_table_off,
+            g.frame_count,
+            g.frame_table_crc32c,
+            raw,
+            byte_start,
+            byte_end,
+            "group",
+        )
     }
 
     #[inline]
@@ -3090,29 +3517,39 @@ impl ChunkReaderV2 {
         desc: &ColumnDescriptor,
         data: &[u8],
     ) -> Ldv2Result<()> {
-        if !desc.has_stripe_crcs() || self.verified_col_stripes[col_idx].load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if desc.stripe_shift == STRIPE_SHIFT_INLINE {
-            verify_stripe_crcs_with_shift(data, STRIPE_SHIFT_INLINE, &[], desc.frame_table_crc32c)?;
-        } else {
-            let sb = self.slice_range(desc.frame_table_off, (desc.frame_count as u64) * 4)?;
-            if crc32c::crc32c(sb) != desc.frame_table_crc32c {
-                return Err(Ldv2Error::Corruption(format!(
-                    "column {} stripe table CRC32C mismatch",
-                    desc.column_id
-                )));
-            }
-            let crcs: Vec<u32> = sb
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c))
-                .collect();
-            verify_stripe_crcs_with_shift(data, desc.stripe_shift, &crcs, 0)?;
-        }
-        self.verified_col_stripes[col_idx].store(true, Ordering::Release);
-        Ok(())
+        self.verify_stripes_all(
+            &self.verified_col_stripes[col_idx],
+            desc.has_stripe_crcs(),
+            desc.stripe_shift,
+            desc.frame_table_off,
+            desc.frame_count,
+            desc.frame_table_crc32c,
+            data,
+            "column",
+        )
+    }
+
+    #[inline]
+    fn verify_col_stripes_for_range(
+        &self,
+        col_idx: usize,
+        desc: &ColumnDescriptor,
+        data: &[u8],
+        byte_start: usize,
+        byte_end: usize,
+    ) -> Ldv2Result<()> {
+        self.verify_stripes_for_byte_range(
+            &self.verified_col_stripes[col_idx],
+            desc.has_stripe_crcs(),
+            desc.stripe_shift,
+            desc.frame_table_off,
+            desc.frame_count,
+            desc.frame_table_crc32c,
+            data,
+            byte_start,
+            byte_end,
+            "column",
+        )
     }
 
     #[inline]
@@ -3518,6 +3955,57 @@ impl ChunkReaderV2 {
                 let total_bytes = num_rows.checked_mul(row_w).ok_or_else(|| {
                     Ldv2Error::InvalidFormat("framed FIXED_WIDTH size overflow".into())
                 })?;
+                let check_bool_tensor =
+                    desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL;
+                let can_direct_write = total_bytes <= max_safe_alloc
+                    && frames.iter().try_fold(0usize, |acc, fd| {
+                        let b = (fd.row_count as usize).checked_mul(row_w)?;
+                        if b == (fd.uncomp_len as usize) && b <= self.max_frame_alloc {
+                            acc.checked_add(b)
+                        } else {
+                            None
+                        }
+                    }) == Some(total_bytes);
+
+                if can_direct_write {
+                    let mut out = vec![0u8; total_bytes];
+                    let mut slices: Vec<&mut [u8]> = Vec::with_capacity(frames.len());
+                    let mut rest = out.as_mut_slice();
+                    for fd in &frames {
+                        let len = (fd.row_count as usize) * row_w;
+                        let (head, tail) = rest.split_at_mut(len);
+                        slices.push(head);
+                        rest = tail;
+                    }
+                    if frames.len() >= 2 && total_uncomp_est >= 64 * 1024 {
+                        ldv2_rayon_pool().install(|| {
+                            frames
+                                .par_iter()
+                                .enumerate()
+                                .zip(slices.into_par_iter())
+                                .try_for_each(|((fi, fd), dst)| {
+                                    self.decode_column_frame_into(desc, fi, fd, dst)?;
+                                    if check_bool_tensor {
+                                        validate_bool_bytes(dst)?;
+                                    }
+                                    Ok::<(), Ldv2Error>(())
+                                })
+                        })?;
+                    } else {
+                        for ((fi, fd), dst) in frames.iter().enumerate().zip(slices) {
+                            self.decode_column_frame_into(desc, fi, fd, dst)?;
+                            if check_bool_tensor {
+                                validate_bool_bytes(dst)?;
+                            }
+                        }
+                    }
+                    return Ok(DecodedValues::Fixed {
+                        row_byte_width: row_w,
+                        shape: shape.to_vec(),
+                        data: out,
+                    });
+                }
+
                 let decoded_frames = decode_all_frames()?;
                 let mut out = Vec::with_capacity(total_bytes.min(max_safe_alloc));
                 for (fd, fbytes) in frames.iter().zip(decoded_frames) {
@@ -3530,8 +4018,7 @@ impl ChunkReaderV2 {
                             fbytes.len()
                         )));
                     }
-                    if desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL
-                    {
+                    if check_bool_tensor {
                         validate_bool_bytes(&fbytes)?;
                     }
                     out.extend_from_slice(&fbytes);
@@ -3849,6 +4336,9 @@ impl ChunkReaderV2 {
                 "unknown column '{col_name}'"
             )));
         };
+        if let Some(&cached) = self.fast_fixed_cache[idx].get() {
+            return Ok(cached);
+        }
         let desc = &self.columns[idx];
         let num_rows = self.header.num_rows as usize;
         if num_rows == 0
@@ -3857,12 +4347,14 @@ impl ChunkReaderV2 {
             || desc.logical_type_id == TYPE_BOOL
             || (desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL)
         {
+            let _ = self.fast_fixed_cache[idx].set(None);
             return Ok(None);
         }
         let file_len = self.backing.as_slice().len();
         let (base_off, row_stride, elem_width, span_end) = match desc.encoding_id {
             ENC_FIXED_WIDTH => {
                 if desc.codec_id != CODEC_NONE || desc.is_framed() {
+                    let _ = self.fast_fixed_cache[idx].set(None);
                     return Ok(None);
                 }
                 let shape = self.column_shape(desc);
@@ -3876,6 +4368,7 @@ impl ChunkReaderV2 {
                     primitive_byte_width(desc.logical_type_id).unwrap_or(0)
                 };
                 if w == 0 {
+                    let _ = self.fast_fixed_cache[idx].set(None);
                     return Ok(None);
                 }
                 let d_end = (desc.data_off as usize)
@@ -3886,9 +4379,11 @@ impl ChunkReaderV2 {
             ENC_PACKED_GROUP_MEMBER => {
                 let gi = desc.group_id as usize;
                 let Some(g) = self.groups.get(gi) else {
+                    let _ = self.fast_fixed_cache[idx].set(None);
                     return Ok(None);
                 };
                 if g.is_encrypted() || g.codec_id != CODEC_NONE || g.is_framed() {
+                    let _ = self.fast_fixed_cache[idx].set(None);
                     return Ok(None);
                 }
                 let shape = self.column_shape(desc);
@@ -3902,6 +4397,7 @@ impl ChunkReaderV2 {
                     primitive_byte_width(desc.logical_type_id).unwrap_or(0)
                 };
                 if w == 0 {
+                    let _ = self.fast_fixed_cache[idx].set(None);
                     return Ok(None);
                 }
                 let base = (g.data_off as usize)
@@ -3912,7 +4408,10 @@ impl ChunkReaderV2 {
                     .ok_or_else(|| Ldv2Error::InvalidFormat("group data span overflow".into()))?;
                 (base, g.row_stride as usize, w, g_end)
             }
-            _ => return Ok(None),
+            _ => {
+                let _ = self.fast_fixed_cache[idx].set(None);
+                return Ok(None);
+            }
         };
         let last_end = base_off
             .checked_add(
@@ -3927,12 +4426,14 @@ impl ChunkReaderV2 {
                 "fixed column extends past descriptor span or EOF".into(),
             ));
         }
-        Ok(Some(FastFixedLayout {
+        let layout = FastFixedLayout {
             base_off,
             row_stride,
             elem_width,
             logical_type_id: desc.logical_type_id,
-        }))
+        };
+        let _ = self.fast_fixed_cache[idx].set(Some(layout));
+        Ok(Some(layout))
     }
 
     /// Copies `row_indices` using a pre-resolved `FastFixedLayout` directly into `dst` (GIL-free),
@@ -4015,6 +4516,9 @@ impl ChunkReaderV2 {
                 "unknown column '{col_name}'"
             )));
         };
+        if let Some(&cached) = self.fast_varlen_cache[idx].get() {
+            return Ok(cached);
+        }
         let desc = &self.columns[idx];
         let num_rows = self.header.num_rows as usize;
         if num_rows == 0
@@ -4024,6 +4528,7 @@ impl ChunkReaderV2 {
             || desc.is_nullable()
             || desc.is_framed()
         {
+            let _ = self.fast_varlen_cache[idx].set(None);
             return Ok(None);
         }
         let file_len = self.backing.as_slice().len();
@@ -4044,12 +4549,14 @@ impl ChunkReaderV2 {
                 "varlen column extends past descriptor span or EOF".into(),
             ));
         }
-        Ok(Some(FastVarLenLayout {
+        let layout = FastVarLenLayout {
             offs_off,
             data_off,
             data_len,
             is_utf8: desc.logical_type_id == TYPE_UTF8,
-        }))
+        };
+        let _ = self.fast_varlen_cache[idx].set(Some(layout));
+        Ok(Some(layout))
     }
 
     #[inline]
@@ -4090,6 +4597,9 @@ impl ChunkReaderV2 {
                 "unknown column '{col_name}'"
             )));
         };
+        if let Some(&cached) = self.fast_list_binary_cache[idx].get() {
+            return Ok(cached);
+        }
         let desc = &self.columns[idx];
         let num_rows = self.header.num_rows as usize;
         if num_rows == 0
@@ -4101,6 +4611,7 @@ impl ChunkReaderV2 {
             || desc.is_nullable()
             || desc.is_framed()
         {
+            let _ = self.fast_list_binary_cache[idx].set(None);
             return Ok(None);
         }
         let raw = self.backing.as_slice();
@@ -4146,13 +4657,15 @@ impl ChunkReaderV2 {
                 "list lvl1/data extends past descriptor span or EOF".into(),
             ));
         }
-        Ok(Some(FastListBinaryLayout {
+        let layout = FastListBinaryLayout {
             lvl0_off,
             lvl1_off,
             total_elems,
             data_off,
             data_len,
-        }))
+        };
+        let _ = self.fast_list_binary_cache[idx].set(Some(layout));
+        Ok(Some(layout))
     }
 
     #[inline]

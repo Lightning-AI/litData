@@ -457,6 +457,32 @@ def _load_native_lib() -> ctypes.CDLL | None:
                     ctypes.c_void_p,  # int* rc_out
                 ]
                 lib.decode_jpeg_batch.restype = ctypes.c_int
+            if hasattr(lib, "decode_jpeg_batch_mt"):
+                lib.decode_jpeg_batch_mt.argtypes = [
+                    ctypes.c_void_p,  # const uintptr_t* jpeg_ptrs
+                    ctypes.c_void_p,  # const size_t* jpeg_lens
+                    ctypes.c_int,  # count
+                    ctypes.c_void_p,  # uint8_t* out_base
+                    ctypes.c_size_t,  # out_stride
+                    ctypes.c_int,  # out_h
+                    ctypes.c_int,  # out_w
+                    ctypes.c_int,  # layout
+                    ctypes.c_int,  # crop_mode
+                    ctypes.c_int,  # exp_x
+                    ctypes.c_int,  # exp_y
+                    ctypes.c_int,  # exp_w
+                    ctypes.c_int,  # exp_h
+                    ctypes.c_double,  # scale_min
+                    ctypes.c_double,  # scale_max
+                    ctypes.c_double,  # ratio_min
+                    ctypes.c_double,  # ratio_max
+                    ctypes.c_void_p,  # const uint64_t* seeds
+                    ctypes.c_int,  # use_roi_accel
+                    ctypes.c_int,  # fast_mode
+                    ctypes.c_void_p,  # int* rc_out
+                    ctypes.c_int,  # num_threads
+                ]
+                lib.decode_jpeg_batch_mt.restype = ctypes.c_int
         except OSError:
             _NATIVE_INITIALIZED = True
             return None
@@ -942,16 +968,145 @@ class FusedJPEGDecoder(Serializer):
         seq0 = cell[0]
         cell[0] = seq0 + count
         base = tl.base_seed
-        out = np.empty(count, dtype=np.uint64)
-        for i in range(count):
-            z = (base + (seq0 + i) * 0x9E3779B97F4A7C15) & _MASK64
-            out[i] = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
-        return out
+        idx = np.arange(count, dtype=np.uint64)
+        with np.errstate(over="ignore"):
+            z = np.uint64(base & _MASK64) + (np.uint64(seq0 & _MASK64) + idx) * np.uint64(0x9E3779B97F4A7C15)
+            return (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+
+    def decode_batch_ptrs_into(
+        self,
+        ptrs: np.ndarray,
+        lens: np.ndarray,
+        count: int,
+        dst: torch.Tensor,
+        *,
+        num_threads: int = 1,
+    ) -> torch.Tensor:
+        """Decode ``count`` JPEG buffers addressed by raw C pointers ``(ptrs, lens)`` directly into ``dst``.
+
+        Caller MUST keep the underlying backing memory (e.g. the Rust ``PyLdv2BufferSlice`` keepalive)
+        alive for the duration of this call. Zero per-image Python objects are allocated on the fast path.
+        """
+        if count <= 0:
+            return dst
+        expected = (count, *self.output_shape)
+        if dst.dtype != torch.uint8 or dst.device.type != "cpu" or tuple(dst.shape) != expected:
+            raise ValueError(
+                f"`dst` must be a CPU uint8 tensor with shape {expected}, "
+                f"got dtype={dst.dtype}, device={dst.device}, shape={tuple(dst.shape)}."
+            )
+        if dst.layout != torch.strided or not dst.is_contiguous():
+            raise ValueError("`dst` must be a contiguous strided tensor in memory.")
+        if dst.is_inference() and not torch.is_inference_mode_enabled():
+            raise ValueError("Cannot write into an inference tensor outside `torch.inference_mode()`.")
+        if not dst.numpy().flags.writeable:
+            raise ValueError("`dst` must be backed by a writable buffer.")
+        if len(ptrs) < count or len(lens) < count:
+            raise ValueError("`ptrs` and `lens` must have length >= `count`.")
+
+        lib = self._lib
+        if lib is None or not hasattr(lib, "decode_jpeg_batch"):
+            for i in range(count):
+                ln = int(lens[i])
+                p = int(ptrs[i])
+                raw = ctypes.string_at(p, ln) if (p != 0 and ln > 0) else b""
+                self.decode_into(raw, dst[i])
+            return dst
+
+        seeds = self._next_seeds_u64(count)
+        rc_out = np.empty(count, dtype=np.int32)
+        ex, ey, ew, eh = self.crop_box if self.crop_box is not None else (0, 0, 0, 0)
+        scale_min = self.crop_ratio if self._mode_id == 1 else self.scale[0]
+        stride = int(self.out_h) * int(self.out_w) * 3
+        eff_threads = int(num_threads) if num_threads > 1 else 1
+
+        if eff_threads > 1 and hasattr(lib, "decode_jpeg_batch_mt"):
+            non_zero = int(
+                lib.decode_jpeg_batch_mt(
+                    int(ptrs.ctypes.data),
+                    int(lens.ctypes.data),
+                    count,
+                    int(dst.data_ptr()),
+                    stride,
+                    self.out_h,
+                    self.out_w,
+                    self._layout_id,
+                    self._mode_id,
+                    ex,
+                    ey,
+                    ew,
+                    eh,
+                    scale_min,
+                    self.scale[1],
+                    self.ratio[0],
+                    self.ratio[1],
+                    int(seeds.ctypes.data),
+                    1 if self.use_roi_accel else 0,
+                    1 if self.fast_mode else 0,
+                    int(rc_out.ctypes.data),
+                    eff_threads,
+                )
+            )
+        else:
+            non_zero = int(
+                lib.decode_jpeg_batch(
+                    int(ptrs.ctypes.data),
+                    int(lens.ctypes.data),
+                    count,
+                    int(dst.data_ptr()),
+                    stride,
+                    self.out_h,
+                    self.out_w,
+                    self._layout_id,
+                    self._mode_id,
+                    ex,
+                    ey,
+                    ew,
+                    eh,
+                    scale_min,
+                    self.scale[1],
+                    self.ratio[0],
+                    self.ratio[1],
+                    int(seeds.ctypes.data),
+                    1 if self.use_roi_accel else 0,
+                    1 if self.fast_mode else 0,
+                    int(rc_out.ctypes.data),
+                )
+            )
+
+        if non_zero > 0:
+            for i in range(count):
+                rc = int(rc_out[i])
+                if rc == 0:
+                    continue
+                ln = int(lens[i])
+                p = int(ptrs[i])
+                if rc == -99 and p != 0 and ln > 0:
+                    decoded = _decode_fallback(
+                        ctypes.string_at(p, ln),
+                        self.out_h,
+                        self.out_w,
+                        layout=self.layout,
+                        mode=self.mode,
+                        scale=self.scale,
+                        ratio=self.ratio,
+                        crop_ratio=self.crop_ratio,
+                        crop_box=self.crop_box,
+                        seed=int(seeds[i]),
+                    )
+                    dst[i].copy_(decoded)
+                else:
+                    if ln == 0:
+                        raise ValueError("Failed to decode JPEG: empty buffer.")
+                    raise ValueError(f"Failed to decode JPEG image (native error code {rc}).")
+        return dst
 
     def decode_batch_into(
         self,
         buffers: Any,
         dst: torch.Tensor,
+        *,
+        num_threads: int = 1,
     ) -> torch.Tensor:
         """Decode a batch of JPEG buffers directly into a contiguous 4D ``uint8`` CPU tensor ``dst``.
 
@@ -1001,32 +1156,61 @@ class FusedJPEGDecoder(Serializer):
         ex, ey, ew, eh = self.crop_box if self.crop_box is not None else (0, 0, 0, 0)
         scale_min = self.crop_ratio if self._mode_id == 1 else self.scale[0]
         stride = int(self.out_h) * int(self.out_w) * 3
+        eff_threads = int(num_threads) if num_threads > 1 else 1
 
-        non_zero = int(
-            lib.decode_jpeg_batch(
-                int(ptrs.ctypes.data),
-                int(lens.ctypes.data),
-                count,
-                int(dst.data_ptr()),
-                stride,
-                self.out_h,
-                self.out_w,
-                self._layout_id,
-                self._mode_id,
-                ex,
-                ey,
-                ew,
-                eh,
-                scale_min,
-                self.scale[1],
-                self.ratio[0],
-                self.ratio[1],
-                int(seeds.ctypes.data),
-                1 if self.use_roi_accel else 0,
-                1 if self.fast_mode else 0,
-                int(rc_out.ctypes.data),
+        if eff_threads > 1 and hasattr(lib, "decode_jpeg_batch_mt"):
+            non_zero = int(
+                lib.decode_jpeg_batch_mt(
+                    int(ptrs.ctypes.data),
+                    int(lens.ctypes.data),
+                    count,
+                    int(dst.data_ptr()),
+                    stride,
+                    self.out_h,
+                    self.out_w,
+                    self._layout_id,
+                    self._mode_id,
+                    ex,
+                    ey,
+                    ew,
+                    eh,
+                    scale_min,
+                    self.scale[1],
+                    self.ratio[0],
+                    self.ratio[1],
+                    int(seeds.ctypes.data),
+                    1 if self.use_roi_accel else 0,
+                    1 if self.fast_mode else 0,
+                    int(rc_out.ctypes.data),
+                    eff_threads,
+                )
             )
-        )
+        else:
+            non_zero = int(
+                lib.decode_jpeg_batch(
+                    int(ptrs.ctypes.data),
+                    int(lens.ctypes.data),
+                    count,
+                    int(dst.data_ptr()),
+                    stride,
+                    self.out_h,
+                    self.out_w,
+                    self._layout_id,
+                    self._mode_id,
+                    ex,
+                    ey,
+                    ew,
+                    eh,
+                    scale_min,
+                    self.scale[1],
+                    self.ratio[0],
+                    self.ratio[1],
+                    int(seeds.ctypes.data),
+                    1 if self.use_roi_accel else 0,
+                    1 if self.fast_mode else 0,
+                    int(rc_out.ctypes.data),
+                )
+            )
         del keepalive
         if non_zero > 0:
             for i in range(count):

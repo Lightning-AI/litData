@@ -8,10 +8,11 @@ import bisect
 import contextlib
 import json
 import os
+import sys
 import threading
 import uuid
 import warnings
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -808,6 +809,7 @@ class _Ldv2StreamingDatasetBase:
         serializers: dict[str, Any] | None = None,
         item_loader: Any = None,
         transform: Any = None,
+        num_workers: int = 1,
     ) -> Ldv2SharedPlan:
         """Load the immutable LDSM chunk directory ONCE for zero-TTFB multi-worker streaming."""
         if item_loader is not None and self._item_loader is None:
@@ -983,6 +985,12 @@ class _Ldv2StreamingDatasetBase:
                 else:
                     col_shapes[cname] = ()
 
+        env_pool = os.environ.get("LITDATA_LDV2_READER_POOL_SIZE", "").strip()
+        if env_pool.isdigit() and int(env_pool) >= 1:
+            pool_size = int(env_pool)
+        else:
+            pool_size = min(256, max(64, int(num_workers) * 2))
+
         return Ldv2SharedPlan(
             snapshot_id=self._snapshot_id,
             chunks=chunks,
@@ -1016,6 +1024,7 @@ class _Ldv2StreamingDatasetBase:
             serializers=serializers,
             allow_pickle=bool(getattr(self, "_allow_pickle", False)),
             projected_columns=list(self._columns) if self._columns is not None else None,
+            reader_pool=_SharedReaderPool(max_entries=pool_size),
         )
 
     def __iter__(self) -> Iterator[Any]:
@@ -1143,15 +1152,30 @@ _LDV2_ELEM_DTYPE_TO_NP: dict[int, Any] = {
 }
 
 
+def _default_reader_pool_size() -> int:
+    env_pool = os.environ.get("LITDATA_LDV2_READER_POOL_SIZE", "").strip()
+    if env_pool.isdigit() and int(env_pool) >= 1:
+        return int(env_pool)
+    return 128
+
+
+def _measure_sole_ndarray_refcount() -> int:
+    arr = np.empty(1, dtype=np.uint8)
+    return sys.getrefcount(arr)
+
+
+_SOLE_NDARRAY_REFCOUNT: int = _measure_sole_ndarray_refcount()
+
+
 class _SharedReaderPool:
     """Thread-safe, fork-safe bounded LRU of immutable ``ChunkReaderV2`` handles shared across thread workers."""
 
     __slots__ = ("_cache", "_lock", "_max_entries", "_pid")
 
-    def __init__(self, max_entries: int = 16) -> None:
+    def __init__(self, max_entries: int | None = None) -> None:
         self._lock = threading.Lock()
         self._cache: OrderedDict[tuple[str, bool], Any] = OrderedDict()
-        self._max_entries = max(1, int(max_entries))
+        self._max_entries = max(1, int(max_entries)) if max_entries is not None else _default_reader_pool_size()
         self._pid = os.getpid()
 
     def _reset_if_forked(self) -> None:
@@ -1551,6 +1575,7 @@ class Ldv2FastWorkerIter:
         skip_samples: int = 0,
         elastic_visits: list[tuple[int, list[int]]] | None = None,
         delegate: Ldv2StreamingDataset | None = None,
+        jpeg_intra_threads: int = 1,
     ) -> None:
         self._plan = plan
         self._delegate = delegate
@@ -1562,6 +1587,15 @@ class Ldv2FastWorkerIter:
         self._epoch_seed = plan.seed + epoch * 0x9E37_79B9
         self._elastic_visits = elastic_visits
         self._skip_pending = max(0, int(skip_samples)) if elastic_visits is None else 0
+        self._jpeg_intra_threads = max(1, int(jpeg_intra_threads))
+        self._img_ptrs_buf: np.ndarray | None = None
+        self._img_lens_buf: np.ndarray | None = None
+        self._chunk_mv: Any = None
+        self._token_slab: np.ndarray | None = None
+        self._token_slab_cursor: int = 0
+        self._token_slab_batches: int = 0
+        self._token_slab_key: tuple[int, tuple[int, ...], str] | None = None
+        self._token_slab_pool: deque[np.ndarray] = deque(maxlen=4)
 
         if elastic_visits is None:
             chunk_lengths = [int(c[2]) for c in plan.chunks]
@@ -1633,6 +1667,7 @@ class Ldv2FastWorkerIter:
                 self._prefetcher.cancel_all()
             self._prefetcher = None
         self._reader = None
+        self._chunk_mv = None
         self._open_s_idx = -1
         self._decoded_cols = None
         self._flat_tokens = None
@@ -1640,6 +1675,11 @@ class Ldv2FastWorkerIter:
         self._logical_row_order: np.ndarray | None = None
         self._row_pos = 0
         self._row_len = 0
+        self._token_slab = None
+        self._token_slab_cursor = 0
+        self._token_slab_batches = 0
+        self._token_slab_key = None
+        self._token_slab_pool.clear()
 
     def _schedule_prefetch_ahead(self) -> None:
         pf = self._prefetcher
@@ -1685,6 +1725,7 @@ class Ldv2FastWorkerIter:
                             self._plan.require_encryption,
                             sequential=False,
                         )
+                        self._chunk_mv = None
                         self._open_s_idx = s_idx
                         self._decoded_cols = None
                 elif self._open_s_idx != s_idx:
@@ -1703,6 +1744,7 @@ class Ldv2FastWorkerIter:
                 self._schedule_prefetch_ahead()
                 return True
             self._reader = None
+            self._chunk_mv = None
             self._open_s_idx = -1
             self._decoded_cols = None
             self._flat_tokens = None
@@ -1710,6 +1752,7 @@ class Ldv2FastWorkerIter:
             return False
 
         self._reader = None
+        self._chunk_mv = None
         self._open_s_idx = -1
         self._decoded_cols = None
         self._flat_tokens = None
@@ -1786,11 +1829,19 @@ class Ldv2FastWorkerIter:
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_reader"] = None
+        state["_chunk_mv"] = None
         state["_decoded_cols"] = None
         state["_flat_tokens"] = None
         state["_open_s_idx"] = -1
         state["_pytree_decoder"] = None
         state["_prefetcher"] = None
+        state["_img_ptrs_buf"] = None
+        state["_img_lens_buf"] = None
+        state["_token_slab"] = None
+        state["_token_slab_cursor"] = 0
+        state["_token_slab_batches"] = 0
+        state["_token_slab_key"] = None
+        state["_token_slab_pool"] = deque(maxlen=4)
         return state
 
     def _get_pytree_decoder(self) -> PyTreeRowDecoder | None:
@@ -1830,7 +1881,7 @@ class Ldv2FastWorkerIter:
                         id_to_name.get(int(res_map[int(active[cn]["logical_column_id"])]["file_local_column_id"]), cn)
                         for cn in plan.col_names
                     ]
-                    raw_cols = prefetched_reader.read_columns(phys_names)
+                    raw_cols = prefetched_reader.read_columns(phys_names, fast_py=True)
                     out: dict[str, Any] = {}
                     for cname, raw_col in zip(plan.col_names, raw_cols):
                         tid, ed = plan.col_types[cname]
@@ -1843,7 +1894,7 @@ class Ldv2FastWorkerIter:
                     )
                     self._decoded_cols = self._delegate._get_decoded_cols_for_chunk(meta_idx, meta)
             else:
-                raw_cols = self._reader.read_columns(plan.col_names)
+                raw_cols = self._reader.read_columns(plan.col_names, fast_py=True)
                 out = {}
                 for cname, raw_col in zip(plan.col_names, raw_cols):
                     tid, ed = plan.col_types[cname]
@@ -1952,11 +2003,14 @@ class Ldv2FastWorkerIter:
                             img = Image.open(io.BytesIO(imgs_col[r]))
                             items.append(self._apply_transform((img, int(lbls_col[r]))))
             elif mode == "vlm":
-                batch = (
-                    reader.take_vlm_batch_fast("id", "text", "images", rows, self._copy_vlm_bytes)
-                    if reader is not None
-                    else None
-                )
+                if reader is not None:
+                    if not self._copy_vlm_bytes and self._chunk_mv is None and hasattr(reader, "raw_mmap_memoryview"):
+                        self._chunk_mv = reader.raw_mmap_memoryview()
+                    batch = reader.take_vlm_batch_fast(
+                        "id", "text", "images", rows, self._copy_vlm_bytes, self._chunk_mv
+                    )
+                else:
+                    batch = None
                 if batch is not None:
                     if plan.transform is None:
                         items.extend(batch)
@@ -2032,6 +2086,8 @@ class Ldv2FastWorkerIter:
                 return -1
             decode_into = dec.decode_into
             decode_batch_into = getattr(dec, "decode_batch_into", None)
+            decode_batch_ptrs_into = getattr(dec, "decode_batch_ptrs_into", None)
+            jpeg_threads = self._jpeg_intra_threads
             lbl_direct = (
                 lbl_slot.device.type == "cpu"
                 and lbl_slot.is_contiguous()
@@ -2039,6 +2095,13 @@ class Ldv2FastWorkerIter:
             )
             lbl_u8 = lbl_slot.view(torch.uint8).numpy().reshape(-1) if lbl_direct else None
             lbl_itemsize = int(lbl_slot.element_size()) if lbl_direct else 0
+            if (
+                decode_batch_ptrs_into is not None
+                and lbl_u8 is not None
+                and (self._img_ptrs_buf is None or self._img_ptrs_buf.size < batch_size)
+            ):
+                self._img_ptrs_buf = np.empty(batch_size, dtype=np.uintp)
+                self._img_lens_buf = np.empty(batch_size, dtype=np.uintp)
             written = 0
             while written < batch_size:
                 avail = self._row_len - self._row_pos
@@ -2050,13 +2113,44 @@ class Ldv2FastWorkerIter:
                     avail = self._row_len - self._row_pos
                 take = min(batch_size - written, avail)
                 rows = self._take_row_indices(take)
+                if (
+                    self._reader is not None
+                    and lbl_u8 is not None
+                    and decode_batch_ptrs_into is not None
+                    and self._img_ptrs_buf is not None
+                    and self._img_lens_buf is not None
+                    and hasattr(self._reader, "take_bytes_ptrs_and_i32_into")
+                ):
+                    keepalive = self._reader.take_bytes_ptrs_and_i32_into(
+                        "image",
+                        "label",
+                        rows,
+                        self._img_ptrs_buf,
+                        self._img_lens_buf,
+                        lbl_u8,
+                        written,
+                        lbl_itemsize,
+                    )
+                    if keepalive is not None:
+                        try:
+                            decode_batch_ptrs_into(
+                                self._img_ptrs_buf,
+                                self._img_lens_buf,
+                                take,
+                                img_slot[written : written + take],
+                                num_threads=jpeg_threads,
+                            )
+                        finally:
+                            del keepalive
+                        written += take
+                        continue
                 if self._reader is not None and lbl_u8 is not None:
                     slices = self._reader.take_bytes_slices_and_i32_into(
                         "image", "label", rows, lbl_u8, written, lbl_itemsize
                     )
                     if slices is not None:
                         if decode_batch_into is not None:
-                            decode_batch_into(slices, img_slot[written : written + take])
+                            decode_batch_into(slices, img_slot[written : written + take], num_threads=jpeg_threads)
                         else:
                             for i in range(take):
                                 decode_into(memoryview(slices[i]), img_slot[written + i])
@@ -2068,7 +2162,7 @@ class Ldv2FastWorkerIter:
                 if pair is not None:
                     slices, labels = pair
                     if decode_batch_into is not None:
-                        decode_batch_into(slices, img_slot[written : written + take])
+                        decode_batch_into(slices, img_slot[written : written + take], num_threads=jpeg_threads)
                     else:
                         for i in range(take):
                             decode_into(memoryview(slices[i]), img_slot[written + i])
@@ -2078,7 +2172,9 @@ class Ldv2FastWorkerIter:
                     imgs_col = cols["image"]
                     lbls_col = cols["label"]
                     if decode_batch_into is not None:
-                        decode_batch_into([imgs_col[r] for r in rows], img_slot[written : written + take])
+                        decode_batch_into(
+                            [imgs_col[r] for r in rows], img_slot[written : written + take], num_threads=jpeg_threads
+                        )
                         for i, r in enumerate(rows):
                             lbl_slot[written + i] = int(lbls_col[r])
                     else:
@@ -2210,14 +2306,49 @@ class Ldv2FastWorkerIter:
             return True
         return _resolve_torch_dtype_for_np(np.dtype(plan.token_np_dtype)) is not None
 
+    def _alloc_token_batch_buf(
+        self, batch_size: int, row_shape: tuple[int, ...], np_dt: np.dtype[Any], expected_row_bytes: int
+    ) -> np.ndarray:
+        batch_bytes = batch_size * expected_row_bytes
+        if batch_bytes < 256 * 1024:
+            return np.empty((batch_size, *row_shape), dtype=np_dt)
+        key = (batch_size, row_shape, np_dt.str)
+        if self._token_slab_key != key:
+            self._token_slab = None
+            self._token_slab_cursor = 0
+            self._token_slab_batches = max(1, min(8, (8 * 1024 * 1024) // batch_bytes))
+            self._token_slab_key = key
+            self._token_slab_pool.clear()
+        if self._token_slab is None or self._token_slab_cursor >= self._token_slab_batches:
+            if self._token_slab is not None:
+                self._token_slab_pool.append(self._token_slab)
+                self._token_slab = None
+            slab: np.ndarray | None = None
+            for _ in range(len(self._token_slab_pool)):
+                cand = self._token_slab_pool.popleft()
+                if sys.getrefcount(cand) == _SOLE_NDARRAY_REFCOUNT:
+                    slab = cand
+                    break
+                self._token_slab_pool.append(cand)
+            if slab is None:
+                slab = np.empty((self._token_slab_batches * batch_size, *row_shape), dtype=np_dt)
+            self._token_slab = slab
+            self._token_slab_cursor = 0
+        off = self._token_slab_cursor * batch_size
+        self._token_slab_cursor += 1
+        return self._token_slab[off : off + batch_size]
+
     def next_batch_tensor(self, batch_size: int, drop_last: bool) -> Any:
         import torch
 
+        if self._row_len - self._row_pos <= 0 and not self._advance_shard():
+            raise StopIteration
         plan = self._plan
         is_bf16 = plan.token_torch_dtype == "bfloat16"  # noqa: S105
         row_shape = plan.token_shape if plan.token_shape else (plan.token_block_size,)
-        expected_row_bytes = plan.token_block_size * int(np.dtype(plan.token_np_dtype).itemsize)
-        arr = np.empty((batch_size, *row_shape), dtype=plan.token_np_dtype)
+        np_dt = np.dtype(plan.token_np_dtype)
+        expected_row_bytes = plan.token_block_size * int(np_dt.itemsize)
+        arr = self._alloc_token_batch_buf(batch_size, row_shape, np_dt, expected_row_bytes)
         dst_u8 = arr.view(np.uint8).reshape(-1)
         written = 0
         while written < batch_size:

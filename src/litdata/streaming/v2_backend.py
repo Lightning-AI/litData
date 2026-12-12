@@ -137,6 +137,7 @@ class V2DatasetBackend(DatasetBackend):
                 serializers=getattr(ds, "serializers", None),
                 item_loader=getattr(ds, "item_loader", None),
                 transform=getattr(ds, "transform", None),
+                num_workers=max(1, int(num_workers or 1)),
             )
         return self._shared_plan
 
@@ -151,6 +152,8 @@ class V2DatasetBackend(DatasetBackend):
         worker_ds.current_epoch = self._ds.current_epoch
         worker_ds._state_dict = copy.deepcopy(self._ds._state_dict) if self._ds._state_dict is not None else None
         worker_ds._elastic_drop_first = self._ds._elastic_drop_first
+        if hasattr(self._ds, "_ldv2_jpeg_intra_threads"):
+            worker_ds._ldv2_jpeg_intra_threads = self._ds._ldv2_jpeg_intra_threads
         return V2DatasetBackend(
             worker_ds,
             self._delegate.clone_for_worker(),
@@ -272,6 +275,7 @@ class V2DatasetBackend(DatasetBackend):
             skip_samples=skip_samples,
             elastic_visits=elastic_visits,
             delegate=self._delegate,
+            jpeg_intra_threads=int(getattr(ds, "_ldv2_jpeg_intra_threads", 1)),
         )
 
     def _has_custom_getitem(self) -> bool:

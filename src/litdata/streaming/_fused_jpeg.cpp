@@ -20,12 +20,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <csetjmp>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <dlfcn.h>
 #include <mutex>
+#include <pthread.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 extern "C" {
@@ -1127,6 +1132,231 @@ int decode_jpeg_batch(
         if (rc != 0) ++non_zero;
     }
     return non_zero;
+}
+
+}  // extern "C"
+
+namespace {
+
+struct JpegBatchJob {
+    const uintptr_t* jpeg_ptrs;
+    const size_t* jpeg_lens;
+    int count;
+    uint8_t* out_base;
+    size_t out_stride;
+    int out_h;
+    int out_w;
+    int layout;
+    int crop_mode;
+    int exp_x;
+    int exp_y;
+    int exp_w;
+    int exp_h;
+    double scale_min;
+    double scale_max;
+    double ratio_min;
+    double ratio_max;
+    const uint64_t* seeds;
+    int use_roi_accel;
+    int fast_mode;
+    int* rc_out;
+
+    std::atomic<int> next_idx{0};
+    std::atomic<int> non_zero{0};
+    int active_helpers = 0;
+    std::condition_variable done_cv;
+};
+
+static inline void run_jpeg_batch_job_chunks(JpegBatchJob* job) noexcept {
+    constexpr int kChunk = 4;
+    int local_nz = 0;
+    while (true) {
+        const int start = job->next_idx.fetch_add(kChunk, std::memory_order_relaxed);
+        if (start >= job->count) break;
+        const int end = std::min(start + kChunk, job->count);
+        for (int i = start; i < end; ++i) {
+            const uint8_t* ptr = reinterpret_cast<const uint8_t*>(job->jpeg_ptrs[i]);
+            size_t len = job->jpeg_lens[i];
+            int rc = 0;
+            if (ptr == nullptr || len == 0) {
+                rc = -1;
+            } else if (jpeg_exif_orientation_fast(ptr, len) != 1) {
+                rc = -99;
+            } else {
+                rc = decode_jpeg_impl(
+                    ptr, len, job->out_base + size_t(i) * job->out_stride,
+                    job->out_h, job->out_w, job->layout, job->crop_mode,
+                    job->exp_x, job->exp_y, job->exp_w, job->exp_h,
+                    job->scale_min, job->scale_max, job->ratio_min, job->ratio_max,
+                    job->seeds[i], job->use_roi_accel, job->fast_mode
+                );
+            }
+            job->rc_out[i] = rc;
+            if (rc != 0) ++local_nz;
+        }
+    }
+    if (local_nz > 0) {
+        job->non_zero.fetch_add(local_nz, std::memory_order_relaxed);
+    }
+}
+
+struct JpegBatchPool {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<JpegBatchJob*> queue;
+    int spawned_workers = 0;
+    int idle_workers = 0;
+    int max_workers = 4;
+
+    JpegBatchPool() {
+        unsigned int hw = std::thread::hardware_concurrency();
+        int cap = hw > 0 ? static_cast<int>(hw) : 4;
+        if (cap < 2) cap = 2;
+        if (cap > 64) cap = 64;
+        max_workers = cap;
+    }
+
+    void worker_loop() {
+        while (true) {
+            JpegBatchJob* job = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                ++idle_workers;
+                cv.wait(lk, [this]() { return !queue.empty(); });
+                --idle_workers;
+                job = queue.front();
+                queue.pop_front();
+                if (job->next_idx.load(std::memory_order_relaxed) >= job->count) {
+                    continue;
+                }
+                ++job->active_helpers;
+            }
+            run_jpeg_batch_job_chunks(job);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                --job->active_helpers;
+                if (job->active_helpers == 0) {
+                    job->done_cv.notify_one();
+                }
+            }
+        }
+    }
+};
+
+std::mutex g_pool_init_mu;
+std::atomic<JpegBatchPool*> g_pool_ptr{nullptr};
+std::atomic<bool> g_atfork_registered{false};
+
+void jpeg_pool_atfork_prepare() {
+    g_pool_init_mu.lock();
+}
+void jpeg_pool_atfork_parent() {
+    g_pool_init_mu.unlock();
+}
+void jpeg_pool_atfork_child() {
+    // Discard parent's dead worker pool without locking its mutex.
+    g_pool_ptr.store(nullptr, std::memory_order_relaxed);
+    g_pool_init_mu.unlock();
+}
+
+JpegBatchPool* get_jpeg_batch_pool() {
+    JpegBatchPool* p = g_pool_ptr.load(std::memory_order_acquire);
+    if (p != nullptr) return p;
+    std::lock_guard<std::mutex> lk(g_pool_init_mu);
+    p = g_pool_ptr.load(std::memory_order_relaxed);
+    if (p != nullptr) return p;
+    if (!g_atfork_registered.exchange(true, std::memory_order_relaxed)) {
+        pthread_atfork(jpeg_pool_atfork_prepare, jpeg_pool_atfork_parent, jpeg_pool_atfork_child);
+    }
+    p = new JpegBatchPool();
+    g_pool_ptr.store(p, std::memory_order_release);
+    return p;
+}
+
+}  // namespace
+
+extern "C" {
+
+// Intra-batch multi-threaded JPEG decode into contiguous output slots using a persistent,
+// fork-safe work-stealing C++ helper pool. The calling thread participates as worker 0,
+// so `num_threads <= 1` or tiny batches execute inline with zero thread overhead.
+int decode_jpeg_batch_mt(
+    const uintptr_t* jpeg_ptrs,
+    const size_t* jpeg_lens,
+    int count,
+    uint8_t* out_base,
+    size_t out_stride,
+    int out_h,
+    int out_w,
+    int layout,
+    int crop_mode,
+    int exp_x, int exp_y, int exp_w, int exp_h,
+    double scale_min, double scale_max,
+    double ratio_min, double ratio_max,
+    const uint64_t* seeds,
+    int use_roi_accel,
+    int fast_mode,
+    int* rc_out,
+    int num_threads
+) {
+    if (num_threads <= 1 || count <= 4) {
+        return decode_jpeg_batch(
+            jpeg_ptrs, jpeg_lens, count, out_base, out_stride,
+            out_h, out_w, layout, crop_mode,
+            exp_x, exp_y, exp_w, exp_h,
+            scale_min, scale_max, ratio_min, ratio_max,
+            seeds, use_roi_accel, fast_mode, rc_out
+        );
+    }
+    const int helpers = std::min(num_threads - 1, (count - 1) / 4);
+    if (helpers <= 0) {
+        return decode_jpeg_batch(
+            jpeg_ptrs, jpeg_lens, count, out_base, out_stride,
+            out_h, out_w, layout, crop_mode,
+            exp_x, exp_y, exp_w, exp_h,
+            scale_min, scale_max, ratio_min, ratio_max,
+            seeds, use_roi_accel, fast_mode, rc_out
+        );
+    }
+
+    JpegBatchPool* pool = get_jpeg_batch_pool();
+    JpegBatchJob job{
+        jpeg_ptrs, jpeg_lens, count, out_base, out_stride,
+        out_h, out_w, layout, crop_mode,
+        exp_x, exp_y, exp_w, exp_h,
+        scale_min, scale_max, ratio_min, ratio_max,
+        seeds, use_roi_accel, fast_mode, rc_out
+    };
+
+    {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        if (pool->idle_workers < helpers && pool->spawned_workers < pool->max_workers) {
+            const int to_spawn = std::min(helpers - pool->idle_workers, pool->max_workers - pool->spawned_workers);
+            for (int t = 0; t < to_spawn; ++t) {
+                try {
+                    std::thread([pool]() { pool->worker_loop(); }).detach();
+                    ++pool->spawned_workers;
+                } catch (...) {
+                    break;
+                }
+            }
+        }
+        for (int h = 0; h < helpers; ++h) {
+            pool->queue.push_back(&job);
+        }
+    }
+    for (int h = 0; h < helpers; ++h) {
+        pool->cv.notify_one();
+    }
+
+    run_jpeg_batch_job_chunks(&job);
+
+    {
+        std::unique_lock<std::mutex> lk(pool->mu);
+        pool->queue.erase(std::remove(pool->queue.begin(), pool->queue.end(), &job), pool->queue.end());
+        job.done_cv.wait(lk, [&job]() { return job.active_helpers == 0; });
+    }
+    return job.non_zero.load(std::memory_order_relaxed);
 }
 
 }  // extern "C"

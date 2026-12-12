@@ -1376,6 +1376,8 @@ def decode_rust_column(
         return arr
 
     if kind == "varlen":
+        if "py_values" in raw_col:
+            return raw_col["py_values"]
         offsets = raw_col["offsets"]
         data = raw_col["data"]
         is_utf8 = raw_col["is_utf8"]
@@ -1389,6 +1391,8 @@ def decode_rust_column(
         return out
 
     if kind == "list_varlen":
+        if "py_values" in raw_col:
+            return raw_col["py_values"]
         edtype = raw_col["elem_dtype_id"]
         levels = raw_col["offset_levels"]
         offsets = levels[0]
@@ -1407,14 +1411,10 @@ def decode_rust_column(
                         row_items.append(raw_item.decode("utf-8") if is_utf8 else raw_item)
                     out.append(row_items)
             return out
-        flat = _decode_fixed_array(edtype, data)
-        out = []
-        for i in range(num_rows):
-            if validity is not None and not validity[i]:
-                out.append(None)
-            else:
-                out.append(flat[offsets[i] : offsets[i + 1]].tolist())
-        return out
+        flat_list = _decode_fixed_array(edtype, data).tolist()
+        if validity is None:
+            return [flat_list[offsets[i] : offsets[i + 1]] for i in range(num_rows)]
+        return [flat_list[offsets[i] : offsets[i + 1]] if validity[i] else None for i in range(num_rows)]
 
     if kind == "var_tensor":
         edtype = raw_col["elem_dtype_id"]

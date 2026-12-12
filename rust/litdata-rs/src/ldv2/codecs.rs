@@ -12,6 +12,8 @@ use crate::ldv2::format::{
     TYPE_U64, TYPE_U8,
 };
 
+use crate::ldv2::ldv2_rayon_pool;
+use rayon::prelude::*;
 use std::cell::RefCell;
 
 thread_local! {
@@ -1404,6 +1406,77 @@ pub fn decompress_frame(
     }
 }
 
+/// Decompresses one frame payload directly into a caller-provided slice `dst` whose length equals
+/// `expected_uncomp_len`, avoiding per-frame `Vec<u8>` heap allocation and final memcpy.
+pub fn decompress_frame_into(
+    codec_id: u8,
+    codec_param: u8,
+    bitpack_dtype_id: Option<u16>,
+    stored: &[u8],
+    dst: &mut [u8],
+    max_frame_alloc: usize,
+) -> Ldv2Result<()> {
+    let expected_uncomp_len = dst.len();
+    if expected_uncomp_len > max_frame_alloc {
+        return Err(Ldv2Error::InvalidFormat(format!(
+            "frame uncomp_len {expected_uncomp_len} exceeds MAX_READER_FRAME_ALLOC ({max_frame_alloc})"
+        )));
+    }
+    match codec_id {
+        CODEC_NONE => {
+            if codec_param != 0 {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "CODEC_NONE frame must have codec_param == 0, got {codec_param}"
+                )));
+            }
+            if stored.len() != expected_uncomp_len {
+                return Err(Ldv2Error::Corruption(format!(
+                    "NONE frame len mismatch: stored={}, expected={expected_uncomp_len}",
+                    stored.len()
+                )));
+            }
+            dst.copy_from_slice(stored);
+            Ok(())
+        }
+        CODEC_LZ4 => {
+            let n = lz4_flex::block::decompress_into(stored, dst)
+                .map_err(|e| Ldv2Error::Corruption(format!("LZ4 decompress failed: {e}")))?;
+            if n != expected_uncomp_len {
+                return Err(Ldv2Error::Corruption(format!(
+                    "LZ4 output len {n} != expected {expected_uncomp_len}"
+                )));
+            }
+            Ok(())
+        }
+        CODEC_ZSTD => {
+            let n = zstd_decompress_to_slice_tls(stored, dst)
+                .map_err(|e| Ldv2Error::Corruption(format!("ZSTD decompress failed: {e}")))?;
+            if n != expected_uncomp_len {
+                return Err(Ldv2Error::Corruption(format!(
+                    "ZSTD output len {n} != expected {expected_uncomp_len}"
+                )));
+            }
+            Ok(())
+        }
+        CODEC_BITPACK => {
+            let dtype = bitpack_dtype_id.ok_or_else(|| {
+                Ldv2Error::InvalidFormat("BITPACK frame on non-integer column".into())
+            })?;
+            let param = BitpackParam::from_wire(codec_param)?;
+            let elem_w = primitive_byte_width(dtype).unwrap();
+            if !expected_uncomp_len.is_multiple_of(elem_w) {
+                return Err(Ldv2Error::InvalidFormat(
+                    "BITPACK uncomp_len not a multiple of element width".into(),
+                ));
+            }
+            bitpack_decode_into(dtype, param, stored, expected_uncomp_len / elem_w, dst)
+        }
+        _ => Err(Ldv2Error::UnsupportedFeature(format!(
+            "unsupported codec_id: {codec_id}"
+        ))),
+    }
+}
+
 // =============================================================================
 // Configurable Stripe CRCs (Contract 1 §4.2 Rev 10 — M6)
 // =============================================================================
@@ -1437,13 +1510,21 @@ pub fn choose_stripe_shift(data_len: usize, requested: Option<u8>) -> Ldv2Result
 }
 
 /// Computes stripe CRCs at `2^stripe_shift` granularity (`stripe_shift` in `16..=22`).
+/// Uses the bounded Rayon pool in parallel for payloads >= 2 MiB.
 pub fn compute_stripe_crcs_with_shift(data: &[u8], stripe_shift: u8) -> Ldv2Result<Vec<u32>> {
     if data.is_empty() || stripe_shift == STRIPE_SHIFT_INLINE {
         return Ok(Vec::new());
     }
     let stripe_size = stripe_size_for_shift(stripe_shift)
         .ok_or_else(|| Ldv2Error::InvalidFormat(format!("invalid stripe_shift {stripe_shift}")))?;
-    Ok(data.chunks(stripe_size).map(crc32c::crc32c).collect())
+    if data.len() >= 2 * 1024 * 1024 && data.len() > stripe_size {
+        Ok(
+            ldv2_rayon_pool()
+                .install(|| data.par_chunks(stripe_size).map(crc32c::crc32c).collect()),
+        )
+    } else {
+        Ok(data.chunks(stripe_size).map(crc32c::crc32c).collect())
+    }
 }
 
 /// Computes stripe CRCs at the default `STRIPE_SHIFT_DEFAULT` (`256 KiB`) granularity.
@@ -1486,15 +1567,32 @@ pub fn verify_stripe_crcs_with_shift(
             stored_crcs.len()
         )));
     }
-    for (i, (stripe, &stored)) in data.chunks(stripe_size).zip(stored_crcs.iter()).enumerate() {
-        let computed = crc32c::crc32c(stripe);
-        if computed != stored {
-            return Err(Ldv2Error::Corruption(format!(
-                "stripe {i} CRC32C mismatch: stored={stored:#010x}, computed={computed:#010x}"
-            )));
+    if data.len() >= 2 * 1024 * 1024 && expected_count >= 4 {
+        ldv2_rayon_pool().install(|| {
+            data.par_chunks(stripe_size)
+                .zip(stored_crcs.par_iter())
+                .enumerate()
+                .try_for_each(|(i, (stripe, &stored))| {
+                    let computed = crc32c::crc32c(stripe);
+                    if computed != stored {
+                        return Err(Ldv2Error::Corruption(format!(
+                            "stripe {i} CRC32C mismatch: stored={stored:#010x}, computed={computed:#010x}"
+                        )));
+                    }
+                    Ok(())
+                })
+        })
+    } else {
+        for (i, (stripe, &stored)) in data.chunks(stripe_size).zip(stored_crcs.iter()).enumerate() {
+            let computed = crc32c::crc32c(stripe);
+            if computed != stored {
+                return Err(Ldv2Error::Corruption(format!(
+                    "stripe {i} CRC32C mismatch: stored={stored:#010x}, computed={computed:#010x}"
+                )));
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn verify_stripe_crcs(data: &[u8], stored_crcs: &[u32]) -> Ldv2Result<()> {
