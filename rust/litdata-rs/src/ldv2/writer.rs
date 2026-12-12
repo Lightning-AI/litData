@@ -13,8 +13,8 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use crate::ldv2::codecs::{
-    bitpack_encode_into, compress_frame, compute_scalar_zone_map, compute_stripe_crcs,
-    BitpackParam, ZoneMapStats,
+    bitpack_encode_into, bitpack_encoded_len_param, choose_stripe_shift, compress_frame,
+    compute_scalar_zone_map, compute_stripe_crcs_with_shift, BitpackParam, ZoneMapStats,
 };
 use crate::ldv2::crypto::{
     ChunkKeys, STREAM_KIND_COLUMN_DATA, STREAM_KIND_COLUMN_FRAME_TABLE,
@@ -22,23 +22,27 @@ use crate::ldv2::crypto::{
 };
 use crate::ldv2::format::{
     align_up_u64, align_up_usize, bitmap_bytes, compute_schema_fingerprint, generate_uuid_v4,
-    is_integer_or_timestamp, is_primitive_scalar, is_valid_list_elem_dtype,
-    is_valid_tensor_elem_dtype, primitive_byte_width, BlobRefRow, BlobRefTables, ColumnDescriptor,
-    ColumnGroupDescriptor, FileHeader, FileTrailer, FooterHeader, FrameDescriptor, Ldv2Error,
-    Ldv2Result, SchemaFingerprintInput, SidecarProvenance, TlvRecordHeader, VideoSegmentRow,
-    CODEC_BITPACK, CODEC_LZ4, CODEC_NONE, CODEC_ZSTD, COL_FLAG_ENCRYPTED, COL_FLAG_HAS_STRIPE_CRCS,
-    COL_FLAG_NULLABLE, DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES, ENC_ARROW_PASSTHROUGH, ENC_BLOB_REF,
-    ENC_FIXED_WIDTH, ENC_LIST_VARLEN, ENC_PACKED_GROUP_MEMBER, ENC_TEMPORAL_ARRAY, ENC_VARLEN,
-    ENC_VAR_TENSOR, ENC_VIDEO_SEGMENT, FILE_HEADER_MAGIC, FILE_HEADER_SIZE, FILE_KIND_BASE_CHUNK,
-    FILE_KIND_SIDECAR_CHUNK, FILE_TRAILER_MAGIC, FLAG_ALIGN_4K, FLAG_ENCRYPTED_AES_256_GCM,
-    FLAG_HAS_STRIPE_CRCS, FOOTER_VERSION, FORMAT_MAJOR, FORMAT_MINOR, GROUP_FLAG_ENCRYPTED,
-    GROUP_FLAG_HAS_STRIPE_CRCS, MAX_FOOTER_BYTES, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT,
+    is_integer_or_timestamp, is_primitive_scalar, is_sub_byte_dtype, is_valid_list_elem_dtype,
+    is_valid_tensor_elem_dtype, primitive_byte_width, tensor_row_byte_width, BlobRefRow,
+    BlobRefTables, ColumnDescriptor, ColumnGroupDescriptor, FileHeader, FileTrailer, FooterHeader,
+    FrameDescriptor, Ldv2Error, Ldv2Result, SchemaFingerprintInput, SidecarProvenance,
+    TlvRecordHeader, VideoSegmentRow, BLOB_REF_ROW_SIZE, CODEC_ADAPTIVE, CODEC_BITPACK, CODEC_LZ4,
+    CODEC_NONE, CODEC_ZSTD, COLUMN_DESC_SIZE, COLUMN_GROUP_DESC_SIZE, COL_FLAG_ALIGN_4K,
+    COL_FLAG_ENCRYPTED, COL_FLAG_HAS_STRIPE_CRCS, COL_FLAG_NULLABLE,
+    DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES, ENC_ARROW_PASSTHROUGH, ENC_BLOB_REF, ENC_FIXED_WIDTH,
+    ENC_LIST_VARLEN, ENC_PACKED_GROUP_MEMBER, ENC_TEMPORAL_ARRAY, ENC_VARLEN, ENC_VAR_TENSOR,
+    ENC_VIDEO_SEGMENT, FILE_HEADER_MAGIC, FILE_HEADER_SIZE, FILE_KIND_BASE_CHUNK,
+    FILE_KIND_SIDECAR_CHUNK, FILE_TRAILER_MAGIC, FILE_TRAILER_SIZE, FLAG_ALIGN_4K,
+    FLAG_ENCRYPTED_AES_256_GCM, FLAG_HAS_STRIPE_CRCS, FOOTER_VERSION, FORMAT_MAJOR, FORMAT_MINOR,
+    FORMAT_VERSION_U16, GROUP_FLAG_ALIGN_4K, GROUP_FLAG_ENCRYPTED, GROUP_FLAG_HAS_STRIPE_CRCS,
+    MAX_FOOTER_BYTES, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT, STRIPE_SHIFT_INLINE,
     TLV_BLOB_REF_TABLES, TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED, TLV_GROUP_DESCRIPTORS,
     TLV_PYTREE_SPEC, TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE, TLV_STRING_TABLE, TLV_USER_METADATA,
     TRAILER_FLAG_HAS_FOOTER_AUTH_TAG, TYPE_ARROW_PASSTHROUGH, TYPE_BINARY, TYPE_BLOB_REF,
     TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_TEMPORAL_ARRAY, TYPE_UTF8, TYPE_VAR_TENSOR,
-    TYPE_VIDEO_SEGMENT,
+    TYPE_VIDEO_SEGMENT, VIDEO_SEGMENT_ROW_SIZE,
 };
+use crate::ldv2::ldv2_rayon_pool;
 
 /// Payload data for a single column in a chunk.
 #[derive(Clone, Debug)]
@@ -108,6 +112,8 @@ pub struct ColumnInput {
     pub force_standalone: bool,
     /// Optional explicit group override (when `Some(gid)` on a non-nullable fixed-width column).
     pub explicit_group_id: Option<u32>,
+    /// Per-column 4 KiB GDS / O_DIRECT alignment opt-in (M5).
+    pub align_4k: bool,
 }
 
 impl ColumnInput {
@@ -129,6 +135,7 @@ impl ColumnInput {
             codec_param: 0,
             force_standalone: false,
             explicit_group_id: None,
+            align_4k: false,
         }
     }
 
@@ -147,6 +154,11 @@ impl ColumnInput {
         self.force_standalone = true;
         self
     }
+
+    pub fn with_align_4k(mut self, align_4k: bool) -> Self {
+        self.align_4k = align_4k;
+        self
+    }
 }
 
 /// Chunk-level write configuration.
@@ -156,6 +168,9 @@ pub struct ChunkWriteOptions {
     pub file_kind: u32,
     pub align_4k: bool,
     pub enable_stripe_crcs: bool,
+    /// Optional explicit stripe shift (`0` = inline 4 B CRC, `16..=22` = `2^s` byte stripes;
+    /// `None` = auto: inline `0` for `<= 256 KiB`, `18` (`256 KiB`) for `> 256 KiB`, M6).
+    pub stripe_shift: Option<u8>,
     pub encryption: Option<(u32, [u8; 32])>,
     pub allow_plaintext_zone_maps: bool,
     pub max_frame_rows: u32,
@@ -179,6 +194,7 @@ impl Default for ChunkWriteOptions {
             file_kind: FILE_KIND_BASE_CHUNK,
             align_4k: false,
             enable_stripe_crcs: true,
+            stripe_shift: None,
             encryption: None,
             allow_plaintext_zone_maps: false,
             max_frame_rows: 1024,
@@ -194,6 +210,20 @@ impl Default for ChunkWriteOptions {
     }
 }
 
+/// Computes the 256-bit unencrypted Merkle footer anchor (M6):
+/// `BLAKE3-256(FileHeader[0..64] || Footer[0..footer_len] || FileTrailer[0..16])`.
+pub fn compute_unencrypted_footer_blake3(
+    header_bytes: &[u8; FILE_HEADER_SIZE],
+    footer_bytes: &[u8],
+    trailer_bytes: &[u8; FILE_TRAILER_SIZE],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(header_bytes);
+    hasher.update(footer_bytes);
+    hasher.update(trailer_bytes);
+    *hasher.finalize().as_bytes()
+}
+
 /// Result of writing a chunk, returning both raw bytes and parsed descriptors for `LDPG` indexing.
 #[derive(Clone, Debug)]
 pub struct WrittenChunk {
@@ -201,6 +231,9 @@ pub struct WrittenChunk {
     pub header: FileHeader,
     pub footer_off: u64,
     pub footer_len: u32,
+    pub footer_crc32c: u32,
+    /// `FooterAuthTag` (HMAC-SHA256) when encrypted, or `BLAKE3-256(FileHeader || Footer || FileTrailer)` when unencrypted (M6).
+    pub footer_auth_or_blake3: [u8; 32],
     pub schema_fingerprint: u64,
     pub groups: Vec<ColumnGroupDescriptor>,
     pub columns: Vec<ColumnDescriptor>,
@@ -306,6 +339,7 @@ pub fn write_chunk_to_vec(
     for (idx, col) in columns_in.iter().enumerate() {
         let can_pack = col.validity.is_none()
             && !col.force_standalone
+            && !col.align_4k
             && col.codec_id == CODEC_NONE
             && packed_member_width_and_align(&col.payload)?.is_some();
 
@@ -370,7 +404,7 @@ pub fn write_chunk_to_vec(
     let mut col_descs = vec![ColumnDescriptor::default(); columns_in.len()];
     let mut group_descs = Vec::<ColumnGroupDescriptor>::with_capacity(group_members.len());
 
-    // Pre-populate column metadata (names, shapes, logical types, encoding IDs).
+    // Pre-populate column metadata (names, shapes, logical types, encoding IDs, M1 stats).
     for (idx, col) in columns_in.iter().enumerate() {
         let name_off = string_table.len() as u32;
         string_table.extend_from_slice(col.name.as_bytes());
@@ -382,11 +416,19 @@ pub fn write_chunk_to_vec(
         d.name_str_len = name_len;
         d.codec_id = col.codec_id;
         d.codec_param = col.codec_param;
-        if col.validity.is_some() {
+        let null_count: u32 = if let Some(bm) = &col.validity {
             d.flags |= COL_FLAG_NULLABLE;
-        }
+            count_null_rows(bm, num_rows)
+        } else {
+            0
+        };
+        let non_null_rows = (num_rows - null_count) as u64;
+        d.null_count = null_count;
         if encrypted {
             d.flags |= COL_FLAG_ENCRYPTED;
+        }
+        if col.align_4k {
+            d.flags |= COL_FLAG_ALIGN_4K;
         }
 
         match &col.payload {
@@ -419,6 +461,13 @@ pub fn write_chunk_to_vec(
                 } else {
                     ENC_FIXED_WIDTH
                 };
+                d.total_elements = non_null_rows;
+                d.uncompressed_bytes =
+                    if *logical_type_id == TYPE_BOOL && d.encoding_id == ENC_FIXED_WIDTH {
+                        bitmap_bytes(num_rows) as u64
+                    } else {
+                        data.len() as u64
+                    };
             }
             ColumnPayload::FixedTensor {
                 elem_dtype_id,
@@ -437,10 +486,10 @@ pub fn write_chunk_to_vec(
                     )));
                 }
                 let elems_per_row = checked_shape_product(shape)?;
-                let elem_w = primitive_byte_width(*elem_dtype_id).unwrap();
+                let row_bytes = tensor_row_byte_width(*elem_dtype_id, elems_per_row)
+                    .ok_or_else(|| Ldv2Error::InvalidArgument("tensor row size overflow".into()))?;
                 let expected = (num_rows as usize)
-                    .checked_mul(elems_per_row)
-                    .and_then(|v| v.checked_mul(elem_w))
+                    .checked_mul(row_bytes)
                     .ok_or_else(|| Ldv2Error::InvalidArgument("tensor size overflow".into()))?;
                 if data.len() != expected {
                     return Err(Ldv2Error::InvalidArgument(format!(
@@ -465,6 +514,8 @@ pub fn write_chunk_to_vec(
                 } else {
                     ENC_FIXED_WIDTH
                 };
+                d.total_elements = non_null_rows.saturating_mul(elems_per_row as u64);
+                d.uncompressed_bytes = data.len() as u64;
             }
             ColumnPayload::VarLen {
                 is_utf8,
@@ -486,6 +537,8 @@ pub fn write_chunk_to_vec(
                 }
                 d.logical_type_id = if *is_utf8 { TYPE_UTF8 } else { TYPE_BINARY };
                 d.encoding_id = ENC_VARLEN;
+                d.total_elements = data.len() as u64;
+                d.uncompressed_bytes = data.len() as u64;
             }
             ColumnPayload::ListVarLen {
                 elem_dtype_id,
@@ -564,6 +617,8 @@ pub fn write_chunk_to_vec(
                 d.elem_dtype_id = *elem_dtype_id;
                 d.list_depth = *list_depth;
                 d.encoding_id = ENC_LIST_VARLEN;
+                d.total_elements = *offset_levels.last().unwrap().last().unwrap();
+                d.uncompressed_bytes = data.len() as u64;
             }
             ColumnPayload::VarTensor {
                 elem_dtype_id,
@@ -583,18 +638,26 @@ pub fn write_chunk_to_vec(
                     ));
                 }
                 let ndim = shape_dims.len();
-                let elem_w = primitive_byte_width(*elem_dtype_id).unwrap();
-                if data.len() % elem_w != 0 {
-                    return Err(Ldv2Error::InvalidArgument(
-                        "VAR_TENSOR data not multiple of elem width".into(),
-                    ));
-                }
-                validate_offsets(
-                    row_offsets,
-                    num_rows as usize,
-                    (data.len() / elem_w) as u64,
-                    &col.name,
-                )?;
+                let total_elems: u64 = if is_sub_byte_dtype(*elem_dtype_id) {
+                    let expected_elems = *row_offsets.last().unwrap_or(&0);
+                    if !expected_elems.is_multiple_of(2)
+                        || (data.len() as u64) != expected_elems / 2
+                    {
+                        return Err(Ldv2Error::InvalidArgument(
+                            "4-bit VAR_TENSOR requires even element counts per row and data.len() == total_elems / 2".into(),
+                        ));
+                    }
+                    expected_elems
+                } else {
+                    let elem_w = primitive_byte_width(*elem_dtype_id).unwrap();
+                    if !data.len().is_multiple_of(elem_w) {
+                        return Err(Ldv2Error::InvalidArgument(
+                            "VAR_TENSOR data not multiple of elem width".into(),
+                        ));
+                    }
+                    (data.len() / elem_w) as u64
+                };
+                validate_offsets(row_offsets, num_rows as usize, total_elems, &col.name)?;
                 if row_shapes.len() != (num_rows as usize) * ndim {
                     return Err(Ldv2Error::InvalidArgument(
                         "VAR_TENSOR row_shapes length mismatch".into(),
@@ -608,6 +671,12 @@ pub fn write_chunk_to_vec(
                         .unwrap_or(true);
                     let rshape = &row_shapes[r * ndim..(r + 1) * ndim];
                     let elem_span = (row_offsets[r + 1] - row_offsets[r]) as usize;
+                    if is_sub_byte_dtype(*elem_dtype_id) && !elem_span.is_multiple_of(2) {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "4-bit VAR_TENSOR '{}' row {r} elem count {elem_span} must be even",
+                            col.name
+                        )));
+                    }
                     if !is_valid {
                         if rshape.iter().any(|&x| x != 0) || elem_span != 0 {
                             return Err(Ldv2Error::InvalidArgument(format!(
@@ -644,6 +713,8 @@ pub fn write_chunk_to_vec(
                 d.shape_off = (shape_table.len() * 4) as u32;
                 shape_table.extend_from_slice(shape_dims);
                 d.encoding_id = ENC_VAR_TENSOR;
+                d.total_elements = total_elems;
+                d.uncompressed_bytes = data.len() as u64;
             }
             ColumnPayload::BlobRef { rows } => {
                 if rows.len() != num_rows as usize {
@@ -653,6 +724,8 @@ pub fn write_chunk_to_vec(
                 }
                 d.logical_type_id = TYPE_BLOB_REF;
                 d.encoding_id = ENC_BLOB_REF;
+                d.total_elements = non_null_rows;
+                d.uncompressed_bytes = (rows.len() * BLOB_REF_ROW_SIZE) as u64;
             }
             ColumnPayload::VideoSegment { rows } => {
                 if rows.len() != num_rows as usize {
@@ -662,6 +735,8 @@ pub fn write_chunk_to_vec(
                 }
                 d.logical_type_id = TYPE_VIDEO_SEGMENT;
                 d.encoding_id = ENC_VIDEO_SEGMENT;
+                d.total_elements = non_null_rows;
+                d.uncompressed_bytes = (rows.len() * VIDEO_SEGMENT_ROW_SIZE) as u64;
             }
             ColumnPayload::TemporalArray {
                 clip_offsets,
@@ -680,6 +755,8 @@ pub fn write_chunk_to_vec(
                 d.elem_dtype_id = TYPE_BINARY;
                 d.list_depth = 1;
                 d.encoding_id = ENC_TEMPORAL_ARRAY;
+                d.total_elements = total_frames as u64;
+                d.uncompressed_bytes = data.len() as u64;
             }
             ColumnPayload::ArrowPassthrough { frames } => {
                 let sum_rows: u64 = frames.iter().map(|(rc, _)| *rc as u64).sum();
@@ -695,6 +772,8 @@ pub fn write_chunk_to_vec(
                 }
                 d.logical_type_id = TYPE_ARROW_PASSTHROUGH;
                 d.encoding_id = ENC_ARROW_PASSTHROUGH;
+                d.total_elements = non_null_rows;
+                d.uncompressed_bytes = frames.iter().map(|(_, b)| b.len() as u64).sum();
             }
         }
     }
@@ -723,8 +802,8 @@ pub fn write_chunk_to_vec(
                 frame_offsets,
                 data,
             } => (clip_offsets.len() + frame_offsets.len()) * 8 + data.len(),
-            ColumnPayload::BlobRef { rows } => rows.len() * 32,
-            ColumnPayload::VideoSegment { rows } => rows.len() * 56,
+            ColumnPayload::BlobRef { rows } => rows.len() * BLOB_REF_ROW_SIZE,
+            ColumnPayload::VideoSegment { rows } => rows.len() * VIDEO_SEGMENT_ROW_SIZE,
             ColumnPayload::ArrowPassthrough { frames } => frames.iter().map(|(_, b)| b.len()).sum(),
         })
         .fold(FILE_HEADER_SIZE + 4096, |a, b| a.saturating_add(b));
@@ -785,9 +864,17 @@ pub fn write_chunk_to_vec(
             }
         }
 
+        let group_wants_4k =
+            opts.align_4k || member_indices.iter().any(|&i| columns_in[i].align_4k);
+        let group_align = if group_wants_4k { 4096usize } else { align };
         let mut gdesc = ColumnGroupDescriptor {
             group_id: gid_u32,
-            flags: if encrypted { GROUP_FLAG_ENCRYPTED } else { 0 },
+            flags: (if encrypted { GROUP_FLAG_ENCRYPTED } else { 0 })
+                | (if member_indices.iter().any(|&i| columns_in[i].align_4k) {
+                    GROUP_FLAG_ALIGN_4K
+                } else {
+                    0
+                }),
             codec_id: group_codec_id,
             codec_param: group_codec_param,
             row_stride: row_stride as u32,
@@ -802,6 +889,7 @@ pub fn write_chunk_to_vec(
 
         // Pack row-interleaved bytes for this group.
         let total_uncomp = (num_rows as usize) * row_stride;
+        gdesc.uncompressed_bytes = total_uncomp as u64;
         let mut packed = vec![0u8; total_uncomp];
         for r in 0..num_rows as usize {
             let dst_base = r * row_stride;
@@ -815,7 +903,7 @@ pub fn write_chunk_to_vec(
             }
         }
 
-        pad_to(&mut out, align);
+        pad_to(&mut out, group_align);
         let region_off = out.len() as u64;
         let data_off = region_off;
 
@@ -874,10 +962,12 @@ pub fn write_chunk_to_vec(
             };
             let encoded_frames: Vec<EncodedFrame> =
                 if frame_specs.len() >= 2 && total_uncomp >= 64 * 1024 {
-                    frame_specs
-                        .par_iter()
-                        .map(encode_one)
-                        .collect::<Ldv2Result<Vec<_>>>()?
+                    ldv2_rayon_pool().install(|| {
+                        frame_specs
+                            .par_iter()
+                            .map(encode_one)
+                            .collect::<Ldv2Result<Vec<_>>>()
+                    })?
                 } else {
                     frame_specs
                         .iter()
@@ -943,20 +1033,28 @@ pub fn write_chunk_to_vec(
             gdesc.data_off = data_off;
             gdesc.data_len = data_len;
             if opts.enable_stripe_crcs && data_len > 0 {
-                let stripes = compute_stripe_crcs(&packed);
-                pad_to(&mut out, 64);
-                let ft_off = out.len() as u64;
-                let mut stripe_bytes = Vec::with_capacity(stripes.len() * 4);
-                for s in &stripes {
-                    stripe_bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                let ft_crc = crc32c::crc32c(&stripe_bytes);
-                out.extend_from_slice(&stripe_bytes);
+                let shift = choose_stripe_shift(packed.len(), opts.stripe_shift)?;
                 gdesc.flags |= GROUP_FLAG_HAS_STRIPE_CRCS;
-                gdesc.frame_table_off = ft_off;
-                gdesc.frame_count = stripes.len() as u32;
-                gdesc.frame_table_crc32c = ft_crc;
+                gdesc.stripe_shift = shift;
                 any_stripe_crcs = true;
+                if shift == STRIPE_SHIFT_INLINE {
+                    gdesc.frame_table_off = 0;
+                    gdesc.frame_count = 0;
+                    gdesc.frame_table_crc32c = crc32c::crc32c(&packed);
+                } else {
+                    let stripes = compute_stripe_crcs_with_shift(&packed, shift)?;
+                    pad_to(&mut out, 64);
+                    let ft_off = out.len() as u64;
+                    let mut stripe_bytes = Vec::with_capacity(stripes.len() * 4);
+                    for s in &stripes {
+                        stripe_bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                    let ft_crc = crc32c::crc32c(&stripe_bytes);
+                    out.extend_from_slice(&stripe_bytes);
+                    gdesc.frame_table_off = ft_off;
+                    gdesc.frame_count = stripes.len() as u32;
+                    gdesc.frame_table_crc32c = ft_crc;
+                }
             }
             gdesc.region_len = (out.len() as u64) - region_off;
         }
@@ -979,11 +1077,16 @@ pub fn write_chunk_to_vec(
         let col_id = col.column_id;
         let codec_id = col.codec_id;
         let codec_param = col.codec_param;
+        let col_align = if opts.align_4k || col.align_4k {
+            4096usize
+        } else {
+            align
+        };
 
         // Validate codec legality against Contract 1 §3.2
         validate_column_codec(d, codec_id, codec_param)?;
 
-        pad_to(&mut out, align);
+        pad_to(&mut out, col_align);
         let region_off = out.len() as u64;
         d.region_off = region_off;
 
@@ -1037,11 +1140,12 @@ pub fn write_chunk_to_vec(
             _ => 0,
         };
         let is_framed = encrypted
-            || matches!(codec_id, CODEC_LZ4 | CODEC_ZSTD)
+            || matches!(codec_id, CODEC_LZ4 | CODEC_ZSTD | CODEC_ADAPTIVE)
             || d.encoding_id == ENC_ARROW_PASSTHROUGH
-            || (codec_id == CODEC_BITPACK
-                && (elems_per_row_for_bp < 8
-                    || BitpackParam::from_wire(codec_param)?.bit_width == 0));
+            || (codec_id == CODEC_BITPACK && {
+                let bp = BitpackParam::from_wire(codec_param)?;
+                elems_per_row_for_bp < 8 || (bp.bit_width == 0 && !bp.for_mode)
+            });
 
         if !is_framed {
             // Unframed, unencrypted path (`NONE` or column-wide `BITPACK` with elems_per_row >= 8).
@@ -1129,7 +1233,7 @@ pub fn write_chunk_to_vec(
 
             // Sub-component 3: data payload (ALWAYS align even if data_len == 0 for num_rows > 0!)
             if d.validity_len > 0 || d.offsets_len > 0 {
-                pad_to(&mut out, align);
+                pad_to(&mut out, col_align);
             }
             let data_off = out.len() as u64;
             let raw_payload: Cow<'_, [u8]> = match &col.payload {
@@ -1154,21 +1258,22 @@ pub fn write_chunk_to_vec(
                         let elems_per_row = checked_shape_product(shape)?;
                         let elem_w = primitive_byte_width(*elem_dtype_id).unwrap();
                         let row_native = elems_per_row * elem_w;
-                        let packed_row =
-                            crate::ldv2::codecs::bitpack_encoded_len(elems_per_row, bp.bit_width);
+                        let packed_row = bitpack_encoded_len_param(elems_per_row, bp);
                         let n_rows = num_rows as usize;
                         let total_packed = n_rows.checked_mul(packed_row).ok_or_else(|| {
                             Ldv2Error::InvalidArgument("BITPACK encoded size overflow".into())
                         })?;
                         let mut encoded = vec![0u8; total_packed];
                         if total_packed >= 256 * 1024 && n_rows >= 4 {
-                            encoded
-                                .par_chunks_exact_mut(packed_row)
-                                .enumerate()
-                                .try_for_each(|(r, dst_row)| {
-                                    let row_slice = &data[r * row_native..(r + 1) * row_native];
-                                    bitpack_encode_into(*elem_dtype_id, bp, row_slice, dst_row)
-                                })?;
+                            ldv2_rayon_pool().install(|| {
+                                encoded
+                                    .par_chunks_exact_mut(packed_row)
+                                    .enumerate()
+                                    .try_for_each(|(r, dst_row)| {
+                                        let row_slice = &data[r * row_native..(r + 1) * row_native];
+                                        bitpack_encode_into(*elem_dtype_id, bp, row_slice, dst_row)
+                                    })
+                            })?;
                         } else {
                             for r in 0..n_rows {
                                 let row_slice = &data[r * row_native..(r + 1) * row_native];
@@ -1190,14 +1295,14 @@ pub fn write_chunk_to_vec(
                 | ColumnPayload::VarTensor { data, .. }
                 | ColumnPayload::TemporalArray { data, .. } => Cow::Borrowed(data.as_slice()),
                 ColumnPayload::BlobRef { rows } => {
-                    let mut b = Vec::with_capacity(rows.len() * 32);
+                    let mut b = Vec::with_capacity(rows.len() * BLOB_REF_ROW_SIZE);
                     for r in rows {
                         b.extend_from_slice(&r.to_le_bytes());
                     }
                     Cow::Owned(b)
                 }
                 ColumnPayload::VideoSegment { rows } => {
-                    let mut b = Vec::with_capacity(rows.len() * 56);
+                    let mut b = Vec::with_capacity(rows.len() * VIDEO_SEGMENT_ROW_SIZE);
                     for r in rows {
                         b.extend_from_slice(&r.to_le_bytes());
                     }
@@ -1209,28 +1314,36 @@ pub fn write_chunk_to_vec(
             d.data_off = data_off;
             d.data_len = raw_payload.len() as u64;
 
-            // Sub-component 4: optional 4 MiB stripe CRCs (forbidden when data_len == 0!)
+            // Sub-component 4: optional stripe CRCs (`stripe_shift == 0` inline, or `16..=22` stripe table)
             if opts.enable_stripe_crcs && d.data_len > 0 {
-                let stripes = compute_stripe_crcs(&raw_payload);
-                pad_to(&mut out, 64);
-                let ft_off = out.len() as u64;
-                let mut sb = Vec::with_capacity(stripes.len() * 4);
-                for s in &stripes {
-                    sb.extend_from_slice(&s.to_le_bytes());
-                }
-                d.frame_table_crc32c = crc32c::crc32c(&sb);
-                out.extend_from_slice(&sb);
+                let shift = choose_stripe_shift(raw_payload.len(), opts.stripe_shift)?;
                 d.flags |= COL_FLAG_HAS_STRIPE_CRCS;
-                d.frame_table_off = ft_off;
-                d.frame_count = stripes.len() as u32;
+                d.stripe_shift = shift;
                 any_stripe_crcs = true;
+                if shift == STRIPE_SHIFT_INLINE {
+                    d.frame_table_off = 0;
+                    d.frame_count = 0;
+                    d.frame_table_crc32c = crc32c::crc32c(&raw_payload);
+                } else {
+                    let stripes = compute_stripe_crcs_with_shift(&raw_payload, shift)?;
+                    pad_to(&mut out, 64);
+                    let ft_off = out.len() as u64;
+                    let mut sb = Vec::with_capacity(stripes.len() * 4);
+                    for s in &stripes {
+                        sb.extend_from_slice(&s.to_le_bytes());
+                    }
+                    d.frame_table_crc32c = crc32c::crc32c(&sb);
+                    out.extend_from_slice(&sb);
+                    d.frame_table_off = ft_off;
+                    d.frame_count = stripes.len() as u32;
+                }
             }
             d.region_len = (out.len() as u64) - region_off;
         } else {
             // Framed path (compressed, encrypted, framed BITPACK, or ARROW_PASSTHROUGH).
             // Global offsets_off == 0, offsets_len == 0.
             if d.validity_len > 0 {
-                pad_to(&mut out, align);
+                pad_to(&mut out, col_align);
             }
             let data_off = out.len() as u64;
             let max_bytes = effective_frame_bytes(opts, encrypted, codec_id);
@@ -1267,8 +1380,22 @@ pub fn write_chunk_to_vec(
                         raw_frame.len()
                     )));
                 }
+                let effective_codec = if codec_id == CODEC_ADAPTIVE {
+                    if bitpack_dtype.is_some_and(is_integer_or_timestamp) {
+                        CODEC_BITPACK
+                    } else {
+                        CODEC_ZSTD
+                    }
+                } else {
+                    codec_id
+                };
+                let effective_param = if codec_id == CODEC_ADAPTIVE {
+                    0
+                } else {
+                    codec_param
+                };
                 let (fc, fp, mut stored) =
-                    compress_frame(codec_id, codec_param, bitpack_dtype, raw_frame)?;
+                    compress_frame(effective_codec, effective_param, bitpack_dtype, raw_frame)?;
                 let raw_u32 = u32::try_from(raw_frame.len())
                     .map_err(|_| Ldv2Error::InvalidArgument("column frame exceeds u32".into()))?;
                 if let Some(keys) = &chunk_keys {
@@ -1301,11 +1428,13 @@ pub fn write_chunk_to_vec(
 
             let encoded_frames: Vec<EncodedFrame> =
                 if raw_frames.len() >= 2 && total_raw_bytes >= 64 * 1024 {
-                    raw_frames
-                        .par_iter()
-                        .enumerate()
-                        .map(encode_col_frame)
-                        .collect::<Ldv2Result<Vec<_>>>()?
+                    ldv2_rayon_pool().install(|| {
+                        raw_frames
+                            .par_iter()
+                            .enumerate()
+                            .map(encode_col_frame)
+                            .collect::<Ldv2Result<Vec<_>>>()
+                    })?
                 } else {
                     raw_frames
                         .iter()
@@ -1386,7 +1515,7 @@ pub fn write_chunk_to_vec(
         magic: FILE_HEADER_MAGIC,
         format_major: FORMAT_MAJOR,
         format_minor: FORMAT_MINOR,
-        min_reader_ver: FORMAT_MAJOR,
+        min_reader_ver: FORMAT_VERSION_U16,
         flags: header_flags,
         key_id,
         chunk_uuid,
@@ -1444,14 +1573,14 @@ pub fn write_chunk_to_vec(
         tlvs.push((TLV_SHAPE_TABLE, TLV_FLAG_REQUIRED, sb));
     }
     if !group_descs.is_empty() {
-        let mut gb = Vec::with_capacity(group_descs.len() * 64);
+        let mut gb = Vec::with_capacity(group_descs.len() * COLUMN_GROUP_DESC_SIZE);
         for g in &group_descs {
             gb.extend_from_slice(&g.to_le_bytes());
         }
         tlvs.push((TLV_GROUP_DESCRIPTORS, TLV_FLAG_REQUIRED, gb));
     }
     {
-        let mut cb = Vec::with_capacity(col_descs.len() * 144);
+        let mut cb = Vec::with_capacity(col_descs.len() * COLUMN_DESC_SIZE);
         for c in &col_descs {
             cb.extend_from_slice(&c.to_le_bytes());
         }
@@ -1523,7 +1652,8 @@ pub fn write_chunk_to_vec(
         }
     }
 
-    let footer_len_usize = out.len() - (footer_off as usize);
+    let footer_end = out.len();
+    let footer_len_usize = footer_end - (footer_off as usize);
     if (footer_len_usize as u64) > MAX_FOOTER_BYTES {
         return Err(Ldv2Error::InvalidArgument(format!(
             "footer size {footer_len_usize} exceeds MAX_FOOTER_BYTES ({MAX_FOOTER_BYTES})"
@@ -1531,22 +1661,12 @@ pub fn write_chunk_to_vec(
     }
     let footer_len = u32::try_from(footer_len_usize)
         .map_err(|_| Ldv2Error::InvalidArgument("footer exceeds u32".into()))?;
-    let footer_crc32c = crc32c::crc32c(&out[footer_off as usize..]);
+    let footer_crc32c = crc32c::crc32c(&out[footer_off as usize..footer_end]);
     let trailer_flags = if encrypted {
         TRAILER_FLAG_HAS_FOOTER_AUTH_TAG
     } else {
         0
     };
-
-    if let Some(keys) = &chunk_keys {
-        let tag = keys.compute_footer_auth_tag(
-            &out[0..60],
-            &out[footer_off as usize..],
-            footer_len,
-            trailer_flags,
-        )?;
-        out.extend_from_slice(&tag);
-    }
 
     let trailer = FileTrailer {
         footer_len,
@@ -1554,13 +1674,34 @@ pub fn write_chunk_to_vec(
         trailer_flags,
         magic: FILE_TRAILER_MAGIC,
     };
-    out.extend_from_slice(&trailer.to_le_bytes());
+    let trailer_bytes = trailer.to_le_bytes();
+
+    let footer_auth_or_blake3: [u8; 32] = if let Some(keys) = &chunk_keys {
+        let tag = keys.compute_footer_auth_tag(
+            &out[0..60],
+            &out[footer_off as usize..footer_end],
+            footer_len,
+            trailer_flags,
+        )?;
+        out.extend_from_slice(&tag);
+        tag
+    } else {
+        compute_unencrypted_footer_blake3(
+            &header_bytes,
+            &out[footer_off as usize..footer_end],
+            &trailer_bytes,
+        )
+    };
+
+    out.extend_from_slice(&trailer_bytes);
 
     Ok(WrittenChunk {
         bytes: out,
         header,
         footer_off,
         footer_len,
+        footer_crc32c,
+        footer_auth_or_blake3,
         schema_fingerprint,
         groups: group_descs,
         columns: col_descs,
@@ -1627,6 +1768,20 @@ fn pad_to(buf: &mut Vec<u8>, align: usize) {
     }
 }
 
+fn count_null_rows(bm: &[u8], num_rows: u32) -> u32 {
+    let mut ones = 0u32;
+    let full_bytes = (num_rows as usize) / 8;
+    for &b in &bm[..full_bytes] {
+        ones += b.count_ones();
+    }
+    let rem = (num_rows as usize) & 7;
+    if rem > 0 {
+        let mask = (1u8 << rem) - 1;
+        ones += (bm[full_bytes] & mask).count_ones();
+    }
+    num_rows - ones
+}
+
 fn packed_member_width_and_align(payload: &ColumnPayload) -> Ldv2Result<Option<(usize, usize)>> {
     match payload {
         ColumnPayload::Scalar {
@@ -1642,14 +1797,14 @@ fn packed_member_width_and_align(payload: &ColumnPayload) -> Ldv2Result<Option<(
             shape,
             ..
         } => {
-            let ew = primitive_byte_width(*elem_dtype_id).ok_or_else(|| {
-                Ldv2Error::InvalidArgument(format!("bad elem dtype {elem_dtype_id}"))
-            })?;
             let elems = checked_shape_product(shape)?;
-            let total = elems
-                .checked_mul(ew)
-                .ok_or_else(|| Ldv2Error::InvalidArgument("shape width overflow".into()))?;
-            Ok(Some((total, ew.min(8))))
+            let total = tensor_row_byte_width(*elem_dtype_id, elems).ok_or_else(|| {
+                Ldv2Error::InvalidArgument(format!(
+                    "bad elem dtype {elem_dtype_id} or shape overflow"
+                ))
+            })?;
+            let align = primitive_byte_width(*elem_dtype_id).unwrap_or(1).min(8);
+            Ok(Some((total, align)))
         }
         _ => Ok(None),
     }
@@ -1753,7 +1908,10 @@ fn validate_column_codec(d: &ColumnDescriptor, codec_id: u8, codec_param: u8) ->
                 }
                 let bp = BitpackParam::from_wire(codec_param)?;
                 bp.validate_for_dtype(dtype, true)?;
-            } else if !matches!(codec_id, CODEC_NONE | CODEC_LZ4 | CODEC_ZSTD) {
+            } else if !matches!(
+                codec_id,
+                CODEC_NONE | CODEC_LZ4 | CODEC_ZSTD | CODEC_ADAPTIVE
+            ) {
                 return Err(Ldv2Error::InvalidArgument(format!(
                     "unsupported codec_id {codec_id}"
                 )));
@@ -1766,7 +1924,10 @@ fn validate_column_codec(d: &ColumnDescriptor, codec_id: u8, codec_param: u8) ->
         | ENC_VIDEO_SEGMENT
         | ENC_TEMPORAL_ARRAY
         | ENC_ARROW_PASSTHROUGH
-            if !matches!(codec_id, CODEC_NONE | CODEC_LZ4 | CODEC_ZSTD) =>
+            if !matches!(
+                codec_id,
+                CODEC_NONE | CODEC_LZ4 | CODEC_ZSTD | CODEC_ADAPTIVE
+            ) =>
         {
             return Err(Ldv2Error::InvalidArgument(format!(
                 "codec_id {codec_id} forbidden for encoding_id {}",
@@ -1863,7 +2024,7 @@ fn build_column_raw_frames<'a>(
             data,
         } => {
             let row_bytes =
-                checked_shape_product(shape)? * primitive_byte_width(*elem_dtype_id).unwrap();
+                tensor_row_byte_width(*elem_dtype_id, checked_shape_product(shape)?).unwrap();
             let rpf = compute_fixed_rows_per_frame(max_rows, max_bytes, row_bytes);
             let mut first = 0u32;
             while first < num_rows {
@@ -1875,11 +2036,11 @@ fn build_column_raw_frames<'a>(
             }
         }
         ColumnPayload::BlobRef { rows } => {
-            let rpf = compute_fixed_rows_per_frame(max_rows, max_bytes, 32);
+            let rpf = compute_fixed_rows_per_frame(max_rows, max_bytes, BLOB_REF_ROW_SIZE);
             let mut first = 0u32;
             while first < num_rows {
                 let rc = (num_rows - first).min(rpf);
-                let mut buf = Vec::with_capacity((rc as usize) * 32);
+                let mut buf = Vec::with_capacity((rc as usize) * BLOB_REF_ROW_SIZE);
                 for r in &rows[first as usize..(first + rc) as usize] {
                     buf.extend_from_slice(&r.to_le_bytes());
                 }
@@ -1888,11 +2049,11 @@ fn build_column_raw_frames<'a>(
             }
         }
         ColumnPayload::VideoSegment { rows } => {
-            let rpf = compute_fixed_rows_per_frame(max_rows, max_bytes, 56);
+            let rpf = compute_fixed_rows_per_frame(max_rows, max_bytes, VIDEO_SEGMENT_ROW_SIZE);
             let mut first = 0u32;
             while first < num_rows {
                 let rc = (num_rows - first).min(rpf);
-                let mut buf = Vec::with_capacity((rc as usize) * 56);
+                let mut buf = Vec::with_capacity((rc as usize) * VIDEO_SEGMENT_ROW_SIZE);
                 for r in &rows[first as usize..(first + rc) as usize] {
                     buf.extend_from_slice(&r.to_le_bytes());
                 }
@@ -1988,7 +2149,15 @@ fn build_column_raw_frames<'a>(
             data,
         } => {
             let ndim = shape_dims.len();
-            let elem_w = primitive_byte_width(*elem_dtype_id).unwrap();
+            let sub_byte = is_sub_byte_dtype(*elem_dtype_id);
+            let elem_w = primitive_byte_width(*elem_dtype_id).unwrap_or(0);
+            let elems_to_bytes = |elems: usize| -> usize {
+                if sub_byte {
+                    elems / 2
+                } else {
+                    elems * elem_w
+                }
+            };
             let n = num_rows as usize;
             let mut first = 0usize;
             while first < n {
@@ -1997,7 +2166,7 @@ fn build_column_raw_frames<'a>(
                 while end < n && (end - first) < max_rows as usize {
                     let rc_next = end + 1 - first;
                     let hdr = align_up_usize(((rc_next + 1) + rc_next * ndim) * 4, 8).unwrap();
-                    let pay = ((row_offsets[end + 1] - base_elem) as usize) * elem_w;
+                    let pay = elems_to_bytes((row_offsets[end + 1] - base_elem) as usize);
                     if hdr + pay > max_bytes {
                         break;
                     }
@@ -2017,7 +2186,7 @@ fn build_column_raw_frames<'a>(
                 }
                 pad_to(&mut buf, 8);
                 buf.extend_from_slice(
-                    &data[(base_elem as usize) * elem_w..(end_elem as usize) * elem_w],
+                    &data[elems_to_bytes(base_elem as usize)..elems_to_bytes(end_elem as usize)],
                 );
                 frames.push((first as u32, rc as u32, Cow::Owned(buf)));
                 first = end;

@@ -30,8 +30,30 @@ class _LazyLdv2Rs:
 rs: Any = _LazyLdv2Rs()
 
 _SNAPSHOT_ID_RE = re.compile(r"^v\d{8}-[0-9a-f]{32}$")
-_ZERO_HASH = [0] * 16
-_ZERO_HASH_HEX = "0" * 32
+_ZERO_HASH = [0] * 32
+_ZERO_HASH_HEX = "0" * 64
+
+
+def _merge_group_layouts_json(existing_json: str | None, dir_entries: list[dict[str, Any]]) -> str:
+    """Merge per-chunk ``group_layouts`` maps keyed by ``str(schema_fingerprint)`` into LDSM ``group_layouts_json``."""
+    try:
+        merged: dict[str, Any] = json.loads(existing_json) if existing_json and existing_json != "{}" else {}
+        if not isinstance(merged, dict):
+            merged = {}
+    except Exception:
+        merged = {}
+    changed = False
+    for ent in dir_entries:
+        gl = ent.get("group_layouts")
+        fp = ent.get("schema_fingerprint")
+        if gl and fp is not None:
+            fp_key = str(int(fp))
+            if fp_key not in merged:
+                merged[fp_key] = gl
+                changed = True
+    if not changed:
+        return existing_json or "{}"
+    return json.dumps(merged, separators=(",", ":"), sort_keys=True)
 
 
 def _merge_schema_descs(

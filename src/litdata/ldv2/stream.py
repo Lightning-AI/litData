@@ -382,13 +382,24 @@ class _Ldv2StreamingDatasetBase:
                         ]
                     else:
                         fast_count: int | None = None
-                        if is_local and local_path is not None and dyn_tok_layer_id == 0:
+                        if dyn_tok_layer_id == 0 and surviving is None:
+                            # O(1) Rev 10 M1 fast path: DirSpanEntry.total_elements from LDPG (zero chunk opens).
+                            for sp in ent.get("spans", []):
+                                if int(sp.get("kind", -1)) == 0 and int(sp.get("id", -1)) == dyn_tok_flid:
+                                    te = int(sp.get("total_elements", 0))
+                                    if te > 0:
+                                        fast_count = te
+                                    break
+                        if fast_count is None and is_local and local_path is not None and dyn_tok_layer_id == 0:
                             try:
                                 rdr = rs.ChunkReaderV2.open_file(
                                     local_path,
                                     self._repo._dek_map,
                                     self._repo._require_encryption,
                                 )
+                                fa_hex = ent.get("footer_auth_or_blake3_hex") or ""
+                                if fa_hex:
+                                    rdr.verify_manifest_identity(cu, fa_hex)
                                 phys = rdr.column_id_to_name().get(dyn_tok_flid, dyn_tokens_cfg["col"])
                                 if surviving is None:
                                     fast_count = rdr.column_total_elements(phys)
@@ -577,10 +588,16 @@ class _Ldv2StreamingDatasetBase:
         key = id(serializers) if serializers is not None else 0
         dec = self._pytree_decoders.get(key)
         if dec is None:
+            col_uuid_by_name = {
+                cname: _uuid_list_to_hex(cmeta["column_uuid"])
+                for cname, cmeta in meta.get("schema_by_name", {}).items()
+                if cmeta.get("column_uuid")
+            }
             dec = PyTreeRowDecoder(
                 meta.get("pytree_spec_json"),
                 serializers=serializers,
                 allow_pickle=bool(getattr(self, "_allow_pickle", False)),
+                col_uuid_by_name=col_uuid_by_name,
             )
             self._pytree_decoders[key] = dec
         return dec
@@ -991,6 +1008,11 @@ class _Ldv2StreamingDatasetBase:
             meta_indices=meta_indices,
             use_delegate_cols=bool(has_sidecars or has_schema_evolution or not is_local or mode == "dynamic_tokens"),
             pytree_spec_json=pytree_spec_json if has_pytree else "{}",
+            col_uuid_by_name={
+                cname: _uuid_list_to_hex(cmeta["column_uuid"])
+                for cname, cmeta in schema_by_name.items()
+                if cmeta.get("column_uuid")
+            },
             serializers=serializers,
             allow_pickle=bool(getattr(self, "_allow_pickle", False)),
             projected_columns=list(self._columns) if self._columns is not None else None,
@@ -1228,6 +1250,7 @@ class Ldv2SharedPlan:
     meta_indices: list[int] | None = None
     use_delegate_cols: bool = False
     pytree_spec_json: str = "{}"
+    col_uuid_by_name: dict[str, str] = field(default_factory=dict)
     serializers: dict[str, Any] | None = None
     allow_pickle: bool = False
     projected_columns: list[str] | None = None
@@ -1590,6 +1613,7 @@ class Ldv2FastWorkerIter:
                 plan.pytree_spec_json,
                 serializers=plan.serializers,
                 allow_pickle=plan.allow_pickle,
+                col_uuid_by_name=plan.col_uuid_by_name,
             )
             if plan.pytree_spec_json and plan.pytree_spec_json != "{}"
             else None
@@ -1775,6 +1799,7 @@ class Ldv2FastWorkerIter:
                 self._plan.pytree_spec_json,
                 serializers=self._plan.serializers,
                 allow_pickle=self._plan.allow_pickle,
+                col_uuid_by_name=self._plan.col_uuid_by_name,
             )
         return self._pytree_decoder
 

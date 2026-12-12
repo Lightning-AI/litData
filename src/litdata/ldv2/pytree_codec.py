@@ -87,6 +87,16 @@ _TORCH_TO_NP_NATIVE: dict[str, Any] = {
     "float16": np.float16,
     "float32": np.float32,
     "float64": np.float64,
+    "complex64": np.complex64,
+    "complex128": np.complex128,
+}
+
+_TORCH_RAW_TYPED_DTYPES: dict[str, tuple[int, str]] = {
+    "bfloat16": (11, "uint16"),  # TYPE_BF16
+    "float8_e4m3fn": (14, "uint8"),  # TYPE_FP8_E4M3FN
+    "float8_e5m2": (15, "uint8"),  # TYPE_FP8_E5M2
+    "float8_e4m3fnuz": (27, "uint8"),  # TYPE_FP8_E4M3FNUZ
+    "float8_e5m2fnuz": (28, "uint8"),  # TYPE_FP8_E5M2FNUZ
 }
 
 
@@ -325,7 +335,7 @@ def _try_pack_native_torch_column(
 
     first = non_null[0]
     dtype_str = str(first.dtype).removeprefix("torch.")
-    if dtype_str not in _TORCH_TO_NP_NATIVE and dtype_str != "bfloat16":
+    if dtype_str not in _TORCH_TO_NP_NATIVE and dtype_str not in _TORCH_RAW_TYPED_DTYPES:
         return None
 
     first_ndim = first.ndim
@@ -335,12 +345,24 @@ def _try_pack_native_torch_column(
     if not all(v.dtype == first.dtype and v.ndim == first_ndim for v in non_null):
         return None
 
+    from litdata.ldv2.types import RawTypedTensor
+
+    raw_typed = _TORCH_RAW_TYPED_DTYPES.get(dtype_str)
     converted: list[Any] = []
     for v in values:
         if v is None:
             converted.append(None)
-        elif dtype_str == "bfloat16":
-            converted.append(v.detach().cpu().contiguous().view(torch.uint16).numpy())
+        elif raw_typed is not None:
+            elem_tid, view_name = raw_typed
+            view_dt = getattr(torch, view_name)
+            arr = v.detach().cpu().contiguous().view(view_dt).numpy()
+            converted.append(
+                RawTypedTensor(
+                    elem_dtype_id=elem_tid,
+                    shape=tuple(int(d) for d in v.shape),
+                    raw_bytes=arr.tobytes(),
+                )
+            )
         else:
             converted.append(v.detach().cpu().contiguous().numpy())
     return converted, {"kind": "torch", "dtype": dtype_str}
@@ -558,6 +580,39 @@ def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
     return json.dumps(out, separators=(",", ":"), sort_keys=True)
 
 
+def bind_pytree_spec_column_uuids(pytree_spec_json: str | None, columns: list[dict[str, Any]]) -> str:
+    """Attach immutable ``column_uuid`` bindings to ``pytree_spec_json`` (Contract 2 §4.1 / D4)
+    so ``rename_columns()`` never breaks PyTree / torch codec lookups.
+    """
+    if not pytree_spec_json or pytree_spec_json == "{}":
+        return pytree_spec_json or "{}"
+    doc = json.loads(pytree_spec_json)
+    if not isinstance(doc, dict) or not doc.get("kind"):
+        return pytree_spec_json
+    name_to_uuid = {str(c["name"]): bytes(c["column_uuid"]).hex() for c in columns if "column_uuid" in c}
+    changed = False
+    if doc.get("col_codecs"):
+        by_uuid = dict(doc.get("col_codecs_by_uuid") or {})
+        for cname, codec in doc["col_codecs"].items():
+            cu = name_to_uuid.get(cname)
+            if cu and cu not in by_uuid:
+                by_uuid[cu] = codec
+                changed = True
+        if by_uuid:
+            doc["col_codecs_by_uuid"] = by_uuid
+    if doc.get("kind") == "pytree" and doc.get("leaf_cols") and not doc.get("leaf_col_uuids"):
+        uuids = [name_to_uuid.get(c, "") for c in doc["leaf_cols"]]
+        if all(uuids):
+            doc["leaf_col_uuids"] = uuids
+            changed = True
+    if doc.get("kind") == "tagged_row" and doc.get("col") and not doc.get("col_uuid"):
+        cu = name_to_uuid.get(doc["col"])
+        if cu:
+            doc["col_uuid"] = cu
+            changed = True
+    return json.dumps(doc, separators=(",", ":"), sort_keys=True) if changed else pytree_spec_json
+
+
 class PyTreeRowDecoder:
     """Stateful, fast per-worker decoder for LDV2 ``pytree_spec_json`` schemas."""
 
@@ -567,6 +622,7 @@ class PyTreeRowDecoder:
         *,
         serializers: dict[str, Serializer] | None = None,
         allow_pickle: bool = False,
+        col_uuid_by_name: dict[str, str] | None = None,
     ) -> None:
         self.meta = parse_pytree_spec(pytree_spec_json)
         self._serializers = serializers
@@ -574,6 +630,8 @@ class PyTreeRowDecoder:
         self._ser_map: dict[str, Serializer] | None = None
         self._configured: dict[str, Serializer] = {}
         self._tree_spec: TreeSpec | None = self.meta.get("_parsed_tree_spec") if self.meta else None
+        self._col_uuid_by_name: dict[str, str] = dict(col_uuid_by_name) if col_uuid_by_name else {}
+        self._name_by_col_uuid: dict[str, str] = {u: n for n, u in self._col_uuid_by_name.items()}
 
     @property
     def active(self) -> bool:
@@ -677,13 +735,32 @@ class PyTreeRowDecoder:
         arr = np.asarray(val)
         if not arr.flags.writeable:
             arr = arr.copy()
-        t = torch_mod.from_numpy(arr)
         if dtype_str == "bfloat16":
-            return t.view(torch_mod.bfloat16)
-        return t
+            if arr.dtype == np.uint16:
+                return torch_mod.from_numpy(arr).view(torch_mod.bfloat16)
+            # Native TYPE_BF16 decoded to float32 via (u16 << 16).view(f32): reverse shift is 100% bit-exact!
+            if arr.dtype == np.float32:
+                u16 = (arr.view(np.uint32) >> 16).astype(np.uint16)
+                return torch_mod.from_numpy(u16).view(torch_mod.bfloat16)
+            return torch_mod.from_numpy(arr).to(torch_mod.bfloat16)
+        if dtype_str in _TORCH_RAW_TYPED_DTYPES and hasattr(torch_mod, dtype_str):
+            return torch_mod.from_numpy(arr.view(np.uint8)).view(getattr(torch_mod, dtype_str))
+        return torch_mod.from_numpy(arr)
 
-    def _decode_cell(self, cname: str, val: Any, col_codecs: dict[str, dict[str, Any]]) -> Any:
-        codec = col_codecs.get(cname)
+    def _decode_cell(
+        self,
+        cname: str,
+        val: Any,
+        col_codecs: dict[str, dict[str, Any]],
+        col_codecs_by_uuid: dict[str, dict[str, Any]] | None = None,
+    ) -> Any:
+        codec = None
+        if col_codecs_by_uuid and self._col_uuid_by_name:
+            cu = self._col_uuid_by_name.get(cname)
+            if cu is not None:
+                codec = col_codecs_by_uuid.get(cu)
+        if codec is None:
+            codec = col_codecs.get(cname)
         if codec is None or val is None:
             return val
         ck = codec["kind"]
@@ -699,21 +776,27 @@ class PyTreeRowDecoder:
             return row
         kind = meta["kind"]
         col_codecs = meta.get("col_codecs", {})
+        col_codecs_by_uuid = meta.get("col_codecs_by_uuid")
 
         if kind == "tagged_row":
-            return self._decode_tagged(row.get(meta["col"]))
+            col_name = meta["col"]
+            if meta.get("col_uuid") and meta["col_uuid"] in self._name_by_col_uuid:
+                col_name = self._name_by_col_uuid[meta["col_uuid"]]
+            return self._decode_tagged(row.get(col_name))
 
         if kind == "dict":
-            if not col_codecs:
+            if not col_codecs and not col_codecs_by_uuid:
                 return row
-            return {k: self._decode_cell(k, v, col_codecs) for k, v in row.items()}
+            return {k: self._decode_cell(k, v, col_codecs, col_codecs_by_uuid) for k, v in row.items()}
 
         if kind == "pytree":
-            leaf_cols: list[str] = meta["leaf_cols"]
+            leaf_cols: list[str] = list(meta["leaf_cols"])
+            if meta.get("leaf_col_uuids") and self._name_by_col_uuid:
+                leaf_cols = [self._name_by_col_uuid.get(u, c) for u, c in zip(meta["leaf_col_uuids"], leaf_cols)]
             # If caller explicitly projected a subset of columns, return dict of decoded projected columns
             if projected_columns is not None and set(projected_columns) != set(leaf_cols):
-                return {k: self._decode_cell(k, v, col_codecs) for k, v in row.items()}
-            leaves = [self._decode_cell(c, row.get(c), col_codecs) for c in leaf_cols]
+                return {k: self._decode_cell(k, v, col_codecs, col_codecs_by_uuid) for k, v in row.items()}
+            leaves = [self._decode_cell(c, row.get(c), col_codecs, col_codecs_by_uuid) for c in leaf_cols]
             assert self._tree_spec is not None
             unflatten = _TREE_UNFLATTEN_FN if _TREE_UNFLATTEN_FN is not None else _get_tree_unflatten()
             return unflatten(leaves, self._tree_spec)

@@ -13,27 +13,112 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::ldv2::codecs::{
-    bitpack_decode_into, bitpack_encoded_len, decompress_frame, verify_stripe_crcs, BitpackParam,
+    bitpack_decode_into, bitpack_encoded_len_param, decompress_frame,
+    verify_stripe_crcs_with_shift, BitpackParam,
 };
 use crate::ldv2::crypto::{
     ChunkKeys, KeyRing, GCM_TAG_SIZE, STREAM_KIND_COLUMN_DATA, STREAM_KIND_COLUMN_FRAME_TABLE,
     STREAM_KIND_COLUMN_VALIDITY, STREAM_KIND_GROUP_DATA, STREAM_KIND_GROUP_FRAME_TABLE,
 };
 use crate::ldv2::format::{
-    align_up_u64, align_up_usize, bitmap_bytes, compute_schema_fingerprint, is_primitive_scalar,
-    is_valid_list_elem_dtype, is_valid_tensor_elem_dtype, primitive_byte_width, BlobRefRow,
-    BlobRefTables, ColumnDescriptor, ColumnGroupDescriptor, FileHeader, FileTrailer, FooterHeader,
-    FrameDescriptor, Ldv2Error, Ldv2Result, SchemaFingerprintInput, SidecarProvenance,
-    TlvRecordHeader, VideoSegmentRow, CODEC_BITPACK, CODEC_NONE, COLUMN_DESC_SIZE,
-    COLUMN_GROUP_DESC_SIZE, DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES, ENC_ARROW_PASSTHROUGH,
-    ENC_BLOB_REF, ENC_FIXED_WIDTH, ENC_LIST_VARLEN, ENC_PACKED_GROUP_MEMBER, ENC_TEMPORAL_ARRAY,
-    ENC_VARLEN, ENC_VAR_TENSOR, ENC_VIDEO_SEGMENT, FILE_HEADER_SIZE, FILE_KIND_SIDECAR_CHUNK,
-    FILE_TRAILER_SIZE, FLAG_HAS_STRIPE_CRCS, FOOTER_AUTH_TAG_SIZE, FOOTER_HEADER_SIZE,
-    FRAME_DESC_SIZE, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT, TLV_BLOB_REF_TABLES,
-    TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED, TLV_GROUP_DESCRIPTORS, TLV_PYTREE_SPEC,
-    TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE, TLV_STRING_TABLE, TLV_USER_METADATA, TYPE_BINARY,
-    TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_UTF8, TYPE_VAR_TENSOR,
+    align_up_u64, align_up_usize, bitmap_bytes, compute_schema_fingerprint,
+    is_integer_or_timestamp, is_known_column_codec, is_primitive_scalar, is_sub_byte_dtype,
+    is_valid_list_elem_dtype, is_valid_tensor_elem_dtype, primitive_byte_width,
+    stripe_size_for_shift, tensor_row_byte_width, BlobRefRow, BlobRefTables, ColumnDescriptor,
+    ColumnGroupDescriptor, FileHeader, FileTrailer, FooterHeader, FrameDescriptor, Ldv2Error,
+    Ldv2Result, SchemaFingerprintInput, SidecarProvenance, TlvRecordHeader, VideoSegmentRow,
+    BLOB_REF_ROW_SIZE, CODEC_ADAPTIVE, CODEC_BITPACK, CODEC_NONE, COLUMN_DESC_SIZE,
+    COLUMN_GROUP_DESC_SIZE, COL_FLAG_ALIGN_4K, COL_FLAG_ENCRYPTED, COL_FLAG_HAS_STRIPE_CRCS,
+    COL_FLAG_NULLABLE, DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES, ENC_ARROW_PASSTHROUGH, ENC_BLOB_REF,
+    ENC_FIXED_WIDTH, ENC_LIST_VARLEN, ENC_PACKED_GROUP_MEMBER, ENC_TEMPORAL_ARRAY, ENC_VARLEN,
+    ENC_VAR_TENSOR, ENC_VIDEO_SEGMENT, FILE_HEADER_MAGIC, FILE_HEADER_SIZE, FILE_KIND_BASE_CHUNK,
+    FILE_KIND_SIDECAR_CHUNK, FILE_TRAILER_MAGIC, FILE_TRAILER_SIZE, FLAG_ENCRYPTED_AES_256_GCM,
+    FLAG_HAS_STRIPE_CRCS, FOOTER_AUTH_TAG_SIZE, FOOTER_HEADER_SIZE, FORMAT_MINOR,
+    FORMAT_VERSION_U16, FRAME_DESC_SIZE, GROUP_FLAG_ALIGN_4K, GROUP_FLAG_ENCRYPTED,
+    GROUP_FLAG_HAS_STRIPE_CRCS, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT, STRIPE_SHIFT_INLINE,
+    TLV_BLOB_REF_TABLES, TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED, TLV_GROUP_DESCRIPTORS,
+    TLV_PYTREE_SPEC, TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE, TLV_STRING_TABLE, TLV_USER_METADATA,
+    TYPE_BINARY, TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_UTF8, TYPE_VAR_TENSOR,
+    VIDEO_SEGMENT_ROW_SIZE,
 };
+use crate::ldv2::ldv2_rayon_pool;
+use crate::ldv2::manifest::{
+    ChunkDirHeader, DirSpanEntry, SidecarChunkDirHeader, DIR_SPAN_ALIGN_4K, DIR_SPAN_ENCRYPTED,
+    DIR_SPAN_HAS_FRAME_TABLE, DIR_SPAN_HAS_STRIPE_CRCS, DIR_SPAN_NULLABLE, SPAN_KIND_COLUMN,
+    SPAN_KIND_GROUP,
+};
+use crate::ldv2::writer::compute_unencrypted_footer_blake3;
+
+/// Chunk-level metadata extracted from `LDPG` (`ChunkDirHeader` / `SidecarChunkDirHeader`)
+/// used by `ChunkReaderV2::open_from_dir_spans` for zero-Footer 1-RTT/2-RTT reads (Rev 10 M2/D5).
+#[derive(Clone, Debug)]
+pub struct DirChunkMeta {
+    pub chunk_uuid: [u8; 16],
+    pub footer_auth_or_blake3: [u8; 32],
+    pub schema_fingerprint: u64,
+    pub chunk_bytes: u64,
+    pub footer_off: u64,
+    pub footer_len: u32,
+    pub footer_crc32c: u32,
+    pub num_rows: u32,
+    pub key_id: u32,
+    pub format_major: u16,
+    pub file_flags: u16,
+    pub is_sidecar: bool,
+}
+
+impl From<&ChunkDirHeader> for DirChunkMeta {
+    fn from(h: &ChunkDirHeader) -> Self {
+        Self {
+            chunk_uuid: h.chunk_uuid,
+            footer_auth_or_blake3: h.footer_auth_or_blake3,
+            schema_fingerprint: h.schema_fingerprint,
+            chunk_bytes: h.chunk_bytes,
+            footer_off: h.footer_off,
+            footer_len: h.footer_len,
+            footer_crc32c: h.footer_crc32c,
+            num_rows: h.num_rows,
+            key_id: h.key_id,
+            format_major: h.format_major,
+            file_flags: h.file_flags,
+            is_sidecar: false,
+        }
+    }
+}
+
+impl From<&SidecarChunkDirHeader> for DirChunkMeta {
+    fn from(h: &SidecarChunkDirHeader) -> Self {
+        Self {
+            chunk_uuid: h.sidecar_uuid,
+            footer_auth_or_blake3: h.footer_auth_or_blake3,
+            schema_fingerprint: h.schema_fingerprint,
+            chunk_bytes: h.chunk_bytes,
+            footer_off: h.footer_off,
+            footer_len: h.footer_len,
+            footer_crc32c: h.footer_crc32c,
+            num_rows: h.num_rows,
+            key_id: h.key_id,
+            format_major: h.format_major,
+            file_flags: h.file_flags,
+            is_sidecar: true,
+        }
+    }
+}
+
+/// Column layout specification from `LDSM` (`LogicalSchema` + `group_layouts_json`) used by
+/// `ChunkReaderV2::open_from_dir_spans` to reconstruct descriptors without fetching the `.ld2` Footer.
+#[derive(Clone, Debug)]
+pub struct DirColumnSpec {
+    pub file_local_column_id: u32,
+    pub name: String,
+    pub logical_type_id: u16,
+    pub elem_dtype_id: u16,
+    pub list_depth: u8,
+    pub shape: Vec<u32>,
+    pub group_id: Option<u32>,
+    pub group_field_off: u32,
+    pub byte_width: u32,
+}
 
 #[derive(Clone)]
 pub(crate) struct SparseBacking {
@@ -214,6 +299,8 @@ pub struct ChunkReaderV2 {
     pub trailer: FileTrailer,
     pub footer_off: u64,
     pub footer_header: FooterHeader,
+    /// `FooterAuthTag` (HMAC-SHA256) when encrypted, or `BLAKE3-256(FileHeader || Footer || FileTrailer)` when unencrypted (M6).
+    pub footer_auth_or_blake3: [u8; 32],
     pub groups: Vec<ColumnGroupDescriptor>,
     pub columns: Vec<ColumnDescriptor>,
     pub column_names: Vec<String>,
@@ -354,6 +441,491 @@ impl ChunkReaderV2 {
             DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
             require_encryption,
         )
+    }
+
+    /// Zero-Footer 1-RTT/2-RTT constructor (Rev 10 M2/D5): reconstructs `ChunkReaderV2`
+    /// directly from `LDPG` `DirChunkMeta` + `DirSpanEntry[]` + `LDSM` `DirColumnSpec[]`,
+    /// requiring **zero** `[0..64]` header GETs and **zero** Footer GETs!
+    pub fn open_from_dir_spans(
+        meta: &DirChunkMeta,
+        spans: &[DirSpanEntry],
+        col_specs: &[DirColumnSpec],
+        segments: Vec<(u64, Bytes)>,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<Self> {
+        let is_encrypted = (meta.file_flags & FLAG_ENCRYPTED_AES_256_GCM) != 0;
+        if require_encryption && !is_encrypted {
+            return Err(Ldv2Error::Crypto(
+                "require_encryption=true rejected unencrypted chunk via DirSpanEntry".into(),
+            ));
+        }
+        let chunk_keys = if is_encrypted {
+            let kr = key_ring.ok_or_else(|| {
+                Ldv2Error::Crypto("encrypted chunk opened without KeyRing".into())
+            })?;
+            let dek = kr.get(meta.key_id)?;
+            Some(ChunkKeys::derive(dek, meta.chunk_uuid)?)
+        } else {
+            None
+        };
+
+        let header = FileHeader {
+            magic: FILE_HEADER_MAGIC,
+            format_major: meta.format_major,
+            format_minor: FORMAT_MINOR,
+            min_reader_ver: FORMAT_VERSION_U16,
+            flags: meta.file_flags,
+            key_id: meta.key_id,
+            chunk_uuid: meta.chunk_uuid,
+            num_rows: meta.num_rows,
+            file_kind: if meta.is_sidecar {
+                FILE_KIND_SIDECAR_CHUNK
+            } else {
+                FILE_KIND_BASE_CHUNK
+            },
+            reserved: [0u8; 20],
+            header_crc32c: 0,
+        };
+        let trailer = FileTrailer {
+            footer_len: meta.footer_len,
+            footer_crc32c: meta.footer_crc32c,
+            trailer_flags: 0,
+            magic: FILE_TRAILER_MAGIC,
+        };
+        let footer_header = FooterHeader {
+            tlv_count: 0,
+            footer_version: 1,
+            reserved: 0,
+            schema_fingerprint: meta.schema_fingerprint,
+        };
+
+        let mut groups: Vec<ColumnGroupDescriptor> = Vec::new();
+        for sp in spans.iter().filter(|s| s.kind == SPAN_KIND_GROUP) {
+            let mut gflags = 0u16;
+            if (sp.flags & DIR_SPAN_ENCRYPTED) != 0 {
+                gflags |= GROUP_FLAG_ENCRYPTED;
+            }
+            if (sp.flags & DIR_SPAN_HAS_STRIPE_CRCS) != 0 {
+                gflags |= GROUP_FLAG_HAS_STRIPE_CRCS;
+            }
+            if (sp.flags & DIR_SPAN_ALIGN_4K) != 0 {
+                gflags |= GROUP_FLAG_ALIGN_4K;
+            }
+            let has_ft = (sp.flags & (DIR_SPAN_HAS_FRAME_TABLE | DIR_SPAN_HAS_STRIPE_CRCS)) != 0
+                && sp.frame_count > 0;
+            let frame_table_off = if has_ft {
+                sp.region_off.saturating_add(sp.frame_table_rel_off)
+            } else {
+                0
+            };
+            groups.push(ColumnGroupDescriptor {
+                group_id: sp.id,
+                flags: gflags,
+                codec_id: sp.codec_id,
+                codec_param: sp.codec_param,
+                row_stride: sp.row_stride,
+                member_count: 0,
+                region_off: sp.region_off,
+                region_len: sp.region_len,
+                data_off: sp.region_off.saturating_add(sp.data_rel_off),
+                data_len: sp.data_len,
+                frame_table_off,
+                frame_count: sp.frame_count,
+                frame_table_crc32c: sp.frame_table_crc32c,
+                uncompressed_bytes: sp.uncompressed_bytes,
+                stripe_shift: sp.stripe_shift,
+                reserved: [0u8; 7],
+            });
+        }
+
+        let mut columns = Vec::with_capacity(col_specs.len());
+        let mut column_names = Vec::with_capacity(col_specs.len());
+        let mut name_to_index = HashMap::with_capacity(col_specs.len());
+        let mut id_to_index = HashMap::with_capacity(col_specs.len());
+        let mut shape_table: Vec<u32> = Vec::new();
+
+        for spec in col_specs {
+            let shape_off = (shape_table.len() * 4) as u32;
+            let shape_ndim = u8::try_from(spec.shape.len())
+                .map_err(|_| Ldv2Error::InvalidArgument("shape ndim exceeds u8".into()))?;
+            shape_table.extend_from_slice(&spec.shape);
+
+            let desc = if let Some(gid) = spec.group_id {
+                let mut cflags = if is_encrypted { COL_FLAG_ENCRYPTED } else { 0 };
+                let mut validity_off = 0u64;
+                let mut validity_len = 0u64;
+                let mut validity_crc32c = 0u32;
+                let mut null_count = 0u32;
+                if let Some(vsp) = spans.iter().find(|s| {
+                    s.kind == SPAN_KIND_COLUMN
+                        && s.id == spec.file_local_column_id
+                        && s.encoding_id == ENC_PACKED_GROUP_MEMBER as u8
+                }) {
+                    if (vsp.flags & DIR_SPAN_NULLABLE) != 0 {
+                        cflags |= COL_FLAG_NULLABLE;
+                    }
+                    if (vsp.flags & DIR_SPAN_ALIGN_4K) != 0 {
+                        cflags |= COL_FLAG_ALIGN_4K;
+                    }
+                    validity_off = vsp.region_off;
+                    validity_len = vsp.region_len;
+                    validity_crc32c = vsp.validity_crc32c;
+                    null_count = vsp.null_count;
+                }
+                let parent_codec = groups
+                    .iter()
+                    .find(|g| g.group_id == gid)
+                    .map(|g| (g.codec_id, g.codec_param))
+                    .unwrap_or((CODEC_NONE, 0));
+                ColumnDescriptor {
+                    column_id: spec.file_local_column_id,
+                    name_str_off: 0,
+                    name_str_len: 0,
+                    logical_type_id: spec.logical_type_id,
+                    elem_dtype_id: spec.elem_dtype_id,
+                    encoding_id: ENC_PACKED_GROUP_MEMBER,
+                    codec_id: parent_codec.0,
+                    codec_param: parent_codec.1,
+                    list_depth: spec.list_depth,
+                    flags: cflags,
+                    shape_ndim,
+                    shape_off,
+                    group_id: gid,
+                    group_field_off: spec.group_field_off,
+                    region_off: 0,
+                    region_len: 0,
+                    validity_off,
+                    validity_len,
+                    offsets_off: 0,
+                    offsets_len: 0,
+                    data_off: 0,
+                    data_len: spec.byte_width as u64,
+                    frame_table_off: 0,
+                    frame_count: 0,
+                    validity_crc32c,
+                    offsets_crc32c: 0,
+                    frame_table_crc32c: 0,
+                    null_count,
+                    zone_min: [0u8; 8],
+                    zone_max: [0u8; 8],
+                    total_elements: meta.num_rows as u64,
+                    uncompressed_bytes: (meta.num_rows as u64)
+                        .saturating_mul(spec.byte_width as u64),
+                    stripe_shift: 0,
+                    reserved: [0u8; 15],
+                }
+            } else {
+                let sp = spans
+                    .iter()
+                    .find(|s| s.kind == SPAN_KIND_COLUMN && s.id == spec.file_local_column_id)
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat(format!(
+                            "DirSpanEntry missing for standalone column_id {}",
+                            spec.file_local_column_id
+                        ))
+                    })?;
+                let mut cflags = 0u16;
+                if (sp.flags & DIR_SPAN_NULLABLE) != 0 {
+                    cflags |= COL_FLAG_NULLABLE;
+                }
+                if (sp.flags & DIR_SPAN_ENCRYPTED) != 0 {
+                    cflags |= COL_FLAG_ENCRYPTED;
+                }
+                if (sp.flags & DIR_SPAN_HAS_STRIPE_CRCS) != 0 {
+                    cflags |= COL_FLAG_HAS_STRIPE_CRCS;
+                }
+                if (sp.flags & DIR_SPAN_ALIGN_4K) != 0 {
+                    cflags |= COL_FLAG_ALIGN_4K;
+                }
+                let is_nullable = (sp.flags & DIR_SPAN_NULLABLE) != 0;
+                let (validity_off, validity_len) = if is_nullable && meta.num_rows > 0 {
+                    let vlen = (bitmap_bytes(meta.num_rows) as u64)
+                        + if is_encrypted { GCM_TAG_SIZE as u64 } else { 0 };
+                    (sp.region_off, vlen)
+                } else {
+                    (0u64, 0u64)
+                };
+                let offsets_off = if sp.offsets_len > 0 {
+                    sp.region_off.saturating_add(sp.offsets_rel_off)
+                } else {
+                    0
+                };
+                let has_ft = (sp.flags & (DIR_SPAN_HAS_FRAME_TABLE | DIR_SPAN_HAS_STRIPE_CRCS))
+                    != 0
+                    && sp.frame_count > 0;
+                let frame_table_off = if has_ft {
+                    sp.region_off.saturating_add(sp.frame_table_rel_off)
+                } else {
+                    0
+                };
+                ColumnDescriptor {
+                    column_id: spec.file_local_column_id,
+                    name_str_off: 0,
+                    name_str_len: 0,
+                    logical_type_id: spec.logical_type_id,
+                    elem_dtype_id: spec.elem_dtype_id,
+                    encoding_id: sp.encoding_id as u16,
+                    codec_id: sp.codec_id,
+                    codec_param: sp.codec_param,
+                    list_depth: sp.list_depth,
+                    flags: cflags,
+                    shape_ndim,
+                    shape_off,
+                    group_id: 0,
+                    group_field_off: 0,
+                    region_off: sp.region_off,
+                    region_len: sp.region_len,
+                    validity_off,
+                    validity_len,
+                    offsets_off,
+                    offsets_len: sp.offsets_len,
+                    data_off: sp.region_off.saturating_add(sp.data_rel_off),
+                    data_len: sp.data_len,
+                    frame_table_off,
+                    frame_count: sp.frame_count,
+                    validity_crc32c: sp.validity_crc32c,
+                    offsets_crc32c: sp.offsets_crc32c,
+                    frame_table_crc32c: sp.frame_table_crc32c,
+                    null_count: sp.null_count,
+                    zone_min: [0u8; 8],
+                    zone_max: [0u8; 8],
+                    total_elements: sp.total_elements,
+                    uncompressed_bytes: sp.uncompressed_bytes,
+                    stripe_shift: sp.stripe_shift,
+                    reserved: [0u8; 15],
+                }
+            };
+
+            let idx = columns.len();
+            name_to_index.insert(spec.name.clone(), idx);
+            id_to_index.insert(spec.file_local_column_id, idx);
+            column_names.push(spec.name.clone());
+            columns.push(desc);
+        }
+
+        let num_cols = columns.len();
+        let num_groups = groups.len();
+        Ok(Self {
+            backing: Backing::Sparse(Arc::new(SparseBacking::from_bytes_segments(
+                meta.chunk_bytes,
+                segments,
+            ))),
+            header,
+            trailer,
+            footer_off: meta.footer_off,
+            footer_header,
+            footer_auth_or_blake3: meta.footer_auth_or_blake3,
+            groups,
+            columns,
+            column_names,
+            name_to_index,
+            id_to_index,
+            shape_table,
+            pytree_spec: None,
+            sidecar_provenance: None,
+            user_metadata: Vec::new(),
+            blob_ref_tables: None,
+            chunk_keys,
+            max_frame_alloc: DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
+            verified_offsets_crc: (0..num_cols).map(|_| AtomicBool::new(false)).collect(),
+            verified_col_stripes: (0..num_cols).map(|_| AtomicBool::new(false)).collect(),
+            verified_group_stripes: (0..num_groups).map(|_| AtomicBool::new(false)).collect(),
+            advise_dontneed_on_drop: false,
+        })
+    }
+
+    /// Computes exact RTT-2 data byte ranges needed to decode `row_indices` for `col_names`
+    /// once RTT-1 metadata sub-spans (`validity` + `offsets` / `frame_table`) are loaded into
+    /// `self` (via `open_from_dir_spans`).
+    pub fn plan_sparse_random_rows_rtt2(
+        &self,
+        col_names: &[&str],
+        row_indices: &[u32],
+    ) -> Ldv2Result<Vec<crate::ldv2::planner::ByteRange>> {
+        use crate::ldv2::planner::ByteRange;
+        let num_rows = self.header.num_rows;
+        if num_rows == 0 || row_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &r in row_indices {
+            if r >= num_rows {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "row index {r} >= num_rows {num_rows}"
+                )));
+            }
+        }
+        let mut ranges: Vec<ByteRange> = Vec::new();
+        let mut seen_groups = std::collections::HashSet::<u32>::new();
+        for &name in col_names {
+            let &idx = self
+                .name_to_index
+                .get(name)
+                .ok_or_else(|| Ldv2Error::InvalidArgument(format!("unknown column '{name}'")))?;
+            let desc = &self.columns[idx];
+            if desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
+                if !seen_groups.insert(desc.group_id) {
+                    continue;
+                }
+                let g = self
+                    .groups
+                    .iter()
+                    .find(|g| g.group_id == desc.group_id)
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat(format!("missing group_id {}", desc.group_id))
+                    })?;
+                if g.is_framed() {
+                    let frames = self.read_group_frame_table(g)?;
+                    let mut touched = std::collections::HashSet::<usize>::new();
+                    for &r in row_indices {
+                        let fi = find_frame_for_row(&frames, r)?;
+                        if touched.insert(fi) {
+                            let fd = &frames[fi];
+                            let s = g.data_off + fd.comp_off;
+                            ranges.push(ByteRange::new(s, s + fd.comp_len as u64));
+                        }
+                    }
+                } else if g.has_stripe_crcs() {
+                    // Striped unframed group requires full data verification (or full region)
+                    ranges.push(ByteRange::new(g.region_off, g.region_off + g.region_len));
+                } else {
+                    let stride = g.row_stride as u64;
+                    for &r in row_indices {
+                        let s = g.data_off + (r as u64) * stride;
+                        ranges.push(ByteRange::new(s, s + stride));
+                    }
+                }
+                continue;
+            }
+            if desc.is_framed() {
+                let frames = self.read_column_frame_table(desc)?;
+                let mut touched = std::collections::HashSet::<usize>::new();
+                for &r in row_indices {
+                    let fi = find_frame_for_row(&frames, r)?;
+                    if touched.insert(fi) {
+                        let fd = &frames[fi];
+                        let s = desc.data_off + fd.comp_off;
+                        ranges.push(ByteRange::new(s, s + fd.comp_len as u64));
+                    }
+                }
+            } else if desc.encoding_id == ENC_VARLEN
+                && (!desc.has_stripe_crcs() || desc.stripe_shift != STRIPE_SHIFT_INLINE)
+            {
+                let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
+                self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "VARLEN")?;
+                let offs = parse_u64_offsets(offs_raw, num_rows as usize, Some(desc.data_len))?;
+                if desc.has_stripe_crcs() {
+                    let stripe_sz = stripe_size_for_shift(desc.stripe_shift)
+                        .ok_or_else(|| Ldv2Error::InvalidFormat("invalid stripe_shift".into()))?
+                        as u64;
+                    let tbl_len = (desc.frame_count as u64) * 4;
+                    if tbl_len > 0 {
+                        ranges.push(ByteRange::new(
+                            desc.frame_table_off,
+                            desc.frame_table_off + tbl_len,
+                        ));
+                    }
+                    let mut touched = std::collections::HashSet::<u64>::new();
+                    for &r in row_indices {
+                        let s = offs[r as usize];
+                        let e = offs[r as usize + 1];
+                        if s < e {
+                            let first_st = s / stripe_sz;
+                            let last_st = (e - 1) / stripe_sz;
+                            for st in first_st..=last_st {
+                                if touched.insert(st) {
+                                    let st_off = st * stripe_sz;
+                                    let st_end = (st_off + stripe_sz).min(desc.data_len);
+                                    ranges.push(ByteRange::new(
+                                        desc.data_off + st_off,
+                                        desc.data_off + st_end,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for &r in row_indices {
+                        let s = desc.data_off + offs[r as usize];
+                        let e = desc.data_off + offs[r as usize + 1];
+                        if s < e {
+                            ranges.push(ByteRange::new(s, e));
+                        }
+                    }
+                }
+            } else if desc.has_stripe_crcs() {
+                ranges.push(ByteRange::new(
+                    desc.region_off,
+                    desc.region_off + desc.region_len,
+                ));
+            } else if desc.encoding_id == ENC_VAR_TENSOR {
+                let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
+                self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "VAR_TENSOR")?;
+                let off_bytes = (num_rows as usize + 1) * 8;
+                let sub_byte = is_sub_byte_dtype(desc.elem_dtype_id);
+                let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap_or(0);
+                let total_elems = if sub_byte {
+                    desc.data_len * 2
+                } else {
+                    desc.data_len / (elem_w.max(1) as u64)
+                };
+                let offs = parse_u64_offsets(
+                    &offs_raw[..off_bytes],
+                    num_rows as usize,
+                    Some(total_elems),
+                )?;
+                for &r in row_indices {
+                    let e0 = offs[r as usize];
+                    let e1 = offs[r as usize + 1];
+                    let (b0, b1) = if sub_byte {
+                        (e0 / 2, e1 / 2)
+                    } else {
+                        (e0 * elem_w as u64, e1 * elem_w as u64)
+                    };
+                    if b0 < b1 {
+                        ranges.push(ByteRange::new(desc.data_off + b0, desc.data_off + b1));
+                    }
+                }
+            } else if desc.encoding_id == ENC_FIXED_WIDTH
+                || desc.encoding_id == ENC_BLOB_REF
+                || desc.encoding_id == ENC_VIDEO_SEGMENT
+            {
+                let shape = self.column_shape(desc);
+                if desc.encoding_id == ENC_FIXED_WIDTH && desc.logical_type_id == TYPE_BOOL {
+                    for &r in row_indices {
+                        let s = desc.data_off + ((r as u64) >> 3);
+                        ranges.push(ByteRange::new(s, s + 1));
+                    }
+                } else {
+                    let stride: u64 = match desc.encoding_id {
+                        ENC_BLOB_REF => BLOB_REF_ROW_SIZE as u64,
+                        ENC_VIDEO_SEGMENT => VIDEO_SEGMENT_ROW_SIZE as u64,
+                        ENC_FIXED_WIDTH if desc.codec_id == CODEC_BITPACK => {
+                            let dtype = if desc.logical_type_id == TYPE_FIXED_TENSOR {
+                                desc.elem_dtype_id
+                            } else {
+                                desc.logical_type_id
+                            };
+                            let bp = BitpackParam::from_wire(desc.codec_param)?;
+                            let row_w = standalone_fixed_row_bytes(desc, &shape)?;
+                            let ew = primitive_byte_width(dtype).unwrap();
+                            bitpack_encoded_len_param(row_w / ew, bp) as u64
+                        }
+                        _ => standalone_fixed_row_bytes(desc, &shape)? as u64,
+                    };
+                    for &r in row_indices {
+                        let s = desc.data_off + (r as u64) * stride;
+                        ranges.push(ByteRange::new(s, s + stride));
+                    }
+                }
+            } else {
+                ranges.push(ByteRange::new(
+                    desc.region_off,
+                    desc.region_off + desc.region_len,
+                ));
+            }
+        }
+        Ok(ranges)
     }
 
     /// Computes exact byte ranges required to decode the given file-local column indices
@@ -523,7 +1095,7 @@ impl ChunkReaderV2 {
                 "require_encryption=true rejected unencrypted or unauthenticated .ld2 chunk".into(),
             ));
         }
-        let chunk_keys = if header.is_encrypted() {
+        let (chunk_keys, footer_auth_or_blake3) = if header.is_encrypted() {
             let kr = key_ring.ok_or_else(|| {
                 Ldv2Error::Crypto("encrypted chunk opened without KeyRing".into())
             })?;
@@ -538,13 +1110,21 @@ impl ChunkReaderV2 {
                 trailer.trailer_flags,
                 stored_tag,
             )?;
-            Some(keys)
+            let tag_arr: [u8; 32] = stored_tag.try_into().unwrap();
+            (Some(keys), tag_arr)
         } else {
-            None
+            let hdr_arr: &[u8; FILE_HEADER_SIZE] = header_bytes.try_into().unwrap();
+            let trl_arr: &[u8; FILE_TRAILER_SIZE] = trailer_bytes.try_into().unwrap();
+            (
+                None,
+                compute_unencrypted_footer_blake3(hdr_arr, footer_slice, trl_arr),
+            )
         };
 
         // Parse FooterHeader & strictly sorted TLVs
-        let footer_header = FooterHeader::from_le_bytes(&footer_slice[0..FOOTER_HEADER_SIZE])?;
+        let strict_v1_0 = header.is_strict_v1_0();
+        let footer_header =
+            FooterHeader::from_le_bytes_ver(&footer_slice[0..FOOTER_HEADER_SIZE], strict_v1_0)?;
         let mut pos = FOOTER_HEADER_SIZE;
         let mut last_tag: Option<u16> = None;
 
@@ -618,22 +1198,25 @@ impl ChunkReaderV2 {
                 }
                 TLV_GROUP_DESCRIPTORS => {
                     if !payload.len().is_multiple_of(COLUMN_GROUP_DESC_SIZE) {
-                        return Err(Ldv2Error::InvalidFormat(
-                            "GROUP_DESCRIPTORS length not divisible by 64".into(),
-                        ));
+                        return Err(Ldv2Error::InvalidFormat(format!(
+                            "GROUP_DESCRIPTORS length not divisible by {COLUMN_GROUP_DESC_SIZE}"
+                        )));
                     }
                     for chunk in payload.as_chunks::<COLUMN_GROUP_DESC_SIZE>().0 {
-                        groups.push(ColumnGroupDescriptor::from_le_bytes(chunk)?);
+                        groups.push(ColumnGroupDescriptor::from_le_bytes_ver(
+                            chunk,
+                            strict_v1_0,
+                        )?);
                     }
                 }
                 TLV_COLUMN_DESCRIPTORS => {
                     if !payload.len().is_multiple_of(COLUMN_DESC_SIZE) {
-                        return Err(Ldv2Error::InvalidFormat(
-                            "COLUMN_DESCRIPTORS length not divisible by 144".into(),
-                        ));
+                        return Err(Ldv2Error::InvalidFormat(format!(
+                            "COLUMN_DESCRIPTORS length not divisible by {COLUMN_DESC_SIZE}"
+                        )));
                     }
                     for chunk in payload.as_chunks::<COLUMN_DESC_SIZE>().0 {
-                        columns.push(ColumnDescriptor::from_le_bytes(chunk)?);
+                        columns.push(ColumnDescriptor::from_le_bytes_ver(chunk, strict_v1_0)?);
                     }
                 }
                 TLV_PYTREE_SPEC => {
@@ -643,7 +1226,8 @@ impl ChunkReaderV2 {
                     pytree_spec = Some(s.to_string());
                 }
                 TLV_SIDECAR_PROVENANCE => {
-                    sidecar_provenance = Some(SidecarProvenance::from_le_bytes(payload)?);
+                    sidecar_provenance =
+                        Some(SidecarProvenance::from_le_bytes_ver(payload, strict_v1_0)?);
                 }
                 TLV_USER_METADATA => {
                     user_metadata = parse_user_metadata(payload)?;
@@ -959,6 +1543,7 @@ impl ChunkReaderV2 {
             trailer,
             footer_off,
             footer_header,
+            footer_auth_or_blake3,
             groups,
             columns,
             column_names,
@@ -976,6 +1561,35 @@ impl ChunkReaderV2 {
             verified_group_stripes,
             advise_dontneed_on_drop: false,
         })
+    }
+
+    /// Verifies that this chunk's `chunk_uuid` and 256-bit `footer_auth_or_blake3` match the
+    /// manifest `ChunkDirHeader` / `SidecarChunkDirHeader` Merkle anchor (M6 + D12).
+    pub fn verify_manifest_identity(
+        &self,
+        expected_chunk_uuid: &[u8; 16],
+        expected_footer_auth_or_blake3: &[u8; 32],
+    ) -> Ldv2Result<()> {
+        if &self.header.chunk_uuid != expected_chunk_uuid {
+            return Err(Ldv2Error::Corruption(
+                "chunk_uuid mismatch against LDPG manifest entry (possible chunk swap)".into(),
+            ));
+        }
+        // Constant-time comparison of the 32-byte Merkle anchor / FooterAuthTag.
+        let mut diff = 0u8;
+        for (a, b) in self
+            .footer_auth_or_blake3
+            .iter()
+            .zip(expected_footer_auth_or_blake3.iter())
+        {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(Ldv2Error::Corruption(
+                "footer_auth_or_blake3 mismatch against LDPG manifest Merkle anchor".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn file_bytes(&self) -> &[u8] {
@@ -1559,7 +2173,7 @@ impl ChunkReaderV2 {
             let row_w = standalone_fixed_row_bytes(desc, &shape)?;
             let elems_per_row = row_w / primitive_byte_width(dtype).unwrap();
             if elems_per_row >= 8 {
-                let packed_row = bitpack_encoded_len(elems_per_row, bp.bit_width);
+                let packed_row = bitpack_encoded_len_param(elems_per_row, bp);
                 let data = self.slice_range(desc.data_off, desc.data_len)?;
                 self.verify_col_stripes_once(idx, desc, data)?;
                 let expected_packed = (self.header.num_rows as usize)
@@ -1689,30 +2303,107 @@ impl ChunkReaderV2 {
         if !desc.is_framed() && desc.encoding_id == ENC_VARLEN {
             let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
             self.verify_offsets_crc_once(idx, offs_raw, desc.offsets_crc32c, "VARLEN")?;
-            let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
-            self.verify_col_stripes_once(idx, desc, data_raw)?;
+            let is_utf8 = desc.logical_type_id == TYPE_UTF8;
             let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
             out_offs.push(0u64);
             let mut out_data = Vec::new();
-            let is_utf8 = desc.logical_type_id == TYPE_UTF8;
-            for &r in row_indices {
-                let ri = r as usize;
-                let s = u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap());
-                let e =
-                    u64::from_le_bytes(offs_raw[(ri + 1) * 8..(ri + 2) * 8].try_into().unwrap());
-                if e < s || e > desc.data_len {
-                    return Err(Ldv2Error::InvalidFormat(
-                        "VARLEN offset out of bounds".into(),
-                    ));
+            if let Ok(data_raw) = self.slice_range(desc.data_off, desc.data_len) {
+                self.verify_col_stripes_once(idx, desc, data_raw)?;
+                for &r in row_indices {
+                    let ri = r as usize;
+                    let s = u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap());
+                    let e = u64::from_le_bytes(
+                        offs_raw[(ri + 1) * 8..(ri + 2) * 8].try_into().unwrap(),
+                    );
+                    if e < s || e > desc.data_len {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "VARLEN offset out of bounds".into(),
+                        ));
+                    }
+                    let slice = &data_raw[s as usize..e as usize];
+                    if is_utf8 && std::str::from_utf8(slice).is_err() {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "invalid UTF-8 in VARLEN row".into(),
+                        ));
+                    }
+                    out_data.extend_from_slice(slice);
+                    out_offs.push(out_data.len() as u64);
                 }
-                let slice = &data_raw[s as usize..e as usize];
-                if is_utf8 && std::str::from_utf8(slice).is_err() {
-                    return Err(Ldv2Error::InvalidFormat(
-                        "invalid UTF-8 in VARLEN row".into(),
-                    ));
+            } else {
+                // Sparse 2-RTT path: only the touched stripes / row slices are resident in Backing.
+                let stripe_ctx = if desc.has_stripe_crcs() {
+                    if desc.stripe_shift == STRIPE_SHIFT_INLINE {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "inline whole-region stripe CRC requires full data span".into(),
+                        ));
+                    }
+                    let stripe_sz = stripe_size_for_shift(desc.stripe_shift)
+                        .ok_or_else(|| Ldv2Error::InvalidFormat("invalid stripe_shift".into()))?
+                        as u64;
+                    let sb =
+                        self.slice_range(desc.frame_table_off, (desc.frame_count as u64) * 4)?;
+                    if crc32c::crc32c(sb) != desc.frame_table_crc32c {
+                        return Err(Ldv2Error::Corruption(format!(
+                            "column {} stripe table CRC32C mismatch",
+                            desc.column_id
+                        )));
+                    }
+                    let crcs: Vec<u32> = sb
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from_le_bytes(*c))
+                        .collect();
+                    Some((stripe_sz, crcs))
+                } else {
+                    None
+                };
+                let mut verified_stripes = std::collections::HashSet::<u64>::new();
+                for &r in row_indices {
+                    let ri = r as usize;
+                    let s = u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap());
+                    let e = u64::from_le_bytes(
+                        offs_raw[(ri + 1) * 8..(ri + 2) * 8].try_into().unwrap(),
+                    );
+                    if e < s || e > desc.data_len {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "VARLEN offset out of bounds".into(),
+                        ));
+                    }
+                    if s < e {
+                        if let Some((stripe_sz, crcs)) = &stripe_ctx {
+                            let first_st = s / *stripe_sz;
+                            let last_st = (e - 1) / *stripe_sz;
+                            for st in first_st..=last_st {
+                                if verified_stripes.insert(st) {
+                                    let st_off = st * *stripe_sz;
+                                    let st_end = (st_off + *stripe_sz).min(desc.data_len);
+                                    let st_bytes =
+                                        self.slice_range(desc.data_off + st_off, st_end - st_off)?;
+                                    let expected = *crcs.get(st as usize).ok_or_else(|| {
+                                        Ldv2Error::InvalidFormat(
+                                            "stripe index out of bounds".into(),
+                                        )
+                                    })?;
+                                    if crc32c::crc32c(st_bytes) != expected {
+                                        return Err(Ldv2Error::Corruption(format!(
+                                            "column {} stripe {} CRC32C mismatch",
+                                            desc.column_id, st
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        let slice = self.slice_range(desc.data_off + s, e - s)?;
+                        if is_utf8 && std::str::from_utf8(slice).is_err() {
+                            return Err(Ldv2Error::InvalidFormat(
+                                "invalid UTF-8 in VARLEN row".into(),
+                            ));
+                        }
+                        out_data.extend_from_slice(slice);
+                    }
+                    out_offs.push(out_data.len() as u64);
                 }
-                out_data.extend_from_slice(slice);
-                out_offs.push(out_data.len() as u64);
             }
             return Ok(DecodedColumn {
                 column_id: desc.column_id,
@@ -1788,17 +2479,21 @@ impl ChunkReaderV2 {
             let data_raw = self.slice_range(desc.data_off, desc.data_len)?;
             self.verify_col_stripes_once(idx, desc, data_raw)?;
             let ndim = shape.len();
-            let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
+            let sub_byte = is_sub_byte_dtype(desc.elem_dtype_id);
+            let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap_or(0);
             let num_rows = self.header.num_rows as usize;
             let off_bytes = (num_rows + 1) * 8;
             let shapes_start = align_up_usize(off_bytes, 64).ok_or_else(|| {
                 Ldv2Error::InvalidFormat("VAR_TENSOR shapes align overflow".into())
             })?;
             let shapes_bytes = num_rows * ndim * 4;
-            if data_raw.len().is_multiple_of(elem_w)
-                && shapes_start + shapes_bytes == offs_raw.len()
-            {
-                let total_elems = (data_raw.len() / elem_w) as u64;
+            let payload_aligned = sub_byte || data_raw.len().is_multiple_of(elem_w);
+            if payload_aligned && shapes_start + shapes_bytes == offs_raw.len() {
+                let total_elems: u64 = if sub_byte {
+                    (data_raw.len() as u64) * 2
+                } else {
+                    (data_raw.len() / elem_w) as u64
+                };
                 let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
                 out_offs.push(0u64);
                 let mut out_shapes = Vec::with_capacity(row_indices.len() * ndim);
@@ -1809,7 +2504,7 @@ impl ChunkReaderV2 {
                     let e = u64::from_le_bytes(
                         offs_raw[(ri + 1) * 8..(ri + 2) * 8].try_into().unwrap(),
                     );
-                    if e < s || e > total_elems {
+                    if e < s || e > total_elems || (sub_byte && ((s & 1) != 0 || (e & 1) != 0)) {
                         return Err(Ldv2Error::InvalidFormat(
                             "VAR_TENSOR offset out of bounds".into(),
                         ));
@@ -1835,7 +2530,12 @@ impl ChunkReaderV2 {
                             }
                             out_shapes.push(0);
                         }
-                        out_offs.push((out_data.len() / elem_w) as u64);
+                        let cur_elems = if sub_byte {
+                            (out_data.len() * 2) as u64
+                        } else {
+                            (out_data.len() / elem_w) as u64
+                        };
+                        out_offs.push(cur_elems);
                         continue;
                     }
                     let mut prod = 1u64;
@@ -1860,12 +2560,22 @@ impl ChunkReaderV2 {
                             "VAR_TENSOR row shape product mismatch".into(),
                         ));
                     }
-                    let slice = &data_raw[(s as usize) * elem_w..(e as usize) * elem_w];
+                    let (bs, be) = if sub_byte {
+                        ((s as usize) / 2, (e as usize) / 2)
+                    } else {
+                        ((s as usize) * elem_w, (e as usize) * elem_w)
+                    };
+                    let slice = &data_raw[bs..be];
                     if desc.elem_dtype_id == TYPE_BOOL {
                         validate_bool_bytes(slice)?;
                     }
                     out_data.extend_from_slice(slice);
-                    out_offs.push((out_data.len() / elem_w) as u64);
+                    let cur_elems = if sub_byte {
+                        (out_data.len() * 2) as u64
+                    } else {
+                        (out_data.len() / elem_w) as u64
+                    };
+                    out_offs.push(cur_elems);
                 }
                 return Ok(DecodedColumn {
                     column_id: desc.column_id,
@@ -2169,12 +2879,17 @@ impl ChunkReaderV2 {
         } else {
             raw.to_vec()
         };
-        let bp_dtype = if desc.codec_id == CODEC_BITPACK {
-            Some(if desc.logical_type_id == TYPE_FIXED_TENSOR {
+        let bp_dtype = if desc.codec_id == CODEC_BITPACK || desc.codec_id == CODEC_ADAPTIVE {
+            let d = if desc.logical_type_id == TYPE_FIXED_TENSOR {
                 desc.elem_dtype_id
             } else {
                 desc.logical_type_id
-            })
+            };
+            if is_integer_or_timestamp(d) {
+                Some(d)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2319,11 +3034,13 @@ impl ChunkReaderV2 {
         let max_safe_alloc = frames.len().saturating_mul(self.max_frame_alloc);
         let mut out = Vec::with_capacity(total_bytes.min(max_safe_alloc));
         if frames.len() >= 2 && total_bytes >= 64 * 1024 {
-            let decoded: Ldv2Result<Vec<Vec<u8>>> = frames
-                .par_iter()
-                .enumerate()
-                .map(|(fi, fd)| self.decode_group_frame(g, fi, fd))
-                .collect();
+            let decoded: Ldv2Result<Vec<Vec<u8>>> = ldv2_rayon_pool().install(|| {
+                frames
+                    .par_iter()
+                    .enumerate()
+                    .map(|(fi, fd)| self.decode_group_frame(g, fi, fd))
+                    .collect()
+            });
             for chunk in decoded? {
                 out.extend_from_slice(&chunk);
             }
@@ -2345,19 +3062,23 @@ impl ChunkReaderV2 {
         if !g.has_stripe_crcs() || self.verified_group_stripes[gi].load(Ordering::Acquire) {
             return Ok(());
         }
-        let stripe_bytes = self.slice_range(g.frame_table_off, (g.frame_count as u64) * 4)?;
-        if crc32c::crc32c(stripe_bytes) != g.frame_table_crc32c {
-            return Err(Ldv2Error::Corruption(format!(
-                "group {gi} stripe table CRC32C mismatch"
-            )));
+        if g.stripe_shift == STRIPE_SHIFT_INLINE {
+            verify_stripe_crcs_with_shift(raw, STRIPE_SHIFT_INLINE, &[], g.frame_table_crc32c)?;
+        } else {
+            let stripe_bytes = self.slice_range(g.frame_table_off, (g.frame_count as u64) * 4)?;
+            if crc32c::crc32c(stripe_bytes) != g.frame_table_crc32c {
+                return Err(Ldv2Error::Corruption(format!(
+                    "group {gi} stripe table CRC32C mismatch"
+                )));
+            }
+            let crcs: Vec<u32> = stripe_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            verify_stripe_crcs_with_shift(raw, g.stripe_shift, &crcs, 0)?;
         }
-        let crcs: Vec<u32> = stripe_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        verify_stripe_crcs(raw, &crcs)?;
         self.verified_group_stripes[gi].store(true, Ordering::Release);
         Ok(())
     }
@@ -2372,20 +3093,24 @@ impl ChunkReaderV2 {
         if !desc.has_stripe_crcs() || self.verified_col_stripes[col_idx].load(Ordering::Acquire) {
             return Ok(());
         }
-        let sb = self.slice_range(desc.frame_table_off, (desc.frame_count as u64) * 4)?;
-        if crc32c::crc32c(sb) != desc.frame_table_crc32c {
-            return Err(Ldv2Error::Corruption(format!(
-                "column {} stripe table CRC32C mismatch",
-                desc.column_id
-            )));
+        if desc.stripe_shift == STRIPE_SHIFT_INLINE {
+            verify_stripe_crcs_with_shift(data, STRIPE_SHIFT_INLINE, &[], desc.frame_table_crc32c)?;
+        } else {
+            let sb = self.slice_range(desc.frame_table_off, (desc.frame_count as u64) * 4)?;
+            if crc32c::crc32c(sb) != desc.frame_table_crc32c {
+                return Err(Ldv2Error::Corruption(format!(
+                    "column {} stripe table CRC32C mismatch",
+                    desc.column_id
+                )));
+            }
+            let crcs: Vec<u32> = sb
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            verify_stripe_crcs_with_shift(data, desc.stripe_shift, &crcs, 0)?;
         }
-        let crcs: Vec<u32> = sb
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        verify_stripe_crcs(data, &crcs)?;
         self.verified_col_stripes[col_idx].store(true, Ordering::Release);
         Ok(())
     }
@@ -2450,7 +3175,7 @@ impl ChunkReaderV2 {
                             "unframed BITPACK requires elems_per_row >= 8".into(),
                         ));
                     }
-                    let packed_row = bitpack_encoded_len(elems_per_row, bp.bit_width);
+                    let packed_row = bitpack_encoded_len_param(elems_per_row, bp);
                     let expected_packed = num_rows.checked_mul(packed_row).ok_or_else(|| {
                         Ldv2Error::InvalidFormat("BITPACK data_len overflow".into())
                     })?;
@@ -2464,17 +3189,19 @@ impl ChunkReaderV2 {
                     })?;
                     let mut out = vec![0u8; total_out];
                     if total_out >= 256 * 1024 && num_rows >= 4 {
-                        out.par_chunks_exact_mut(row_w).enumerate().try_for_each(
-                            |(r, dst_row)| {
-                                bitpack_decode_into(
-                                    dtype,
-                                    bp,
-                                    &data[r * packed_row..(r + 1) * packed_row],
-                                    elems_per_row,
-                                    dst_row,
-                                )
-                            },
-                        )?;
+                        ldv2_rayon_pool().install(|| {
+                            out.par_chunks_exact_mut(row_w).enumerate().try_for_each(
+                                |(r, dst_row)| {
+                                    bitpack_decode_into(
+                                        dtype,
+                                        bp,
+                                        &data[r * packed_row..(r + 1) * packed_row],
+                                        elems_per_row,
+                                        dst_row,
+                                    )
+                                },
+                            )
+                        })?;
                     } else {
                         for r in 0..num_rows {
                             bitpack_decode_into(
@@ -2629,12 +3356,18 @@ impl ChunkReaderV2 {
                 let offs_raw = self.slice_range(desc.offsets_off, desc.offsets_len)?;
                 self.verify_offsets_crc_once(col_idx, offs_raw, desc.offsets_crc32c, "VAR_TENSOR")?;
                 let ndim = shape.len();
-                let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
-                if data.len() % elem_w != 0 {
-                    return Err(Ldv2Error::InvalidFormat(
-                        "VAR_TENSOR payload not multiple of elem width".into(),
-                    ));
-                }
+                let sub_byte = is_sub_byte_dtype(desc.elem_dtype_id);
+                let total_elems: u64 = if sub_byte {
+                    (data.len() as u64) * 2
+                } else {
+                    let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
+                    if !data.len().is_multiple_of(elem_w) {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "VAR_TENSOR payload not multiple of elem width".into(),
+                        ));
+                    }
+                    (data.len() / elem_w) as u64
+                };
                 let off_bytes = num_rows
                     .checked_add(1)
                     .and_then(|n| n.checked_mul(8))
@@ -2661,18 +3394,21 @@ impl ChunkReaderV2 {
                         "non-zero padding between VAR_TENSOR offsets and shapes".into(),
                     ));
                 }
-                let row_offsets = parse_u64_offsets(
-                    &offs_raw[0..off_bytes],
-                    num_rows,
-                    Some((data.len() / elem_w) as u64),
-                )?;
+                let row_offsets =
+                    parse_u64_offsets(&offs_raw[0..off_bytes], num_rows, Some(total_elems))?;
                 let row_shapes: Vec<u32> = offs_raw[shapes_start..shapes_start + shapes_bytes]
                     .as_chunks::<4>()
                     .0
                     .iter()
                     .map(|c| u32::from_le_bytes(*c))
                     .collect();
-                validate_var_tensor_rows(shape, &row_offsets, &row_shapes, validity)?;
+                validate_var_tensor_rows(
+                    desc.elem_dtype_id,
+                    shape,
+                    &row_offsets,
+                    &row_shapes,
+                    validity,
+                )?;
                 if desc.elem_dtype_id == TYPE_BOOL {
                     validate_bool_bytes(data)?;
                 }
@@ -2686,31 +3422,35 @@ impl ChunkReaderV2 {
             }
             ENC_BLOB_REF => {
                 let expected = num_rows
-                    .checked_mul(32)
+                    .checked_mul(BLOB_REF_ROW_SIZE)
                     .ok_or_else(|| Ldv2Error::InvalidFormat("BLOB_REF size overflow".into()))?;
                 if data.len() != expected {
                     return Err(Ldv2Error::InvalidFormat(
                         "BLOB_REF data_len mismatch".into(),
                     ));
                 }
+                let strict = self.header.is_strict_v1_0();
                 let mut rows = Vec::with_capacity(num_rows.min(64 * 1024));
-                for chunk in data.as_chunks::<32>().0 {
-                    rows.push(BlobRefRow::from_le_bytes(chunk)?);
+                for chunk in data.as_chunks::<BLOB_REF_ROW_SIZE>().0 {
+                    rows.push(BlobRefRow::from_le_bytes_ver(chunk, strict)?);
                 }
                 Ok(DecodedValues::BlobRef(rows))
             }
             ENC_VIDEO_SEGMENT => {
-                let expected = num_rows.checked_mul(56).ok_or_else(|| {
-                    Ldv2Error::InvalidFormat("VIDEO_SEGMENT size overflow".into())
-                })?;
+                let expected = num_rows
+                    .checked_mul(VIDEO_SEGMENT_ROW_SIZE)
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("VIDEO_SEGMENT size overflow".into())
+                    })?;
                 if data.len() != expected {
                     return Err(Ldv2Error::InvalidFormat(
                         "VIDEO_SEGMENT data_len mismatch".into(),
                     ));
                 }
+                let strict = self.header.is_strict_v1_0();
                 let mut rows = Vec::with_capacity(num_rows.min(64 * 1024));
-                for chunk in data.as_chunks::<56>().0 {
-                    rows.push(VideoSegmentRow::from_le_bytes(chunk)?);
+                for chunk in data.as_chunks::<VIDEO_SEGMENT_ROW_SIZE>().0 {
+                    rows.push(VideoSegmentRow::from_le_bytes_ver(chunk, strict)?);
                 }
                 Ok(DecodedValues::VideoSegment(rows))
             }
@@ -2736,11 +3476,13 @@ impl ChunkReaderV2 {
             .fold(0usize, |a, b| a.saturating_add(b));
         let decode_all_frames = || -> Ldv2Result<Vec<Vec<u8>>> {
             if frames.len() >= 2 && total_uncomp_est >= 64 * 1024 {
-                frames
-                    .par_iter()
-                    .enumerate()
-                    .map(|(fi, fd)| self.decode_column_frame(desc, fi, fd))
-                    .collect()
+                ldv2_rayon_pool().install(|| {
+                    frames
+                        .par_iter()
+                        .enumerate()
+                        .map(|(fi, fd)| self.decode_column_frame(desc, fi, fd))
+                        .collect()
+                })
             } else {
                 frames
                     .iter()
@@ -2946,7 +3688,8 @@ impl ChunkReaderV2 {
             }
             ENC_VAR_TENSOR => {
                 let ndim = shape.len();
-                let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap();
+                let sub_byte = is_sub_byte_dtype(desc.elem_dtype_id);
+                let elem_w = primitive_byte_width(desc.elem_dtype_id).unwrap_or(0);
                 let est_payload: usize = frames
                     .iter()
                     .map(|fd| {
@@ -2992,16 +3735,21 @@ impl ChunkReaderV2 {
                         ));
                     }
                     let pay = &fbytes[pay_start..];
-                    if pay.len() % elem_w != 0 {
-                        return Err(Ldv2Error::InvalidFormat(
-                            "framed VAR_TENSOR payload not multiple of elem width".into(),
-                        ));
-                    }
-                    let rel_offs = parse_u32_offsets(
-                        &fbytes[..off_bytes],
-                        rc,
-                        Some((pay.len() / elem_w) as u32),
-                    )?;
+                    let frame_elems: u32 = if sub_byte {
+                        u32::try_from(pay.len().saturating_mul(2)).map_err(|_| {
+                            Ldv2Error::InvalidFormat(
+                                "framed 4-bit VAR_TENSOR elem count overflow".into(),
+                            )
+                        })?
+                    } else {
+                        if !pay.len().is_multiple_of(elem_w) {
+                            return Err(Ldv2Error::InvalidFormat(
+                                "framed VAR_TENSOR payload not multiple of elem width".into(),
+                            ));
+                        }
+                        (pay.len() / elem_w) as u32
+                    };
+                    let rel_offs = parse_u32_offsets(&fbytes[..off_bytes], rc, Some(frame_elems))?;
                     let base = *row_offsets.last().unwrap();
                     for &o in &rel_offs[1..] {
                         row_offsets.push(base + (o as u64));
@@ -3014,7 +3762,13 @@ impl ChunkReaderV2 {
                     }
                     out_data.extend_from_slice(pay);
                 }
-                validate_var_tensor_rows(shape, &row_offsets, &row_shapes, validity)?;
+                validate_var_tensor_rows(
+                    desc.elem_dtype_id,
+                    shape,
+                    &row_offsets,
+                    &row_shapes,
+                    validity,
+                )?;
                 Ok(DecodedValues::VarTensor {
                     elem_dtype_id: desc.elem_dtype_id,
                     shape_dims: shape.to_vec(),
@@ -3024,37 +3778,43 @@ impl ChunkReaderV2 {
                 })
             }
             ENC_BLOB_REF => {
+                let strict = self.header.is_strict_v1_0();
                 let mut rows = Vec::with_capacity(num_rows.min(64 * 1024));
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
-                    let expected = (fd.row_count as usize).checked_mul(32).ok_or_else(|| {
-                        Ldv2Error::InvalidFormat("framed BLOB_REF overflow".into())
-                    })?;
+                    let expected = (fd.row_count as usize)
+                        .checked_mul(BLOB_REF_ROW_SIZE)
+                        .ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("framed BLOB_REF overflow".into())
+                        })?;
                     if fbytes.len() != expected {
                         return Err(Ldv2Error::InvalidFormat(
                             "framed BLOB_REF byte len mismatch".into(),
                         ));
                     }
-                    for c in fbytes.as_chunks::<32>().0 {
-                        rows.push(BlobRefRow::from_le_bytes(c)?);
+                    for c in fbytes.as_chunks::<BLOB_REF_ROW_SIZE>().0 {
+                        rows.push(BlobRefRow::from_le_bytes_ver(c, strict)?);
                     }
                 }
                 Ok(DecodedValues::BlobRef(rows))
             }
             ENC_VIDEO_SEGMENT => {
+                let strict = self.header.is_strict_v1_0();
                 let mut rows = Vec::with_capacity(num_rows.min(64 * 1024));
                 for (fi, fd) in frames.iter().enumerate() {
                     let fbytes = self.decode_column_frame(desc, fi, fd)?;
-                    let expected = (fd.row_count as usize).checked_mul(56).ok_or_else(|| {
-                        Ldv2Error::InvalidFormat("framed VIDEO_SEGMENT overflow".into())
-                    })?;
+                    let expected = (fd.row_count as usize)
+                        .checked_mul(VIDEO_SEGMENT_ROW_SIZE)
+                        .ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("framed VIDEO_SEGMENT overflow".into())
+                        })?;
                     if fbytes.len() != expected {
                         return Err(Ldv2Error::InvalidFormat(
                             "framed VIDEO_SEGMENT byte len mismatch".into(),
                         ));
                     }
-                    for c in fbytes.as_chunks::<56>().0 {
-                        rows.push(VideoSegmentRow::from_le_bytes(c)?);
+                    for c in fbytes.as_chunks::<VIDEO_SEGMENT_ROW_SIZE>().0 {
+                        rows.push(VideoSegmentRow::from_le_bytes_ver(c, strict)?);
                     }
                 }
                 Ok(DecodedValues::VideoSegment(rows))
@@ -3107,12 +3867,11 @@ impl ChunkReaderV2 {
                 }
                 let shape = self.column_shape(desc);
                 let w = if desc.logical_type_id == TYPE_FIXED_TENSOR {
-                    let ew = primitive_byte_width(desc.elem_dtype_id).unwrap_or(0);
                     let mut n = 1usize;
                     for &d in &shape {
                         n = n.saturating_mul(d as usize);
                     }
-                    n.saturating_mul(ew)
+                    tensor_row_byte_width(desc.elem_dtype_id, n).unwrap_or(0)
                 } else {
                     primitive_byte_width(desc.logical_type_id).unwrap_or(0)
                 };
@@ -3134,12 +3893,11 @@ impl ChunkReaderV2 {
                 }
                 let shape = self.column_shape(desc);
                 let w = if desc.logical_type_id == TYPE_FIXED_TENSOR {
-                    let ew = primitive_byte_width(desc.elem_dtype_id).unwrap_or(0);
                     let mut n = 1usize;
                     for &d in &shape {
                         n = n.saturating_mul(d as usize);
                     }
-                    n.saturating_mul(ew)
+                    tensor_row_byte_width(desc.elem_dtype_id, n).unwrap_or(0)
                 } else {
                     primitive_byte_width(desc.logical_type_id).unwrap_or(0)
                 };
@@ -3515,17 +4273,17 @@ fn expected_packed_member_width(c: &ColumnDescriptor, shape_table: &[u32]) -> Ld
     if is_primitive_scalar(c.logical_type_id) {
         Ok(primitive_byte_width(c.logical_type_id).unwrap())
     } else if c.logical_type_id == TYPE_FIXED_TENSOR {
-        let ew = primitive_byte_width(c.elem_dtype_id)
-            .ok_or_else(|| Ldv2Error::InvalidFormat("bad tensor elem_dtype_id".into()))?;
         let s = (c.shape_off as usize) / 4;
+        let shape = &shape_table[s..s + c.shape_ndim as usize];
         let mut prod = 1usize;
-        for &d in &shape_table[s..s + c.shape_ndim as usize] {
+        for &d in shape {
             prod = prod
                 .checked_mul(d as usize)
                 .ok_or_else(|| Ldv2Error::InvalidFormat("tensor shape overflow".into()))?;
         }
-        prod.checked_mul(ew)
-            .ok_or_else(|| Ldv2Error::InvalidFormat("tensor byte width overflow".into()))
+        tensor_row_byte_width(c.elem_dtype_id, prod).ok_or_else(|| {
+            Ldv2Error::InvalidFormat("bad tensor elem_dtype_id or byte width overflow".into())
+        })
     } else {
         Err(Ldv2Error::InvalidFormat(
             "unsupported logical_type_id in PACKED_GROUP_MEMBER".into(),
@@ -3537,16 +4295,15 @@ fn standalone_fixed_row_bytes(desc: &ColumnDescriptor, shape: &[u32]) -> Ldv2Res
     if is_primitive_scalar(desc.logical_type_id) {
         Ok(primitive_byte_width(desc.logical_type_id).unwrap())
     } else if desc.logical_type_id == TYPE_FIXED_TENSOR {
-        let ew = primitive_byte_width(desc.elem_dtype_id)
-            .ok_or_else(|| Ldv2Error::InvalidFormat("bad tensor elem_dtype_id".into()))?;
         let mut prod = 1usize;
         for &d in shape {
             prod = prod
                 .checked_mul(d as usize)
                 .ok_or_else(|| Ldv2Error::InvalidFormat("tensor shape overflow".into()))?;
         }
-        prod.checked_mul(ew)
-            .ok_or_else(|| Ldv2Error::InvalidFormat("tensor byte width overflow".into()))
+        tensor_row_byte_width(desc.elem_dtype_id, prod).ok_or_else(|| {
+            Ldv2Error::InvalidFormat("bad tensor elem_dtype_id or byte width overflow".into())
+        })
     } else {
         Err(Ldv2Error::InvalidFormat(
             "unsupported FIXED_WIDTH logical_type_id".into(),
@@ -3608,6 +4365,7 @@ fn validate_all_regions(
     let mut regions: Vec<(u64, u64)> = Vec::new();
 
     for g in groups {
+        let g_align = if g.align_4k() { 4096u64 } else { align };
         let region_end = g
             .region_off
             .checked_add(g.region_len)
@@ -3617,9 +4375,27 @@ fn validate_all_regions(
                 "group region outside [64..footer_off)".into(),
             ));
         }
-        if g.region_off % align != 0 || g.data_off != g.region_off {
+        if g.region_off % g_align != 0 || g.data_off != g.region_off {
             return Err(Ldv2Error::InvalidFormat(
                 "group region_off/data_off alignment mismatch".into(),
+            ));
+        }
+        if g.has_stripe_crcs() {
+            if g.stripe_shift == STRIPE_SHIFT_INLINE {
+                if g.frame_table_off != 0 || g.frame_count != 0 {
+                    return Err(Ldv2Error::InvalidFormat(
+                        "inline stripe CRC group must have frame_table_off == 0 and frame_count == 0"
+                            .into(),
+                    ));
+                }
+            } else if g.frame_table_off == 0 || g.frame_count == 0 {
+                return Err(Ldv2Error::InvalidFormat(
+                    "striped group with stripe_shift > 0 must have non-empty stripe table".into(),
+                ));
+            }
+        } else if g.stripe_shift != 0 {
+            return Err(Ldv2Error::InvalidFormat(
+                "non-striped group must have stripe_shift == 0".into(),
             ));
         }
         if (g.is_encrypted() || g.codec_id != CODEC_NONE) && !g.is_framed() {
@@ -3678,6 +4454,7 @@ fn validate_all_regions(
         if c.encoding_id == ENC_PACKED_GROUP_MEMBER {
             continue;
         }
+        let c_align = if c.align_4k() { 4096u64 } else { align };
         let region_end = c
             .region_off
             .checked_add(c.region_len)
@@ -3688,9 +4465,29 @@ fn validate_all_regions(
                 c.column_id
             )));
         }
-        if c.region_off % align != 0 {
+        if c.region_off % c_align != 0 {
             return Err(Ldv2Error::InvalidFormat(format!(
-                "column {} region_off not {align}-byte aligned",
+                "column {} region_off not {c_align}-byte aligned",
+                c.column_id
+            )));
+        }
+        if c.has_stripe_crcs() {
+            if c.stripe_shift == STRIPE_SHIFT_INLINE {
+                if c.frame_table_off != 0 || c.frame_count != 0 {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "inline stripe CRC column {} must have frame_table_off == 0 and frame_count == 0",
+                        c.column_id
+                    )));
+                }
+            } else if c.frame_table_off == 0 || c.frame_count == 0 {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "striped column {} with stripe_shift > 0 must have non-empty stripe table",
+                    c.column_id
+                )));
+            }
+        } else if c.stripe_shift != 0 {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "non-striped column {} must have stripe_shift == 0",
                 c.column_id
             )));
         }
@@ -3842,7 +4639,7 @@ fn validate_all_regions(
                             c.column_id
                         )));
                     }
-                    let packed_row = bitpack_encoded_len(elems_per_row, bp.bit_width) as u64;
+                    let packed_row = bitpack_encoded_len_param(elems_per_row, bp) as u64;
                     (num_rows as u64).checked_mul(packed_row).ok_or_else(|| {
                         Ldv2Error::InvalidFormat("BITPACK data size overflow".into())
                     })?
@@ -3861,7 +4658,7 @@ fn validate_all_regions(
         }
 
         let expected_data_off = if has_prev {
-            align_up_u64(cursor, align)
+            align_up_u64(cursor, c_align)
                 .ok_or_else(|| Ldv2Error::InvalidFormat("data_off align overflow".into()))?
         } else {
             c.region_off
@@ -3980,7 +4777,13 @@ fn parse_and_validate_frame_table(
                 ));
             }
         } else {
-            if fc != parent_codec_id {
+            if parent_codec_id == CODEC_ADAPTIVE {
+                if !is_known_column_codec(fc) || fc == CODEC_ADAPTIVE {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "invalid adaptive frame codec_id {fc}"
+                    )));
+                }
+            } else if fc != parent_codec_id {
                 return Err(Ldv2Error::InvalidFormat(format!(
                     "frame codec_id {fc} disagrees with parent codec_id {parent_codec_id}"
                 )));
@@ -3991,11 +4794,15 @@ fn parse_and_validate_frame_table(
                 })?;
                 let frame_bp = BitpackParam::from_wire(fp)?;
                 frame_bp.validate_for_dtype(dtype, false)?;
-                let parent_bp = BitpackParam::from_wire(parent_codec_param)?;
-                if parent_bp.bit_width != 0 && fp != parent_codec_param {
-                    return Err(Ldv2Error::InvalidFormat(
-                        "BITPACK frame codec_param must match non-zero parent codec_param".into(),
-                    ));
+                if parent_codec_id == CODEC_BITPACK {
+                    let parent_bp = BitpackParam::from_wire(parent_codec_param)?;
+                    let parent_is_adaptive = parent_bp.bit_width == 0 && !parent_bp.for_mode;
+                    if !parent_is_adaptive && fp != parent_codec_param {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "BITPACK frame codec_param must match non-adaptive parent codec_param"
+                                .into(),
+                        ));
+                    }
                 }
             }
         }
@@ -4160,6 +4967,7 @@ fn parse_u32_offsets(
 }
 
 fn validate_var_tensor_rows(
+    elem_dtype_id: u16,
     shape_dims: &[u32],
     row_offsets: &[u64],
     row_shapes: &[u32],
@@ -4167,6 +4975,7 @@ fn validate_var_tensor_rows(
 ) -> Ldv2Result<()> {
     let ndim = shape_dims.len();
     let num_rows = row_offsets.len() - 1;
+    let sub_byte = is_sub_byte_dtype(elem_dtype_id);
     if row_shapes.len() != num_rows * ndim {
         return Err(Ldv2Error::InvalidFormat(
             "VAR_TENSOR row_shapes len mismatch".into(),
@@ -4176,6 +4985,11 @@ fn validate_var_tensor_rows(
         let is_valid = validity.map(|v| v[r] == 1).unwrap_or(true);
         let rs = &row_shapes[r * ndim..(r + 1) * ndim];
         let span = row_offsets[r + 1] - row_offsets[r];
+        if sub_byte && !span.is_multiple_of(2) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "4-bit VAR_TENSOR row {r} elem span {span} must be even"
+            )));
+        }
         if !is_valid {
             if rs.iter().any(|&x| x != 0) || span != 0 {
                 return Err(Ldv2Error::InvalidFormat(format!(
@@ -4309,7 +5123,8 @@ fn slice_decoded_column(full: &DecodedColumn, row_indices: &[u32]) -> Ldv2Result
             data,
         } => {
             let ndim = shape_dims.len();
-            let elem_w = primitive_byte_width(*elem_dtype_id).unwrap();
+            let sub_byte = is_sub_byte_dtype(*elem_dtype_id);
+            let elem_w = primitive_byte_width(*elem_dtype_id).unwrap_or(0);
             let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
             out_offs.push(0u64);
             let mut out_shapes = Vec::with_capacity(row_indices.len() * ndim);
@@ -4319,8 +5134,13 @@ fn slice_decoded_column(full: &DecodedColumn, row_indices: &[u32]) -> Ldv2Result
                 let s = row_offsets[ri] as usize;
                 let e = row_offsets[ri + 1] as usize;
                 out_shapes.extend_from_slice(&row_shapes[ri * ndim..(ri + 1) * ndim]);
-                out_data.extend_from_slice(&data[s * elem_w..e * elem_w]);
-                out_offs.push((out_data.len() / elem_w) as u64);
+                if sub_byte {
+                    out_data.extend_from_slice(&data[s / 2..e / 2]);
+                    out_offs.push((out_data.len() * 2) as u64);
+                } else {
+                    out_data.extend_from_slice(&data[s * elem_w..e * elem_w]);
+                    out_offs.push((out_data.len() / elem_w) as u64);
+                }
             }
             DecodedValues::VarTensor {
                 elem_dtype_id: *elem_dtype_id,

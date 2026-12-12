@@ -7,7 +7,7 @@
 
 use crate::ldv2::manifest::{
     DirSpanEntry, DIR_SPAN_ENCRYPTED, DIR_SPAN_HAS_FRAME_TABLE, DIR_SPAN_HAS_GLOBAL_OFFSETS,
-    DIR_SPAN_NULLABLE,
+    DIR_SPAN_HAS_STRIPE_CRCS, DIR_SPAN_NULLABLE,
 };
 
 pub const DEFAULT_COALESCE_GAP_CLOUD: u64 = 256 * 1024; // 256 KiB (S3/R2, Contract 3 §1.2)
@@ -182,6 +182,7 @@ pub fn plan_random_rows_rtt1(
     let is_encrypted = (span.flags & DIR_SPAN_ENCRYPTED) != 0;
     let has_frame_table = (span.flags & DIR_SPAN_HAS_FRAME_TABLE) != 0;
     let has_global_offsets = (span.flags & DIR_SPAN_HAS_GLOBAL_OFFSETS) != 0;
+    let has_stripe_crcs = (span.flags & DIR_SPAN_HAS_STRIPE_CRCS) != 0;
     let region_end = span
         .region_off
         .saturating_add(span.region_len)
@@ -192,6 +193,17 @@ pub fn plan_random_rows_rtt1(
         .min(region_end);
 
     if !is_encrypted && !has_frame_table && !has_global_offsets {
+        if has_stripe_crcs {
+            // Unframed striped column/group: fetch full region in 1 RTT so stripe CRC32C verifies cleanly.
+            return (
+                plan_ranges(
+                    &[ByteRange::new(span.region_off, region_end)],
+                    chunk_bytes,
+                    cfg,
+                ),
+                false,
+            );
+        }
         // Direct 1-RTT fixed-width seek!
         let mut req = Vec::with_capacity(row_indices.len().min(65_536) + usize::from(is_nullable));
         if is_nullable && data_start > span.region_off {

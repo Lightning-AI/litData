@@ -19,6 +19,7 @@ from litdata.ldv2._helpers import (
     _ZERO_HASH,
     _ZERO_HASH_HEX,
     _hex_to_uuid_list,
+    _merge_group_layouts_json,
     _merge_schema_descs,
     _uuid_list_to_hex,
     rs,
@@ -32,13 +33,18 @@ from litdata.ldv2.leases import ReaderLease, WriterLease
 from litdata.ldv2.merge import _compute_three_way_merge
 from litdata.ldv2.snapshot import Snapshot, Tag
 from litdata.ldv2.types import (
+    COL_RES_FLAG_FALLBACK_TO_BASE,
+    COL_SCHEMA_FLAG_HAS_DEFAULT,
     COL_SCHEMA_FLAG_NULLABLE,
     COL_SCHEMA_FLAG_TOMBSTONED,
+    LDSV_WEIGHTS_F32,
+    LDSV_WEIGHTS_UNIFORM_F32,
     SAFE_WIDENINGS,
     TYPE_FIXED_TENSOR,
     TYPE_NAME_TO_ID,
     TYPE_VAR_TENSOR,
     ColumnExpr,
+    default_value_to_zone_map,
     infer_and_pack_columns,
     validate_ref_name,
 )
@@ -453,19 +459,29 @@ class Branch:
                 )
 
         # Pack fresh LDPG page(s) (NEVER mutating prior pages -> zero-copy 3-way merge!)
-        new_page_hashes, new_page_rows, page_ca_keys = self._repo._pack_and_upload_base_pages(dir_entries)
+        new_page_hashes, new_page_rows, new_page_chunks, page_ca_keys = self._repo._pack_and_upload_base_pages(
+            dir_entries
+        )
         new_ca_keys = list(new_ca_keys) + page_ca_keys
         added_chunks = len(dir_entries)
+        added_bytes = sum(int(e.get("chunk_bytes", 0)) for e in dir_entries)
 
         # CAS commit loop with safe auto-rebase (Contract 2 §2.3 step 5)
         cur_ref_doc, cur_ref_meta = ref_doc, ref_meta
         cur_snap = base_snap
         for _attempt in range(8):
             new_root = json.loads(json.dumps(cur_snap._root))
-            # Reconcile pytree_spec_json across existing + appended chunks
+            # Merge group layouts for zero-Footer 1-RTT/2-RTT remote reads (Rev 10 M2/D5)
+            new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
+                new_root["schema"].get("group_layouts_json", "{}"), dir_entries
+            )
+            # Reconcile pytree_spec_json across existing + appended chunks & bind column_uuids (D4)
             if pytree_spec_json and pytree_spec_json != "{}":
-                new_root["schema"]["pytree_spec_json"] = merge_pytree_specs(
-                    new_root["schema"].get("pytree_spec_json", "{}"), pytree_spec_json
+                from litdata.ldv2.pytree_codec import bind_pytree_spec_column_uuids
+
+                merged_spec = merge_pytree_specs(new_root["schema"].get("pytree_spec_json", "{}"), pytree_spec_json)
+                new_root["schema"]["pytree_spec_json"] = bind_pytree_spec_column_uuids(
+                    merged_spec, new_root["schema"]["columns"]
                 )
             # Promote FIXED_TENSOR -> VAR_TENSOR if appended chunks had different shapes of same rank+dtype
             if promote_to_var_tensor:
@@ -480,13 +496,27 @@ class Branch:
                 acc += pr
                 prefix.append(acc)
             new_root["base_pages"]["page_row_prefix"] = prefix
+            chunk_prefix = [int(x) for x in new_root["base_pages"].get("page_chunk_prefix") or []]
+            if len(chunk_prefix) == len(new_root["base_pages"]["page_hashes"]) + 1:
+                c_acc = chunk_prefix[-1]
+                for pc in new_page_chunks:
+                    c_acc += pc
+                    chunk_prefix.append(c_acc)
+                new_root["base_pages"]["page_chunk_prefix"] = chunk_prefix
             new_root["base_pages"]["page_hashes"].extend(new_page_hashes)
 
-            # Pad [0;16] sentinel in existing sidecar_layers and selection_views
+            # Pad [0;32] sentinel in existing sidecar_layers and selection_views (plus view prefixes!)
+            n_new_pages = len(new_page_hashes)
             for layer in new_root.get("sidecar_layers", []):
-                layer["sidecar_page_hashes"].extend([_ZERO_HASH] * len(new_page_hashes))
+                layer["sidecar_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
             for view in new_root.get("selection_views", []):
-                view["view_page_hashes"].extend([_ZERO_HASH] * len(new_page_hashes))
+                view["view_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
+                vrp = view.get("view_page_row_prefix")
+                if vrp:
+                    vrp.extend([int(vrp[-1])] * n_new_pages)
+                vwp = view.get("view_page_weight_prefix")
+                if vwp:
+                    vwp.extend([float(vwp[-1])] * n_new_pages)
 
             # Propagate COL_SCHEMA_FLAG_NULLABLE if appended rows introduced nulls on any base column
             for c in new_root["schema"]["columns"]:
@@ -497,6 +527,7 @@ class Branch:
 
             new_root["meta"]["total_rows"] = int(new_root["meta"]["total_rows"]) + added_rows
             new_root["meta"]["total_chunks"] = int(new_root["meta"]["total_chunks"]) + added_chunks
+            new_root["meta"]["total_base_bytes"] = int(new_root["meta"].get("total_base_bytes", 0)) + added_bytes
 
             try:
                 return self._repo._commit_new_snapshot(
@@ -643,7 +674,7 @@ class Branch:
             schema_lock = threading.Lock()
             touched_sidecar_dirs: set[str] = set()
             touched_dirs_lock = threading.Lock()
-            base_snap_hash_hex = rs.ldv2_blake3_128_hex(base_snap.id.encode("utf-8"))
+            base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
 
             # Preload base pages (and existing sidecar pages if doing subset replace; pad zero-hash pages!)
             all_page_entries: list[list[dict[str, Any]]] = [base_snap._load_base_page(p) for p in range(num_pages)]
@@ -778,18 +809,24 @@ class Branch:
                     )
 
                 dir_obj = json.loads(dir_json)
-                slot_doc = {
+                slot_doc: dict[str, Any] = {
                     "sidecar_uuid_hex": sidecar_uuid,
                     "base_chunk_uuid_hex": ent["chunk_uuid_hex"],
+                    "footer_auth_or_blake3_hex": dir_obj.get("footer_auth_or_blake3_hex", ""),
                     "schema_fingerprint": dir_obj["schema_fingerprint"],
                     "chunk_bytes": dir_obj["chunk_bytes"],
                     "footer_off": dir_obj["footer_off"],
                     "num_rows": dir_obj["num_rows"],
                     "key_id": dir_obj["key_id"],
                     "footer_len": dir_obj["footer_len"],
+                    "footer_crc32c": dir_obj.get("footer_crc32c", 0),
+                    "format_major": dir_obj.get("format_major", 1),
+                    "file_flags": dir_obj.get("file_flags", 0),
                     "spans": dir_obj["spans"],
                     "zone_maps": dir_obj["zone_maps"],
                 }
+                if dir_obj.get("group_layouts"):
+                    slot_doc["group_layouts"] = dir_obj["group_layouts"]
                 return p_idx, slot_idx, slot_doc
 
             # Seed schema/column_ids deterministically on task 0, then fan out remaining tasks.
@@ -816,8 +853,18 @@ class Branch:
                             os.close(dfd)
 
             cur_store = self._repo._get_store()
+            layer_total_bytes = 0
+            all_sidecar_entries_for_layouts: list[dict[str, Any]] = []
             for p_idx in range(num_pages):
-                sp_bytes, sp_hash_hex = rs.ldv2_encode_sidecar_dir_page(json.dumps(results_by_page[p_idx]))
+                page_slots = results_by_page[p_idx]
+                max_spans = max((len(s.get("spans", [])) for s in page_slots if s is not None), default=0)
+                omit_spans = max_spans > 64
+                for s in page_slots:
+                    if s is not None:
+                        layer_total_bytes += int(s.get("chunk_bytes", 0))
+                        if s.get("group_layouts"):
+                            all_sidecar_entries_for_layouts.append(s)
+                sp_bytes, sp_hash_hex = rs.ldv2_encode_sidecar_dir_page(json.dumps(page_slots), omit_spans)
                 sp_path = f"sidecar_pages/{layer_name}/{sp_hash_hex}.ldm"
                 cur_store.put(sp_path, sp_bytes, False)  # Always unconditional PutObject (resurrection guard!)
                 new_ca_keys.append(sp_path)
@@ -887,8 +934,14 @@ class Branch:
                         "layer_name": layer_name,
                         "base_snapshot_id": base_snap.id,
                         "sidecar_page_hashes": padded_hashes,
+                        "total_bytes": layer_total_bytes,
                     }
                 )
+                if all_sidecar_entries_for_layouts:
+                    new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
+                        new_root["schema"].get("group_layouts_json", "{}"),
+                        all_sidecar_entries_for_layouts,
+                    )
 
                 for sd in new_col_schemas:
                     cname = sd["name"]
@@ -1001,14 +1054,24 @@ class Branch:
             req_cols |= weights.referenced_columns()
         req_col_list = sorted(req_cols)
 
-        # Map file-local column_id -> logical column name for base ZoneMap pruning
+        # Map (layer_id, file-local column_id) -> logical column name for base + sidecar ZoneMap pruning (D7/D8)
         active = base_snap._active_columns_by_name()
         res_map = base_snap._resolution_by_logical_id()
+        layers_by_id = base_snap._sidecar_layer_by_id()
         flid_to_base_name: dict[int, str] = {}
+        sidecar_flid_to_name: dict[int, dict[int, str]] = {}
+        referenced_sidecar_layers: set[int] = set()
+        where_ref_cols: set[str] = where.referenced_columns() if isinstance(where, ColumnExpr) else set()
         for cname, cmeta in active.items():
             res = res_map[int(cmeta["logical_column_id"])]
-            if int(res["layer_id"]) == 0:
-                flid_to_base_name[int(res["file_local_column_id"])] = cname
+            lid = int(res["layer_id"])
+            flid = int(res["file_local_column_id"])
+            if lid == 0:
+                flid_to_base_name[flid] = cname
+            else:
+                sidecar_flid_to_name.setdefault(lid, {})[flid] = cname
+                if cname in where_ref_cols:
+                    referenced_sidecar_layers.add(lid)
 
         tx_id = uuid.uuid4().hex
         has_weights = weights is not None
@@ -1016,6 +1079,8 @@ class Branch:
         with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
             num_pages = len(base_snap._root["base_pages"]["page_hashes"])
             view_page_hashes: list[list[int]] = []
+            view_page_row_prefix: list[int] = [0]
+            view_page_weight_prefix: list[float] = [0.0]
             total_selected = 0
             new_ca_keys: list[str] = []
 
@@ -1025,6 +1090,8 @@ class Branch:
                     and _uuid_list_to_hex(parent_v_entry["view_page_hashes"][p_idx]) == _ZERO_HASH_HEX
                 ):
                     view_page_hashes.append(_ZERO_HASH)
+                    view_page_row_prefix.append(view_page_row_prefix[-1])
+                    view_page_weight_prefix.append(view_page_weight_prefix[-1])
                     continue
                 entries = base_snap._load_base_page(p_idx)
                 parent_v_chunks: dict[str, dict[str, Any]] | None = None
@@ -1033,6 +1100,8 @@ class Branch:
                     parent_v_chunks = base_snap._load_view_page(parent_v_entry, p_idx, base_rows_map)
                 sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
                 surviving_chunks: list[dict[str, Any]] = []
+                page_selected = 0
+                page_weight_sum = 0.0
 
                 for slot_idx, ent in enumerate(entries):
                     nrows = int(ent["num_rows"])
@@ -1044,13 +1113,47 @@ class Branch:
                         if pvc is None or not pvc.get("rows"):
                             continue
                         parent_rows_set = {int(r) for r in pvc["rows"]}
-                    # ZoneMap pruning fast path (skips reading chunk bytes completely!)
+                    # ZoneMap pruning fast path across base + sidecar + default values (skips chunk reads!)
                     if isinstance(where, ColumnExpr):
                         zm_by_name: dict[str, dict[str, Any]] = {}
-                        for zm in ent.get("zone_maps", []):
-                            bname = flid_to_base_name.get(int(zm["column_id"]))
+                        base_zm_by_flid = {int(zm["column_id"]): zm for zm in ent.get("zone_maps", [])}
+                        for flid, zm in base_zm_by_flid.items():
+                            bname = flid_to_base_name.get(flid)
                             if bname is not None:
                                 zm_by_name[bname] = zm
+                        for lid in referenced_sidecar_layers:
+                            layer = layers_by_id.get(lid)
+                            if layer is None:
+                                continue
+                            ck = (lid, p_idx)
+                            if ck not in sidecar_cache:
+                                sidecar_cache[ck] = base_snap._load_sidecar_page(layer, p_idx)
+                            slots = sidecar_cache[ck]
+                            slot = slots[slot_idx] if slot_idx < len(slots) else None
+                            if slot is not None:
+                                s_map = sidecar_flid_to_name.get(lid, {})
+                                for zm in slot.get("zone_maps", []):
+                                    sname = s_map.get(int(zm["column_id"]))
+                                    if sname is not None:
+                                        zm_by_name[sname] = zm
+                            else:
+                                for _flid, sname in sidecar_flid_to_name.get(lid, {}).items():
+                                    if sname not in where_ref_cols:
+                                        continue
+                                    cmeta = active[sname]
+                                    res = res_map[int(cmeta["logical_column_id"])]
+                                    if (int(res.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0 and int(
+                                        res.get("fallback_layer_id", 0)
+                                    ) == 0:
+                                        fb_zm = base_zm_by_flid.get(int(res.get("fallback_file_local_column_id", 0)))
+                                        if fb_zm is not None:
+                                            zm_by_name[sname] = fb_zm
+                                    elif (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and cmeta.get(
+                                        "default_value_bytes"
+                                    ):
+                                        def_zm = default_value_to_zone_map(cmeta)
+                                        if def_zm is not None:
+                                            zm_by_name[sname] = def_zm
                         if zm_by_name and where.zone_map_can_prune(zm_by_name, rs.ldv2_zone_map_can_prune):
                             continue
 
@@ -1079,8 +1182,12 @@ class Branch:
                         if np.any(~np.isfinite(w_sel)) or np.any(w_sel < 0.0):
                             raise ValueError("LDSV weights must be finite and >= 0.0")
                         chunk_w = [float(x) for x in w_sel.tolist()]
+                        page_weight_sum += float(np.sum(w_sel, dtype=np.float64))
+                    else:
+                        page_weight_sum += float(len(surv_idx))
 
                     total_selected += len(surv_idx)
+                    page_selected += len(surv_idx)
                     surviving_chunks.append(
                         {
                             "chunk_uuid_hex": ent["chunk_uuid_hex"],
@@ -1089,11 +1196,30 @@ class Branch:
                         }
                     )
 
+                view_page_row_prefix.append(view_page_row_prefix[-1] + page_selected)
+                view_page_weight_prefix.append(view_page_weight_prefix[-1] + page_weight_sum)
                 if not surviving_chunks:
-                    # 0 surviving rows across entire page -> [0u8; 16] sentinel!
+                    # 0 surviving rows across entire page -> [0u8; 32] sentinel!
                     view_page_hashes.append(_ZERO_HASH)
                 else:
-                    ldsv_bytes, ldsv_hash_hex = rs.ldv2_encode_ldsv_page(json.dumps(surviving_chunks), has_weights)
+                    if not has_weights:
+                        w_codec = LDSV_WEIGHTS_F32
+                    else:
+                        first_w: float | None = None
+                        all_uniform = True
+                        for sc in surviving_chunks:
+                            for wv in sc["weights"] or []:
+                                if first_w is None:
+                                    first_w = wv
+                                elif wv != first_w:
+                                    all_uniform = False
+                                    break
+                            if not all_uniform:
+                                break
+                        w_codec = LDSV_WEIGHTS_UNIFORM_F32 if all_uniform else LDSV_WEIGHTS_F32
+                    ldsv_bytes, ldsv_hash_hex = rs.ldv2_encode_ldsv_page(
+                        json.dumps(surviving_chunks), has_weights, w_codec
+                    )
                     vp_path = f"selections/{view_name}/{ldsv_hash_hex}.lds"
                     self._repo._get_store().put(vp_path, ldsv_bytes, False)
                     new_ca_keys.append(vp_path)
@@ -1112,8 +1238,13 @@ class Branch:
 
                 cur_num_pages = len(new_root["base_pages"]["page_hashes"])
                 padded = list(view_page_hashes)
+                padded_vrp = list(view_page_row_prefix)
+                padded_vwp = list(view_page_weight_prefix)
                 if cur_num_pages > len(padded):
-                    padded.extend([_ZERO_HASH] * (cur_num_pages - len(padded)))
+                    extra = cur_num_pages - len(padded)
+                    padded.extend([_ZERO_HASH] * extra)
+                    padded_vrp.extend([int(padded_vrp[-1])] * extra)
+                    padded_vwp.extend([float(padded_vwp[-1])] * extra)
 
                 views_list.append(
                     {
@@ -1122,6 +1253,8 @@ class Branch:
                         "total_selected_rows": total_selected,
                         "predicate_desc": pred_desc,
                         "view_page_hashes": padded,
+                        "view_page_row_prefix": padded_vrp,
+                        "view_page_weight_prefix": padded_vwp,
                     }
                 )
                 new_root["selection_views"] = views_list

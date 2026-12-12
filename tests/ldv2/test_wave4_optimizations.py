@@ -329,10 +329,13 @@ def test_tokens_loader_startup_skips_payload_scan(tmp_path: Path, monkeypatch: p
 
     monkeypatch.setattr(Snapshot, "_read_chunk_columns", _spy)
     ds = StreamingDataset(input_dir=repo_uri, item_loader=TokensLoader(block_size=16), shuffle=False)
-    # len(ds) triggers _ensure_chunk_index — must NOT invoke _read_chunk_columns on unframed local chunks!
-    total_blocks = len(ds)
-    assert total_blocks > 0
-    assert read_calls == []
+    try:
+        # len(ds) triggers _ensure_chunk_index — must NOT invoke _read_chunk_columns on unframed local chunks!
+        total_blocks = len(ds)
+        assert total_blocks > 0
+        assert read_calls == []
+    finally:
+        ds._backend.close()
 
 
 def test_nested_dumps_tls_scratch_reuse_and_large_shrink() -> None:

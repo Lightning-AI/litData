@@ -842,6 +842,7 @@ dependencies = [
  "object_store",
  "pyo3",
  "rayon",
+ "reqwest",
  "ring",
  "roaring",
  "serde",

@@ -32,8 +32,16 @@ use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::ldv2::format::{generate_uuid_v4, uuid_to_hex, Ldv2Error, Ldv2Result};
-use crate::ldv2::manifest::blake3_128;
+use crate::ldv2::manifest::blake3_256;
 use crate::ldv2::store::check_not_fuse;
+
+#[inline]
+fn cache_key_hash16(bytes: &[u8]) -> [u8; 16] {
+    let full = blake3_256(bytes);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
 
 pub const CACHE_FOOTER_MAGIC: [u8; 4] = *b"LDCB";
 pub const CACHE_FOOTER_VER_FLAGS: u32 = 1;
@@ -108,34 +116,46 @@ fn acquire_stripes(flight_lock_path: &Path, mut stripes: Vec<u16>) -> Ldv2Result
     stripes.sort_unstable();
     stripes.dedup();
 
-    // Linux F_OFD_SETLKW (38): blocking open-file-description lock.
-    // Opening ONE fresh fd per lock guard bounds FD usage to 1 per call while still
-    // providing full cross-thread AND cross-process exclusion!
-    const F_OFD_SETLKW: libc::c_int = 38;
+    // Linux F_OFD_SETLK (37): non-blocking open-file-description lock with jittered exponential
+    // backoff (Contract 3 §2.1: avoids signal-interrupted kernel sleep queues while guaranteeing
+    // kernel auto-release on close()/SIGKILL and full cross-thread + cross-process exclusion).
+    const F_OFD_SETLK: libc::c_int = 37;
 
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(flight_lock_path)?;
     let fd = file.as_raw_fd();
+    let tid_seed = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for stripe in stripes {
         let fl = libc::flock {
             l_type: libc::F_WRLCK as i16,
             l_whence: libc::SEEK_SET as i16,
             l_start: stripe as libc::off_t,
             l_len: 1,
-            l_pid: 0, // MUST be 0 for F_OFD_SETLKW
+            l_pid: 0, // MUST be 0 for F_OFD_SETLK
         };
+        let mut backoff_us: u64 = 1_000; // 1 ms initial, capped at 50 ms
+        let mut attempt: u64 = 0;
         loop {
-            let rc = unsafe { libc::fcntl(fd, F_OFD_SETLKW, &fl) };
+            let rc = unsafe { libc::fcntl(fd, F_OFD_SETLK, &fl) };
             if rc == 0 {
                 break;
             }
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) | Some(libc::EACCES) => {
+                    attempt = attempt.wrapping_add(1);
+                    let jitter_mix = tid_seed
+                        .wrapping_add((stripe as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                        .wrapping_add(attempt.wrapping_mul(0x94D0_49BB_1331_11EB));
+                    let jitter_us = jitter_mix % (backoff_us / 2).max(1);
+                    std::thread::sleep(std::time::Duration::from_micros(backoff_us + jitter_us));
+                    backoff_us = (backoff_us.saturating_mul(2)).min(50_000);
+                }
+                _ => return Err(Ldv2Error::Io(format!("F_OFD_SETLK failed: {err}"))),
             }
-            return Err(Ldv2Error::Io(format!("F_OFD_SETLKW failed: {err}")));
         }
     }
     Ok(StripeLockGuard { _fd: file })
@@ -203,7 +223,7 @@ impl NodeCache {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .collect::<String>();
-        let scope_hash = uuid_to_hex(&blake3_128(canonical_scope.as_bytes()));
+        let scope_hash = uuid_to_hex(&cache_key_hash16(canonical_scope.as_bytes()));
         let root = base_dir.join(format!("{user_tag}-{scope_hash}"));
         #[cfg(unix)]
         {
@@ -406,14 +426,14 @@ impl NodeCache {
     /// Directly stores a verified payload into the cache under `cache_key` (used after remote
     /// integrity/AEAD verification succeeds so unverified bytes never poison the cache).
     pub fn put_verified_exact(&self, cache_key: &str, payload: &[u8]) -> Ldv2Result<()> {
-        let key_hash = blake3_128(cache_key.as_bytes());
+        let key_hash = cache_key_hash16(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
         self.write_entry_atomic(&path, payload)
     }
 
     /// Removes a specific cached entry (e.g. if a zero-copy mmap read detects corruption).
     pub fn remove_exact(&self, cache_key: &str) {
-        let key_hash = blake3_128(cache_key.as_bytes());
+        let key_hash = cache_key_hash16(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
         if fs::remove_file(&path).is_ok() {
             self.stats
@@ -430,7 +450,7 @@ impl NodeCache {
         &self,
         cache_key: &str,
     ) -> Ldv2Result<Option<(Arc<Mmap>, usize)>> {
-        let key_hash = blake3_128(cache_key.as_bytes());
+        let key_hash = cache_key_hash16(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
         let f = match File::open(&path) {
             Ok(f) => f,
@@ -501,7 +521,7 @@ impl NodeCache {
     /// Acquires the per-key single-flight lock to coalesce concurrent cold fetches across
     /// threads and processes.
     pub fn lock_single_flight(&self, cache_key: &str) -> Ldv2Result<StripeLockGuard> {
-        let key_hash = blake3_128(cache_key.as_bytes());
+        let key_hash = cache_key_hash16(cache_key.as_bytes());
         acquire_stripes(&self.flight_lock_path, vec![stripe_index(&key_hash)])
     }
 
@@ -514,7 +534,7 @@ impl NodeCache {
 
     /// Lock-free verified lookup of a cached entry without fetching on miss.
     pub fn try_get_exact(&self, cache_key: &str) -> Ldv2Result<Option<Vec<u8>>> {
-        let key_hash = blake3_128(cache_key.as_bytes());
+        let key_hash = cache_key_hash16(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
         if let Some(hit) = self.read_verified_entry(&path, None)? {
             self.stats
@@ -531,7 +551,7 @@ impl NodeCache {
     where
         F: FnOnce() -> Ldv2Result<Vec<u8>>,
     {
-        let key_hash = blake3_128(cache_key.as_bytes());
+        let key_hash = cache_key_hash16(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
 
         // Lock-free fast path
@@ -592,7 +612,7 @@ impl NodeCache {
         let mut blk_hashes = Vec::with_capacity(num_blks);
         for b in first_blk..=last_blk {
             let k = format!("blk:{obj_identity}:{bs}:{b}");
-            blk_hashes.push(blake3_128(k.as_bytes()));
+            blk_hashes.push(cache_key_hash16(k.as_bytes()));
             blk_keys.push((b, k));
         }
 

@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["cloud"]
-cloud = ["dep:futures", "dep:object_store", "dep:tokio", "dep:url"]
+cloud = ["dep:futures", "dep:object_store", "dep:reqwest", "dep:tokio", "dep:url"]
 python = ["dep:pyo3"]
 extension-module = ["python", "pyo3/extension-module"]
 
@@ -30,6 +30,7 @@ memmap2 = "0.9"
 object_store = { version = "0.11", features = ["aws", "gcp", "azure", "http"], optional = true }
 pyo3 = { version = "0.30", optional = true }
 rayon = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"], optional = true }
 ring = "0.17"
 roaring = "0.10"
 serde = { version = "1", features = ["derive"] }

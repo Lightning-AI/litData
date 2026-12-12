@@ -1,13 +1,13 @@
 # RFC 0001: LDV2 — Unified Multimodal Storage and Data-Delivery Engine for LitData
 
-- **Status:** Draft / Proposed (Rev 9 — Pre-Implementation Specification; Wire Freeze Gated on Reference Writer/Reader + Golden Conformance Suite)
+- **Status:** Wire-Format Freeze Candidate (Rev 10 — Implemented & Verified in Rust `_litdata_rs` + Python Conformance Suite)
 - **Target:** `Lightning-AI/litData` (`rust/litdata-rs` + `src/litdata/streaming`)
 - **Depends on:** PR #992 (`PinnedBatchRing`, async CUDA H2D, fused JPEG) and PR #993 (`_litdata_rs` Rust accelerator)
 - **Scope:** Wide multimodal / VLM / video / RLHF curation, incremental dataset versioning, and multi-stage training
 - **Companion Specifications (Normative Contracts):**
-  1. [Contract 1: LDV2 Binary File Format Specification](0001-ldv2/file-format-spec.md) — Zero-padding `#[repr(C)]` layouts, canonical tightly-packed streaming regions, TLV footer, exact `VARLEN`/`LIST_VARLEN`/`VAR_TENSOR`/`BITPACK`/`BLOB_REF`/`VIDEO_SEGMENT` wire encodings, OCP `FP8_E4M3FN`/`FP8_E5M2`, domain-separated `AES-256-GCM` + `FooterAuthTag`, metadata `CRC32C`, worked 896-byte `.ld2` walkthrough, golden conformance fixtures & fuzzing.
-  2. [Contract 2: LDV2 Dataset & Snapshot Specification](0001-ldv2/dataset-snapshot-spec.md) — Decoupled immutable snapshots, incremental Git-like versioning (`refs/branches/*`, immutable `refs/tags/*`, `column_uuid`-keyed 3-way DAG merges, first-parent `~N` revs, position-independent content-addressed `BLAKE3` pages, zero-copy CoW edits, auditable rollback, & `chunk_uuid`-joined `repo.diff`), provider-aware CAS (dual startup probe + POSIX lock safety), fenced `.born`/`.hb` writer + `leases="auto"` rank-0 reader leases with lease-first Peterson-barrier two-phase GC, binary `LDSM` (verify-before-parse mandatory `LDSMAuthTag` when encrypted + `COMMIT_META`) / `LDPG` (`ChunkDirHeader` 56 B + `SidecarChunkDirHeader` 72 B + `DirSpanEntry` 48 B) / `LDSV`, write-once sidecars, 4-axis schema evolution, hierarchical Roaring + `LogicalLanePlan` sharding, and single-object MP4/fMP4 video demuxing.
-  3. [Contract 3: LitData Data Delivery Specification](0001-ldv2/data-delivery-spec.md) — Exact cloud RTT model & Range Planner (post-coalescing `R`, multi-range-only collapse), hybrid span/block shared 8-GPU node cache (`F_OFD_SETLK` ascending `stripe_idx`, trailing 16B `LDCB` footer, `0o700` per-UID isolation), adaptive local I/O, partial-PyTree NUMA `PinnedBatchRing` (`mmap`+`mbind`+`cudaHostRegister` + `reset_for_new_epoch` sync), `BF16`/`FP8` stack-pinned `Py<PyAny>` FFI, `obstore`+Rayon fork-safety boundary, lossless `compact()` vs `materialize_view()`, physical access profiles, and stage-separated telemetry.
+  1. [Contract 1: LDV2 Binary File Format Specification](0001-ldv2/file-format-spec.md) — Zero-padding `#[repr(C)]` layouts (`ColumnGroupDescriptor` 80 B, `ColumnDescriptor` 176 B, `BlobRefRow` 48 B, `VideoSegmentRow` 64 B), canonical tightly-packed streaming regions, incompat/compat flags, TLV footer, exact `VARLEN`/`LIST_VARLEN`/`VAR_TENSOR`/`BITPACK` (0..=63-bit + FOR + `CODEC_ADAPTIVE`)/`BLOB_REF`/`VIDEO_SEGMENT` wire encodings, 2026 AI dtypes (`FP8_E4M3FN`/`E5M2`/`FNUZ`/`E8M0`, 4-bit `FP4_E2M1`/`INT4`/`UINT4`, `COMPLEX64`/`COMPLEX128`), 256 KiB configurable stripe CRCs, domain-separated `AES-256-GCM` + `FooterAuthTag`, worked 1,008-byte `.ld2` walkthrough, golden conformance fixtures & fuzzing.
+  2. [Contract 2: LDV2 Dataset & Snapshot Specification](0001-ldv2/dataset-snapshot-spec.md) — Decoupled immutable snapshots, incremental Git-like versioning (`refs/branches/*`, immutable `refs/tags/*`, `column_uuid`-keyed 3-way DAG merges, first-parent `~N` revs, position-independent content-addressed `BLAKE3-256` Merkle pages, zero-copy CoW edits, auditable rollback, & `chunk_uuid`-joined `repo.diff`), provider-aware CAS (dual startup probe + POSIX lock safety), fenced `.born`/`.hb` writer + `leases="auto"` rank-0 reader leases with lease-first Peterson-barrier two-phase GC, binary `LDSM` (verify-before-parse mandatory `LDSMAuthTag` when encrypted + O(1) `total_base_bytes` / `page_chunk_prefix` / `view_page_*_prefix`) / `LDPG` (`ChunkDirHeader` 104 B + `SidecarChunkDirHeader` 120 B + `DirSpanEntry` 112 B + `OMIT_SPANS`) / `LDSV` (`weights_codec` F32/F16/UNIFORM_F32/ZSTD_F32), write-once sidecars + sidecar/default ZoneMap pruning, 4-axis schema evolution, hierarchical Roaring + `LogicalLanePlan` sharding, and single-object MP4/fMP4 video demuxing.
+  3. [Contract 3: LitData Data Delivery Specification](0001-ldv2/data-delivery-spec.md) — Exact cloud RTT model & true zero-Footer 1-RTT/2-RTT Range Planner (post-coalescing `R`, multi-range-only collapse, 256 KiB striped sparse reads), hybrid span/block shared 8-GPU node cache (`F_OFD_SETLK` ascending `stripe_idx`, trailing 16B `LDCB` footer, `0o700` per-UID isolation), adaptive local I/O, partial-PyTree NUMA `PinnedBatchRing` (`mmap`+`mbind`+`cudaHostRegister` + `reset_for_new_epoch` sync), `BF16`/`FP8` stack-pinned `Py<PyAny>` FFI, embedded Rust `object_store` + PID-checked Rayon/Tokio fork-safety boundary, lossless `compact()` vs `materialize_view()`, physical access profiles, and stage-separated telemetry.
 
 ______________________________________________________________________
 
@@ -27,7 +27,7 @@ Measured on an **8× NVIDIA H200 node (192 vCPUs, local NVMe) against live Cloud
 - **3.2×–612.5× faster local NVMe → H200 reads** than v1 Classic (`_litdata_rs`), **26.5× faster** warm full-row VLM reads than Lance `v2.2` (`16.0 ms` vs `422.7 ms`), and **1.1×–5.3× faster** cold NVMe projected/random reads than Lance `v2.2` via Rayon parallel `pread`.
 - **65×–6,759× less cloud egress** and **9.8×–13.3× lower latency on live Cloudflare R2 column-projection workloads (`C2–C4`)** (`182–206 ms` with warm directory page vs `1,786–2,639 ms` for v1 and `1,101–1,359 ms` for Lance `v2.2`), while matching v1/Vortex within 5% on full-row downloads (`C1`).
 - **59.6× less write/upload amplification** on multi-stage column append via `.col.ld2` sidecars (`4.73 MB` / `0.52 s` on R2 vs `281.9 MB` / `2.26 s` for v1 rewrite and `5.84 s` for Lance `add_columns` on R2).
-- **Lightweight native footprint**: keeping cloud HTTP/2 transport in `obstore` keeps `_litdata_rs` lean (`~3–5 MB` wheel vs `171–425 MB` for `pyarrow`/`vortex`/`lance`), paired with explicit post-fork runtime hygiene (Contract 3, §4.2).
+- **Lightweight self-contained native footprint**: embedding Arrow `object_store` HTTP/2 transport directly inside `_litdata_rs` eliminates Python cloud-FFI overhead while keeping the wheel compact (`~10 MB` vs `171–425 MB` for `pyarrow`/`vortex`/`lance`), paired with PID-checked post-fork Tokio/Rayon runtime hygiene (Contract 3, §4.2).
 
 Legacy v1 chunks remain **100% read-compatible** via magic-byte auto-detection. During in-place dataset migration, **`refs/branches/main` is the atomic LDV2 activation marker** (written before `HEAD`); if a directory contains both `refs/branches/main` and legacy `index.json`, LDV2 takes precedence unless `format="v1"` is passed.
 
@@ -174,16 +174,16 @@ ______________________________________________________________________
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Contract 2: Dataset, Snapshot & Versioning Layer (dataset-snapshot-spec.md)  │
 │   refs/{branches,tags}/* (CAS ptrs, uncached) -> snapshots/v{seq}-{tx32}.ldm │
-│     ├── pages/<blake3_128>.ldm (LDPG, position-independent ~256 KiB, 48B span)│
+│     ├── pages/<blake3_256>.ldm (LDPG, position-independent ~256 KiB, 112B sp)│
 │     ├── sidecars/<ab>/<uuid32>.col.ld2 + sidecar_pages/<layer_name>/         │
-│     ├── selections/<view>/<blake3_128>.lds (LDSV, per-chunk Roaring+weights) │
+│     ├── selections/<view>/<blake3_256>.lds (LDSV, Roaring+compressed weights)│
 │     └── leases/{writers/*.born+.hb, readers/*} + gc/tombstone (2-phase GC)   │
 └───────────────────────────────────────┬──────────────────────────────────────┘
                                         ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Contract 1: Binary File Format (file-format-spec.md)                         │
 │   Immutable .ld2 / .col.ld2: 64B Header (LE version, key_id, chunk_uuid) ->  │
-│   Packed Scalar Groups (64B desc) -> Standalone Column Regions (144B desc,   │
+│   Packed Scalar Groups (80B desc) -> Standalone Column Regions (176B desc,   │
 │   streaming validity | offsets | data | frame_table) -> Canonical TLV Footer │
 │   [+ 32B HMAC-SHA256 FooterAuthTag if encrypted] -> 16B Trailer.             │
 └───────────────────────────────────────┬──────────────────────────────────────┘

@@ -1,7 +1,7 @@
 # Contract 3: LitData Data Delivery Specification
 
 - **Parent RFC:** [RFC 0001: LDV2 Storage & Data-Delivery Engine](../0001-ldv2-storage-engine.md)
-- **Status:** Pre-Implementation Normative Draft
+- **Status:** Wire-Format Freeze Candidate (Rev 10 — Implemented & Verified in Rust `_litdata_rs` + Python)
 
 ______________________________________________________________________
 
@@ -11,18 +11,18 @@ ______________________________________________________________________
 
 S3/R2/GCS `GetObject` supports **one contiguous byte range per HTTP request** (no arbitrary multi-range scatter in a single request). LDV2 never promises 1 HTTP GET for arbitrary sparse projections; instead it defines exact request expectations:
 
-| Scenario                                                                   | Remote Object-Store Requests                                                                                                                                       | Wall-Clock RTTs |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------: |
-| **Cold dataset open (`branch="main"` / `tag=...` / unqualified `ref=`)**   | `GET refs/{branches,tags}/<name>` (parallel 1 RTT if unqualified, uncached) + `GET snapshots/v*.ldm`                                                               |               2 |
-| **Pinned dataset open (`snapshot=...`)**                                   | `GET snapshots/v*.ldm`                                                                                                                                             |               1 |
-| **Cold directory page (~256 KiB, ~590 chunks)**                            | `GET pages/<blake3_128>.ldm` (amortized across chunks in page)                                                                                                     |              +1 |
-| **Warm dir + cold chunk (1 contiguous col/group, e.g. `C3`/`C4`)**         | 1 ranged `GetObject` via `DirSpanEntry.(region_off, region_len)`                                                                                                   |               1 |
-| **Warm dir + cold fixed random rows (`C5b` `clip_emb`, unencrypted)**      | Coalesced ranged `GetObject`s via `region_off + data_rel_off` + `row_stride` (zero Footer; scalar `BOOL` uses `row_idx >> 3`; sparse reads skip 4 MiB stripe CRCs) |    1 (parallel) |
-| **Warm dir + cold varlen/framed/encrypted random rows (`C5a`, enc `C5b`)** | RTT 1: `[region_off .. +data_rel_off]` and/or `frame_table_rel_off` (2 parallel ranges if framed or encrypted and nullable; zero Footer!); RTT 2: touched ranges   |               2 |
-| **Warm dir + cold chunk (`num_coalesced_ranges > 1` & `R >= 0.70`)**       | 1 full-object `GetObject`                                                                                                                                          |               1 |
-| **Warm node-local cache**                                                  | 0 remote requests                                                                                                                                                  |               0 |
+| Scenario                                                                   | Remote Object-Store Requests                                                                                                                                            | Wall-Clock RTTs |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------: |
+| **Cold dataset open (`branch="main"` / `tag=...` / unqualified `ref=`)**   | `GET refs/{branches,tags}/<name>` (parallel 1 RTT if unqualified, uncached) + `GET snapshots/v*.ldm`                                                                    |               2 |
+| **Pinned dataset open (`snapshot=...`)**                                   | `GET snapshots/v*.ldm`                                                                                                                                                  |               1 |
+| **Cold directory page (~256 KiB, ~299 chunks)**                            | `GET pages/<blake3_256>.ldm` (amortized across chunks in page)                                                                                                          |              +1 |
+| **Warm dir + cold chunk (1 contiguous col/group, e.g. `C3`/`C4`)**         | 1 ranged `GetObject` via `DirSpanEntry.(region_off, region_len)` (`read_chunk_columns_zero_footer`, zero Footer!)                                                       |               1 |
+| **Warm dir + cold fixed random rows (`C5b` `clip_emb`, unencrypted)**      | Coalesced ranged `GetObject`s via `region_off + data_rel_off` + `row_stride` (zero Footer; scalar `BOOL` uses `row_idx >> 3`; sparse reads verify touched 256 KiB stripes) |    1 (parallel) |
+| **Warm dir + cold varlen/framed/encrypted random rows (`C5a`, enc `C5b`)** | RTT 1: `[region_off .. +data_rel_off]` and/or `frame_table_rel_off` (zero Footer!); RTT 2: ONLY touched frames or 256 KiB stripes (+ per-stripe CRC32C verification)    |               2 |
+| **Warm dir + cold chunk (`num_coalesced_ranges > 1` & `R >= 0.70`)**       | 1 full-object `GetObject` (verified against `ChunkDirHeader.footer_auth_or_blake3`)                                                                                     |               1 |
+| **Warm node-local cache**                                                  | 0 remote requests                                                                                                                                                       |               0 |
 
-*(Note: `BLOB_REF`/`VIDEO_SEGMENT` columns require `TLV 0x0008` from the `.ld2` Footer [cached after 1 RTT per chunk]; evolved `ColumnGroup` chunks whose `ChunkDirHeader.schema_fingerprint` is absent from `LDSM`'s `group_layouts` map also fall back to 1-RTT Footer. Standalone suffix opens of encrypted chunks fetch `[0..64]` alongside the tail to verify `FooterAuthTag`; warm-dir encrypted reads rely on mandatory `LDSMAuthTag` + per-frame AES-GCM.)*
+*(Note: `BLOB_REF`/`VIDEO_SEGMENT` columns require `TLV 0x0008` from the `.ld2` Footer [cached after 1 RTT per chunk]; wide schemas with `> 64` spans that set `DIR_PAGE_FLAG_OMIT_SPANS` or evolved `ColumnGroup` chunks whose `ChunkDirHeader.schema_fingerprint` is absent from `LDSM`'s `group_layouts_json` map fall back transparently to 1-RTT Footer fetch. Standalone suffix opens of encrypted chunks fetch `[0..64]` alongside the tail to verify `FooterAuthTag`; warm-dir zero-Footer reads verify `LDSMAuthTag` + per-frame AES-GCM + `DirSpanEntry` component CRCs.)*
 
 ### 1.2 Range Planner & Physical-Byte Collapse Ratio (`R`)
 
@@ -40,14 +40,14 @@ ______________________________________________________________________
 ### 2.1 Hybrid Span/Block Policy (Eliminating 25×–390× Block-Rounding Amplification)
 
 - **Uncached mutable control files:** `refs/branches/*`, `refs/tags/*`, `leases/*`, and `gc/*` **MUST NEVER** enter the immutable cache and MUST send `Cache-Control: no-cache`.
-- **Whole-object immutable metadata cache:** `snapshots/*.ldm`, `pages/*.ldm`, `sidecar_pages/*/*.ldm`, and `selections/*/*.lds` are always cached as single exact whole-object entries (independent of `cache_block_size / 4`), keyed by content address (`snapshot_id` or 128-bit `BLAKE3` hash).
+- **Whole-object immutable metadata cache:** `snapshots/*.ldm`, `pages/*.ldm`, `sidecar_pages/*/*.ldm`, and `selections/*/*.lds` are always cached as single exact whole-object entries (independent of `cache_block_size / 4`), keyed by content address (`snapshot_id` or 256-bit `BLAKE3` hash).
 - **Two-tier chunk data caching:**
   1. **Targeted small projections & sparse random slices (`span_len < cache_block_size / 4`):**
      - **Full small-column / group projections** (e.g., `C4` 10 KB scalar group): fetched at their **exact** Range-Planner span (zero 1 MiB rounding amplification!), splitting coalesced multi-span HTTP responses into individual span cache entries keyed by `(namespace_id, object_identity, span_off, span_len)`.
-     - **Sparse random row slices** (e.g., `C5a`/`C5b` 64 random rows): bypass disk block inflation by default (`fetch_exact`) unless multi-epoch cache warming is explicitly enabled.
+     - **Sparse random row slices** (e.g., `C5a`/`C5b` 64 random rows): cached at exact fetched span boundaries (`span:<chunk_uuid>:<start>:<end>`) with trailing 16B `LDCB` integrity verification so repeated random-row reads hit NVMe with zero HTTP requests and self-heal bit-rot cleanly.
   2. **Large sequential / shared multi-GPU scans (`C1`, multi-epoch `C2`/`C3`, `VIDEO_SEGMENT` ranges):**
      - Cached in fixed aligned object blocks (default **`256 KiB`**, configurable to `1–4 MiB` for media-heavy buckets).
-     - `object_identity` MUST include `chunk_uuid` for immutable `.ld2`/`.col.ld2`, `snapshot_id` for snapshots, 128-bit `BLAKE3` hash for `LDPG`/`LDSV` pages, and `(uri_hash, version_id_or_etag)` for external `BLOB_REF`/`VIDEO_SEGMENT` objects so external mutations never return stale blocks.
+     - `object_identity` MUST include `chunk_uuid` for immutable `.ld2`/`.col.ld2`, `snapshot_id` for snapshots, 256-bit `BLAKE3` hash for `LDPG`/`LDSV` pages, and `(uri_hash, version_id_or_etag)` for external `BLOB_REF`/`VIDEO_SEGMENT` objects so external mutations never return stale blocks.
      - **Trailing 16-byte local integrity footer** (`magic[4] = *b"LDCB"`, `ver_flags: u32`, `xxhash3_64: u64` at EOF-16 — NEVER a prepended header!): preserves offset-0 **64B SIMD & 4 KiB `O_DIRECT` alignment** on `mmap`/direct reads while enabling exact per-block NVMe bit-rot detection & single-retry re-fetch independent of `.ld2` frame boundaries. Readers MUST verify `file_size >= 16 && file_size - 16 == expected_len` (and under opt-in `O_DIRECT`, allocate a 4 KiB-rounded bounce buffer so the trailing 16 B footer reads without `EINVAL`).
 
 ### 2.2 Crash-Safe Locking, Pinning, & Multi-Tenant Security
@@ -105,12 +105,12 @@ The `.ld2` storage crate (`rust/litdata-rs/src/ldv2/`) **MUST NOT** depend on CU
 
 ### 4.2 Cloud Transport, Global Rayon, Lease Heartbeat, & `fork()`-Safety Contract
 
-Keeping cloud HTTP/2 range-GETs in Python `obstore` keeps `_litdata_rs` compact (`~3–5 MB` wheel), **but `obstore`'s `tokio` runtime, `_litdata_rs`'s global `rayon` pool (`lanes.rs`, `chunk_reader.rs`, LDV2 `pread`), and a live Rank-0 lease heartbeat thread will deadlock forked child processes if active before `fork()`**:
+Cloud HTTP/2 range-GETs, conditional CAS (`If-Match` / `If-Generation-Match`), and async chunk prefetching (`Ldv2Prefetcher`) live directly inside `_litdata_rs` via **embedded Arrow `object_store` (`rust/litdata-rs/src/ldv2/store.rs`)** paired with a PID-checked Tokio runtime, eliminating Python-side FFI hops while keeping the release wheel self-contained. Because Tokio runtimes, Rayon pools, and live Rank-0 lease heartbeat threads will deadlock forked child processes if shared across POSIX `fork()`:
 
 - **Normative rule:** Under `backend="process"` with POSIX `fork`:
-  1. **All pre-fork parent I/O** (`refs/*`, `snapshots/*`, `pages/*`, `selections/*`, and Rank-0 `leases/readers/*`) MUST use a blocking non-tokio HTTP client (e.g., `urllib3` / `fsspec` sync) or isolate `obstore` inside a one-shot helper; `obstore` initializes **strictly post-fork inside workers**. If `obstore` was already initialized in the parent (e.g., via an earlier `take()`/`diff()`) and a `fork`-mode `DataLoader` is subsequently launched, fail fast with an actionable error directing callers to `spawn`/`forkserver` or `backend="thread"`.
-  2. The Rank-0 `leases="auto"` background heartbeat thread MUST NOT start until after `DataLoader` workers are forked (or MUST be quiesced via `os.register_at_fork(before=..., after_in_parent=..., after_in_child=...)` and never call `obstore`).
-  3. LDV2 Rust parallelism MUST NOT initialize Rayon's global pool pre-fork; instead use a **PID-checked dedicated `rayon::ThreadPool`** lazily constructed post-fork (and keep pre-fork `LogicalLanePlan` / `feistel_permute_batch` setup single-threaded when `fork` start method is active).
+  1. **`Ldv2Store` Tokio runtime (`store.rs`):** Lazily constructs and pins its Tokio runtime to the creating PID; on any post-fork PID change in a child worker, the child transparently creates a fresh isolated Tokio runtime and HTTP connection pool without sharing parent epoll/kqueue file descriptors.
+  2. **PID-checked Rayon pool:** LDV2 Rust parallelism (`reader.rs`, `writer.rs`, `store.rs`) NEVER initializes Rayon's global pool pre-fork; instead it uses a **PID-checked dedicated `rayon::ThreadPool`** lazily constructed per PID.
+  3. **Rank-0 lease heartbeat thread:** The Rank-0 `leases="auto"` background heartbeat thread runs strictly in the rank-0 parent process and is quiesced / detached on `fork()` via `os.register_at_fork(...)` so child workers never inherit locked lease mutexes or duplicate heartbeats.
   4. `backend="thread"` and `multiprocessing` `spawn` / `forkserver` are natively fork-safe with zero restrictions.
 
 ______________________________________________________________________

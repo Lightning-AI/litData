@@ -270,6 +270,8 @@ class V2ChunkSink:
         dek = self._dek_map[self._key_id] if (self._key_id and self._dek_map) else None
         if self._key_id is not None:
             w_opts["key_id"] = self._key_id
+        if self._pytree_spec_json and self._pytree_spec_json != "{}":
+            w_opts["pytree_spec"] = self._pytree_spec_json
 
         store = self._repo._get_store()
         chunk_rel = f"chunks/{chunk_uuid[:2]}/{chunk_uuid}.ld2"

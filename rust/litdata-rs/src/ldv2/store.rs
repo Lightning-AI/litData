@@ -34,8 +34,10 @@ use crate::ldv2::format::{
     FILE_TRAILER_SIZE, FOOTER_AUTH_TAG_SIZE,
 };
 use crate::ldv2::manifest::DirSpanEntry;
-use crate::ldv2::planner::{plan_full_projection, plan_ranges, ByteRange, RangePlannerConfig};
-use crate::ldv2::reader::{ChunkReaderV2, DecodedColumn};
+use crate::ldv2::planner::{
+    plan_full_projection, plan_random_rows_rtt1, plan_ranges, ByteRange, RangePlannerConfig,
+};
+use crate::ldv2::reader::{ChunkReaderV2, DecodedColumn, DirChunkMeta, DirColumnSpec};
 
 #[cfg(feature = "cloud")]
 use std::sync::OnceLock;
@@ -715,7 +717,7 @@ fn shared_memory_store(bucket: &str) -> Arc<object_store::memory::InMemory> {
 }
 
 #[cfg(feature = "cloud")]
-struct CloudObjectStore {
+pub(crate) struct CloudObjectStore {
     normalized_uri: String,
     opts: HashMap<String, String>,
     base_prefix: String,
@@ -1317,9 +1319,132 @@ impl CloudObjectStore {
         })
     }
 
-    /// Reads authoritative bucket server clock by writing & deleting a tiny probe object
-    /// and inspecting its server-assigned `ObjectMeta.last_modified` (zero host clock skew!).
+    /// Parses an RFC 7231 IMF-fixdate HTTP `Date` header (e.g., `Sat, 12 Dec 2026 00:56:00 GMT`)
+    /// into Unix milliseconds without external crates.
+    pub(crate) fn parse_http_date_unix_ms(date: &str) -> Option<i64> {
+        let parts: Vec<&str> = date.split_whitespace().collect();
+        if parts.len() != 6 || parts[5] != "GMT" {
+            return None;
+        }
+        let day: i64 = parts[1].parse().ok()?;
+        let month: i64 = match parts[2] {
+            "Jan" => 1,
+            "Feb" => 2,
+            "Mar" => 3,
+            "Apr" => 4,
+            "May" => 5,
+            "Jun" => 6,
+            "Jul" => 7,
+            "Aug" => 8,
+            "Sep" => 9,
+            "Oct" => 10,
+            "Nov" => 11,
+            "Dec" => 12,
+            _ => return None,
+        };
+        let year: i64 = parts[3].parse().ok()?;
+        let hms: Vec<&str> = parts[4].split(':').collect();
+        if hms.len() != 3 {
+            return None;
+        }
+        let hour: i64 = hms[0].parse().ok()?;
+        let min: i64 = hms[1].parse().ok()?;
+        let sec: i64 = hms[2].parse().ok()?;
+        if !(1..=31).contains(&day)
+            || !(0..=23).contains(&hour)
+            || !(0..=59).contains(&min)
+            || !(0..=60).contains(&sec)
+        {
+            return None;
+        }
+        // Howard Hinnant's civil_from_days inverse (days since 1970-01-01)
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let m_adj = if month > 2 { month - 3 } else { month + 9 };
+        let doy = (153 * m_adj + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+        Some(secs * 1000)
+    }
+
+    fn http_date_endpoint(&self) -> Option<String> {
+        if self.normalized_uri.starts_with("memory://") {
+            return None;
+        }
+        if self.normalized_uri.starts_with("http://") || self.normalized_uri.starts_with("https://")
+        {
+            return Some(self.normalized_uri.clone());
+        }
+        for key in [
+            "endpoint",
+            "aws_endpoint",
+            "aws_endpoint_url",
+            "google_endpoint",
+            "azure_endpoint",
+        ] {
+            if let Some(ep) = self.opts.get(key) {
+                if ep.starts_with("http://") || ep.starts_with("https://") {
+                    return Some(ep.clone());
+                }
+            }
+        }
+        if let Ok(ep) = std::env::var("AWS_ENDPOINT_URL") {
+            if ep.starts_with("http://") || ep.starts_with("https://") {
+                return Some(ep);
+            }
+        }
+        if self.normalized_uri.starts_with("s3://") || self.normalized_uri.starts_with("s3a://") {
+            let region = self
+                .opts
+                .get("region")
+                .or_else(|| self.opts.get("aws_region"))
+                .cloned()
+                .or_else(|| std::env::var("AWS_REGION").ok())
+                .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+                .unwrap_or_else(|| "us-east-1".to_string());
+            return Some(format!("https://s3.{region}.amazonaws.com/"));
+        }
+        if self.normalized_uri.starts_with("gs://") {
+            return Some("https://storage.googleapis.com/".to_string());
+        }
+        if self.normalized_uri.starts_with("az://")
+            || self.normalized_uri.starts_with("abfs://")
+            || self.normalized_uri.starts_with("abfss://")
+        {
+            if let Some(acct) = self
+                .opts
+                .get("account_name")
+                .or_else(|| self.opts.get("azure_storage_account_name"))
+                .cloned()
+                .or_else(|| std::env::var("AZURE_STORAGE_ACCOUNT_NAME").ok())
+            {
+                return Some(format!("https://{acct}.blob.core.windows.net/"));
+            }
+        }
+        None
+    }
+
+    /// Reads authoritative bucket server clock via read-only HTTP `HEAD` `Date` header (Rev 10 D10:
+    /// requires zero write permissions!), falling back to an ephemeral `.clock_probe` object only
+    /// when no HTTP endpoint/Date header is available (e.g., `memory://`).
     fn server_time_unix_ms(&self) -> Ldv2Result<i64> {
+        if let Some(endpoint) = self.http_date_endpoint() {
+            let rt = fork_safe_runtime()?;
+            let head_ms: Option<i64> = rt.block_on(async {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .ok()?;
+                let resp = client.head(&endpoint).send().await.ok()?;
+                let date_val = resp.headers().get("date")?.to_str().ok()?;
+                Self::parse_http_date_unix_ms(date_val)
+            });
+            if let Some(ms) = head_ms {
+                return Ok(ms);
+            }
+        }
         let probe = format!("gc/.clock_probe.{}", uuid_to_hex(&generate_uuid_v4()?));
         self.put(&probe, Vec::new(), true)?;
         struct ProbeCleanup<'a> {
@@ -2116,6 +2241,305 @@ impl Ldv2Store {
             }
         }
         Ok((cols, bytes_fetched, http_reqs))
+    }
+
+    /// Contract 3 §1.2 TRUE Zero-Footer 1-RTT/2-RTT Remote Column Projection (Rev 10 M2/D5):
+    /// Uses `LDPG` `DirChunkMeta` + `DirSpanEntry[]` + `LDSM` `DirColumnSpec[]` directly, fetching
+    /// **zero** `[0..64]` FileHeader bytes and **zero** `.ld2` Footer bytes!
+    /// - Full-column projection (`row_indices == None`): **1 RTT** (column/group data spans only).
+    /// - Random row access on unframed fixed/striped spans: **1 RTT** (exact row slices or span).
+    /// - Random row access on framed/encrypted/varlen spans: **2 RTTs** (RTT 1 = metadata sub-spans
+    ///   from `plan_random_rows_rtt1`, RTT 2 = exact frames/slices from `plan_sparse_random_rows_rtt2`).
+    /// - Full-chunk `NodeCache` hits and full-object collapses enforce `verify_manifest_identity` (M6/D12).
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_chunk_columns_zero_footer(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        meta: &DirChunkMeta,
+        dir_spans: &[DirSpanEntry],
+        col_specs: &[DirColumnSpec],
+        row_indices: Option<&[u32]>,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
+        let col_names: Vec<&str> = col_specs.iter().map(|c| c.name.as_str()).collect();
+        let decode_from_reader = |reader: &ChunkReaderV2| -> Ldv2Result<Vec<DecodedColumn>> {
+            match row_indices {
+                Some(rows) => reader.take_columns_rows(&col_names, rows),
+                None => reader.read_columns(&col_names),
+            }
+        };
+
+        // 1. Fast NVMe NodeCache zero-copy full-chunk hit -> ZERO HTTP requests + M6 identity check!
+        if let Some(cache) = &self.cache {
+            if let Some(reader) =
+                self.try_open_cached_full_chunk(cache, cache_key, key_ring, require_encryption)?
+            {
+                let id_ok = reader
+                    .verify_manifest_identity(&meta.chunk_uuid, &meta.footer_auth_or_blake3)
+                    .is_ok();
+                if id_ok {
+                    match decode_from_reader(&reader) {
+                        Ok(cols) => return Ok((cols, 0, 0)),
+                        Err(Ldv2Error::Corruption(_)) => {
+                            cache.remove_exact(cache_key);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    cache.remove_exact(cache_key);
+                }
+            }
+        }
+
+        let chunk_bytes = meta.chunk_bytes;
+        let planner_cfg = if self.is_local() {
+            RangePlannerConfig::default()
+        } else {
+            RangePlannerConfig::cloud_default()
+        };
+
+        let fetch_full_verified = || -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
+            let (full, _) = self.get_bytes(rel)?;
+            let fetched = full.len() as u64;
+            let reader = ChunkReaderV2::open_bytes_shared_with_options(
+                full.clone(),
+                key_ring,
+                require_encryption,
+            )?;
+            reader.verify_manifest_identity(&meta.chunk_uuid, &meta.footer_auth_or_blake3)?;
+            let cols = decode_from_reader(&reader)?;
+            if let Some(cache) = &self.cache {
+                let _ = cache.put_verified_exact(cache_key, &full);
+            }
+            Ok((cols, fetched, 1))
+        };
+
+        // Collect all DirSpanEntry items needed by `col_specs`
+        let mut needed_spans: Vec<DirSpanEntry> = Vec::with_capacity(col_specs.len() * 2);
+        let mut seen_groups = std::collections::HashSet::<u32>::new();
+        for spec in col_specs {
+            if let Some(gid) = spec.group_id {
+                if seen_groups.insert(gid) {
+                    let gsp = dir_spans
+                        .iter()
+                        .find(|s| s.kind == crate::ldv2::manifest::SPAN_KIND_GROUP && s.id == gid)
+                        .ok_or_else(|| {
+                            Ldv2Error::InvalidFormat(format!(
+                                "DirSpanEntry missing for group_id {gid}"
+                            ))
+                        })?;
+                    needed_spans.push(*gsp);
+                }
+                if let Some(vsp) = dir_spans.iter().find(|s| {
+                    s.kind == crate::ldv2::manifest::SPAN_KIND_COLUMN
+                        && s.id == spec.file_local_column_id
+                        && s.encoding_id == crate::ldv2::format::ENC_PACKED_GROUP_MEMBER as u8
+                }) {
+                    needed_spans.push(*vsp);
+                }
+            } else {
+                let csp = dir_spans
+                    .iter()
+                    .find(|s| {
+                        s.kind == crate::ldv2::manifest::SPAN_KIND_COLUMN
+                            && s.id == spec.file_local_column_id
+                    })
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat(format!(
+                            "DirSpanEntry missing for column_id {}",
+                            spec.file_local_column_id
+                        ))
+                    })?;
+                needed_spans.push(*csp);
+            }
+        }
+
+        let mut bytes_fetched: u64 = 0;
+        let mut http_reqs: usize = 0;
+        let mut segments: Vec<(u64, Bytes)> = Vec::new();
+        let mut unverified_cache_spans: Vec<(String, Bytes)> = Vec::new();
+
+        match row_indices {
+            None => {
+                // Full-column projection: 1 RTT data spans ONLY (zero Header, zero Footer!)
+                let plan = plan_full_projection(&needed_spans, chunk_bytes, planner_cfg);
+                if plan.collapsed_to_full_object {
+                    return fetch_full_verified();
+                }
+                let mut misses: Vec<ByteRange> = Vec::new();
+                let mut uncached_keys: Vec<(ByteRange, String)> = Vec::new();
+                for r in &plan.ranges {
+                    let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
+                    if let Some(cache) = &self.cache {
+                        if let Some(hit) = cache.try_get_exact(&sk)? {
+                            segments.push((r.start, Bytes::from(hit)));
+                            continue;
+                        }
+                    }
+                    misses.push(*r);
+                    uncached_keys.push((*r, sk));
+                }
+                if !misses.is_empty() {
+                    let mplan = plan_ranges(&misses, chunk_bytes, planner_cfg);
+                    if mplan.collapsed_to_full_object {
+                        return fetch_full_verified();
+                    }
+                    http_reqs += mplan.ranges.len();
+                    let bufs = self.get_ranges_bytes(rel, &mplan.ranges)?;
+                    let mut fetched_segs: Vec<(u64, Bytes)> = Vec::with_capacity(bufs.len());
+                    for (r, b) in mplan.ranges.iter().zip(bufs) {
+                        bytes_fetched += b.len() as u64;
+                        fetched_segs.push((r.start, b));
+                    }
+                    for (sr, sk) in &uncached_keys {
+                        for (seg_start, seg_buf) in &fetched_segs {
+                            let seg_end = seg_start.saturating_add(seg_buf.len() as u64);
+                            if *seg_start <= sr.start && sr.end <= seg_end {
+                                let lo = (sr.start - *seg_start) as usize;
+                                let hi = (sr.end - *seg_start) as usize;
+                                unverified_cache_spans.push((sk.clone(), seg_buf.slice(lo..hi)));
+                                break;
+                            }
+                        }
+                    }
+                    segments.extend(fetched_segs);
+                }
+            }
+            Some(rows) => {
+                // Random-row targeted read: 1 RTT for unframed fixed, 2 RTT for framed/varlen/encrypted!
+                let mut rtt1_req: Vec<ByteRange> = Vec::new();
+                let mut needs_rtt2 = false;
+                for sp in &needed_spans {
+                    let (p, n2) = plan_random_rows_rtt1(sp, rows, chunk_bytes, planner_cfg);
+                    rtt1_req.extend(p.ranges);
+                    needs_rtt2 |= n2;
+                }
+                let rtt1_plan = plan_ranges(&rtt1_req, chunk_bytes, planner_cfg);
+                if rtt1_plan.collapsed_to_full_object {
+                    return fetch_full_verified();
+                }
+                if !rtt1_plan.ranges.is_empty() {
+                    let mut misses: Vec<ByteRange> = Vec::new();
+                    let mut uncached_keys: Vec<(ByteRange, String)> = Vec::new();
+                    for r in &rtt1_plan.ranges {
+                        let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
+                        if let Some(cache) = &self.cache {
+                            if let Some(hit) = cache.try_get_exact(&sk)? {
+                                segments.push((r.start, Bytes::from(hit)));
+                                continue;
+                            }
+                        }
+                        misses.push(*r);
+                        uncached_keys.push((*r, sk));
+                    }
+                    if !misses.is_empty() {
+                        let mplan = plan_ranges(&misses, chunk_bytes, planner_cfg);
+                        if mplan.collapsed_to_full_object {
+                            return fetch_full_verified();
+                        }
+                        http_reqs += mplan.ranges.len();
+                        let bufs = self.get_ranges_bytes(rel, &mplan.ranges)?;
+                        let mut fetched_segs: Vec<(u64, Bytes)> = Vec::with_capacity(bufs.len());
+                        for (r, b) in mplan.ranges.iter().zip(bufs) {
+                            bytes_fetched += b.len() as u64;
+                            fetched_segs.push((r.start, b));
+                        }
+                        for (sr, sk) in &uncached_keys {
+                            for (seg_start, seg_buf) in &fetched_segs {
+                                let seg_end = seg_start.saturating_add(seg_buf.len() as u64);
+                                if *seg_start <= sr.start && sr.end <= seg_end {
+                                    let lo = (sr.start - *seg_start) as usize;
+                                    let hi = (sr.end - *seg_start) as usize;
+                                    unverified_cache_spans
+                                        .push((sk.clone(), seg_buf.slice(lo..hi)));
+                                    break;
+                                }
+                            }
+                        }
+                        segments.extend(fetched_segs);
+                    }
+                }
+                if needs_rtt2 {
+                    let meta_reader = ChunkReaderV2::open_from_dir_spans(
+                        meta,
+                        dir_spans,
+                        col_specs,
+                        segments.clone(),
+                        key_ring,
+                        require_encryption,
+                    )?;
+                    let rtt2_req = meta_reader.plan_sparse_random_rows_rtt2(&col_names, rows)?;
+                    let rtt2_plan = plan_ranges(&rtt2_req, chunk_bytes, planner_cfg);
+                    if !rtt2_plan.ranges.is_empty() {
+                        let mut misses: Vec<ByteRange> = Vec::new();
+                        let mut uncached_keys: Vec<(ByteRange, String)> = Vec::new();
+                        for r in &rtt2_plan.ranges {
+                            let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
+                            if let Some(cache) = &self.cache {
+                                if let Some(hit) = cache.try_get_exact(&sk)? {
+                                    segments.push((r.start, Bytes::from(hit)));
+                                    continue;
+                                }
+                            }
+                            misses.push(*r);
+                            uncached_keys.push((*r, sk));
+                        }
+                        if !misses.is_empty() {
+                            http_reqs += misses.len();
+                            let bufs = self.get_ranges_bytes(rel, &misses)?;
+                            for ((_, sk), (r, b)) in
+                                uncached_keys.iter().zip(misses.iter().zip(bufs))
+                            {
+                                bytes_fetched += b.len() as u64;
+                                unverified_cache_spans.push((sk.clone(), b.clone()));
+                                segments.push((r.start, b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let reader = ChunkReaderV2::open_from_dir_spans(
+            meta,
+            dir_spans,
+            col_specs,
+            segments,
+            key_ring,
+            require_encryption,
+        )?;
+        let cols = decode_from_reader(&reader)?;
+        if let Some(cache) = &self.cache {
+            for (sk, buf) in unverified_cache_spans {
+                let _ = cache.put_verified_exact(&sk, &buf);
+            }
+        }
+        Ok((cols, bytes_fetched, http_reqs))
+    }
+
+    /// Opens and verifies a ready `ChunkReaderV2` from `NodeCache` or remote storage,
+    /// optionally enforcing `chunk_uuid` and `footer_auth_or_blake3` identity verification (M6/D12).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_chunk_reader_remote_verified(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+        expected_identity: Option<([u8; 16], [u8; 32])>,
+    ) -> Ldv2Result<ChunkReaderV2> {
+        let reader = self.open_chunk_reader_remote(rel, cache_key, key_ring, require_encryption)?;
+        if let Some((expected_uuid, expected_auth)) = expected_identity {
+            if let Err(e) = reader.verify_manifest_identity(&expected_uuid, &expected_auth) {
+                if let Some(cache) = &self.cache {
+                    cache.remove_exact(cache_key);
+                }
+                return Err(e);
+            }
+        }
+        Ok(reader)
     }
 
     /// Opens and verifies a ready `ChunkReaderV2` from `NodeCache` or remote storage (used by

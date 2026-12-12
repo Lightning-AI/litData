@@ -1,7 +1,7 @@
 # Contract 2: LDV2 Dataset, Snapshot, & Incremental Versioning Specification
 
 - **Parent RFC:** [RFC 0001: LDV2 Storage & Data-Delivery Engine](../0001-ldv2-storage-engine.md)
-- **Status:** Pre-Implementation Normative Draft
+- **Status:** Wire-Format Freeze Candidate (Rev 10 — Implemented & Verified in Rust `_litdata_rs` + Python)
 
 ______________________________________________________________________
 
@@ -9,7 +9,7 @@ ______________________________________________________________________
 
 Every object beneath `dataset_root/` except mutable branch refs (`refs/branches/*`), lease heartbeats, and GC coordination objects is **immutable and write-once**. There is **no duplicate `CURRENT` pointer** (preventing split-brain dual writes): **`refs/branches/main` is the canonical CAS pointer and atomic LDV2 activation marker** (written before `HEAD` on bootstrap; `HEAD` holds canonical JSON `{"format": "ldv2", "format_version": 1, "default_branch": "main"}`).
 
-All UUIDs in filenames use **32-character lowercase hex without hyphens** (`uuid32`), chunk/sidecar directories use a **2-hex-char fanout prefix (`<ab>`)** to avoid POSIX ext4/xfs 500k-file directory bottlenecks, and **all directory/selection pages are position-independent and purely content-addressed by 128-bit `BLAKE3` (`BLAKE3(full_page_file_bytes)[0..16]`)** — no `<tx_id>` or `page_idx` is baked into page paths or headers, enabling true zero-copy CoW edits, empty-page drops, and 3-way merges:
+All UUIDs in filenames use **32-character lowercase hex without hyphens** (`uuid32`), chunk/sidecar directories use a **2-hex-char fanout prefix (`<ab>`)** to avoid POSIX ext4/xfs 500k-file directory bottlenecks, and **all directory/selection pages are position-independent and purely content-addressed by full 256-bit `BLAKE3` (`BLAKE3(full_page_file_bytes)`, 64 lowercase hex chars)** — no `<tx_id>` or `page_idx` is baked into page paths or headers, enabling true zero-copy CoW edits, empty-page drops, and 3-way merges:
 
 ```text
 dataset_root/
@@ -25,15 +25,15 @@ dataset_root/
 │   ├── v00000001-<tx_id_hex32>.ldm                        # Immutable binary TLV root (magic "LDSM")
 │   └── v00000002-<tx_id_hex32>.ldm                        # Full 128-bit tx_id prevents cross-branch/orphan collisions
 ├── pages/
-│   └── <blake3_128_hex32>.ldm                             # Position-independent base dir page ("LDPG", ~256 KiB)
+│   └── <blake3_256_hex64>.ldm                             # Position-independent base dir page ("LDPG", ~256 KiB)
 ├── chunks/
 │   └── <ab>/<chunk_uuid32>.ld2                            # Immutable base chunks
 ├── sidecars/
 │   └── <ab>/<sidecar_uuid32>.col.ld2                      # Write-once sidecars (CSPRNG uuid32; shareable across layers!)
 ├── sidecar_pages/
-│   └── <layer_name>/<blake3_128_hex32>.ldm                # Position-independent sidecar dir page ("LDPG")
+│   └── <layer_name>/<blake3_256_hex64>.ldm                # Position-independent sidecar dir page ("LDPG")
 ├── selections/
-│   └── <view_name>/<blake3_128_hex32>.lds                 # Position-independent per-chunk Roaring page ("LDSV")
+│   └── <view_name>/<blake3_256_hex64>.lds                 # Position-independent per-chunk Roaring page ("LDSV")
 ├── leases/
 │   ├── writers/
 │   │   ├── <tx_id_hex32>.born                             # Write-once birth marker (immutable server LastModified!)
@@ -151,7 +151,7 @@ ______________________________________________________________________
 
 ## 4. Normative Binary Schemas: `LDSM`, `LDPG`, & `LDSV`
 
-All page hashes across `LDSM` are **`BLAKE3(full_page_file_bytes)[0..16]`** (128-bit content address).
+All page hashes across `LDSM` are full 256-bit **`BLAKE3(full_page_file_bytes)`** (`[u8; 32]`, 64-char hex content address; `[0u8; 32]` sentinel denotes an empty/absent page).
 
 ### 4.1 Level 1 — Immutable Snapshot Root (`snapshots/v*.ldm`, magic `LDSM`)
 
@@ -161,102 +161,131 @@ pub struct LdsmHeader {
     pub magic: [u8; 4],        // 0..4   = *b"LDSM"
     pub format_major: u16,     // 4..6   = 1 (LE)
     pub format_minor: u16,     // 6..8   = 0 (LE)
-    pub min_reader_ver: u16,   // 8..10  = 1
-    pub flags: u16,            // 10..12 = bit 0: HAS_LDSM_AUTH_TAG (MANDATORY if any chunk is encrypted!)
+    pub min_reader_ver: u16,   // 8..10  = packed (major << 8) | minor (0x0100 for v1.0)
+    pub flags: u16,            // 10..12 = bits 0..8 INCOMPAT (bit 0: HAS_LDSM_AUTH_TAG, MANDATORY if encrypted),
+                               //          bits 8..16 COMPAT (unknown compat bits ignored on v1.1+)
     pub key_id: u32,           // 12..16 = 0 iff HAS_LDSM_AUTH_TAG == 0
     pub tlv_count: u32,        // 16..20 = number of sorted canonical TLV records following
     pub payload_len: u32,      // 20..24 = byte length of TLV stream (<= 64 MiB)
     pub payload_crc32c: u32,   // 24..28 = CRC32C of TLV payload bytes [64 .. 64 + payload_len]
     pub tx_id: [u8; 16],       // 28..44 = CSPRNG transaction ID (enables verify-before-parse LDSMAuthTag!)
-    pub reserved: [u8; 16],    // 44..60 = must be 0
+    pub reserved: [u8; 16],    // 44..60 = must be 0 in v1.0; ignored on v1.1+ when min_reader_ver <= 0x0100
     pub header_crc32c: u32,    // 60..64 = CRC32C of bytes [0..60]
 }
 // size_of::<LdsmHeader>() == 64
 ```
 
 - **Verify-before-parse Merkle Tree Authentication (`HAS_LDSM_AUTH_TAG = 1`):**
-  - **Mandatory when encrypted:** MUST be `1` whenever any chunk in the snapshot is encrypted; readers configured with `require_encryption=True` (defaulting `True` when a dataset DEK is configured, so a process-wide DEK ring does not block reading public unencrypted datasets) MUST reject `HAS_LDSM_AUTH_TAG == 0`. *(Threat-model note: `LDSMAuthTag` authenticates the snapshot tree against tampering, chunk swaps, and plaintext downgrades; preventing a compromised bucket writer from rolling back plaintext `refs/branches/*` JSON requires pinning `snapshot_id` externally or in a catalog.)*
+  - **Mandatory when encrypted:** MUST be `1` whenever any chunk in the snapshot is encrypted; readers configured with `require_encryption=True` (defaulting `True` when a dataset DEK is configured, so a process-wide DEK ring does not block reading public unencrypted datasets) MUST reject `HAS_LDSM_AUTH_TAG == 0`. *(Threat-model note: `LDSMAuthTag` authenticates the full Merkle snapshot tree (`LDSM -> BLAKE3-256 LDPG/LDSV -> ChunkDirHeader.footer_auth_or_blake3 -> .ld2 Footer`) against tampering, chunk swaps, and plaintext downgrades; preventing a compromised bucket writer from rolling back plaintext `refs/branches/*` JSON requires pinning `snapshot_id` externally or in a catalog.)*
   - Appends a 32-byte `LDSMAuthTag = HMAC-SHA256(manifest_mac_key, LdsmHeader[0..60] || payload)` where `manifest_mac_key = HKDF-SHA256(DEK[key_id], salt = LdsmHeader.tx_id, info = b"ldv2-ldsm-mac-v1")[0..32]`. Because `tx_id` sits in `LdsmHeader[28..44]`, readers verify `LDSMAuthTag` in constant time **before parsing a single TLV byte**.
 - **Canonical `LDSM` TLV Payload (length-prefixed LE strings `u32 + utf8`, 8B-aligned TLVs):**
-  - `TLV 0x0001 SNAPSHOT_META`: `snapshot_id`, `seq: u64`, `parent_count: u8` (`0..=2`), `parent_snapshot_ids[]`, `has_rollback_of: u8`, optional `rollback_of_snapshot_id`, `created_at_unix_ms: u64`, `total_rows: u64`, `total_chunks: u64`, `next_column_id: u32`.
-  - `TLV 0x0002 LOGICAL_SCHEMA`: `col_count: u32`, per-column `{column_uuid: [u8; 16], logical_column_id: u32, name, logical_type_id: u16, elem_dtype_id: u16, flags: u16 (nullable, tombstoned, has_default), list_depth: u8, ndim: u8, shape: u32[ndim] (0 = dynamic for VAR_TENSOR), default_value_bytes}`, `group_layouts` JSON keyed by `schema_fingerprint` (maps each base/sidecar `schema_fingerprint` to `group_id -> [(file_local_column_id, group_field_off, physical_elem_dtype_id, byte_width)]` — storing `elem_dtype_id` for packed small `FIXED_TENSOR`s so widened `f16`/`bf16` tensors decode unambiguously without Footer fetches), authoritative `PYTREE_SPEC` JSON (referencing columns by `column_uuid`).
+  - `TLV 0x0001 SNAPSHOT_META`: `snapshot_id`, `seq: u64`, `parent_count: u8` (`0..=2`), `parent_snapshot_ids[]`, `has_rollback_of: u8`, optional `rollback_of_snapshot_id`, `created_at_unix_ms: u64`, `total_rows: u64`, `total_chunks: u64`, `next_column_id: u32`, `total_base_bytes: u64` (enabling O(1) `Snapshot.total_bytes` without fetching `LDPG` pages!).
+  - `TLV 0x0002 LOGICAL_SCHEMA`: `col_count: u32`, per-column `{column_uuid: [u8; 16], logical_column_id: u32, name, logical_type_id: u16, elem_dtype_id: u16, flags: u16 (nullable, tombstoned, has_default), list_depth: u8, ndim: u8, shape: u32[ndim] (0 = dynamic for VAR_TENSOR), default_value_bytes}`, `group_layouts_json` keyed by `schema_fingerprint` (maps each base/sidecar `schema_fingerprint` to `group_id -> [(file_local_column_id, group_field_off, physical_elem_dtype_id, byte_width)]` — enabling true zero-Footer 1-RTT/2-RTT reads even across `cast_columns` widening!), authoritative `PYTREE_SPEC` JSON (binding `column_uuid`s so `rename_columns` preserves PyTree decoding).
   - `TLV 0x0003 COLUMN_RESOLUTION_TABLE`: `count: u32`, `{logical_column_id: u32, layer_id: u32, file_local_column_id: u32, flags: u16 (bit 0: FALLBACK_TO_BASE), fallback_layer_id: u32, fallback_file_local_column_id: u32}` (`layer_id == 0` = base chunks).
-  - `TLV 0x0004 BASE_PAGE_TABLE`: `num_pages: u32`, `page_row_prefix: u64[num_pages + 1]`, `page_hashes: [u8; 16][num_pages]` -> `pages/<hash32>.ldm`.
-  - `TLV 0x0005 SIDECAR_LAYERS`: `count: u32`, per-layer `{layer_id: u32, layer_name, base_snapshot_id, sidecar_page_hashes: [u8; 16][num_pages]}` (`[0u8; 16]` sentinel = no sidecar chunks on page `i`).
-  - `TLV 0x0006 SELECTION_VIEWS`: `count: u32`, per-view `{view_name, parent_view (lineage metadata only; views are pre-materialized), total_selected_rows: u64, predicate_desc, view_page_hashes: [u8; 16][num_pages]}` (`[0u8; 16]` sentinel = 0 surviving rows on page `i`).
+  - `TLV 0x0004 BASE_PAGE_TABLE`: `num_pages: u32`, `page_row_prefix: u64[num_pages + 1]`, `page_chunk_prefix: u64[num_pages + 1]` (O(log P) chunk-index lookup), `page_hashes: [u8; 32][num_pages]` -> `pages/<blake3_256_hex64>.ldm`.
+  - `TLV 0x0005 SIDECAR_LAYERS`: `count: u32`, per-layer `{layer_id: u32, layer_name, base_snapshot_id, total_bytes: u64, sidecar_page_hashes: [u8; 32][num_pages]}` (`[0u8; 32]` sentinel = no sidecar chunks on page `i`).
+  - `TLV 0x0006 SELECTION_VIEWS`: `count: u32`, per-view `{view_name, parent_view (lineage metadata only; views are pre-materialized), total_selected_rows: u64, predicate_desc, view_page_hashes: [u8; 32][num_pages], view_page_row_prefix: u64[num_pages + 1], view_page_weight_prefix: f64[num_pages + 1]}` (`[0u8; 32]` sentinel = 0 surviving rows on page `i`; prefixes enable O(log P) `Snapshot.take(..., view=...)` and O(log P) hierarchical weighted sampling!).
   - `TLV 0x0007 STORAGE_NAMESPACES`: `count: u32`, `{ns_id: u32, uri_prefix, credential_scope}`.
   - `TLV 0x0008 COMMIT_META` (optional, `TLV_REQUIRED = 0`): `message` (UTF-8 `<= 4 KiB`), `author` (UTF-8 `<= 256 B`), `metadata_count: u32` (`<= 64`) of `(key, value)` UTF-8 pairs (surfaces in `repo.log()` & `litdata log`).
 
 ### 4.2 Level 2 — Position-Independent Directory Pages (`pages/*.ldm` & `sidecar_pages/*.ldm`, magic `LDPG`)
 
 Dynamic page sizing targets **`~256 KiB` (`262,144 B`, `MAX_DIR_PAGE_BYTES = 16 MiB`)**:
-`chunks_per_page = clamp((262_144 - 76) / (chunk_entry_bytes + 4), min=1, max=1000)` (accounting for exact 76 B overhead: 64 B header + 4 B extra offset + 4 B align8 pad + 4 B trailing `page_crc32c`).
+`chunks_per_page = clamp((262_144 - 76) / (chunk_entry_bytes + 4), min=1, max=1000)` (accounting for exact 76 B overhead: 64 B header + 4 B extra offset + 4 B align8 pad + 4 B trailing `page_crc32c`). Wide schemas with `> 64` spans per chunk automatically set `DIR_PAGE_FLAG_OMIT_SPANS` (`bit 1`) so directory pages remain compact while readers fall back transparently to 1-RTT chunk Footer fetches.
 
 ```rust
 #[repr(C)]
 pub struct DirPageHeader {
     pub magic: [u8; 4],           // 0..4   = *b"LDPG"
-    pub version: u16,             // 4..6   = 1 (LE)
-    pub flags: u16,               // 6..8   = bit 0: IS_SIDECAR_PAGE
-    pub reserved0: u32,           // 8..12  = must be 0 (NO baked page_idx -> position-independent!)
+    pub format_major: u16,        // 4..6   = 1 (LE)
+    pub format_minor: u16,        // 6..8   = 0 (LE)
+    pub min_reader_ver: u16,      // 8..10  = packed (major << 8) | minor (0x0100 for v1.0)
+    pub flags: u16,               // 10..12 = bits 0..8 INCOMPAT (bit 0: IS_SIDECAR_PAGE, bit 1: OMIT_SPANS),
+                                  //          bits 8..16 COMPAT
     pub chunk_count: u32,         // 12..16 = base chunk slots in this page (including absent slots if sidecar)
     pub total_rows: u64,          // 16..24 = sum of num_rows across present chunks in page
     pub entry_offsets_off: u64,   // 24..32 = 64 (start of u32[chunk_count + 1] offsets RELATIVE TO entries_off)
-    pub entries_off: u64,         // 32..40 = 8B-aligned start of ChunkDirHeader / SidecarChunkDirHeader stream (any inter-gap pad MUST be 0x00, verified by readers for deterministic BLAKE3 hashes!)
-    pub reserved1: [u8; 20],      // 40..60 = must be 0
+    pub entries_off: u64,         // 32..40 = 8B-aligned start of ChunkDirHeader / SidecarChunkDirHeader stream
+    pub trailing_tlv_off: u64,    // 40..48 = 0 in v1.0 (optional trailing TLV extension offset for v1.1+)
+    pub reserved1: [u8; 12],      // 48..60 = must be 0 in v1.0
     pub header_crc32c: u32,       // 60..64 = CRC32C of [0..60] (trailing u32 page_crc32c = CRC32C([0..EOF-4]))
 }
 // size_of::<DirPageHeader>() == 64
 
 #[repr(C)]
-pub struct ChunkDirHeader {       // 56 bytes — used when IS_SIDECAR_PAGE == 0
-    pub chunk_uuid: [u8; 16],     // 0..16  = base chunk: chunks/<ab>/<uuid32>.ld2
-    pub schema_fingerprint: u64,  // 16..24 = .ld2 FooterHeader.schema_fingerprint (detects evolved ColumnGroups!)
-    pub chunk_bytes: u64,         // 24..32 = exact .ld2 byte size (for Range Planner R ratio)
-    pub footer_off: u64,          // 32..40 = direct footer byte offset
-    pub num_rows: u32,            // 40..44 = exact row count in chunk
-    pub key_id: u32,              // 44..48 = encryption key ID (0 if unencrypted)
-    pub footer_len: u32,          // 48..52 = footer byte length
-    pub span_count: u16,          // 52..54 = number of DirSpanEntry records following
-    pub zone_map_count: u16,      // 54..56 = number of ZoneMapEntry records following spans
+pub struct ChunkDirHeader {       // 104 bytes — used when IS_SIDECAR_PAGE == 0
+    pub chunk_uuid: [u8; 16],            // 0..16   = base chunk: chunks/<ab>/<uuid32>.ld2
+    pub footer_auth_or_blake3: [u8; 32], // 16..48  = FooterAuthTag (if encrypted) or BLAKE3-256(Footer) (if plain)
+    pub schema_fingerprint: u64,         // 48..56  = .ld2 FooterHeader.schema_fingerprint
+    pub chunk_bytes: u64,                // 56..64  = exact .ld2 byte size (for Range Planner R ratio)
+    pub footer_off: u64,                 // 64..72  = direct footer byte offset
+    pub num_rows: u32,                   // 72..76  = exact row count in chunk
+    pub key_id: u32,                     // 76..80  = encryption key ID (0 if unencrypted)
+    pub footer_len: u32,                 // 80..84  = footer byte length
+    pub footer_crc32c: u32,              // 84..88  = footer CRC32C
+    pub span_count: u32,                 // 88..92  = number of DirSpanEntry records following (0 if OMIT_SPANS)
+    pub zone_map_count: u32,             // 92..96  = number of ZoneMapEntry records following spans
+    pub format_major: u16,               // 96..98  = chunk FileHeader.format_major (for zero-Footer AEAD AAD!)
+    pub file_flags: u16,                 // 98..100 = chunk FileHeader.flags
+    pub reserved: u32,                   // 100..104 = must be 0 in v1.0
 }
-// size_of::<ChunkDirHeader>() == 56
+// size_of::<ChunkDirHeader>() == 104
 
 #[repr(C)]
-pub struct SidecarChunkDirHeader { // 72 bytes — used when IS_SIDECAR_PAGE == 1
-    pub sidecar_uuid: [u8; 16],    // 0..16  = sidecar: sidecars/<ab>/<sidecar_uuid32>.col.ld2
-    pub base_chunk_uuid: [u8; 16], // 16..32 = exact bound base chunk UUID (verified on EVERY read & repo.diff!)
-    pub schema_fingerprint: u64,   // 32..40 = sidecar .col.ld2 FooterHeader.schema_fingerprint
-    pub chunk_bytes: u64,          // 40..48 = exact .col.ld2 byte size
-    pub footer_off: u64,           // 48..56 = direct footer byte offset
-    pub num_rows: u32,             // 56..60 = exact row count (MUST equal base.num_rows)
-    pub key_id: u32,               // 60..64 = encryption key ID (0 if unencrypted)
-    pub footer_len: u32,           // 64..68 = footer byte length
-    pub span_count: u16,           // 68..70 = number of DirSpanEntry records following
-    pub zone_map_count: u16,       // 70..72 = number of ZoneMapEntry records following spans
+pub struct SidecarChunkDirHeader { // 120 bytes — used when IS_SIDECAR_PAGE == 1
+    pub sidecar_uuid: [u8; 16],          // 0..16   = sidecar: sidecars/<ab>/<sidecar_uuid32>.col.ld2
+    pub base_chunk_uuid: [u8; 16],       // 16..32  = exact bound base chunk UUID (verified on EVERY read & repo.diff!)
+    pub footer_auth_or_blake3: [u8; 32], // 32..64  = FooterAuthTag (if encrypted) or BLAKE3-256(Footer) (if plain)
+    pub schema_fingerprint: u64,         // 64..72  = sidecar .col.ld2 FooterHeader.schema_fingerprint
+    pub chunk_bytes: u64,                // 72..80  = exact .col.ld2 byte size
+    pub footer_off: u64,                 // 80..88  = direct footer byte offset
+    pub num_rows: u32,                   // 88..92  = exact row count (MUST equal base.num_rows)
+    pub key_id: u32,                     // 92..96  = encryption key ID (0 if unencrypted)
+    pub footer_len: u32,                 // 96..100 = footer byte length
+    pub footer_crc32c: u32,              // 100..104 = footer CRC32C
+    pub span_count: u32,                 // 104..108 = number of DirSpanEntry records following (0 if OMIT_SPANS)
+    pub zone_map_count: u32,             // 108..112 = number of ZoneMapEntry records following spans
+    pub format_major: u16,               // 112..114 = chunk FileHeader.format_major
+    pub file_flags: u16,                 // 114..116 = chunk FileHeader.flags
+    pub reserved: u32,                   // 116..120 = must be 0 in v1.0
 }
-// size_of::<SidecarChunkDirHeader>() == 72
+// size_of::<SidecarChunkDirHeader>() == 120
 
 #[repr(C)]
-pub struct DirSpanEntry {         // 48 bytes — u64 relative offsets (>4 GiB safe!) + widening/BITPACK/group-safe!
-    pub id: u32,                  // 0..4   = file-local column_id (kind=0) or group_id (kind=1)
-    pub kind: u8,                 // 4..5   = 0 = COLUMN, 1 = GROUP
-    pub codec_id: u8,             // 5..6   = 0=NONE, 1=BITPACK, 2=LZ4, 3=ZSTD
-    pub codec_param: u8,          // 6..7   = exact codec_param (enables unframed BITPACK stride!)
-    pub reserved0: u8,            // 7..8   = must be 0
-    pub flags: u16,               // 8..10  = bit 0: NULLABLE, bit 1: ENCRYPTED, bit 2: HAS_FRAME_TABLE,
-                                  //          bit 3: HAS_GLOBAL_OFFSETS, bit 4: HAS_STRIPE_CRCS
+pub struct DirSpanEntry {         // 112 bytes — complete self-contained zero-Footer metadata + component CRCs!
+    pub id: u32,                  // 0..4     = file-local column_id (kind=0) or group_id (kind=1)
+    pub kind: u8,                 // 4..5     = 0 = COLUMN, 1 = GROUP
+    pub codec_id: u8,             // 5..6     = 0=NONE, 1=BITPACK, 2=LZ4, 3=ZSTD, 255=ADAPTIVE
+    pub codec_param: u8,          // 6..7     = exact codec_param (enables unframed BITPACK stride!)
+    pub stripe_shift: u8,         // 7..8     = 0 (inline CRC in frame_table_crc32c) or 12..=26 (default 18 = 256 KiB)
+    pub flags: u16,               // 8..10    = bits 0..8 INCOMPAT (bit 0: NULLABLE, bit 1: ENCRYPTED,
+                                  //            bit 2: HAS_FRAME_TABLE, bit 3: HAS_GLOBAL_OFFSETS,
+                                  //            bit 4: HAS_STRIPE_CRCS, bit 5: ALIGN_4K), bits 8..16 COMPAT
     pub physical_elem_dtype_id: u16, // 10..12 = stored logical_type_id (scalar) or elem_dtype_id (tensor)
-    pub row_stride: u32,          // 12..16 = exact bytes/row for GROUP, FIXED_WIDTH, or unframed BITPACK (0 if varlen/1-bit BOOL)
-    pub region_off: u64,          // 16..24 = contiguous region start
-    pub region_len: u64,          // 24..32 = contiguous region length
-    pub data_rel_off: u64,        // 32..40 = data_off - region_off (1-RTT fixed seek; [0..data_rel_off] encloses validity+offsets!)
-    pub frame_table_rel_off: u64, // 40..48 = frame_table_off - region_off if HAS_FRAME_TABLE|HAS_STRIPE_CRCS, else 0 (no collision!)
+    pub encoding_id: u8,          // 12..13   = exact ColumnDescriptor.encoding_id
+    pub list_depth: u8,           // 13..14   = exact ColumnDescriptor.list_depth
+    pub shape_ndim: u8,           // 14..15   = exact ColumnDescriptor.shape_ndim
+    pub reserved0: u8,            // 15..16   = must be 0 in v1.0
+    pub row_stride: u32,          // 16..20   = exact bytes/row for GROUP, FIXED_WIDTH, or unframed BITPACK
+    pub null_count: u32,          // 20..24   = exact count of NULL rows in this chunk
+    pub region_off: u64,          // 24..32   = contiguous region start
+    pub region_len: u64,          // 32..40   = contiguous region length
+    pub offsets_rel_off: u64,     // 40..48   = offsets_off - region_off (0 if none)
+    pub offsets_len: u64,         // 48..56   = exact stored global offsets length (0 if none)
+    pub data_rel_off: u64,        // 56..64   = data_off - region_off
+    pub data_len: u64,            // 64..72   = exact stored data payload length
+    pub frame_table_rel_off: u64, // 72..80   = frame_table_off - region_off if HAS_FRAME_TABLE|HAS_STRIPE_CRCS
+    pub total_elements: u64,      // 80..88   = exact total scalar/tensor elements (O(1) TokensLoader sizing!)
+    pub uncompressed_bytes: u64,  // 88..96   = exact uncompressed payload bytes
+    pub validity_crc32c: u32,     // 96..100  = CRC32C of stored validity bitmap (verified on zero-Footer reads!)
+    pub offsets_crc32c: u32,      // 100..104 = CRC32C of stored global offsets (verified on zero-Footer reads!)
+    pub frame_table_crc32c: u32,  // 104..108 = CRC32C of frame_table / stripe CRCs (or inline data CRC if shift==0)
+    pub frame_count: u32,         // 108..112 = number of FrameDescriptors or stripe CRC entries
 }
-// size_of::<DirSpanEntry>() == 48
+// size_of::<DirSpanEntry>() == 112
 
 #[repr(C)]
-pub struct ZoneMapEntry {         // 24 bytes — safe under zero-rewrite dtype widening & NaNs!
+pub struct ZoneMapEntry {         // 24 bytes — safe under zero-rewrite dtype widening, FP8, & NaNs!
     pub column_id: u32,           // 0..4   = file-local column_id
     pub physical_type_id: u16,    // 4..6   = stored logical_type_id
     pub flags: u16,               // 6..8   = bit 0: HAS_NULLS, bit 1: ALL_NULL, bit 2: HAS_NAN
@@ -266,10 +295,10 @@ pub struct ZoneMapEntry {         // 24 bytes — safe under zero-rewrite dtype 
 // size_of::<ZoneMapEntry>() == 24
 ```
 
-- **Exact verified byte math (9-col VLM schema: 6 spans × 48 B + 4 zone maps × 24 B + 56 B `ChunkDirHeader` = `440 B/chunk`):**
-  - `chunks_per_page = 590` -> exact page size = **`262,036 B` (`255.9 KiB`)** `<= 262,144 B`.
-  - At **500,000 chunks** (`848` pages): `BASE_PAGE_TABLE` = `849×8 + 848×16 = 20,360 B` (`19.9 KiB`) + `~3 KiB` schema/registries = **`~22.9 KiB`**.
-- **Sidecar Directory Pages (`IS_SIDECAR_PAGE = 1`):** `chunk_count = base_chunk_count`; `entry_offsets: u32[base_chunk_count + 1]` gives O(1) slot lookup where absent slot `j` has `entry_offsets[j] == entry_offsets[j+1]` (zero popcount, zero 404 storms!). Present slots store `SidecarChunkDirHeader`, and readers MUST assert `sidecar.base_chunk_uuid == base.chunk_uuid && sidecar.num_rows == base.num_rows` before reading.
+- **Exact verified byte math (9-col VLM schema: 6 spans × 112 B + 4 zone maps × 24 B + 104 B `ChunkDirHeader` = `872 B/chunk`):**
+  - `chunks_per_page = 299` -> exact page size = **`261,996 B` (`255.9 KiB`)** `<= 262,144 B`.
+  - At **500,000 chunks** (`1,673` pages): `BASE_PAGE_TABLE` = `1,674×16 + 1,673×32 = 80,320 B` (`78.4 KiB`) + `~3 KiB` schema/registries = **`~81.4 KiB`** (single HTTP GET!).
+- **Sidecar Directory Pages (`IS_SIDECAR_PAGE = 1`):** `chunk_count = base_chunk_count`; `entry_offsets: u32[base_chunk_count + 1]` gives O(1) slot lookup where absent slot `j` has `entry_offsets[j] == entry_offsets[j+1]` (zero popcount, zero 404 storms!). Present slots store `SidecarChunkDirHeader`, and readers MUST assert `sidecar.base_chunk_uuid == base.chunk_uuid && sidecar.num_rows == base.num_rows` before reading. ZoneMaps in sidecar directory pages are evaluated alongside base ZoneMaps and `default_value_bytes` synthetic ZoneMaps during `create_view()` pruning!
 
 ______________________________________________________________________
 
@@ -309,14 +338,17 @@ ______________________________________________________________________
 #[repr(C)]
 pub struct LdsvHeader {
     pub magic: [u8; 4],            // 0..4   = *b"LDSV"
-    pub version: u16,              // 4..6   = 1 (LE)
-    pub flags: u16,                // 6..8   = bit 0: HAS_WEIGHTS
-    pub chunk_count: u32,          // 8..12  = number of non-empty ChunkSelEntry records (chunk_surviving_rows > 0)
-    pub reserved0: u32,            // 12..16 = must be 0 (position-independent!)
+    pub format_major: u16,         // 4..6   = 1 (LE)
+    pub format_minor: u16,         // 6..8   = 0 (LE)
+    pub min_reader_ver: u16,       // 8..10  = packed (major << 8) | minor (0x0100 for v1.0)
+    pub flags: u16,                // 10..12 = bits 0..8 INCOMPAT (bit 0: HAS_WEIGHTS), bits 8..16 COMPAT
+    pub chunk_count: u32,          // 12..16 = number of non-empty ChunkSelEntry records (chunk_surviving_rows > 0)
     pub total_selected_rows: u64,  // 16..24 = sum of chunk_surviving_rows
     pub entries_off: u64,          // 24..32 = 64
-    pub total_weight_sum: f64,     // 32..40 = finite >= 0.0
-    pub reserved1: [u8; 20],       // 40..60 = must be 0
+    pub total_weight_sum: f64,     // 32..40 = finite >= 0.0 (MUST match sum(chunk_weight_sum) within FP tolerance!)
+    pub trailing_tlv_off: u64,     // 40..48 = 0 in v1.0 (optional trailing TLV extension offset for v1.1+)
+    pub weights_codec: u8,         // 48..49 = 0=F32, 1=F16, 2=UNIFORM_F32 (4B/chunk), 3=ZSTD_F32
+    pub reserved1: [u8; 11],       // 49..60 = must be 0 in v1.0
     pub header_crc32c: u32,        // 60..64 = CRC32C([0..60]) (trailing u32 page_crc32c = CRC32C([0..EOF-4]))
 }
 // size_of::<LdsvHeader>() == 64
@@ -328,12 +360,14 @@ pub struct ChunkSelEntry {
     pub bitmap_len: u32,           // 20..24 = exact portable 32-bit Roaring byte length (bounds-checked!)
     pub chunk_weight_sum: f64,     // 24..32 = finite >= 0.0
     pub bitmap_off: u64,           // 32..40 = file offset of portable 32-bit Roaring bitmap (>4 GiB safe!)
-    pub weights_off: u64,          // 40..48 = 4B-aligned offset of f32[chunk_surviving_rows] (0 if !HAS_WEIGHTS; weights_off % 4 == 0, 0-padded after bitmap; all finite >= 0.0)
+    pub weights_off: u64,          // 40..48 = 4B-aligned offset of encoded weights payload (0 if !HAS_WEIGHTS)
+    pub weights_len: u32,          // 48..52 = exact encoded byte length of weights payload (4B for UNIFORM_F32, etc.)
+    pub reserved: u32,             // 52..56 = must be 0 in v1.0
 }
-// size_of::<ChunkSelEntry>() == 48
+// size_of::<ChunkSelEntry>() == 56
 ```
 
-- **Pre-materialized views, anti-DoS validation, & zero-row omission:** Child views (`parent_view` set) are strictly **pre-materialized** at creation time (`parent_view` is lineage metadata only). Readers MUST enforce `page_len <= MAX_LDSV_PAGE_BYTES` (`64 MiB`, accommodating `f32` weights on high-row-count scalar pages), unique `chunk_uuid`s, non-overlapping checked bounds on all `[bitmap_off .. +bitmap_len)` and `[weights_off .. +chunk_surviving_rows*4)` spans, and per-chunk Roaring invariants (`bitmap.len() == chunk_surviving_rows` and `bitmap.max() < base_chunk.num_rows`) before slicing. Chunks with `0` surviving rows are omitted from `ChunkSelEntry[]` (joined by `chunk_uuid`), and pages where every chunk has `0` surviving rows use the `[0u8; 16]` sentinel in `LDSM` (ensuring `feistel_permute` never receives `n == 0`).
+- **Pre-materialized views, anti-DoS validation, & zero-row omission:** Child views (`parent_view` set) are strictly **pre-materialized** at creation time (`parent_view` is lineage metadata only). Readers MUST enforce `page_len <= MAX_LDSV_PAGE_BYTES` (`64 MiB`, accommodating `f32` weights on high-row-count scalar pages), unique `chunk_uuid`s, non-overlapping checked bounds on all `[bitmap_off .. +bitmap_len)` and `[weights_off .. +weights_len)` spans, exact verification of `total_weight_sum` against `sum(chunk_weight_sum)` (rejecting forged weight sums), and per-chunk Roaring invariants (`bitmap.len() == chunk_surviving_rows` and `bitmap.max() < base_chunk.num_rows`) before slicing. Chunks with `0` surviving rows are omitted from `ChunkSelEntry[]` (joined by `chunk_uuid`), and pages where every chunk has `0` surviving rows use the `[0u8; 32]` sentinel in `LDSM` (ensuring `feistel_permute` never receives `n == 0`).
 - **Locality-preserving `LogicalLanePlan` sharding (aligning with `elastic.py` + `lanes.rs`):** Surviving chunks are assigned to logical lanes weighted by `chunk_surviving_rows`, and **`feistel_permute` runs within each chunk's surviving set** `0 .. chunk_surviving_rows` -> Roaring `select(local_k)` — preserving sequential chunk I/O, node-cache locality, and `R >= 0.70` whole-GET collapse.
 - **Weighted sampling (`f32` weights, rejecting negative/`NaN`/`Inf`):** Two-level hierarchical sampling (alias/CDF over `chunk_weight_sum`, then per-chunk row alias/CDF — separate from uniform Feistel bijection).
 - **Automatic reader vs. offline compaction policy:**

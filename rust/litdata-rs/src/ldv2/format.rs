@@ -1,7 +1,7 @@
 //! Contract 1: LDV2 Binary File Format Wire Structures, Constants, and Invariants.
 //!
-//! Every `#[repr(C)]` struct matches Contract 1 Rev 9 byte-for-byte with zero implicit
-//! compiler padding (enforced at compile time via `const` assertions) and explicit
+//! Every `#[repr(C)]` struct matches Contract 1 Rev 10 (Pre-Freeze) byte-for-byte with zero
+//! implicit compiler padding (enforced at compile time via `const` assertions) and explicit
 //! little-endian encode/decode routines so wire serialization is endian-safe.
 
 use std::fmt;
@@ -12,6 +12,8 @@ pub const FILE_TRAILER_MAGIC: [u8; 4] = *b"2VDL";
 
 pub const FORMAT_MAJOR: u16 = 1;
 pub const FORMAT_MINOR: u16 = 0;
+/// Encoded version `((major << 8) | minor)` for `min_reader_ver` fields (M4).
+pub const FORMAT_VERSION_U16: u16 = (FORMAT_MAJOR << 8) | FORMAT_MINOR; // 0x0100
 pub const FOOTER_VERSION: u16 = 1;
 
 pub const FILE_HEADER_SIZE: usize = 64;
@@ -19,11 +21,11 @@ pub const FILE_TRAILER_SIZE: usize = 16;
 pub const FOOTER_AUTH_TAG_SIZE: usize = 32;
 pub const FOOTER_HEADER_SIZE: usize = 16;
 pub const TLV_RECORD_HEADER_SIZE: usize = 8;
-pub const COLUMN_GROUP_DESC_SIZE: usize = 64;
-pub const COLUMN_DESC_SIZE: usize = 144;
+pub const COLUMN_GROUP_DESC_SIZE: usize = 80;
+pub const COLUMN_DESC_SIZE: usize = 176;
 pub const FRAME_DESC_SIZE: usize = 32;
-pub const BLOB_REF_ROW_SIZE: usize = 32;
-pub const VIDEO_SEGMENT_ROW_SIZE: usize = 56;
+pub const BLOB_REF_ROW_SIZE: usize = 48;
+pub const VIDEO_SEGMENT_ROW_SIZE: usize = 64;
 pub const SIDECAR_PROVENANCE_SIZE: usize = 48;
 
 pub const MAX_FOOTER_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
@@ -31,12 +33,36 @@ pub const MAX_FRAME_COUNT: u32 = 1 << 25; // 2^25 -> frame_table plaintext <= 1 
 pub const DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES: u32 = 64 * 1024 * 1024; // 64 MiB
 pub const HARD_MAX_FRAME_UNCOMPRESSED_BYTES: u32 = 256 * 1024 * 1024; // 256 MiB
 pub const MAX_USER_METADATA_COUNT: u32 = 4_096;
-pub const STRIPE_SIZE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 
-// FileHeader.flags
+/// Configurable unframed CRC32C stripe granularity (`2^stripe_shift`, M6).
+/// - `0`: inline 4-byte `data_crc32c` stored in `frame_table_crc32c` (no separate stripe table).
+/// - `16..=22`: `64 KiB..=4 MiB` stripe table; default `18` (`256 KiB`) matches `NodeCache` blocks.
+pub const STRIPE_SHIFT_INLINE: u8 = 0;
+pub const STRIPE_SHIFT_MIN: u8 = 16; // 64 KiB
+pub const STRIPE_SHIFT_DEFAULT: u8 = 18; // 256 KiB
+pub const STRIPE_SHIFT_MAX: u8 = 22; // 4 MiB
+pub const STRIPE_SIZE_BYTES: usize = 1usize << STRIPE_SHIFT_DEFAULT; // 256 KiB
+
+#[inline]
+pub const fn is_valid_stripe_shift(shift: u8) -> bool {
+    shift == STRIPE_SHIFT_INLINE || (shift >= STRIPE_SHIFT_MIN && shift <= STRIPE_SHIFT_MAX)
+}
+
+#[inline]
+pub const fn stripe_size_for_shift(shift: u8) -> Option<usize> {
+    if shift >= STRIPE_SHIFT_MIN && shift <= STRIPE_SHIFT_MAX {
+        Some(1usize << shift)
+    } else {
+        None
+    }
+}
+
+// FileHeader.flags (M4: bits 0..8 = incompat, bits 8..16 = compat/ignored if unknown)
 pub const FLAG_ALIGN_4K: u16 = 1 << 0;
 pub const FLAG_ENCRYPTED_AES_256_GCM: u16 = 1 << 1;
 pub const FLAG_HAS_STRIPE_CRCS: u16 = 1 << 2;
+pub const FILE_HEADER_INCOMPAT_MASK: u16 = 0x00FF;
+pub const FILE_HEADER_COMPAT_MASK: u16 = 0xFF00;
 pub const FILE_HEADER_KNOWN_FLAGS: u16 =
     FLAG_ALIGN_4K | FLAG_ENCRYPTED_AES_256_GCM | FLAG_HAS_STRIPE_CRCS;
 
@@ -44,15 +70,21 @@ pub const FILE_HEADER_KNOWN_FLAGS: u16 =
 pub const FILE_KIND_BASE_CHUNK: u32 = 0;
 pub const FILE_KIND_SIDECAR_CHUNK: u32 = 1;
 
-// FileTrailer.trailer_flags
+// FileTrailer.trailer_flags (M4: bits 0..16 = incompat, bits 16..32 = compat)
 pub const TRAILER_FLAG_HAS_FOOTER_AUTH_TAG: u32 = 1 << 0;
+pub const TRAILER_INCOMPAT_MASK: u32 = 0x0000_FFFF;
+pub const TRAILER_COMPAT_MASK: u32 = 0xFFFF_0000;
 
-// ColumnGroupDescriptor.flags
+// ColumnGroupDescriptor.flags (M4: bits 0..8 = incompat, bits 8..16 = compat)
 pub const GROUP_FLAG_ENCRYPTED: u16 = 1 << 0;
 pub const GROUP_FLAG_HAS_STRIPE_CRCS: u16 = 1 << 1;
-pub const GROUP_KNOWN_FLAGS: u16 = GROUP_FLAG_ENCRYPTED | GROUP_FLAG_HAS_STRIPE_CRCS;
+pub const GROUP_FLAG_ALIGN_4K: u16 = 1 << 2; // M5: per-group 4 KiB alignment
+pub const GROUP_INCOMPAT_MASK: u16 = 0x00FF;
+pub const GROUP_COMPAT_MASK: u16 = 0xFF00;
+pub const GROUP_KNOWN_FLAGS: u16 =
+    GROUP_FLAG_ENCRYPTED | GROUP_FLAG_HAS_STRIPE_CRCS | GROUP_FLAG_ALIGN_4K;
 
-// ColumnDescriptor.flags
+// ColumnDescriptor.flags (M4: bits 0..8 = incompat, bits 8..16 = compat)
 pub const COL_FLAG_NULLABLE: u16 = 1 << 0;
 pub const COL_FLAG_HAS_ZONE_MAP: u16 = 1 << 1;
 pub const COL_FLAG_ENCRYPTED: u16 = 1 << 2;
@@ -60,13 +92,23 @@ pub const COL_FLAG_HAS_STRIPE_CRCS: u16 = 1 << 3;
 pub const COL_FLAG_ZONE_HAS_NULLS: u16 = 1 << 4;
 pub const COL_FLAG_ZONE_ALL_NULL: u16 = 1 << 5;
 pub const COL_FLAG_ZONE_HAS_NAN: u16 = 1 << 6;
+pub const COL_FLAG_ALIGN_4K: u16 = 1 << 7; // M5: per-column 4 KiB GDS alignment
+pub const COL_INCOMPAT_MASK: u16 = 0x00FF;
+pub const COL_COMPAT_MASK: u16 = 0xFF00;
 pub const COL_KNOWN_FLAGS: u16 = COL_FLAG_NULLABLE
     | COL_FLAG_HAS_ZONE_MAP
     | COL_FLAG_ENCRYPTED
     | COL_FLAG_HAS_STRIPE_CRCS
     | COL_FLAG_ZONE_HAS_NULLS
     | COL_FLAG_ZONE_ALL_NULL
-    | COL_FLAG_ZONE_HAS_NAN;
+    | COL_FLAG_ZONE_HAS_NAN
+    | COL_FLAG_ALIGN_4K;
+
+// FrameDescriptor.frame_flags (M4: bits 0..8 codec_id, 8..16 codec_param, 16..24 incompat, 24..32 compat)
+pub const FRAME_FLAG_ENCRYPTED: u32 = 1 << 16;
+pub const FRAME_FLAG_INCOMPAT_MASK: u32 = 0x00FF_0000;
+pub const FRAME_FLAG_COMPAT_MASK: u32 = 0xFF00_0000;
+pub const FRAME_FLAG_KNOWN_INCOMPAT: u32 = FRAME_FLAG_ENCRYPTED;
 
 // Encoding IDs
 pub const ENC_PACKED_GROUP_MEMBER: u16 = 0;
@@ -79,13 +121,19 @@ pub const ENC_VIDEO_SEGMENT: u16 = 6;
 pub const ENC_TEMPORAL_ARRAY: u16 = 7;
 pub const ENC_ARROW_PASSTHROUGH: u16 = 8;
 
-// Codec IDs
+// Codec IDs (M4 + M8: 4..=8 reserved for future minor revisions, 255 = adaptive per-frame parent)
 pub const CODEC_NONE: u8 = 0;
 pub const CODEC_BITPACK: u8 = 1;
 pub const CODEC_LZ4: u8 = 2;
 pub const CODEC_ZSTD: u8 = 3;
+pub const CODEC_RLE: u8 = 4;
+pub const CODEC_DICT: u8 = 5;
+pub const CODEC_BYTE_STREAM_SPLIT_LZ4: u8 = 6;
+pub const CODEC_BYTE_STREAM_SPLIT_ZSTD: u8 = 7;
+pub const CODEC_FSST: u8 = 8;
+pub const CODEC_ADAPTIVE: u8 = 255;
 
-// Logical Type IDs
+// Logical Type IDs (M5: 27..=34 added for 2026+ AI dtypes)
 pub const TYPE_BOOL: u16 = 1;
 pub const TYPE_I8: u16 = 2;
 pub const TYPE_I16: u16 = 3;
@@ -112,6 +160,14 @@ pub const TYPE_BLOB_REF: u16 = 23;
 pub const TYPE_VIDEO_SEGMENT: u16 = 24;
 pub const TYPE_TEMPORAL_ARRAY: u16 = 25;
 pub const TYPE_ARROW_PASSTHROUGH: u16 = 26;
+pub const TYPE_FP8_E4M3FNUZ: u16 = 27;
+pub const TYPE_FP8_E5M2FNUZ: u16 = 28;
+pub const TYPE_FP8_E8M0: u16 = 29;
+pub const TYPE_FP4_E2M1: u16 = 30;
+pub const TYPE_INT4: u16 = 31;
+pub const TYPE_UINT4: u16 = 32;
+pub const TYPE_COMPLEX64: u16 = 33;
+pub const TYPE_COMPLEX128: u16 = 34;
 
 // TLV tags
 pub const TLV_STRING_TABLE: u16 = 0x0001;
@@ -123,7 +179,14 @@ pub const TLV_SIDECAR_PROVENANCE: u16 = 0x0006;
 pub const TLV_USER_METADATA: u16 = 0x0007;
 pub const TLV_BLOB_REF_TABLES: u16 = 0x0008;
 
+// TlvRecordHeader.flags (M4: bits 0..8 = incompat, bits 8..16 = compat)
 pub const TLV_FLAG_REQUIRED: u16 = 1 << 0;
+pub const TLV_INCOMPAT_MASK: u16 = 0x00FF;
+pub const TLV_COMPAT_MASK: u16 = 0xFF00;
+
+// BlobRefRow.media_flags (M8)
+pub const BLOB_MEDIA_FLAG_IMMUTABLE: u16 = 1 << 0;
+pub const BLOB_MEDIA_FLAG_HAS_BLAKE3_64: u16 = 1 << 1;
 
 // VideoSegmentRow.flags
 pub const VIDEO_FLAG_FRAGMENTED_MP4: u16 = 1 << 0;
@@ -187,22 +250,75 @@ pub const fn align_up_usize(val: usize, align: usize) -> Option<usize> {
     }
 }
 
-/// Byte width of a primitive dtype (`TYPE_BOOL..=TYPE_TIMESTAMP_NS`), using 1 byte for `BOOL`
-/// (packed groups, tensors, lists). Standalone scalar `BOOL` uses 1-bit packing separately.
+/// Bit width of any primitive/tensor element dtype, including 4-bit sub-byte types (M5).
+/// Uses 8 bits for `TYPE_BOOL` inside packed groups, tensors, and lists.
 #[inline]
-pub const fn primitive_byte_width(type_id: u16) -> Option<usize> {
+pub const fn primitive_bit_width(type_id: u16) -> Option<usize> {
     match type_id {
-        TYPE_BOOL | TYPE_I8 | TYPE_U8 | TYPE_FP8_E4M3FN | TYPE_FP8_E5M2 => Some(1),
-        TYPE_I16 | TYPE_U16 | TYPE_F16 | TYPE_BF16 => Some(2),
-        TYPE_I32 | TYPE_U32 | TYPE_F32 => Some(4),
-        TYPE_I64 | TYPE_U64 | TYPE_F64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => Some(8),
+        TYPE_FP4_E2M1 | TYPE_INT4 | TYPE_UINT4 => Some(4),
+        TYPE_BOOL | TYPE_I8 | TYPE_U8 | TYPE_FP8_E4M3FN | TYPE_FP8_E5M2 | TYPE_FP8_E4M3FNUZ
+        | TYPE_FP8_E5M2FNUZ | TYPE_FP8_E8M0 => Some(8),
+        TYPE_I16 | TYPE_U16 | TYPE_F16 | TYPE_BF16 => Some(16),
+        TYPE_I32 | TYPE_U32 | TYPE_F32 => Some(32),
+        TYPE_I64 | TYPE_U64 | TYPE_F64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS | TYPE_COMPLEX64 => {
+            Some(64)
+        }
+        TYPE_COMPLEX128 => Some(128),
         _ => None,
     }
 }
 
+/// Byte width of a byte-addressable primitive dtype (`TYPE_BOOL..=TYPE_TIMESTAMP_NS`,
+/// `TYPE_FP8_*`, `TYPE_COMPLEX64`, `TYPE_COMPLEX128`), using 1 byte for `BOOL`
+/// (packed groups, tensors, lists). Returns `None` for 4-bit sub-byte types (`FP4`/`INT4`/`UINT4`)
+/// so callers use `tensor_row_byte_width` / `primitive_bit_width` instead.
+#[inline]
+pub const fn primitive_byte_width(type_id: u16) -> Option<usize> {
+    match type_id {
+        TYPE_BOOL | TYPE_I8 | TYPE_U8 | TYPE_FP8_E4M3FN | TYPE_FP8_E5M2 | TYPE_FP8_E4M3FNUZ
+        | TYPE_FP8_E5M2FNUZ | TYPE_FP8_E8M0 => Some(1),
+        TYPE_I16 | TYPE_U16 | TYPE_F16 | TYPE_BF16 => Some(2),
+        TYPE_I32 | TYPE_U32 | TYPE_F32 => Some(4),
+        TYPE_I64 | TYPE_U64 | TYPE_F64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS | TYPE_COMPLEX64 => {
+            Some(8)
+        }
+        TYPE_COMPLEX128 => Some(16),
+        _ => None,
+    }
+}
+
+/// Exact row byte stride for `num_elems` elements of `elem_dtype_id` (M5).
+/// For 4-bit sub-byte types (`FP4_E2M1`, `INT4`, `UINT4`), packs 2 elements per byte
+/// (low nibble = elem `2k`, high nibble = elem `2k+1`, trailing nibble zero-padded per row):
+/// `row_byte_stride = (num_elems + 1) / 2`.
+#[inline]
+pub const fn tensor_row_byte_width(elem_dtype_id: u16, num_elems: usize) -> Option<usize> {
+    match primitive_bit_width(elem_dtype_id) {
+        Some(4) => match num_elems.checked_add(1) {
+            Some(v) => Some(v / 2),
+            None => None,
+        },
+        Some(bits) => num_elems.checked_mul(bits / 8),
+        None => None,
+    }
+}
+
+#[inline]
+pub const fn is_sub_byte_dtype(type_id: u16) -> bool {
+    matches!(type_id, TYPE_FP4_E2M1 | TYPE_INT4 | TYPE_UINT4)
+}
+
 #[inline]
 pub const fn is_primitive_scalar(type_id: u16) -> bool {
-    type_id >= TYPE_BOOL && type_id <= TYPE_TIMESTAMP_NS
+    (type_id >= TYPE_BOOL && type_id <= TYPE_TIMESTAMP_NS)
+        || matches!(
+            type_id,
+            TYPE_FP8_E4M3FNUZ
+                | TYPE_FP8_E5M2FNUZ
+                | TYPE_FP8_E8M0
+                | TYPE_COMPLEX64
+                | TYPE_COMPLEX128
+        )
 }
 
 #[inline]
@@ -226,7 +342,15 @@ pub const fn is_integer_or_timestamp(type_id: u16) -> bool {
 pub const fn is_float_type(type_id: u16) -> bool {
     matches!(
         type_id,
-        TYPE_F16 | TYPE_BF16 | TYPE_F32 | TYPE_F64 | TYPE_FP8_E4M3FN | TYPE_FP8_E5M2
+        TYPE_F16
+            | TYPE_BF16
+            | TYPE_F32
+            | TYPE_F64
+            | TYPE_FP8_E4M3FN
+            | TYPE_FP8_E5M2
+            | TYPE_FP8_E4M3FNUZ
+            | TYPE_FP8_E5M2FNUZ
+            | TYPE_FP8_E8M0
     )
 }
 
@@ -245,17 +369,26 @@ pub const fn is_unsigned_int(type_id: u16) -> bool {
 
 #[inline]
 pub const fn is_valid_tensor_elem_dtype(type_id: u16) -> bool {
-    type_id >= TYPE_BOOL && type_id <= TYPE_TIMESTAMP_NS
+    (type_id >= TYPE_BOOL && type_id <= TYPE_TIMESTAMP_NS)
+        || (type_id >= TYPE_FP8_E4M3FNUZ && type_id <= TYPE_COMPLEX128)
 }
 
 #[inline]
 pub const fn is_valid_list_elem_dtype(type_id: u16) -> bool {
-    type_id >= TYPE_BOOL && type_id <= TYPE_BINARY
+    (type_id >= TYPE_BOOL && type_id <= TYPE_BINARY)
+        || matches!(
+            type_id,
+            TYPE_FP8_E4M3FNUZ
+                | TYPE_FP8_E5M2FNUZ
+                | TYPE_FP8_E8M0
+                | TYPE_COMPLEX64
+                | TYPE_COMPLEX128
+        )
 }
 
 #[inline]
 pub const fn is_known_logical_type(type_id: u16) -> bool {
-    type_id >= TYPE_BOOL && type_id <= TYPE_ARROW_PASSTHROUGH
+    type_id >= TYPE_BOOL && type_id <= TYPE_COMPLEX128
 }
 
 #[inline]
@@ -263,9 +396,25 @@ pub const fn is_known_encoding(encoding_id: u16) -> bool {
     encoding_id <= ENC_ARROW_PASSTHROUGH
 }
 
+/// Returns `true` for codecs supported in a `FrameDescriptor` (v1.0).
 #[inline]
 pub const fn is_known_codec(codec_id: u8) -> bool {
     codec_id <= CODEC_ZSTD
+}
+
+/// Returns `true` for codecs valid on a `ColumnDescriptor` (includes `CODEC_ADAPTIVE = 255`, M4).
+#[inline]
+pub const fn is_known_column_codec(codec_id: u8) -> bool {
+    codec_id <= CODEC_ZSTD || codec_id == CODEC_ADAPTIVE
+}
+
+/// Returns `true` for codecs valid on a `ColumnGroupDescriptor` (M4).
+#[inline]
+pub const fn is_known_group_codec(codec_id: u8) -> bool {
+    matches!(
+        codec_id,
+        CODEC_NONE | CODEC_LZ4 | CODEC_ZSTD | CODEC_ADAPTIVE
+    )
 }
 
 #[inline]
@@ -341,15 +490,20 @@ impl FileHeader {
         let format_major = u16::from_le_bytes(buf[4..6].try_into().unwrap());
         let format_minor = u16::from_le_bytes(buf[6..8].try_into().unwrap());
         let min_reader_ver = u16::from_le_bytes(buf[8..10].try_into().unwrap());
-        if min_reader_ver > FORMAT_MAJOR {
+        if format_major != FORMAT_MAJOR {
             return Err(Ldv2Error::UnsupportedFeature(format!(
-                "min_reader_ver {min_reader_ver} > supported {FORMAT_MAJOR}"
+                "unsupported format_major {format_major} (expected {FORMAT_MAJOR})"
+            )));
+        }
+        if min_reader_ver > FORMAT_VERSION_U16 {
+            return Err(Ldv2Error::UnsupportedFeature(format!(
+                "min_reader_ver {min_reader_ver:#06x} > supported {FORMAT_VERSION_U16:#06x}"
             )));
         }
         let flags = u16::from_le_bytes(buf[10..12].try_into().unwrap());
-        if flags & !FILE_HEADER_KNOWN_FLAGS != 0 {
+        if (flags & FILE_HEADER_INCOMPAT_MASK) & !FILE_HEADER_KNOWN_FLAGS != 0 {
             return Err(Ldv2Error::UnsupportedFeature(format!(
-                "unknown FileHeader flags: {flags:#06x}"
+                "unknown FileHeader incompat flags: {flags:#06x}"
             )));
         }
         let key_id = u32::from_le_bytes(buf[12..16].try_into().unwrap());
@@ -396,6 +550,11 @@ impl FileHeader {
             reserved,
             header_crc32c: stored_crc,
         })
+    }
+
+    #[inline]
+    pub const fn is_strict_v1_0(&self) -> bool {
+        self.format_major == 1 && self.format_minor == 0
     }
 
     #[inline]
@@ -455,9 +614,9 @@ impl FileTrailer {
         }
         let footer_crc32c = u32::from_le_bytes(buf[4..8].try_into().unwrap());
         let trailer_flags = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-        if trailer_flags & !TRAILER_FLAG_HAS_FOOTER_AUTH_TAG != 0 {
+        if (trailer_flags & TRAILER_INCOMPAT_MASK) & !TRAILER_FLAG_HAS_FOOTER_AUTH_TAG != 0 {
             return Err(Ldv2Error::UnsupportedFeature(format!(
-                "unknown FileTrailer flags: {trailer_flags:#010x}"
+                "unknown FileTrailer incompat flags: {trailer_flags:#010x}"
             )));
         }
         Ok(Self {
@@ -490,12 +649,18 @@ pub struct ColumnGroupDescriptor {
     pub frame_table_off: u64,
     pub frame_count: u32,
     pub frame_table_crc32c: u32,
+    pub uncompressed_bytes: u64,
+    pub stripe_shift: u8,
+    pub reserved: [u8; 7],
 }
 
 const _: () = {
     assert!(size_of::<ColumnGroupDescriptor>() == COLUMN_GROUP_DESC_SIZE);
     assert!(offset_of!(ColumnGroupDescriptor, region_off) == 16);
     assert!(offset_of!(ColumnGroupDescriptor, frame_table_crc32c) == 60);
+    assert!(offset_of!(ColumnGroupDescriptor, uncompressed_bytes) == 64);
+    assert!(offset_of!(ColumnGroupDescriptor, stripe_shift) == 72);
+    assert!(offset_of!(ColumnGroupDescriptor, reserved) == 73);
 };
 
 impl ColumnGroupDescriptor {
@@ -514,26 +679,45 @@ impl ColumnGroupDescriptor {
         buf[48..56].copy_from_slice(&self.frame_table_off.to_le_bytes());
         buf[56..60].copy_from_slice(&self.frame_count.to_le_bytes());
         buf[60..64].copy_from_slice(&self.frame_table_crc32c.to_le_bytes());
+        buf[64..72].copy_from_slice(&self.uncompressed_bytes.to_le_bytes());
+        buf[72] = self.stripe_shift;
+        buf[73..80].copy_from_slice(&self.reserved);
         buf
     }
 
     pub fn from_le_bytes(buf: &[u8]) -> Ldv2Result<Self> {
+        Self::from_le_bytes_ver(buf, true)
+    }
+
+    pub fn from_le_bytes_ver(buf: &[u8], strict_v1_0: bool) -> Ldv2Result<Self> {
         if buf.len() < COLUMN_GROUP_DESC_SIZE {
             return Err(Ldv2Error::InvalidFormat(
                 "truncated ColumnGroupDescriptor".into(),
             ));
         }
         let flags = u16::from_le_bytes(buf[4..6].try_into().unwrap());
-        if flags & !GROUP_KNOWN_FLAGS != 0 {
+        if (flags & GROUP_INCOMPAT_MASK) & !GROUP_KNOWN_FLAGS != 0 {
             return Err(Ldv2Error::UnsupportedFeature(format!(
-                "unknown ColumnGroupDescriptor flags: {flags:#06x}"
+                "unknown ColumnGroupDescriptor incompat flags: {flags:#06x}"
             )));
         }
         let codec_id = buf[6];
-        if !matches!(codec_id, CODEC_NONE | CODEC_LZ4 | CODEC_ZSTD) {
+        if !is_known_group_codec(codec_id) {
             return Err(Ldv2Error::UnsupportedFeature(format!(
                 "unsupported ColumnGroup codec_id: {codec_id}"
             )));
+        }
+        let stripe_shift = buf[72];
+        if !is_valid_stripe_shift(stripe_shift) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "invalid ColumnGroupDescriptor stripe_shift: {stripe_shift}"
+            )));
+        }
+        let reserved: [u8; 7] = buf[73..80].try_into().unwrap();
+        if strict_v1_0 && reserved != [0u8; 7] {
+            return Err(Ldv2Error::InvalidFormat(
+                "non-zero reserved bytes in ColumnGroupDescriptor v1.0".into(),
+            ));
         }
         Ok(Self {
             group_id: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
@@ -549,6 +733,9 @@ impl ColumnGroupDescriptor {
             frame_table_off: u64::from_le_bytes(buf[48..56].try_into().unwrap()),
             frame_count: u32::from_le_bytes(buf[56..60].try_into().unwrap()),
             frame_table_crc32c: u32::from_le_bytes(buf[60..64].try_into().unwrap()),
+            uncompressed_bytes: u64::from_le_bytes(buf[64..72].try_into().unwrap()),
+            stripe_shift,
+            reserved,
         })
     }
 
@@ -560,6 +747,11 @@ impl ColumnGroupDescriptor {
     #[inline]
     pub const fn has_stripe_crcs(&self) -> bool {
         (self.flags & GROUP_FLAG_HAS_STRIPE_CRCS) != 0
+    }
+
+    #[inline]
+    pub const fn align_4k(&self) -> bool {
+        (self.flags & GROUP_FLAG_ALIGN_4K) != 0
     }
 
     #[inline]
@@ -598,9 +790,13 @@ pub struct ColumnDescriptor {
     pub validity_crc32c: u32,
     pub offsets_crc32c: u32,
     pub frame_table_crc32c: u32,
-    pub reserved: u32,
+    pub null_count: u32,
     pub zone_min: [u8; 8],
     pub zone_max: [u8; 8],
+    pub total_elements: u64,
+    pub uncompressed_bytes: u64,
+    pub stripe_shift: u8,
+    pub reserved: [u8; 15],
 }
 
 const _: () = {
@@ -608,8 +804,13 @@ const _: () = {
     assert!(offset_of!(ColumnDescriptor, group_id) == 24);
     assert!(offset_of!(ColumnDescriptor, region_off) == 32);
     assert!(offset_of!(ColumnDescriptor, frame_table_off) == 96);
+    assert!(offset_of!(ColumnDescriptor, null_count) == 124);
     assert!(offset_of!(ColumnDescriptor, zone_min) == 128);
     assert!(offset_of!(ColumnDescriptor, zone_max) == 136);
+    assert!(offset_of!(ColumnDescriptor, total_elements) == 144);
+    assert!(offset_of!(ColumnDescriptor, uncompressed_bytes) == 152);
+    assert!(offset_of!(ColumnDescriptor, stripe_shift) == 160);
+    assert!(offset_of!(ColumnDescriptor, reserved) == 161);
 };
 
 impl Default for ColumnDescriptor {
@@ -642,9 +843,13 @@ impl Default for ColumnDescriptor {
             validity_crc32c: 0,
             offsets_crc32c: 0,
             frame_table_crc32c: 0,
-            reserved: 0,
+            null_count: 0,
             zone_min: [0; 8],
             zone_max: [0; 8],
+            total_elements: 0,
+            uncompressed_bytes: 0,
+            stripe_shift: 0,
+            reserved: [0; 15],
         }
     }
 }
@@ -679,13 +884,21 @@ impl ColumnDescriptor {
         buf[112..116].copy_from_slice(&self.validity_crc32c.to_le_bytes());
         buf[116..120].copy_from_slice(&self.offsets_crc32c.to_le_bytes());
         buf[120..124].copy_from_slice(&self.frame_table_crc32c.to_le_bytes());
-        buf[124..128].copy_from_slice(&self.reserved.to_le_bytes());
+        buf[124..128].copy_from_slice(&self.null_count.to_le_bytes());
         buf[128..136].copy_from_slice(&self.zone_min);
         buf[136..144].copy_from_slice(&self.zone_max);
+        buf[144..152].copy_from_slice(&self.total_elements.to_le_bytes());
+        buf[152..160].copy_from_slice(&self.uncompressed_bytes.to_le_bytes());
+        buf[160] = self.stripe_shift;
+        buf[161..176].copy_from_slice(&self.reserved);
         buf
     }
 
     pub fn from_le_bytes(buf: &[u8]) -> Ldv2Result<Self> {
+        Self::from_le_bytes_ver(buf, true)
+    }
+
+    pub fn from_le_bytes_ver(buf: &[u8], strict_v1_0: bool) -> Ldv2Result<Self> {
         if buf.len() < COLUMN_DESC_SIZE {
             return Err(Ldv2Error::InvalidFormat(
                 "truncated ColumnDescriptor".into(),
@@ -704,21 +917,27 @@ impl ColumnDescriptor {
             )));
         }
         let codec_id = buf[18];
-        if !is_known_codec(codec_id) {
+        if !is_known_column_codec(codec_id) {
             return Err(Ldv2Error::UnsupportedFeature(format!(
                 "unknown codec_id: {codec_id}"
             )));
         }
         let flags = u16::from_le_bytes(buf[20..22].try_into().unwrap());
-        if flags & !COL_KNOWN_FLAGS != 0 {
+        if (flags & COL_INCOMPAT_MASK) & !COL_KNOWN_FLAGS != 0 {
             return Err(Ldv2Error::UnsupportedFeature(format!(
-                "unknown ColumnDescriptor flags: {flags:#06x}"
+                "unknown ColumnDescriptor incompat flags: {flags:#06x}"
             )));
         }
-        let reserved = u32::from_le_bytes(buf[124..128].try_into().unwrap());
-        if reserved != 0 {
+        let stripe_shift = buf[160];
+        if !is_valid_stripe_shift(stripe_shift) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "invalid ColumnDescriptor stripe_shift: {stripe_shift}"
+            )));
+        }
+        let reserved: [u8; 15] = buf[161..176].try_into().unwrap();
+        if strict_v1_0 && reserved != [0u8; 15] {
             return Err(Ldv2Error::InvalidFormat(
-                "non-zero reserved field in ColumnDescriptor".into(),
+                "non-zero reserved bytes in ColumnDescriptor v1.0".into(),
             ));
         }
         Ok(Self {
@@ -749,9 +968,13 @@ impl ColumnDescriptor {
             validity_crc32c: u32::from_le_bytes(buf[112..116].try_into().unwrap()),
             offsets_crc32c: u32::from_le_bytes(buf[116..120].try_into().unwrap()),
             frame_table_crc32c: u32::from_le_bytes(buf[120..124].try_into().unwrap()),
-            reserved,
+            null_count: u32::from_le_bytes(buf[124..128].try_into().unwrap()),
             zone_min: buf[128..136].try_into().unwrap(),
             zone_max: buf[136..144].try_into().unwrap(),
+            total_elements: u64::from_le_bytes(buf[144..152].try_into().unwrap()),
+            uncompressed_bytes: u64::from_le_bytes(buf[152..160].try_into().unwrap()),
+            stripe_shift,
+            reserved,
         })
     }
 
@@ -773,6 +996,11 @@ impl ColumnDescriptor {
     #[inline]
     pub const fn has_stripe_crcs(&self) -> bool {
         (self.flags & COL_FLAG_HAS_STRIPE_CRCS) != 0
+    }
+
+    #[inline]
+    pub const fn align_4k(&self) -> bool {
+        (self.flags & COL_FLAG_ALIGN_4K) != 0
     }
 
     #[inline]
@@ -839,9 +1067,9 @@ impl FrameDescriptor {
             return Err(Ldv2Error::InvalidFormat("truncated FrameDescriptor".into()));
         }
         let frame_flags = u32::from_le_bytes(buf[28..32].try_into().unwrap());
-        if frame_flags & !0x0001_FFFF != 0 {
+        if (frame_flags & FRAME_FLAG_INCOMPAT_MASK) & !FRAME_FLAG_KNOWN_INCOMPAT != 0 {
             return Err(Ldv2Error::UnsupportedFeature(format!(
-                "unknown FrameDescriptor frame_flags bits: {frame_flags:#010x}"
+                "unknown FrameDescriptor incompat frame_flags bits: {frame_flags:#010x}"
             )));
         }
         let codec_id = (frame_flags & 0xFF) as u8;
@@ -870,12 +1098,20 @@ pub struct BlobRefRow {
     pub byte_off: u64,
     pub byte_len: u64,
     pub etag_hint64: u64,
+    pub media_flags: u16,
+    pub content_type_id: u16,
+    pub reserved_u32: u32,
+    pub blake3_64: u64,
 }
 
 const _: () = {
     assert!(size_of::<BlobRefRow>() == BLOB_REF_ROW_SIZE);
     assert!(offset_of!(BlobRefRow, byte_off) == 8);
     assert!(offset_of!(BlobRefRow, etag_hint64) == 24);
+    assert!(offset_of!(BlobRefRow, media_flags) == 32);
+    assert!(offset_of!(BlobRefRow, content_type_id) == 34);
+    assert!(offset_of!(BlobRefRow, reserved_u32) == 36);
+    assert!(offset_of!(BlobRefRow, blake3_64) == 40);
 };
 
 impl BlobRefRow {
@@ -886,12 +1122,26 @@ impl BlobRefRow {
         buf[8..16].copy_from_slice(&self.byte_off.to_le_bytes());
         buf[16..24].copy_from_slice(&self.byte_len.to_le_bytes());
         buf[24..32].copy_from_slice(&self.etag_hint64.to_le_bytes());
+        buf[32..34].copy_from_slice(&self.media_flags.to_le_bytes());
+        buf[34..36].copy_from_slice(&self.content_type_id.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.reserved_u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.blake3_64.to_le_bytes());
         buf
     }
 
     pub fn from_le_bytes(buf: &[u8]) -> Ldv2Result<Self> {
+        Self::from_le_bytes_ver(buf, true)
+    }
+
+    pub fn from_le_bytes_ver(buf: &[u8], strict_v1_0: bool) -> Ldv2Result<Self> {
         if buf.len() < BLOB_REF_ROW_SIZE {
             return Err(Ldv2Error::InvalidFormat("truncated BlobRefRow".into()));
+        }
+        let reserved_u32 = u32::from_le_bytes(buf[36..40].try_into().unwrap());
+        if strict_v1_0 && reserved_u32 != 0 {
+            return Err(Ldv2Error::InvalidFormat(
+                "non-zero reserved_u32 in BlobRefRow v1.0".into(),
+            ));
         }
         Ok(Self {
             uri_id: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
@@ -899,12 +1149,16 @@ impl BlobRefRow {
             byte_off: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
             byte_len: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
             etag_hint64: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+            media_flags: u16::from_le_bytes(buf[32..34].try_into().unwrap()),
+            content_type_id: u16::from_le_bytes(buf[34..36].try_into().unwrap()),
+            reserved_u32,
+            blake3_64: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
         })
     }
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoSegmentRow {
     pub uri_id: u32,
     pub init_segment_id: u32,
@@ -916,13 +1170,37 @@ pub struct VideoSegmentRow {
     pub requested_pts_start_us: i64,
     pub requested_pts_end_us: i64,
     pub codec_fourcc: [u8; 4],
-    pub reserved32: u32,
+    /// `u32::MAX` = inherit `version_id_idx` from referenced `InitSegmentEntry` (M8).
+    pub version_id_idx: u32,
+    /// `0` = inherit `etag_hint64` from referenced `InitSegmentEntry` (M8).
+    pub etag_hint64: u64,
+}
+
+impl Default for VideoSegmentRow {
+    fn default() -> Self {
+        Self {
+            uri_id: 0,
+            init_segment_id: 0,
+            media_byte_off: 0,
+            media_byte_len: 0,
+            flags: 0,
+            reserved16: 0,
+            decode_start_dts_us: 0,
+            requested_pts_start_us: 0,
+            requested_pts_end_us: 0,
+            codec_fourcc: [0; 4],
+            version_id_idx: u32::MAX,
+            etag_hint64: 0,
+        }
+    }
 }
 
 const _: () = {
     assert!(size_of::<VideoSegmentRow>() == VIDEO_SEGMENT_ROW_SIZE);
     assert!(offset_of!(VideoSegmentRow, decode_start_dts_us) == 24);
     assert!(offset_of!(VideoSegmentRow, codec_fourcc) == 48);
+    assert!(offset_of!(VideoSegmentRow, version_id_idx) == 52);
+    assert!(offset_of!(VideoSegmentRow, etag_hint64) == 56);
 };
 
 impl VideoSegmentRow {
@@ -938,19 +1216,23 @@ impl VideoSegmentRow {
         buf[32..40].copy_from_slice(&self.requested_pts_start_us.to_le_bytes());
         buf[40..48].copy_from_slice(&self.requested_pts_end_us.to_le_bytes());
         buf[48..52].copy_from_slice(&self.codec_fourcc);
-        buf[52..56].copy_from_slice(&self.reserved32.to_le_bytes());
+        buf[52..56].copy_from_slice(&self.version_id_idx.to_le_bytes());
+        buf[56..64].copy_from_slice(&self.etag_hint64.to_le_bytes());
         buf
     }
 
     pub fn from_le_bytes(buf: &[u8]) -> Ldv2Result<Self> {
+        Self::from_le_bytes_ver(buf, true)
+    }
+
+    pub fn from_le_bytes_ver(buf: &[u8], strict_v1_0: bool) -> Ldv2Result<Self> {
         if buf.len() < VIDEO_SEGMENT_ROW_SIZE {
             return Err(Ldv2Error::InvalidFormat("truncated VideoSegmentRow".into()));
         }
         let reserved16 = u16::from_le_bytes(buf[22..24].try_into().unwrap());
-        let reserved32 = u32::from_le_bytes(buf[52..56].try_into().unwrap());
-        if reserved16 != 0 || reserved32 != 0 {
+        if strict_v1_0 && reserved16 != 0 {
             return Err(Ldv2Error::InvalidFormat(
-                "non-zero reserved field in VideoSegmentRow".into(),
+                "non-zero reserved field in VideoSegmentRow v1.0".into(),
             ));
         }
         Ok(Self {
@@ -964,7 +1246,8 @@ impl VideoSegmentRow {
             requested_pts_start_us: i64::from_le_bytes(buf[32..40].try_into().unwrap()),
             requested_pts_end_us: i64::from_le_bytes(buf[40..48].try_into().unwrap()),
             codec_fourcc: buf[48..52].try_into().unwrap(),
-            reserved32,
+            version_id_idx: u32::from_le_bytes(buf[52..56].try_into().unwrap()),
+            etag_hint64: u64::from_le_bytes(buf[56..64].try_into().unwrap()),
         })
     }
 }
@@ -994,6 +1277,10 @@ impl FooterHeader {
     }
 
     pub fn from_le_bytes(buf: &[u8]) -> Ldv2Result<Self> {
+        Self::from_le_bytes_ver(buf, true)
+    }
+
+    pub fn from_le_bytes_ver(buf: &[u8], strict_v1_0: bool) -> Ldv2Result<Self> {
         if buf.len() < FOOTER_HEADER_SIZE {
             return Err(Ldv2Error::InvalidFormat("truncated FooterHeader".into()));
         }
@@ -1004,9 +1291,9 @@ impl FooterHeader {
             )));
         }
         let reserved = u16::from_le_bytes(buf[6..8].try_into().unwrap());
-        if reserved != 0 {
+        if strict_v1_0 && reserved != 0 {
             return Err(Ldv2Error::InvalidFormat(
-                "non-zero reserved bytes in FooterHeader".into(),
+                "non-zero reserved bytes in FooterHeader v1.0".into(),
             ));
         }
         Ok(Self {
@@ -1044,9 +1331,9 @@ impl TlvRecordHeader {
             return Err(Ldv2Error::InvalidFormat("truncated TlvRecordHeader".into()));
         }
         let flags = u16::from_le_bytes(buf[2..4].try_into().unwrap());
-        if flags & !TLV_FLAG_REQUIRED != 0 {
+        if (flags & TLV_INCOMPAT_MASK) & !TLV_FLAG_REQUIRED != 0 {
             return Err(Ldv2Error::UnsupportedFeature(format!(
-                "unknown TLV flags: {flags:#06x}"
+                "unknown TLV incompat flags: {flags:#06x}"
             )));
         }
         Ok(Self {
@@ -1085,6 +1372,10 @@ impl SidecarProvenance {
     }
 
     pub fn from_le_bytes(buf: &[u8]) -> Ldv2Result<Self> {
+        Self::from_le_bytes_ver(buf, true)
+    }
+
+    pub fn from_le_bytes_ver(buf: &[u8], strict_v1_0: bool) -> Ldv2Result<Self> {
         if buf.len() != SIDECAR_PROVENANCE_SIZE {
             return Err(Ldv2Error::InvalidFormat(format!(
                 "SIDECAR_PROVENANCE must be {SIDECAR_PROVENANCE_SIZE} bytes, got {}",
@@ -1092,9 +1383,9 @@ impl SidecarProvenance {
             )));
         }
         let reserved = u32::from_le_bytes(buf[44..48].try_into().unwrap());
-        if reserved != 0 {
+        if strict_v1_0 && reserved != 0 {
             return Err(Ldv2Error::InvalidFormat(
-                "non-zero reserved bytes in SIDECAR_PROVENANCE".into(),
+                "non-zero reserved bytes in SIDECAR_PROVENANCE v1.0".into(),
             ));
         }
         Ok(Self {
@@ -1116,7 +1407,7 @@ pub struct BlobRefTables {
     pub init_segment_table: Vec<InitSegmentEntry>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InitSegmentEntry {
     pub uri_id: u32,
     pub version_id_idx: u32,
@@ -1125,6 +1416,11 @@ pub struct InitSegmentEntry {
     pub ftyp_len: u32,
     pub moov_off: u64,
     pub moov_len: u32,
+    /// Video track metadata (M8): 0 = unknown/unspecified.
+    pub width: u16,
+    pub height: u16,
+    pub timescale: u32,
+    pub track_id: u32,
     pub extradata: Vec<u8>,
 }
 
@@ -1167,6 +1463,10 @@ impl BlobRefTables {
             out.extend_from_slice(&e.ftyp_len.to_le_bytes());
             out.extend_from_slice(&e.moov_off.to_le_bytes());
             out.extend_from_slice(&e.moov_len.to_le_bytes());
+            out.extend_from_slice(&e.width.to_le_bytes());
+            out.extend_from_slice(&e.height.to_le_bytes());
+            out.extend_from_slice(&e.timescale.to_le_bytes());
+            out.extend_from_slice(&e.track_id.to_le_bytes());
             let extra_len: u32 = e
                 .extradata
                 .len()
@@ -1180,6 +1480,19 @@ impl BlobRefTables {
 
     pub fn decode(data: &[u8]) -> Ldv2Result<Self> {
         let mut pos = 0usize;
+        let read_u16 = |pos: &mut usize| -> Ldv2Result<u16> {
+            let end = pos
+                .checked_add(2)
+                .ok_or_else(|| Ldv2Error::InvalidFormat("BLOB_REF_TABLES overflow".into()))?;
+            if end > data.len() {
+                return Err(Ldv2Error::InvalidFormat(
+                    "truncated u16 in BLOB_REF_TABLES".into(),
+                ));
+            }
+            let v = u16::from_le_bytes(data[*pos..end].try_into().unwrap());
+            *pos = end;
+            Ok(v)
+        };
         let read_u32 = |pos: &mut usize| -> Ldv2Result<u32> {
             let end = pos
                 .checked_add(4)
@@ -1257,7 +1570,7 @@ impl BlobRefTables {
         }
 
         let init_count = read_u32(&mut pos)? as usize;
-        if init_count > data.len() / 44 {
+        if init_count > data.len() / 56 {
             return Err(Ldv2Error::InvalidFormat(
                 "implausible init_segment_count".into(),
             ));
@@ -1271,6 +1584,10 @@ impl BlobRefTables {
             let ftyp_len = read_u32(&mut pos)?;
             let moov_off = read_u64(&mut pos)?;
             let moov_len = read_u32(&mut pos)?;
+            let width = read_u16(&mut pos)?;
+            let height = read_u16(&mut pos)?;
+            let timescale = read_u32(&mut pos)?;
+            let track_id = read_u32(&mut pos)?;
             let extra_len = read_u32(&mut pos)? as usize;
             let end = pos
                 .checked_add(extra_len)
@@ -1290,6 +1607,10 @@ impl BlobRefTables {
                 ftyp_len,
                 moov_off,
                 moov_len,
+                width,
+                height,
+                timescale,
+                track_id,
                 extradata,
             });
         }

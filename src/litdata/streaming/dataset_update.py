@@ -321,22 +321,40 @@ class DatasetUpdate:
                     w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": new_uuid}
                     if enc_key_id is not None:
                         w_opts["key_id"] = enc_key_id
+                    if merged_pytree and merged_pytree != "{}":
+                        w_opts["pytree_spec"] = merged_pytree
                     c_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), enc_dek)
                     store.put(f"chunks/{new_uuid[:2]}/{new_uuid}.ld2", c_bytes, False)
                     new_ent = json.loads(dir_json)
 
                     if p_idx not in touched_pages:
                         touched_pages[p_idx] = [dict(e) for e in snap._load_base_page(p_idx)]
+                    old_bytes = int(touched_pages[p_idx][slot_idx].get("chunk_bytes", 0))
+                    new_bytes = int(new_ent.get("chunk_bytes", 0))
+                    new_root["meta"]["total_base_bytes"] = max(
+                        0, int(new_root["meta"].get("total_base_bytes", 0)) - old_bytes + new_bytes
+                    )
                     touched_pages[p_idx][slot_idx] = new_ent
 
+                from litdata.ldv2._helpers import _merge_group_layouts_json
+                from litdata.ldv2.pytree_codec import bind_pytree_spec_column_uuids
+
+                all_new_ents: list[dict[str, Any]] = []
                 for p_idx, page_entries in touched_pages.items():
-                    p_bytes, p_hash_hex = rs.ldv2_encode_base_dir_page(json.dumps(page_entries))
+                    all_new_ents.extend(page_entries)
+                    max_spans = max((len(e.get("spans", [])) for e in page_entries), default=0)
+                    p_bytes, p_hash_hex = rs.ldv2_encode_base_dir_page(json.dumps(page_entries), max_spans > 64)
                     p_path = f"pages/{p_hash_hex}.ldm"
                     store.put(p_path, p_bytes, False)
                     new_ca_keys.append(p_path)
                     new_root["base_pages"]["page_hashes"][p_idx] = _hex_to_uuid_list(p_hash_hex)
 
-                new_root["schema"]["pytree_spec_json"] = merged_pytree
+                new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
+                    new_root["schema"].get("group_layouts_json", "{}"), all_new_ents
+                )
+                new_root["schema"]["pytree_spec_json"] = bind_pytree_spec_column_uuids(
+                    merged_pytree, new_root["schema"]["columns"]
+                )
                 repo._commit_new_snapshot(
                     branch_name="main",
                     parent_ref_doc=ref_doc,

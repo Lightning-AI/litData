@@ -55,17 +55,36 @@ TYPE_BLOB_REF = 23
 TYPE_VIDEO_SEGMENT = 24
 TYPE_TEMPORAL_ARRAY = 25
 TYPE_ARROW_PASSTHROUGH = 26
+# Rev 10 (M5): 2026+ AI / scientific numeric dtypes
+TYPE_FP8_E4M3FNUZ = 27
+TYPE_FP8_E5M2FNUZ = 28
+TYPE_FP8_E8M0 = 29
+TYPE_FP4_E2M1 = 30
+TYPE_INT4 = 31
+TYPE_UINT4 = 32
+TYPE_COMPLEX64 = 33
+TYPE_COMPLEX128 = 34
 
 # Contract 1 codec_id constants
 CODEC_NONE = 0
 CODEC_BITPACK = 1
 CODEC_LZ4 = 2
 CODEC_ZSTD = 3
+CODEC_ADAPTIVE = 255
 
 # Column flags in LDSM LOGICAL_SCHEMA
 COL_SCHEMA_FLAG_NULLABLE = 1 << 0
 COL_SCHEMA_FLAG_TOMBSTONED = 1 << 1
 COL_SCHEMA_FLAG_HAS_DEFAULT = 1 << 2
+
+# ColumnResolution.flags (Contract 2 §4.1)
+COL_RES_FLAG_FALLBACK_TO_BASE = 1 << 0
+
+# LDSV weights_codec constants (Rev 10 M8)
+LDSV_WEIGHTS_F32 = 0
+LDSV_WEIGHTS_F16 = 1
+LDSV_WEIGHTS_UNIFORM_F32 = 2
+LDSV_WEIGHTS_ZSTD_F32 = 3
 
 # Allowed zero-rewrite widening transitions (source_type -> allowed target_types).
 # FP8 formats require dedicated OCP exponent/mantissa LUT decoding (not raw uint8 -> float cast).
@@ -109,6 +128,14 @@ TYPE_NAME_TO_ID: dict[str, int] = {
     "f64": TYPE_F64,
     "fp8_e4m3fn": TYPE_FP8_E4M3FN,
     "fp8_e5m2": TYPE_FP8_E5M2,
+    "fp8_e4m3fnuz": TYPE_FP8_E4M3FNUZ,
+    "fp8_e5m2fnuz": TYPE_FP8_E5M2FNUZ,
+    "fp8_e8m0": TYPE_FP8_E8M0,
+    "fp4_e2m1": TYPE_FP4_E2M1,
+    "int4": TYPE_INT4,
+    "uint4": TYPE_UINT4,
+    "complex64": TYPE_COMPLEX64,
+    "complex128": TYPE_COMPLEX128,
     "timestamp_us": TYPE_TIMESTAMP_US,
     "timestamp_ns": TYPE_TIMESTAMP_NS,
     "utf8": TYPE_UTF8,
@@ -130,6 +157,8 @@ NP_DTYPE_TO_TYPE_ID: dict[np.dtype, int] = {
     np.dtype("float16"): TYPE_F16,
     np.dtype("float32"): TYPE_F32,
     np.dtype("float64"): TYPE_F64,
+    np.dtype("complex64"): TYPE_COMPLEX64,
+    np.dtype("complex128"): TYPE_COMPLEX128,
 }
 
 TYPE_ID_TO_NP_DTYPE: dict[int, np.dtype] = {
@@ -145,9 +174,24 @@ TYPE_ID_TO_NP_DTYPE: dict[int, np.dtype] = {
     TYPE_F16: np.dtype("<f2"),
     TYPE_F32: np.dtype("<f4"),
     TYPE_F64: np.dtype("<f8"),
+    TYPE_COMPLEX64: np.dtype("<c8"),
+    TYPE_COMPLEX128: np.dtype("<c16"),
     TYPE_TIMESTAMP_US: np.dtype("<i8"),
     TYPE_TIMESTAMP_NS: np.dtype("<i8"),
 }
+
+_SUB_BYTE_4BIT_TYPES = frozenset({TYPE_FP4_E2M1, TYPE_INT4, TYPE_UINT4})
+_FP8_RAW_BYTE_TYPES = frozenset({TYPE_FP8_E4M3FN, TYPE_FP8_E5M2, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0})
+
+
+@dataclass(frozen=True)
+class RawTypedTensor:
+    """Native non-NumPy tensor cell (e.g. ``torch.bfloat16`` / ``torch.float8_*``) preserving exact LDV2 dtype ID."""
+
+    elem_dtype_id: int
+    shape: tuple[int, ...]
+    raw_bytes: bytes
+
 
 _REF_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SNAPSHOT_ID_RE = re.compile(r"^v[0-9]{8,}-[0-9a-f]{32}$")
@@ -442,14 +486,16 @@ class BinaryExpr(ColumnExpr):
             and isinstance(self.right, LiteralExpr)
         ):
             raw_v = self.right.value
-            if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
-                return False
-            # Avoid IEEE-754 f64 rounding above 2^53 causing false ZoneMap pruning on int64/uint64!
-            if isinstance(raw_v, int) and abs(raw_v) > (1 << 53):
-                return False
-            try:
-                fval = float(raw_v)
-            except OverflowError:
+            if isinstance(raw_v, bool):
+                val: int | float = 1 if raw_v else 0
+            elif isinstance(raw_v, int):
+                # Rust ZoneValue supports exact lossless i64 and u64 comparisons (even > 2^53!).
+                if raw_v < -(1 << 63) or raw_v >= (1 << 64):
+                    return False
+                val = raw_v
+            elif isinstance(raw_v, float):
+                val = raw_v
+            else:
                 return False
             zm = zone_maps_by_col_name.get(self.left.name)
             if zm is None:
@@ -461,7 +507,7 @@ class BinaryExpr(ColumnExpr):
                     bytes(zm["min"]),
                     bytes(zm["max"]),
                     self.op,
-                    fval,
+                    val,
                     negated,
                 )
             )
@@ -774,6 +820,86 @@ def infer_and_pack_columns(
                     "shape": [],
                 }
             )
+        elif isinstance(sample, RawTypedTensor):
+            elem_tid = int(sample.elem_dtype_id)
+            shapes = [v.shape for v in raw_list if v is not None]
+            if len(set(shapes)) == 1 and all(d > 0 for d in shapes[0]):
+                fixed_shape = [int(d) for d in shapes[0]]
+                row_nbytes = len(sample.raw_bytes)
+                zero_row = b"\x00" * row_nbytes
+                buf = bytearray(row_nbytes * num_rows)
+                for i, v in enumerate(raw_list):
+                    chunk = zero_row if v is None else v.raw_bytes
+                    buf[i * row_nbytes : (i + 1) * row_nbytes] = chunk
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "fixed_tensor",
+                        "elem_dtype_id": elem_tid,
+                        "shape": fixed_shape,
+                        "data": buf,
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_FIXED_TENSOR,
+                        "elem_dtype_id": elem_tid,
+                        "flags": schema_flags,
+                        "list_depth": 0,
+                        "shape": fixed_shape,
+                    }
+                )
+            else:
+                ndim = len(shapes[0])
+                if any(len(s) != ndim for s in shapes):
+                    raise ValueError(f"Mixed tensor ranks in column {name!r}: {sorted(set(shapes))}")
+                shape_dims = [0] * ndim
+                row_offsets = [0]
+                row_shapes = []
+                buf = bytearray()
+                for v in raw_list:
+                    if v is None:
+                        row_shapes.extend([0] * ndim)
+                        row_offsets.append(row_offsets[-1])
+                    else:
+                        row_shapes.extend(int(d) for d in v.shape)
+                        buf.extend(v.raw_bytes)
+                        nelems = 1
+                        for d in v.shape:
+                            nelems *= int(d)
+                        row_offsets.append(row_offsets[-1] + nelems)
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "var_tensor",
+                        "elem_dtype_id": elem_tid,
+                        "shape_dims": shape_dims,
+                        "row_offsets": row_offsets,
+                        "row_shapes": row_shapes,
+                        "data": buf,
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_VAR_TENSOR,
+                        "elem_dtype_id": elem_tid,
+                        "flags": schema_flags,
+                        "list_depth": 0,
+                        "shape": shape_dims,
+                    }
+                )
         elif isinstance(sample, np.ndarray):
             # Check if 0-D scalar ndarrays, fixed shape across all non-null rows, or variable shape
             shapes = [v.shape for v in raw_list if v is not None]
@@ -1144,12 +1270,74 @@ def _decode_fixed_array(type_id: int, data: Any) -> np.ndarray:
     if type_id == TYPE_BF16:
         u16 = np.frombuffer(data, dtype="<u2")
         return (u16.astype(np.uint32) << 16).view(np.float32)
-    if type_id in (TYPE_FP8_E4M3FN, TYPE_FP8_E5M2):
+    if type_id in _FP8_RAW_BYTE_TYPES or type_id in _SUB_BYTE_4BIT_TYPES:
         arr = np.frombuffer(data, dtype=np.uint8)
         return arr.copy() if is_ro_bytes else arr
     np_dt = TYPE_ID_TO_NP_DTYPE[type_id]
     arr = np.frombuffer(data, dtype=np_dt)
     return arr.copy() if is_ro_bytes else arr
+
+
+def decode_default_value_bytes(col_meta: dict[str, Any], num_rows: int) -> Any:
+    """Materialize ``num_rows`` copies of a column's ``default_value_bytes`` (Contract 2 §4.1 / D8)."""
+    raw = bytes(col_meta.get("default_value_bytes") or b"")
+    ltype = int(col_meta["logical_type_id"])
+    if not raw and ltype not in (TYPE_UTF8, TYPE_BINARY):
+        return [None] * num_rows
+    if ltype == TYPE_UTF8:
+        val_str = raw.decode("utf-8")
+        return [val_str] * num_rows
+    if ltype == TYPE_BINARY:
+        return [raw] * num_rows
+    if ltype == TYPE_FIXED_TENSOR:
+        edtype = int(col_meta.get("elem_dtype_id", 0))
+        shape = [int(d) for d in col_meta.get("shape", [])]
+        one = _decode_fixed_array(edtype, raw)
+        if edtype not in _SUB_BYTE_4BIT_TYPES:
+            one = one.reshape(shape)
+        return np.repeat(one[np.newaxis, ...], num_rows, axis=0)
+    if ltype in TYPE_ID_TO_NP_DTYPE or ltype == TYPE_BF16 or ltype in _FP8_RAW_BYTE_TYPES:
+        one = _decode_fixed_array(ltype, raw)
+        return np.repeat(one, num_rows)
+    return [None] * num_rows
+
+
+def default_value_to_zone_map(col_meta: dict[str, Any]) -> dict[str, Any] | None:
+    """Build a synthetic constant ZoneMap ``[default, default]`` for pruning missing sidecar columns with defaults."""
+    if (int(col_meta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0:
+        return None
+    raw = bytes(col_meta.get("default_value_bytes") or b"")
+    ltype = int(col_meta["logical_type_id"])
+    if ltype not in (
+        TYPE_BOOL,
+        TYPE_I8,
+        TYPE_I16,
+        TYPE_I32,
+        TYPE_I64,
+        TYPE_U8,
+        TYPE_U16,
+        TYPE_U32,
+        TYPE_U64,
+        TYPE_F16,
+        TYPE_BF16,
+        TYPE_F32,
+        TYPE_F64,
+        TYPE_FP8_E4M3FN,
+        TYPE_FP8_E5M2,
+        TYPE_TIMESTAMP_US,
+        TYPE_TIMESTAMP_NS,
+    ):
+        return None
+    if not raw or len(raw) > 8:
+        return None
+    padded = raw.ljust(8, b"\x00")
+    return {
+        "column_id": int(col_meta.get("logical_column_id", 0)),
+        "physical_type_id": ltype,
+        "flags": 0,
+        "min": list(padded),
+        "max": list(padded),
+    }
 
 
 def decode_rust_column(
@@ -1170,7 +1358,11 @@ def decode_rust_column(
         shape = raw_col["shape"]
         if ltype == TYPE_FIXED_TENSOR:
             edtype = raw_col["elem_dtype_id"]
-            arr = _decode_fixed_array(edtype, data).reshape((num_rows, *shape))
+            if edtype in _SUB_BYTE_4BIT_TYPES:
+                row_b = int(raw_col.get("row_byte_width", 0))
+                arr = _decode_fixed_array(edtype, data).reshape((num_rows, row_b))
+            else:
+                arr = _decode_fixed_array(edtype, data).reshape((num_rows, *shape))
             if target_elem_dtype_id and target_elem_dtype_id != edtype and target_elem_dtype_id in TYPE_ID_TO_NP_DTYPE:
                 arr = arr.astype(TYPE_ID_TO_NP_DTYPE[target_elem_dtype_id])
             if validity is not None:
@@ -1236,6 +1428,8 @@ def decode_rust_column(
         for i in range(num_rows):
             if validity is not None and not validity[i]:
                 out.append(None)
+            elif edtype in _SUB_BYTE_4BIT_TYPES:
+                out.append(flat[row_offsets[i] // 2 : row_offsets[i + 1] // 2].copy())
             else:
                 s = tuple(row_shapes[i * ndim : (i + 1) * ndim])
                 out.append(flat[row_offsets[i] : row_offsets[i + 1]].reshape(s).copy())

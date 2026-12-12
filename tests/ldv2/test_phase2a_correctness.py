@@ -124,7 +124,7 @@ def test_blake3_page_tamper_and_require_encryption_enforcement(tmp_path: Path) -
     repo = DatasetRepo(str(repo_dir))
     snap = repo.optimize(None, [{"id": i} for i in range(8)], chunk_size=4)
 
-    # Flip 1 byte in a base LDPG page -> BLAKE3-128 check must raise VerificationError
+    # Flip 1 byte in a base LDPG page -> BLAKE3-256 check must raise VerificationError
     page_files = list((repo_dir / "pages").glob("*.ldm"))
     assert len(page_files) == 1
     raw = bytearray(page_files[0].read_bytes())
@@ -132,7 +132,7 @@ def test_blake3_page_tamper_and_require_encryption_enforcement(tmp_path: Path) -
     page_files[0].write_bytes(bytes(raw))
 
     repo_fresh = DatasetRepo(str(repo_dir))
-    with pytest.raises(VerificationError, match="BLAKE3-128"):
+    with pytest.raises(VerificationError, match="BLAKE3-256"):
         repo_fresh.snapshot(snap.id).take([0])
 
     # Unencrypted chunk read with require_encryption=True must fail

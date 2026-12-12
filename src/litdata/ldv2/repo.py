@@ -25,6 +25,7 @@ from litdata.ldv2._helpers import (
     _estimate_row_bytes,
     _hex_to_uuid_list,
     _make_snapshot_id,
+    _merge_group_layouts_json,
     _merge_schema_descs,
     _now_unix_ms,
     _uuid_list_to_hex,
@@ -668,12 +669,16 @@ class DatasetRepo:
         key_id: int | None,
         pytree_spec_json: str = "{}",
     ) -> Snapshot:
-        page_hashes, page_rows, page_ca_keys = self._pack_and_upload_base_pages(dir_entries)
+        page_hashes, page_rows, page_chunks, page_ca_keys = self._pack_and_upload_base_pages(dir_entries)
         new_ca_keys.extend(page_ca_keys)
 
         prefix = [0]
         for pr in page_rows:
             prefix.append(prefix[-1] + pr)
+        chunk_prefix = [0]
+        for pc in page_chunks:
+            chunk_prefix.append(chunk_prefix[-1] + pc)
+        total_base_bytes = sum(int(e.get("chunk_bytes", 0)) for e in dir_entries)
 
         logical_cols = []
         resolutions = []
@@ -703,6 +708,11 @@ class DatasetRepo:
                 }
             )
 
+        from litdata.ldv2.pytree_codec import bind_pytree_spec_column_uuids
+
+        bound_pytree_spec = bind_pytree_spec_column_uuids(pytree_spec_json or "{}", logical_cols)
+        group_layouts_json = _merge_group_layouts_json("{}", dir_entries)
+
         seq = (int(existing_ref[0]["seq"]) + 1) if existing_ref is not None else 1
         parents = [existing_ref[0]["snapshot_id"]] if existing_ref is not None else []
         snap_id = _make_snapshot_id(seq, tx_id)
@@ -718,15 +728,17 @@ class DatasetRepo:
                 "total_rows": total_rows,
                 "total_chunks": len(dir_entries),
                 "next_column_id": max((int(c["logical_column_id"]) for c in logical_cols), default=-1) + 1,
+                "total_base_bytes": total_base_bytes,
             },
             "schema": {
                 "columns": logical_cols,
-                "group_layouts_json": "{}",
-                "pytree_spec_json": pytree_spec_json or "{}",
+                "group_layouts_json": group_layouts_json,
+                "pytree_spec_json": bound_pytree_spec,
             },
             "resolution": resolutions,
             "base_pages": {
                 "page_row_prefix": prefix,
+                "page_chunk_prefix": chunk_prefix,
                 "page_hashes": page_hashes,
             },
             "sidecar_layers": [],
@@ -890,7 +902,7 @@ class DatasetRepo:
         return rep
 
     def verify(self, ref: str = "main", *, deep: bool = False) -> VerifyReport:
-        """Verifies LDSM integrity/auth, BLAKE3-128 page hashes, sidecar bindings, and optionally every chunk."""
+        """Verifies LDSM integrity/auth, BLAKE3-256 page hashes, sidecar bindings, and optionally every chunk."""
         snap = self.ref(ref)
         rep = VerifyReport(snapshot_id=snap.id, deep=deep)
         store = self._get_store()
@@ -904,8 +916,8 @@ class DatasetRepo:
                 raw, _ = store.get(f"pages/{h_hex}.ldm")
             except FileNotFoundError as exc:
                 raise VerificationError(f"Missing base page pages/{h_hex}.ldm") from exc
-            if rs.ldv2_blake3_128_hex(raw) != h_hex:
-                raise VerificationError(f"BLAKE3-128 mismatch on pages/{h_hex}.ldm")
+            if rs.ldv2_blake3_256_hex(raw) != h_hex:
+                raise VerificationError(f"BLAKE3-256 mismatch on pages/{h_hex}.ldm")
             kind, ej = rs.ldv2_decode_dir_page(raw)
             if kind != "base":
                 raise VerificationError(f"Expected base page at pages/{h_hex}.ldm")
@@ -920,6 +932,9 @@ class DatasetRepo:
                     if deep:
                         c_bytes, _ = store.get(c_path)
                         reader = rs.ChunkReaderV2.from_bytes(c_bytes, self._dek_map, self._require_encryption)
+                        fa_hex = ent.get("footer_auth_or_blake3_hex") or ""
+                        if fa_hex:
+                            reader.verify_manifest_identity(cu, fa_hex)
                         reader.verify(True)
                     else:
                         store.head(c_path)
@@ -938,8 +953,8 @@ class DatasetRepo:
                     raw, _ = store.get(f"sidecar_pages/{lname}/{h_hex}.ldm")
                 except FileNotFoundError as exc:
                     raise VerificationError(f"Missing sidecar page sidecar_pages/{lname}/{h_hex}.ldm") from exc
-                if rs.ldv2_blake3_128_hex(raw) != h_hex:
-                    raise VerificationError(f"BLAKE3-128 mismatch on sidecar_pages/{lname}/{h_hex}.ldm")
+                if rs.ldv2_blake3_256_hex(raw) != h_hex:
+                    raise VerificationError(f"BLAKE3-256 mismatch on sidecar_pages/{lname}/{h_hex}.ldm")
                 kind, sj = rs.ldv2_decode_dir_page(raw)
                 if kind != "sidecar":
                     raise VerificationError(f"Expected sidecar page at sidecar_pages/{lname}/{h_hex}.ldm")
@@ -966,7 +981,11 @@ class DatasetRepo:
                     try:
                         if deep:
                             s_bytes, _ = store.get(s_path)
-                            rs.ChunkReaderV2.from_bytes(s_bytes, self._dek_map, self._require_encryption).verify(True)
+                            s_reader = rs.ChunkReaderV2.from_bytes(s_bytes, self._dek_map, self._require_encryption)
+                            s_fa_hex = slot.get("footer_auth_or_blake3_hex") or ""
+                            if s_fa_hex:
+                                s_reader.verify_manifest_identity(su, s_fa_hex)
+                            s_reader.verify(True)
                         else:
                             store.head(s_path)
                     except FileNotFoundError as exc:
@@ -984,8 +1003,8 @@ class DatasetRepo:
                     raw, _ = store.get(f"selections/{vname}/{h_hex}.lds")
                 except FileNotFoundError as exc:
                     raise VerificationError(f"Missing view page selections/{vname}/{h_hex}.lds") from exc
-                if rs.ldv2_blake3_128_hex(raw) != h_hex:
-                    raise VerificationError(f"BLAKE3-128 mismatch on selections/{vname}/{h_hex}.lds")
+                if rs.ldv2_blake3_256_hex(raw) != h_hex:
+                    raise VerificationError(f"BLAKE3-256 mismatch on selections/{vname}/{h_hex}.lds")
                 base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in base_entries_by_page[p_idx]}
                 rs.ldv2_decode_ldsv_page(raw, base_rows)
                 rep.view_pages_checked += 1
@@ -1104,33 +1123,38 @@ class DatasetRepo:
 
     def _pack_and_upload_base_pages(
         self, dir_entries: list[dict[str, Any]]
-    ) -> tuple[list[list[int]], list[int], list[str]]:
+    ) -> tuple[list[list[int]], list[int], list[int], list[str]]:
         if not dir_entries:
-            return [], [], []
+            return [], [], [], []
         store = self._get_store()
-        # Estimate entry bytes using Contract 2 §4.2 exact sizes: 56 + 48*spans + 24*zone_maps
+        # Estimate entry bytes using Contract 2 §4.2 Rev 10 exact sizes: 104 + 112*spans + 24*zone_maps
         sample = dir_entries[0]
-        entry_bytes = 56 + 48 * len(sample.get("spans", [])) + 24 * len(sample.get("zone_maps", []))
+        max_spans = max((len(e.get("spans", [])) for e in dir_entries), default=0)
+        omit_spans = max_spans > 64
+        effective_spans = 0 if omit_spans else len(sample.get("spans", []))
+        entry_bytes = 104 + 112 * effective_spans + 24 * len(sample.get("zone_maps", []))
         per_page = rs.ldv2_compute_chunks_per_page(entry_bytes)
 
         page_hashes: list[list[int]] = []
         page_rows: list[int] = []
+        page_chunks: list[int] = []
         ca_keys: list[str] = []
         to_upload: list[tuple[str, bytes, bool]] = []
         for i in range(0, len(dir_entries), per_page):
             chunk_slice = dir_entries[i : i + per_page]
-            p_bytes, p_hash_hex = rs.ldv2_encode_base_dir_page(json.dumps(chunk_slice))
+            p_bytes, p_hash_hex = rs.ldv2_encode_base_dir_page(json.dumps(chunk_slice), omit_spans)
             p_path = f"pages/{p_hash_hex}.ldm"
             to_upload.append((p_path, p_bytes, False))  # Always unconditional PutObject (resurrection guard!)
             ca_keys.append(p_path)
             page_hashes.append(_hex_to_uuid_list(p_hash_hex))
             page_rows.append(sum(int(e["num_rows"]) for e in chunk_slice))
+            page_chunks.append(len(chunk_slice))
         if len(to_upload) > 1 and hasattr(store, "put_many"):
             store.put_many(to_upload, 32)
         else:
             for p_path, p_bytes, no_cache in to_upload:
                 store.put(p_path, p_bytes, no_cache)
-        return page_hashes, page_rows, ca_keys
+        return page_hashes, page_rows, page_chunks, ca_keys
 
     def _commit_new_snapshot(
         self,

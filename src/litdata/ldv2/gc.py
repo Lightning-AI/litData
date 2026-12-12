@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from litdata._rust import require_ldv2_rs
+from litdata.ldv2._helpers import _ZERO_HASH_HEX
 from litdata.ldv2.exceptions import GcAbortedError
 
 WRITER_HB_TTL_MS = (2 * 3600 + 15 * 60) * 1000  # 2h + 15m grace
@@ -291,7 +292,7 @@ def _compute_live_snapshots_and_keys(
         # Base directory pages -> base chunks
         for h_bytes in snap["base_pages"]["page_hashes"]:
             h_hex = bytes(h_bytes).hex()
-            if h_hex == "0" * 32:
+            if h_hex == _ZERO_HASH_HEX:
                 continue
             page_path = f"pages/{h_hex}.ldm"
             live_keys.add(page_path)
@@ -299,8 +300,8 @@ def _compute_live_snapshots_and_keys(
                 seen_base_pages.add(page_path)
                 try:
                     p_raw, _ = store.get(page_path)
-                    if rs.ldv2_blake3_128_hex(p_raw) != h_hex:
-                        raise GcAbortedError(f"BLAKE3-128 hash mismatch for {page_path!r}")
+                    if rs.ldv2_blake3_256_hex(p_raw) != h_hex:
+                        raise GcAbortedError(f"BLAKE3-256 hash mismatch for {page_path!r}")
                     kind, entries_json = rs.ldv2_decode_dir_page(p_raw)
                     if kind != "base":
                         raise GcAbortedError(f"Expected base dir page at {page_path!r}")
@@ -317,7 +318,7 @@ def _compute_live_snapshots_and_keys(
             lname = layer["layer_name"]
             for h_bytes in layer["sidecar_page_hashes"]:
                 h_hex = bytes(h_bytes).hex()
-                if h_hex == "0" * 32:
+                if h_hex == _ZERO_HASH_HEX:
                     continue
                 sp_path = f"sidecar_pages/{lname}/{h_hex}.ldm"
                 live_keys.add(sp_path)
@@ -325,8 +326,8 @@ def _compute_live_snapshots_and_keys(
                     seen_sidecar_pages.add(sp_path)
                     try:
                         p_raw, _ = store.get(sp_path)
-                        if rs.ldv2_blake3_128_hex(p_raw) != h_hex:
-                            raise GcAbortedError(f"BLAKE3-128 hash mismatch for {sp_path!r}")
+                        if rs.ldv2_blake3_256_hex(p_raw) != h_hex:
+                            raise GcAbortedError(f"BLAKE3-256 hash mismatch for {sp_path!r}")
                         kind, slots_json = rs.ldv2_decode_dir_page(p_raw)
                         if kind != "sidecar":
                             raise GcAbortedError(f"Expected sidecar dir page at {sp_path!r}")
@@ -346,7 +347,7 @@ def _compute_live_snapshots_and_keys(
             vname = view["view_name"]
             for h_bytes in view["view_page_hashes"]:
                 h_hex = bytes(h_bytes).hex()
-                if h_hex == "0" * 32:
+                if h_hex == _ZERO_HASH_HEX:
                     continue
                 live_keys.add(f"selections/{vname}/{h_hex}.lds")
 

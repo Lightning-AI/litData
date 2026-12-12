@@ -1201,12 +1201,19 @@ class StreamingDataset(IterableDataset):
             if not pytree_spec or pytree_spec == "{}":
                 can_project_flat = True
             elif all(k in known_cols for k in selected_fields):
+                from litdata.ldv2._helpers import _uuid_list_to_hex
                 from litdata.ldv2.pytree_codec import PyTreeRowDecoder
 
+                col_uuid_by_name = {
+                    cname: _uuid_list_to_hex(cmeta["column_uuid"])
+                    for cname, cmeta in meta.get("schema_by_name", {}).items()
+                    if cmeta.get("column_uuid")
+                }
                 pt_dec = PyTreeRowDecoder(
                     pytree_spec,
                     serializers=None,
                     allow_pickle=bool(getattr(delegate, "_allow_pickle", False)),
+                    col_uuid_by_name=col_uuid_by_name,
                 )
                 if pt_dec.meta is not None and pt_dec.meta.get("kind") == "dict":
                     can_project_flat = True

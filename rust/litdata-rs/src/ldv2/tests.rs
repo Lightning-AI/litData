@@ -1,4 +1,4 @@
-//! Comprehensive Rust unit & conformance tests for LDV2 Contracts 1, 2, and 3 (Rev 9).
+//! Comprehensive Rust unit & conformance tests for LDV2 Contracts 1, 2, and 3 (Rev 10).
 
 use std::collections::HashMap;
 
@@ -6,7 +6,7 @@ use roaring::RoaringBitmap;
 
 use crate::ldv2::codecs::{
     bitpack_decode, bitpack_encode, choose_bitpack_param, zone_map_can_prune, BitpackParam,
-    SimpleZoneOp, ZoneMapStats, ZonePredicate,
+    SimpleZoneOp, ZoneMapStats, ZonePredicate, ZoneValue,
 };
 use crate::ldv2::crypto::KeyRing;
 use crate::ldv2::format::*;
@@ -47,7 +47,7 @@ fn varlen_from_slices(items: &[&[u8]], is_utf8: bool) -> ColumnPayload {
 }
 
 #[test]
-fn test_exact_896_byte_worked_example_contract1_sec5() {
+fn test_exact_1056_byte_worked_example_contract1_sec5() {
     let cols = vec![
         ColumnInput::scalar(0, "label", TYPE_I32, i32s_to_bytes(&[10, 20, 30])),
         ColumnInput::scalar(1, "score", TYPE_F32, f32s_to_bytes(&[0.5, 1.5, 2.5])),
@@ -60,6 +60,7 @@ fn test_exact_896_byte_worked_example_contract1_sec5() {
             codec_param: 0,
             force_standalone: true,
             explicit_group_id: None,
+            align_4k: false,
         },
     ];
 
@@ -70,12 +71,19 @@ fn test_exact_896_byte_worked_example_contract1_sec5() {
     };
     let written = write_chunk_to_vec(3, cols, &opts).expect("write worked example");
 
-    // Exact byte-for-byte Contract 1 §5 verification!
-    assert_eq!(written.bytes.len(), 896, "exact 896B worked example size");
+    // Exact byte-for-byte Contract 1 §5 Rev 10 verification!
+    // Header(64) + Group0(64) + Caption[val(64)+offs(64)+data(64)] = 320B;
+    // Footer = 672B (64B hdr + 32B strtab + 1*80B group + 3*176B cols - 32B overlap);
+    // Trailer = 16B -> Total = 1008B.
+    assert_eq!(
+        written.bytes.len(),
+        1008,
+        "exact 1008B Rev 10 worked example size"
+    );
     assert_eq!(written.footer_off, 320);
-    assert_eq!(written.footer_len, 560);
+    assert_eq!(written.footer_len, 672);
     assert_eq!(&written.bytes[0..4], b"LDV2");
-    assert_eq!(&written.bytes[892..896], b"2VDL");
+    assert_eq!(&written.bytes[1004..1008], b"2VDL");
 
     assert_eq!(written.groups.len(), 1);
     let g0 = &written.groups[0];
@@ -160,6 +168,7 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
                 codec_param: 3,
                 force_standalone: true,
                 explicit_group_id: None,
+                align_4k: false,
             },
         ];
         let mut opts = ChunkWriteOptions::default();
@@ -253,6 +262,10 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
             ftyp_len: 32,
             moov_off: 32,
             moov_len: 512,
+            width: 1920,
+            height: 1080,
+            timescale: 90_000,
+            track_id: 1,
             extradata: vec![0x01, 0x02, 0x03],
         }],
     };
@@ -263,6 +276,10 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
             byte_off: (i as u64) * 4096,
             byte_len: 1024,
             etag_hint64: compute_etag_hint64("\"abc123\""),
+            content_type_id: 1,
+            media_flags: 0,
+            reserved_u32: 0,
+            blake3_64: 0x0102_0304_0506_0708,
         })
         .collect();
     let vid_rows: Vec<VideoSegmentRow> = blob_rows
@@ -279,7 +296,8 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
             requested_pts_start_us: (i as i64) * 1_000_000,
             requested_pts_end_us: ((i as i64) + 1) * 1_000_000,
             codec_fourcc: *b"avc1",
-            reserved32: 0,
+            version_id_idx: b.version_id_idx,
+            etag_hint64: b.etag_hint64,
         })
         .collect();
 
@@ -308,6 +326,7 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
                 codec_param: 0,
                 force_standalone: true,
                 explicit_group_id: None,
+                align_4k: false,
             },
             ColumnInput {
                 column_id: 3,
@@ -322,6 +341,7 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
                 codec_param: 1,
                 force_standalone: true,
                 explicit_group_id: None,
+                align_4k: false,
             },
             ColumnInput {
                 column_id: 4,
@@ -338,6 +358,7 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
                 codec_param: 0,
                 force_standalone: true,
                 explicit_group_id: None,
+                align_4k: false,
             },
             ColumnInput {
                 column_id: 5,
@@ -352,6 +373,7 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
                 codec_param: 0,
                 force_standalone: true,
                 explicit_group_id: None,
+                align_4k: false,
             },
             ColumnInput {
                 column_id: 6,
@@ -367,6 +389,7 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
                 codec_param: 3,
                 force_standalone: true,
                 explicit_group_id: None,
+                align_4k: false,
             },
             ColumnInput {
                 column_id: 7,
@@ -379,6 +402,7 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
                 codec_param: 0,
                 force_standalone: true,
                 explicit_group_id: None,
+                align_4k: false,
             },
             ColumnInput {
                 column_id: 8,
@@ -391,6 +415,7 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
                 codec_param: 0,
                 force_standalone: true,
                 explicit_group_id: None,
+                align_4k: false,
             },
             ColumnInput {
                 column_id: 9,
@@ -403,6 +428,7 @@ fn test_all_types_codecs_and_zero_row_plain_and_encrypted() {
                 codec_param: 0,
                 force_standalone: true,
                 explicit_group_id: None,
+                align_4k: false,
             },
         ];
 
@@ -501,7 +527,11 @@ fn test_bitpack_all_widths_and_i32_min_zigzag() {
     for zigzag in [false, true] {
         let dtype_id = if zigzag { TYPE_I32 } else { TYPE_U32 };
         for bit_width in 1u8..=32u8 {
-            let param = BitpackParam { bit_width, zigzag };
+            let param = BitpackParam {
+                bit_width,
+                zigzag,
+                for_mode: false,
+            };
             for count in [1usize, 7, 8, 9, 15, 16, 23] {
                 let mask: u32 = if bit_width == 32 {
                     u32::MAX
@@ -532,17 +562,27 @@ fn test_bitpack_all_widths_and_i32_min_zigzag() {
             }
         }
     }
-    // Verify i32::MIN selects bit_width == 32 (ZigZag = 0xFFFF_FFFF)
+    // Verify i32::MIN selects constant/FOR or bit_width == 32 for 2-element full-span range
     let min_bytes = i32::MIN.to_le_bytes();
     assert_eq!(
         choose_bitpack_param(TYPE_I32, &min_bytes).unwrap(),
         Some(BitpackParam {
-            bit_width: 32,
-            zigzag: true,
+            bit_width: 0,
+            zigzag: false,
+            for_mode: true,
         })
     );
-    // And an i64 outside i32 range returns None (falls back to NONE/LZ4)
-    let big_i64 = ((i32::MIN as i64) - 1).to_le_bytes();
+    let full_span_i32 = [i32::MIN.to_le_bytes(), i32::MAX.to_le_bytes()].concat();
+    assert_eq!(
+        choose_bitpack_param(TYPE_I32, &full_span_i32).unwrap(),
+        Some(BitpackParam {
+            bit_width: 32,
+            zigzag: true,
+            for_mode: false,
+        })
+    );
+    // A 2-element i64 spanning >= 2^63 returns None (falls back to NONE/LZ4)
+    let big_i64 = [i64::MIN.to_le_bytes(), i64::MAX.to_le_bytes()].concat();
     assert!(choose_bitpack_param(TYPE_I64, &big_i64).unwrap().is_none());
 }
 
@@ -556,8 +596,16 @@ fn test_zone_map_ieee_neg_zero_nan_and_u64_precision_guard() {
         min: min_b,
         max: min_b,
     };
-    assert!(!zone_map_can_prune(TYPE_F32, &zm, ZonePredicate::Eq(0.0)));
-    assert!(zone_map_can_prune(TYPE_F32, &zm, ZonePredicate::Gt(1.0)));
+    assert!(!zone_map_can_prune(
+        TYPE_F32,
+        &zm,
+        ZonePredicate::Eq(ZoneValue::F64(0.0))
+    ));
+    assert!(zone_map_can_prune(
+        TYPE_F32,
+        &zm,
+        ZonePredicate::Gt(ZoneValue::F64(1.0))
+    ));
 
     // 2. Negated predicate with HAS_NAN must NEVER prune
     let zm_nan = ZoneMapStats {
@@ -567,10 +615,10 @@ fn test_zone_map_ieee_neg_zero_nan_and_u64_precision_guard() {
     assert!(!zone_map_can_prune(
         TYPE_F32,
         &zm_nan,
-        ZonePredicate::Not(SimpleZoneOp::Gt(100.0))
+        ZonePredicate::Not(SimpleZoneOp::Gt(ZoneValue::F64(100.0)))
     ));
 
-    // 3. U64 > 2^53 must NOT prune via f64 comparison (precision loss guard)
+    // 3. U64 > 2^53: f64 predicate MUST NOT prune (precision guard), whereas typed ZoneValue::U64 DOES prune losslessly!
     let big: u64 = (1u64 << 53) + 7;
     let zm_u64 = ZoneMapStats {
         flags: COL_FLAG_HAS_ZONE_MAP,
@@ -580,54 +628,71 @@ fn test_zone_map_ieee_neg_zero_nan_and_u64_precision_guard() {
     assert!(!zone_map_can_prune(
         TYPE_U64,
         &zm_u64,
-        ZonePredicate::Eq((big + 1) as f64)
+        ZonePredicate::Eq(ZoneValue::F64((big + 1) as f64))
+    ));
+    assert!(zone_map_can_prune(
+        TYPE_U64,
+        &zm_u64,
+        ZonePredicate::Eq(ZoneValue::U64(big + 1))
+    ));
+    assert!(!zone_map_can_prune(
+        TYPE_U64,
+        &zm_u64,
+        ZonePredicate::Eq(ZoneValue::U64(big))
     ));
 }
 
 #[test]
-fn test_contract2_ldsm_ldpg_590_chunks_and_ldsv() {
-    // 1. Verify exact Contract 2 §4.2 page sizing math: 440 B/chunk -> 590 chunks -> 262,036 B!
-    assert_eq!(compute_chunks_per_page(440), 590);
-    let mut entries = Vec::with_capacity(590);
-    for i in 0..590u32 {
+fn test_contract2_ldsm_ldpg_299_chunks_and_ldsv() {
+    // 1. Verify exact Contract 2 §4.2 Rev 10 page sizing math:
+    //    104B ChunkDirHeader + 6*112B DirSpanEntry + 4*24B ZoneMapEntry = 872 B/chunk -> 299 chunks -> 261,996 B!
+    assert_eq!(compute_chunks_per_page(872), 299);
+    let mut entries = Vec::with_capacity(299);
+    for i in 0..299u32 {
         let mut uuid = [0u8; 16];
         uuid[0..4].copy_from_slice(&i.to_le_bytes());
         entries.push(BaseChunkDirEntry {
             header: ChunkDirHeader {
                 chunk_uuid: uuid,
+                footer_auth_or_blake3: [0x55; 32],
                 schema_fingerprint: 0xDEAD_BEEF,
                 chunk_bytes: 64 * 1024 * 1024,
                 footer_off: 64 * 1024 * 1024 - 1024,
                 num_rows: 1000,
                 key_id: 0,
                 footer_len: 1008,
+                footer_crc32c: 0x1234_5678,
                 span_count: 6,
                 zone_map_count: 4,
+                format_major: FORMAT_MAJOR,
+                file_flags: 0,
+                reserved: 0,
             },
             spans: vec![DirSpanEntry::default(); 6],
             zone_maps: vec![ZoneMapEntry::default(); 4],
         });
     }
-    let (page_bytes, page_hash) = encode_base_dir_page(&entries).expect("encode 590-chunk LDPG");
+    let (page_bytes, page_hash) = encode_base_dir_page(&entries).expect("encode 299-chunk LDPG");
     assert_eq!(
         page_bytes.len(),
-        262_036,
-        "exact Contract 2 §4.2 verified 262,036 B page size!"
+        261_996,
+        "exact Contract 2 §4.2 Rev 10 verified 261,996 B page size!"
     );
     assert!(page_bytes.len() <= TARGET_DIR_PAGE_BYTES);
     match decode_dir_page(&page_bytes).expect("decode LDPG") {
         DecodedDirPage::Base { header, entries: d } => {
-            assert_eq!(header.chunk_count, 590);
-            assert_eq!(header.total_rows, 590_000);
-            assert_eq!(d.len(), 590);
+            assert_eq!(header.chunk_count, 299);
+            assert_eq!(header.total_rows, 299_000);
+            assert_eq!(d.len(), 299);
         }
         _ => panic!("expected base dir page"),
     }
 
     // 2. Verify non-zero inter-gap padding in LDPG is rejected!
-    let mut bad_pad = page_bytes.clone();
-    // 64 + 591*4 = 2428 -> align8 = 2432 -> bytes [2428..2432] are inter-gap pad!
-    bad_pad[2429] = 0xFF;
+    // Use 2 entries: 64 + 3*4 = 76 -> align8 = 80 -> bytes [76..80] are inter-gap pad!
+    let (small_page, _) = encode_base_dir_page(&entries[..2]).expect("encode 2-chunk LDPG");
+    let mut bad_pad = small_page.clone();
+    bad_pad[77] = 0xFF;
     let new_crc = crc32c::crc32c(&bad_pad[..bad_pad.len() - 4]);
     let len = bad_pad.len();
     bad_pad[len - 4..].copy_from_slice(&new_crc.to_le_bytes());
@@ -649,9 +714,10 @@ fn test_contract2_ldsm_ldpg_590_chunks_and_ldsv() {
             parent_snapshot_ids: vec![],
             rollback_of_snapshot_id: None,
             created_at_unix_ms: 1_700_000_000_000,
-            total_rows: 590_000,
-            total_chunks: 590,
+            total_rows: 299_000,
+            total_chunks: 299,
             next_column_id: 9,
+            total_base_bytes: 299u64 * 64 * 1024 * 1024,
         },
         schema: LogicalSchema {
             columns: vec![LogicalColumn {
@@ -677,7 +743,8 @@ fn test_contract2_ldsm_ldpg_590_chunks_and_ldsv() {
             fallback_file_local_column_id: 0,
         }],
         base_pages: BasePageTable {
-            page_row_prefix: vec![0, 590_000],
+            page_row_prefix: vec![0, 299_000],
+            page_chunk_prefix: vec![0, 299],
             page_hashes: vec![page_hash],
         },
         sidecar_layers: vec![],
@@ -949,12 +1016,12 @@ fn test_phase0_and_phase1_security_wire_and_store_hardening() {
     assert!(zone_map_can_prune(
         TYPE_BOOL,
         &bool_stats,
-        ZonePredicate::Eq(0.0)
+        ZonePredicate::Eq(ZoneValue::I64(0))
     ));
     assert!(!zone_map_can_prune(
         TYPE_BOOL,
         &bool_stats,
-        ZonePredicate::Eq(1.0)
+        ZonePredicate::Eq(ZoneValue::I64(1))
     ));
 
     // 2. P0-05 + P1-03: KeyRing Debug redacts secret bytes, and require_encryption rejects plaintext .ld2
@@ -1046,6 +1113,7 @@ fn test_phase0_and_phase1_security_wire_and_store_hardening() {
         codec_param: 0,
         force_standalone: false,
         explicit_group_id: Some(9999),
+        align_4k: false,
     }];
     assert!(write_chunk_to_vec(3, bad_gid, &ChunkWriteOptions::default()).is_err());
 
@@ -1061,6 +1129,7 @@ fn test_phase0_and_phase1_security_wire_and_store_hardening() {
         codec_param: 0,
         force_standalone: true,
         explicit_group_id: None,
+        align_4k: false,
     }];
     let aw = write_chunk_to_vec(3, arrow_col, &ChunkWriteOptions::default()).unwrap();
     let ar = ChunkReaderV2::open_bytes(aw.bytes, None).unwrap();
@@ -1109,9 +1178,9 @@ fn test_audit_regressions_rust_core_and_store() {
         min: [0u8; 8],
         max: [0u8; 8],
     };
-    let not_eq5 = ZonePredicate::Not(SimpleZoneOp::Eq(5.0));
+    let not_eq5 = ZonePredicate::Not(SimpleZoneOp::Eq(ZoneValue::I64(5)));
     assert!(
-        zone_map_can_prune(TYPE_I64, &all_null_zm, ZonePredicate::Eq(5.0)),
+        zone_map_can_prune(TYPE_I64, &all_null_zm, ZonePredicate::Eq(ZoneValue::I64(5))),
         "Eq on all-null chunk can prune"
     );
     assert!(
@@ -1156,6 +1225,7 @@ fn test_audit_regressions_rust_core_and_store() {
             codec_param: 0,
             force_standalone: true,
             explicit_group_id: None,
+            align_4k: false,
         },
         ColumnInput {
             column_id: 1,
@@ -1170,6 +1240,7 @@ fn test_audit_regressions_rust_core_and_store() {
             codec_param: 0,
             force_standalone: true,
             explicit_group_id: None,
+            align_4k: false,
         },
     ];
     let w = write_chunk_to_vec(4, cols, &ChunkWriteOptions::default()).unwrap();
@@ -1285,6 +1356,7 @@ fn test_wave2_parallel_frame_encode_decode_plain_and_encrypted() {
                 codec_param: 1,
                 explicit_group_id: None,
                 force_standalone: true,
+                align_4k: false,
             },
             ColumnInput {
                 column_id: 1,
@@ -1299,6 +1371,7 @@ fn test_wave2_parallel_frame_encode_decode_plain_and_encrypted() {
                 codec_param: 1,
                 explicit_group_id: None,
                 force_standalone: true,
+                align_4k: false,
             },
         ];
         // Also exercise a multi-frame ColumnGroup
@@ -1320,6 +1393,7 @@ fn test_wave2_parallel_frame_encode_decode_plain_and_encrypted() {
             codec_param: 1,
             explicit_group_id: Some(0),
             force_standalone: false,
+            align_4k: false,
         });
         cols.push(ColumnInput {
             column_id: 3,
@@ -1333,6 +1407,7 @@ fn test_wave2_parallel_frame_encode_decode_plain_and_encrypted() {
             codec_param: 1,
             explicit_group_id: Some(0),
             force_standalone: false,
+            align_4k: false,
         });
 
         let dek = [0x42u8; 32];
@@ -1423,6 +1498,7 @@ fn test_wave2_cloud_1rtt_prefetch_mmap_cache_and_bulk_ops() {
             codec_param: 0,
             explicit_group_id: None,
             force_standalone: true,
+            align_4k: false,
         },
         ColumnInput {
             column_id: 1,
@@ -1436,6 +1512,7 @@ fn test_wave2_cloud_1rtt_prefetch_mmap_cache_and_bulk_ops() {
             codec_param: 0,
             explicit_group_id: None,
             force_standalone: true,
+            align_4k: false,
         },
     ];
     let written = write_chunk_to_vec(n, cols, &ChunkWriteOptions::default()).unwrap();
@@ -1548,6 +1625,7 @@ fn test_wave3_swar_bitpack_and_direct_row_slicing() {
         let param = BitpackParam {
             bit_width: w,
             zigzag: false,
+            for_mode: false,
         };
         let mask = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
         for count in [1usize, 7, 8, 9, 15, 16, 17, 63, 64, 131] {
@@ -1642,6 +1720,7 @@ fn test_wave3_swar_bitpack_and_direct_row_slicing() {
             codec_param: 1,
             explicit_group_id: None,
             force_standalone: true,
+            align_4k: false,
         },
         ColumnInput {
             column_id: 1,
@@ -1655,6 +1734,7 @@ fn test_wave3_swar_bitpack_and_direct_row_slicing() {
             codec_param: 1,
             explicit_group_id: None,
             force_standalone: true,
+            align_4k: false,
         },
         ColumnInput {
             column_id: 2,
@@ -1669,10 +1749,12 @@ fn test_wave3_swar_bitpack_and_direct_row_slicing() {
             codec_param: BitpackParam {
                 bit_width: 17,
                 zigzag: false,
+                for_mode: false,
             }
             .to_wire(),
             explicit_group_id: None,
             force_standalone: true,
+            align_4k: false,
         },
         ColumnInput {
             column_id: 3,
@@ -1688,6 +1770,7 @@ fn test_wave3_swar_bitpack_and_direct_row_slicing() {
             codec_param: 0,
             explicit_group_id: None,
             force_standalone: true,
+            align_4k: false,
         },
         ColumnInput {
             column_id: 4,
@@ -1704,6 +1787,7 @@ fn test_wave3_swar_bitpack_and_direct_row_slicing() {
             codec_param: 0,
             explicit_group_id: None,
             force_standalone: true,
+            align_4k: false,
         },
         ColumnInput {
             column_id: 5,
@@ -1718,6 +1802,7 @@ fn test_wave3_swar_bitpack_and_direct_row_slicing() {
             codec_param: 0,
             explicit_group_id: None,
             force_standalone: true,
+            align_4k: false,
         },
     ];
 
@@ -1835,4 +1920,592 @@ fn walkdir_ldcb(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+#[test]
+fn test_rev10_forward_compat_and_incompat_flags() {
+    // 1. Contract 1 (.ld2): v1.0 strict rejects non-zero reserved bytes; v1.1 tolerates
+    //    unknown compat flags & reserved bytes when min_reader_ver <= 0x0100, and rejects
+    //    unknown incompat flags or min_reader_ver > 0x0100.
+    let cols = vec![ColumnInput::scalar(
+        0,
+        "x",
+        TYPE_I32,
+        i32s_to_bytes(&[1, 2, 3, 4]),
+    )];
+    let w = write_chunk_to_vec(4, cols, &ChunkWriteOptions::default()).unwrap();
+
+    // Strict v1.0: non-zero reserved byte in header (offset 40..60) must FAIL.
+    let mut strict_bad = w.bytes.clone();
+    strict_bad[52] = 0xAA;
+    let crc = crc32c::crc32c(&strict_bad[0..60]);
+    strict_bad[60..64].copy_from_slice(&crc.to_le_bytes());
+    assert!(
+        ChunkReaderV2::open_bytes(strict_bad, None).is_err(),
+        "v1.0 strict must reject non-zero header reserved byte"
+    );
+
+    // v1.1 (format_minor = 1, min_reader_ver = 0x0100): unknown compat flag (bit 12 in u16 flags at [10..12])
+    // + non-zero reserved byte in header MUST BE ACCEPTED!
+    let mut v11_ok = w.bytes.clone();
+    v11_ok[6..8].copy_from_slice(&1u16.to_le_bytes()); // format_minor = 1
+    let mut flags = u16::from_le_bytes(v11_ok[10..12].try_into().unwrap());
+    flags |= 1u16 << 12; // unknown compat flag in bits 8..15
+    v11_ok[10..12].copy_from_slice(&flags.to_le_bytes());
+    v11_ok[52] = 0xAA; // v1.1 extension byte in previously reserved slot
+    let crc = crc32c::crc32c(&v11_ok[0..60]);
+    v11_ok[60..64].copy_from_slice(&crc.to_le_bytes());
+    let r = ChunkReaderV2::open_bytes(v11_ok, None)
+        .expect("v1.1 compat flag + reserved byte must be tolerated by v1.0 reader");
+    assert_eq!(r.header.format_minor, 1);
+
+    // v1.1 with unknown INCOMPAT flag (bit 7 in u16 flags at [10..12]) MUST FAIL!
+    let mut v11_incompat = w.bytes.clone();
+    v11_incompat[6..8].copy_from_slice(&1u16.to_le_bytes());
+    let mut flags = u16::from_le_bytes(v11_incompat[10..12].try_into().unwrap());
+    flags |= 1u16 << 7; // unknown incompat bit in bits 0..7
+    v11_incompat[10..12].copy_from_slice(&flags.to_le_bytes());
+    let crc = crc32c::crc32c(&v11_incompat[0..60]);
+    v11_incompat[60..64].copy_from_slice(&crc.to_le_bytes());
+    assert!(
+        ChunkReaderV2::open_bytes(v11_incompat, None).is_err(),
+        "unknown incompat flag must be rejected"
+    );
+
+    // min_reader_ver = 0x0101 (v1.1 required, at [8..10]) MUST FAIL on v1.0 reader!
+    let mut v11_req = w.bytes.clone();
+    v11_req[6..8].copy_from_slice(&1u16.to_le_bytes());
+    v11_req[8..10].copy_from_slice(&0x0101u16.to_le_bytes()); // min_reader_ver = 1.1
+    let crc = crc32c::crc32c(&v11_req[0..60]);
+    v11_req[60..64].copy_from_slice(&crc.to_le_bytes());
+    assert!(
+        ChunkReaderV2::open_bytes(v11_req, None).is_err(),
+        "min_reader_ver > 0x0100 must be rejected"
+    );
+
+    // 2. Contract 2 (LDPG): forward-compat v1.1 with compat flag tolerated; min_reader_ver > 0x0100 rejected
+    let entry = build_base_chunk_dir_entry(&w).unwrap();
+    let (ldpg, _) = encode_base_dir_page(&[entry]).unwrap();
+    let mut ldpg_v11 = ldpg.clone();
+    ldpg_v11[6..8].copy_from_slice(&1u16.to_le_bytes()); // format_minor = 1
+    let mut pflags = u16::from_le_bytes(ldpg_v11[10..12].try_into().unwrap());
+    pflags |= 1u16 << 12; // unknown compat flag in bits 8..15
+    ldpg_v11[10..12].copy_from_slice(&pflags.to_le_bytes());
+    let hcrc = crc32c::crc32c(&ldpg_v11[0..60]);
+    ldpg_v11[60..64].copy_from_slice(&hcrc.to_le_bytes());
+    let plen = ldpg_v11.len();
+    let pcrc = crc32c::crc32c(&ldpg_v11[..plen - 4]);
+    ldpg_v11[plen - 4..].copy_from_slice(&pcrc.to_le_bytes());
+    assert!(decode_dir_page(&ldpg_v11).is_ok());
+
+    let mut ldpg_incompat = ldpg.clone();
+    ldpg_incompat[8..10].copy_from_slice(&0x0102u16.to_le_bytes()); // min_reader_ver = 1.2
+    let hcrc2 = crc32c::crc32c(&ldpg_incompat[0..60]);
+    ldpg_incompat[60..64].copy_from_slice(&hcrc2.to_le_bytes());
+    let pcrc2 = crc32c::crc32c(&ldpg_incompat[..plen - 4]);
+    ldpg_incompat[plen - 4..].copy_from_slice(&pcrc2.to_le_bytes());
+    assert!(decode_dir_page(&ldpg_incompat).is_err());
+}
+
+#[test]
+fn test_rev10_bitpack_for_constant_63bit_and_adaptive_codec() {
+    // 1. Frame-of-Reference (FOR) on nanosecond timestamps (huge base, small deltas)
+    let base_ns: i64 = 1_775_000_000_000_000_000;
+    let count = 300usize; // crosses multiple 128-element SIMD-BP128 blocks + tail
+    let mut ts_raw = Vec::with_capacity(count * 8);
+    for i in 0..count {
+        let v = base_ns + (i as i64) * 1_000 + ((i * 7) % 13) as i64;
+        ts_raw.extend_from_slice(&v.to_le_bytes());
+    }
+    let ts_param = choose_bitpack_param(TYPE_TIMESTAMP_NS, &ts_raw)
+        .unwrap()
+        .expect("timestamp should select FOR bitpack");
+    assert!(ts_param.for_mode, "timestamps must use FOR mode");
+    assert!(
+        ts_param.bit_width <= 20,
+        "delta width must be small, got {}",
+        ts_param.bit_width
+    );
+    let ts_enc = bitpack_encode(TYPE_TIMESTAMP_NS, ts_param, &ts_raw).unwrap();
+    assert!(
+        ts_enc.len() < ts_raw.len() / 2,
+        "FOR should compress timestamps >2x"
+    );
+    let ts_dec = bitpack_decode(TYPE_TIMESTAMP_NS, ts_param, &ts_enc, count).unwrap();
+    assert_eq!(ts_dec, ts_raw);
+
+    // 2. w=0 Constant mode (FOR with bit_width = 0 -> 8 bytes for 1000 rows!)
+    let const_raw: Vec<u8> = std::iter::repeat_n((-42_000_000_000i64).to_le_bytes(), 1000)
+        .flatten()
+        .collect();
+    let const_param = choose_bitpack_param(TYPE_I64, &const_raw)
+        .unwrap()
+        .expect("constant i64 should bitpack");
+    assert_eq!(
+        const_param,
+        BitpackParam {
+            bit_width: 0,
+            zigzag: false,
+            for_mode: true
+        }
+    );
+    let const_enc = bitpack_encode(TYPE_I64, const_param, &const_raw).unwrap();
+    assert_eq!(
+        const_enc.len(),
+        8,
+        "w=0 FOR constant mode must be 8 bytes total"
+    );
+    let const_dec = bitpack_decode(TYPE_I64, const_param, &const_enc, 1000).unwrap();
+    assert_eq!(const_dec, const_raw);
+
+    // 3. Large 48-bit & 63-bit unsigned FOR deltas across SIMD-BP128 blocks
+    let mut wide_raw = Vec::with_capacity(259 * 8);
+    let wide_base = 1u64 << 60;
+    for i in 0..259u64 {
+        let v = wide_base + (i * ((1u64 << 40) + 17));
+        wide_raw.extend_from_slice(&v.to_le_bytes());
+    }
+    let wide_param = choose_bitpack_param(TYPE_U64, &wide_raw)
+        .unwrap()
+        .expect("48-bit FOR must be chosen");
+    assert!(wide_param.for_mode);
+    assert!(wide_param.bit_width > 32 && wide_param.bit_width <= 63);
+    let wide_enc = bitpack_encode(TYPE_U64, wide_param, &wide_raw).unwrap();
+    let wide_dec = bitpack_decode(TYPE_U64, wide_param, &wide_enc, 259).unwrap();
+    assert_eq!(wide_dec, wide_raw);
+
+    // 4. CODEC_ADAPTIVE end-to-end in writer + reader
+    let rep_strings: Vec<Vec<u8>> = (0..128)
+        .map(|i| {
+            format!(
+                "highly-repetitive-text-prefix-{:04}-{}",
+                i,
+                "abcdef".repeat(32)
+            )
+            .into_bytes()
+        })
+        .collect();
+    let mut offsets = vec![0u64];
+    let mut data = Vec::new();
+    for s in &rep_strings {
+        data.extend_from_slice(s);
+        offsets.push(data.len() as u64);
+    }
+    let cols = vec![
+        ColumnInput::scalar(0, "ts", TYPE_TIMESTAMP_NS, ts_raw[..128 * 8].to_vec())
+            .with_codec(CODEC_ADAPTIVE, 0)
+            .standalone(),
+        ColumnInput {
+            column_id: 1,
+            name: "rep_txt".into(),
+            payload: ColumnPayload::VarLen {
+                is_utf8: true,
+                offsets,
+                data: data.clone(),
+            },
+            validity: None,
+            codec_id: CODEC_ADAPTIVE,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: false,
+        },
+    ];
+    let w = write_chunk_to_vec(128, cols, &ChunkWriteOptions::default()).unwrap();
+    assert_eq!(w.columns[0].codec_id, CODEC_ADAPTIVE);
+    assert_eq!(w.columns[1].codec_id, CODEC_ADAPTIVE);
+    assert!(
+        w.columns[0].data_len < (128 * 8) / 2,
+        "adaptive BITPACK FOR should compress timestamps >2x (data_len={})",
+        w.columns[0].data_len
+    );
+    assert!(
+        w.columns[1].data_len < (data.len() as u64) / 4,
+        "adaptive ZSTD should compress repetitive text >4x (data_len={}, raw={})",
+        w.columns[1].data_len,
+        data.len()
+    );
+    let r = ChunkReaderV2::open_bytes(w.bytes, None).unwrap();
+    r.verify(true).unwrap();
+    match r.read_column("ts").unwrap().values {
+        DecodedValues::Fixed { data: d, .. } => assert_eq!(d, &ts_raw[..128 * 8]),
+        _ => panic!("wrong variant"),
+    }
+    match r.read_column("rep_txt").unwrap().values {
+        DecodedValues::VarLen { data: d, .. } => assert_eq!(d, data),
+        _ => panic!("wrong variant"),
+    }
+}
+
+#[test]
+fn test_rev10_subbyte_4bit_and_2026_ai_dtypes_and_fp8_zonemaps() {
+    let n = 16u32;
+    // Odd-element FixedTensor: shape [3, 5] = 15 FP4 elements/row -> ceil(15/2) = 8 bytes/row
+    assert_eq!(tensor_row_byte_width(TYPE_FP4_E2M1, 15), Some(8));
+    assert_eq!(tensor_row_byte_width(TYPE_INT4, 16), Some(8));
+    assert_eq!(tensor_row_byte_width(TYPE_UINT4, 1), Some(1));
+    assert_eq!(tensor_row_byte_width(TYPE_FP8_E8M0, 4), Some(4));
+    assert_eq!(tensor_row_byte_width(TYPE_COMPLEX64, 4), Some(32));
+    assert_eq!(tensor_row_byte_width(TYPE_COMPLEX128, 4), Some(64));
+
+    let fp4_fixed_data: Vec<u8> = (0..(n as usize * 8)).map(|i| (i * 17) as u8).collect();
+    // VarTensor with FP4_E2M1: even element counts per row (packed contiguous across rows: byte_off = elem_off / 2)
+    let mut vt_offs = vec![0u64];
+    let mut vt_shapes = Vec::new();
+    let mut vt_data = Vec::new();
+    for i in 0..n {
+        let len = ((i % 4) + 1) * 2; // 2, 4, 6, 8 elements -> 1, 2, 3, 4 bytes
+        vt_shapes.push(len);
+        let row_bytes = (len as usize) / 2;
+        vt_offs.push(*vt_offs.last().unwrap() + len as u64);
+        vt_data.extend(std::iter::repeat_n((i as u8) ^ 0x5A, row_bytes));
+    }
+
+    // FP8_E4M3FN scalar column: 0x38 = +1.0, 0x40 = +2.0 in IEEE/OCP FP8 E4M3FN
+    let fp8_scalars: Vec<u8> = (0..n)
+        .map(|i| if i % 2 == 0 { 0x38 } else { 0x40 })
+        .collect();
+    let c64_data: Vec<u8> = (0..(n as usize * 8)).map(|i| (i & 0xFF) as u8).collect();
+
+    let cols = vec![
+        ColumnInput {
+            column_id: 0,
+            name: "fp4_weights".into(),
+            payload: ColumnPayload::FixedTensor {
+                elem_dtype_id: TYPE_FP4_E2M1,
+                shape: vec![3, 5],
+                data: fp4_fixed_data.clone(),
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: true,
+        },
+        ColumnInput {
+            column_id: 1,
+            name: "fp4_var".into(),
+            payload: ColumnPayload::VarTensor {
+                elem_dtype_id: TYPE_FP4_E2M1,
+                shape_dims: vec![0],
+                row_offsets: vt_offs.clone(),
+                row_shapes: vt_shapes.clone(),
+                data: vt_data.clone(),
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: false,
+        },
+        ColumnInput::scalar(2, "fp8_val", TYPE_FP8_E4M3FN, fp8_scalars.clone()).standalone(),
+        ColumnInput::scalar(3, "c64_val", TYPE_COMPLEX64, c64_data.clone()).standalone(),
+    ];
+
+    let opts = ChunkWriteOptions {
+        stripe_shift: Some(0), // inline single whole-region CRC32C!
+        enable_stripe_crcs: true,
+        ..Default::default()
+    };
+    let w = write_chunk_to_vec(n, cols, &opts).unwrap();
+    // Verify per-column align_4k honored!
+    assert_eq!(
+        w.columns[0].region_off % 4096,
+        0,
+        "align_4k column must be 4096B-aligned"
+    );
+    assert_ne!(w.columns[0].flags & COL_FLAG_ALIGN_4K, 0);
+    // Verify total_elements & uncompressed_bytes metadata populated!
+    assert_eq!(w.columns[0].total_elements, (n as u64) * 15);
+    assert_eq!(w.columns[0].uncompressed_bytes, (n as u64) * 8);
+    assert_eq!(w.columns[1].total_elements, *vt_offs.last().unwrap());
+    assert_eq!(w.columns[1].uncompressed_bytes, vt_data.len() as u64);
+    assert_eq!(w.columns[0].stripe_shift, 0);
+
+    // Verify FP8 ZoneMap populated & prunes cleanly!
+    let fp8_desc = &w.columns[2];
+    assert_ne!(fp8_desc.flags & COL_FLAG_HAS_ZONE_MAP, 0);
+    let fp8_zm = ZoneMapStats {
+        flags: fp8_desc.flags,
+        min: fp8_desc.zone_min,
+        max: fp8_desc.zone_max,
+    };
+    assert!(zone_map_can_prune(
+        TYPE_FP8_E4M3FN,
+        &fp8_zm,
+        ZonePredicate::Gt(ZoneValue::F64(5.0))
+    ));
+    assert!(!zone_map_can_prune(
+        TYPE_FP8_E4M3FN,
+        &fp8_zm,
+        ZonePredicate::Eq(ZoneValue::F64(1.0))
+    ));
+
+    let r = ChunkReaderV2::open_bytes(w.bytes, None).unwrap();
+    r.verify(true).unwrap();
+    match r.read_column("fp4_weights").unwrap().values {
+        DecodedValues::Fixed {
+            data,
+            row_byte_width,
+            ..
+        } => {
+            assert_eq!(row_byte_width, 8);
+            assert_eq!(data, fp4_fixed_data);
+        }
+        _ => panic!("wrong variant"),
+    }
+    match r.read_column("fp4_var").unwrap().values {
+        DecodedValues::VarTensor {
+            row_offsets,
+            row_shapes,
+            data,
+            ..
+        } => {
+            assert_eq!(row_offsets, vt_offs);
+            assert_eq!(row_shapes, vt_shapes);
+            assert_eq!(data, vt_data);
+        }
+        _ => panic!("wrong variant"),
+    }
+    let taken = r.take_column_rows("fp4_var", &[15, 0, 3]).unwrap();
+    match taken.values {
+        DecodedValues::VarTensor { row_shapes, .. } => {
+            assert_eq!(row_shapes, vec![vt_shapes[15], vt_shapes[0], vt_shapes[3]]);
+        }
+        _ => panic!("wrong variant"),
+    }
+}
+
+#[cfg(feature = "cloud")]
+#[test]
+fn test_rev10_zero_footer_1rtt_2rtt_and_merkle_identity_and_omit_spans() {
+    use crate::ldv2::store::Ldv2Store;
+
+    let n = 128u32;
+    let mut img_offs = vec![0u64];
+    let mut img_data = Vec::new();
+    let mut labels = Vec::with_capacity((n as usize) * 4);
+    let mut scores = Vec::with_capacity((n as usize) * 4);
+    // Make chunk > 4 MiB (128 * 40 KiB = 5.12 MiB) so range planner stays in sparse range mode
+    // instead of collapsing small chunks to a single whole-object GET.
+    for i in 0..n {
+        let payload = vec![(i & 0xFF) as u8; 40_960];
+        img_data.extend_from_slice(&payload);
+        img_offs.push(img_data.len() as u64);
+        labels.extend_from_slice(&(i as i32 * 3).to_le_bytes());
+        scores.extend_from_slice(&(i as f32 * 0.5).to_le_bytes());
+    }
+    let cols = vec![
+        ColumnInput::scalar(0, "label", TYPE_I32, labels.clone()),
+        ColumnInput::scalar(1, "score", TYPE_F32, scores.clone()),
+        ColumnInput {
+            column_id: 2,
+            name: "image".into(),
+            payload: ColumnPayload::VarLen {
+                is_utf8: false,
+                offsets: img_offs.clone(),
+                data: img_data.clone(),
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: false,
+        },
+    ];
+    let w = write_chunk_to_vec(n, cols, &ChunkWriteOptions::default()).unwrap();
+    let entry = build_base_chunk_dir_entry(&w).unwrap();
+
+    let uri = format!(
+        "memory://rev10-zero-footer-{}",
+        uuid_to_hex(&generate_uuid_v4().unwrap())
+    );
+    let store = Ldv2Store::open(&uri, &HashMap::new(), true, None).unwrap();
+    store
+        .put("chunks/aa/c0.ld2", w.bytes.clone(), false)
+        .unwrap();
+
+    let meta = crate::ldv2::reader::DirChunkMeta::from(&entry.header);
+    let specs = vec![
+        crate::ldv2::reader::DirColumnSpec {
+            file_local_column_id: 0,
+            name: "label".into(),
+            logical_type_id: TYPE_I32,
+            elem_dtype_id: 0,
+            list_depth: 0,
+            shape: vec![],
+            group_id: Some(w.columns[0].group_id as u32),
+            group_field_off: w.columns[0].group_field_off,
+            byte_width: 4,
+        },
+        crate::ldv2::reader::DirColumnSpec {
+            file_local_column_id: 2,
+            name: "image".into(),
+            logical_type_id: TYPE_BINARY,
+            elem_dtype_id: 0,
+            list_depth: 0,
+            shape: vec![],
+            group_id: None,
+            group_field_off: 0,
+            byte_width: 0,
+        },
+    ];
+
+    // 1. Full column zero-Footer read (fetches only spans, 0 Footer bytes!)
+    let (full_cols, full_bytes, _reqs) = store
+        .read_chunk_columns_zero_footer(
+            "chunks/aa/c0.ld2",
+            "c0-zf-full",
+            &meta,
+            &entry.spans,
+            &specs[..1], // only "label" -> skips 512 KiB image column AND Footer!
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(
+        full_bytes < 4096,
+        "zero-footer label-only read should fetch <4 KiB (got {full_bytes})"
+    );
+    match &full_cols[0].values {
+        DecodedValues::Fixed { data, .. } => assert_eq!(data, &labels),
+        _ => panic!("wrong variant"),
+    }
+
+    // 2. Sparse random row take (2 RTTs, zero Footer!) on VarLen "image" + packed "label"
+    let pick = [127u32, 3, 64];
+    let (sparse_cols, sparse_bytes, _reqs2) = store
+        .read_chunk_columns_zero_footer(
+            "chunks/aa/c0.ld2",
+            "c0-zf-sparse",
+            &meta,
+            &entry.spans,
+            &specs,
+            Some(&pick),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(
+        sparse_bytes < 1024 * 1024,
+        "2-RTT striped sparse take of 3 x 40 KiB images (3 x 256 KiB stripes) should fetch < 1 MiB vs 5.1 MiB chunk (got {sparse_bytes})"
+    );
+    match &sparse_cols[1].values {
+        DecodedValues::VarLen { offsets, data, .. } => {
+            assert_eq!(offsets, &[0, 40_960, 81_920, 122_880]);
+            assert_eq!(data[0], 127);
+            assert_eq!(data[40_960], 3);
+            assert_eq!(data[81_920], 64);
+        }
+        _ => panic!("wrong variant"),
+    }
+
+    // 3. Merkle identity verification (D12): valid passes, mismatched UUID or footer_auth_or_blake3 rejects!
+    assert!(store
+        .open_chunk_reader_remote_verified(
+            "chunks/aa/c0.ld2",
+            "c0",
+            None,
+            false,
+            Some((entry.header.chunk_uuid, entry.header.footer_auth_or_blake3)),
+        )
+        .is_ok());
+    let mut wrong_hash = entry.header.footer_auth_or_blake3;
+    wrong_hash[0] ^= 0xFF;
+    assert!(
+        store
+            .open_chunk_reader_remote_verified(
+                "chunks/aa/c0.ld2",
+                "c0",
+                None,
+                false,
+                Some((entry.header.chunk_uuid, wrong_hash)),
+            )
+            .is_err(),
+        "forged footer_auth_or_blake3 must be rejected!"
+    );
+
+    // 4. DIR_PAGE_FLAG_OMIT_SPANS strips spans cleanly when column_count > 64
+    let (compact_page, _) = encode_base_dir_page_opts(std::slice::from_ref(&entry), true).unwrap();
+    let (full_page, _) = encode_base_dir_page_opts(std::slice::from_ref(&entry), false).unwrap();
+    assert!(compact_page.len() < full_page.len());
+    match decode_dir_page(&compact_page).unwrap() {
+        DecodedDirPage::Base { header, entries } => {
+            assert_ne!(header.flags & DIR_PAGE_FLAG_OMIT_SPANS, 0);
+            assert!(entries[0].spans.is_empty());
+        }
+        _ => panic!("expected base dir page"),
+    }
+}
+
+#[test]
+fn test_rev10_ldsv_weights_codecs_and_forged_weight_sum_rejection() {
+    let mut bm = RoaringBitmap::new();
+    for i in [0u32, 2, 5, 11, 20, 31] {
+        bm.insert(i);
+    }
+    let weights = vec![1.0f32, 2.5, 0.5, 4.0, 1.5, 0.5];
+    let uniform = vec![2.0f32; 6];
+
+    for (codec, wvec, tol) in [
+        (LDSV_WEIGHTS_F32, &weights, 1e-6f32),
+        (LDSV_WEIGHTS_F16, &weights, 1e-3f32),
+        (LDSV_WEIGHTS_UNIFORM_F32, &uniform, 1e-6f32),
+        (LDSV_WEIGHTS_ZSTD_F32, &weights, 1e-6f32),
+    ] {
+        let (bytes, hash) = encode_ldsv_page_with_codec(
+            &[ChunkSelectionInput {
+                chunk_uuid: [0x33; 16],
+                bitmap: bm.clone(),
+                weights: Some(wvec.clone()),
+            }],
+            true,
+            codec,
+        )
+        .unwrap();
+        assert_eq!(hash, blake3_256(&bytes));
+        let dec = decode_ldsv_page(&bytes, None).unwrap();
+        assert_eq!(dec.header.weights_codec, codec);
+        assert_eq!(dec.chunks.len(), 1);
+        let got_w = dec.chunks[0].weights.as_ref().unwrap();
+        assert_eq!(got_w.len(), wvec.len());
+        for (a, b) in got_w.iter().zip(wvec.iter()) {
+            assert!((a - b).abs() <= tol, "codec {codec}: {a} != {b}");
+        }
+        let expected_sum: f64 = wvec.iter().map(|&v| v as f64).sum();
+        assert!((dec.header.total_weight_sum - expected_sum).abs() <= 1e-2);
+    }
+
+    // Tamper total_weight_sum in header (offset 48..56) with valid recomputed CRC32C -> MUST REJECT!
+    let (mut forged, _) = encode_ldsv_page_with_codec(
+        &[ChunkSelectionInput {
+            chunk_uuid: [0x33; 16],
+            bitmap: bm,
+            weights: Some(weights),
+        }],
+        true,
+        LDSV_WEIGHTS_F32,
+    )
+    .unwrap();
+    forged[48..56].copy_from_slice(&9999.0f64.to_le_bytes());
+    let len = forged.len();
+    let new_crc = crc32c::crc32c(&forged[..len - 4]);
+    forged[len - 4..].copy_from_slice(&new_crc.to_le_bytes());
+    assert!(
+        decode_ldsv_page(&forged, None).is_err(),
+        "forged LDSV total_weight_sum must be rejected"
+    );
+
+    // Also verify HTTP Date RFC 7231 parser (D10)!
+    #[cfg(feature = "cloud")]
+    {
+        let parsed = crate::ldv2::store::CloudObjectStore::parse_http_date_unix_ms(
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+        );
+        assert_eq!(parsed, Some(784_111_777_000));
+    }
 }

@@ -29,10 +29,18 @@ def _compute_three_way_merge(
             raise MergeConflictError("Conflicting CoW page modifications across branches")
         src_added_pages: list[list[int]] = []
         src_added_page_rows: list[int] = []
+        src_added_page_chunks: list[int] = []
     else:
         src_added_pages = src["base_pages"]["page_hashes"][len(lca_pages) :]
         src_prefix = [int(x) for x in src["base_pages"]["page_row_prefix"]]
         src_added_page_rows = [src_prefix[i + 1] - src_prefix[i] for i in range(len(lca_pages), len(src_pages))]
+        src_chunk_prefix = [int(x) for x in src["base_pages"].get("page_chunk_prefix") or []]
+        if len(src_chunk_prefix) == len(src_pages) + 1:
+            src_added_page_chunks = [
+                src_chunk_prefix[i + 1] - src_chunk_prefix[i] for i in range(len(lca_pages), len(src_pages))
+            ]
+        else:
+            src_added_page_chunks = []
 
     if src_added_pages:
         dst_prefix = [int(x) for x in merged["base_pages"]["page_row_prefix"]]
@@ -41,11 +49,24 @@ def _compute_three_way_merge(
             acc += r
             dst_prefix.append(acc)
         merged["base_pages"]["page_row_prefix"] = dst_prefix
+        dst_chunk_prefix = [int(x) for x in merged["base_pages"].get("page_chunk_prefix") or []]
+        if src_added_page_chunks and len(dst_chunk_prefix) == len(merged["base_pages"]["page_hashes"]) + 1:
+            c_acc = dst_chunk_prefix[-1]
+            for c_cnt in src_added_page_chunks:
+                c_acc += c_cnt
+                dst_chunk_prefix.append(c_acc)
+            merged["base_pages"]["page_chunk_prefix"] = dst_chunk_prefix
+        else:
+            merged["base_pages"]["page_chunk_prefix"] = []
         merged["base_pages"]["page_hashes"].extend(src_added_pages)
         merged["meta"]["total_rows"] = int(merged["meta"]["total_rows"]) + sum(src_added_page_rows)
         merged["meta"]["total_chunks"] = int(merged["meta"]["total_chunks"]) + (
             int(src["meta"]["total_chunks"]) - int(lca["meta"]["total_chunks"])
         )
+        src_added_bytes = max(
+            0, int(src["meta"].get("total_base_bytes", 0)) - int(lca["meta"].get("total_base_bytes", 0))
+        )
+        merged["meta"]["total_base_bytes"] = int(merged["meta"].get("total_base_bytes", 0)) + src_added_bytes
 
     total_pages = len(merged["base_pages"]["page_hashes"])
 
@@ -82,6 +103,7 @@ def _compute_three_way_merge(
                 ):
                     # Only src modified this layer -> fast-forward with dst-added pages aligned!
                     dst_layers[lname]["sidecar_page_hashes"] = _align_src_page_hashes(src_h)
+                    dst_layers[lname]["total_bytes"] = int(sl.get("total_bytes", 0))
                 elif lname not in lca_layers:
                     raise MergeConflictError(f"Both branches created sidecar layer {lname!r}")
                 elif src_h[:n_lca] != lca_layers[lname]["sidecar_page_hashes"] or any(
@@ -108,6 +130,19 @@ def _compute_three_way_merge(
     dst_views = {v["view_name"]: v for v in merged.get("selection_views", [])}
     src_views = {v["view_name"]: v for v in src.get("selection_views", [])}
 
+    def _align_src_view_prefix(prefix: list[Any] | None, *, is_float: bool = False) -> list[Any]:
+        if not prefix or len(prefix) < n_lca + 1:
+            return []
+        deltas_before = [prefix[i + 1] - prefix[i] for i in range(n_lca)]
+        deltas_after = [prefix[i + 1] - prefix[i] for i in range(n_lca, len(prefix) - 1)]
+        aligned_deltas = list(deltas_before) + [0.0 if is_float else 0] * n_dst_added + list(deltas_after)
+        while len(aligned_deltas) < total_pages:
+            aligned_deltas.append(0.0 if is_float else 0)
+        out: list[Any] = [0.0 if is_float else 0]
+        for d in aligned_deltas:
+            out.append(out[-1] + d)
+        return out
+
     for vname, sv in src_views.items():
         if vname in dst_views:
             orig_dst_vh = dst_views_orig[vname]
@@ -120,6 +155,12 @@ def _compute_three_way_merge(
                 ):
                     dst_views[vname]["view_page_hashes"] = _align_src_page_hashes(src_vh)
                     dst_views[vname]["total_selected_rows"] = sv["total_selected_rows"]
+                    dst_views[vname]["view_page_row_prefix"] = _align_src_view_prefix(
+                        sv.get("view_page_row_prefix"), is_float=False
+                    )
+                    dst_views[vname]["view_page_weight_prefix"] = _align_src_view_prefix(
+                        sv.get("view_page_weight_prefix"), is_float=True
+                    )
                 elif vname not in lca_views or (
                     src_vh[:n_lca] != lca_views[vname]["view_page_hashes"]
                     or any(h != _ZERO_HASH for h in src_vh[n_lca:])
@@ -128,11 +169,21 @@ def _compute_three_way_merge(
         else:
             new_v = json.loads(json.dumps(sv))
             new_v["view_page_hashes"] = _align_src_page_hashes(sv["view_page_hashes"])
+            new_v["view_page_row_prefix"] = _align_src_view_prefix(sv.get("view_page_row_prefix"), is_float=False)
+            new_v["view_page_weight_prefix"] = _align_src_view_prefix(sv.get("view_page_weight_prefix"), is_float=True)
             merged["selection_views"].append(new_v)
 
     for dv in merged.get("selection_views", []):
         while len(dv["view_page_hashes"]) < total_pages:
             dv["view_page_hashes"].append(_ZERO_HASH)
+        vrp = dv.get("view_page_row_prefix")
+        if vrp:
+            while len(vrp) < total_pages + 1:
+                vrp.append(int(vrp[-1]))
+        vwp = dv.get("view_page_weight_prefix")
+        if vwp:
+            while len(vwp) < total_pages + 1:
+                vwp.append(float(vwp[-1]))
 
     # 4. Merge logical columns strictly by immutable `column_uuid`!
     lca_cols = {_uuid_list_to_hex(c["column_uuid"]): c for c in lca["schema"]["columns"]}
@@ -250,16 +301,40 @@ def _compute_three_way_merge(
                 raise MergeConflictError(f"Post-merge duplicate active column name: {c['name']!r}")
             seen_active_names.add(c["name"])
 
-    # Reconcile schema-level JSON specs (pytree_spec_json, group_layouts_json)
-    for spec_key in ("pytree_spec_json", "group_layouts_json"):
-        lca_val = lca["schema"].get(spec_key, "")
-        dst_val = merged["schema"].get(spec_key, "")
-        src_val = src["schema"].get(spec_key, "")
-        if src_val != lca_val:
-            if dst_val == lca_val:
-                merged["schema"][spec_key] = src_val
-            elif dst_val != src_val:
-                raise MergeConflictError(f"Both branches modified schema.{spec_key} incompatibly")
+    # Reconcile schema-level JSON specs:
+    # - pytree_spec_json: standard 3-way check
+    # - group_layouts_json: union disjoint schema_fingerprint entries so parallel appends merge cleanly!
+    lca_pt = lca["schema"].get("pytree_spec_json", "")
+    dst_pt = merged["schema"].get("pytree_spec_json", "")
+    src_pt = src["schema"].get("pytree_spec_json", "")
+    if src_pt != lca_pt:
+        if dst_pt == lca_pt:
+            merged["schema"]["pytree_spec_json"] = src_pt
+        elif dst_pt != src_pt:
+            raise MergeConflictError("Both branches modified schema.pytree_spec_json incompatibly")
+
+    lca_gl_raw = lca["schema"].get("group_layouts_json", "{}") or "{}"
+    dst_gl_raw = merged["schema"].get("group_layouts_json", "{}") or "{}"
+    src_gl_raw = src["schema"].get("group_layouts_json", "{}") or "{}"
+    if src_gl_raw != lca_gl_raw:
+        if dst_gl_raw == lca_gl_raw:
+            merged["schema"]["group_layouts_json"] = src_gl_raw
+        elif dst_gl_raw != src_gl_raw:
+            try:
+                dst_gl = json.loads(dst_gl_raw)
+                src_gl = json.loads(src_gl_raw)
+                if isinstance(dst_gl, dict) and isinstance(src_gl, dict):
+                    for fp_k, layout_v in src_gl.items():
+                        if fp_k in dst_gl and dst_gl[fp_k] != layout_v:
+                            raise MergeConflictError(f"Conflicting group_layouts_json for fingerprint {fp_k}")
+                        dst_gl[fp_k] = layout_v
+                    merged["schema"]["group_layouts_json"] = json.dumps(dst_gl, separators=(",", ":"), sort_keys=True)
+                else:
+                    raise MergeConflictError("Both branches modified schema.group_layouts_json incompatibly")
+            except MergeConflictError:
+                raise
+            except Exception as exc:
+                raise MergeConflictError("Both branches modified schema.group_layouts_json incompatibly") from exc
 
     # Storage namespaces conflict check
     dst_ns = {int(n["ns_id"]): (n["uri_prefix"], n["credential_scope"]) for n in merged.get("storage_namespaces", [])}
