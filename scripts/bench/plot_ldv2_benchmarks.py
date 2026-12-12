@@ -1,7 +1,7 @@
-"""Generate publication-grade LDV2 (Rev 10 + S-Tier) & litdata-rs H200 benchmark charts.
+"""Generate publication-grade LitData v2 & litdata-rs H200 benchmark charts.
 
 Outputs PNG charts into `docs/source/_static/images/benchmarks/` for use in
-README.md, rust/litdata-rs/README.md, and PR summaries.
+README.md and rust/litdata-rs/README.md.
 
 Usage:
     uv run --with matplotlib python3 scripts/bench/plot_ldv2_benchmarks.py
@@ -28,9 +28,9 @@ TEXT_PRIMARY = "#F8FAFC"
 TEXT_SECONDARY = "#94A3B8"
 TEXT_MUTED = "#64748B"
 
-PURPLE = "#8B5CF6"  # Lightning primary (LDV2 / Py3.14t)
+PURPLE = "#8B5CF6"  # Lightning primary (LitData v2 / Py3.14t)
 PURPLE_LIGHT = "#A78BFA"
-CYAN = "#06B6D4"  # Secondary accent (LDV2 BP+LZ4 / Py3.13 / Warm Cache)
+CYAN = "#06B6D4"  # Secondary accent (LitData v2 BP+LZ4 / Py3.13 / Warm Cache)
 EMERALD = "#10B981"  # Speedup / savings callout / AES-256-GCM
 AMBER = "#F59E0B"  # Parquet comparison
 SLATE_BAR = "#475569"  # Legacy LitData v1 / pure Python baseline
@@ -89,12 +89,12 @@ def _badge(
 
 
 def chart_pretrain_throughput() -> Path:
-    """Chart 1: Local NVMe Pretrain Streaming — LDV2 Rev 10 vs LitData v1 across DOP & Py3.13/Py3.14t."""
+    """Chart 1: Local NVMe Pretrain Streaming — LitData v2 vs v1 across DOP & Py3.13/Py3.14t."""
     fig, axes = plt.subplots(1, 3, figsize=(15.8, 5.2), gridspec_kw={"width_ratios": [1.15, 1.15, 1.0]})
     fig.subplots_adjust(left=0.055, right=0.985, top=0.79, bottom=0.16, wspace=0.25)
 
     fig.suptitle(
-        "LDV2 (Rev 10) vs LitData v1 — Local NVMe Pretrain Streaming (NVIDIA H200, backend='thread')",
+        "LitData v2 vs v1 — Local NVMe Pretrain Streaming (NVIDIA H200, backend='thread')",
         fontsize=13.8,
         fontweight="bold",
         color=TEXT_PRIMARY,
@@ -118,7 +118,7 @@ def chart_pretrain_throughput() -> Path:
     v1_vals = [144.5, 509.5, 1330.6, 1375.3]
     x = np.arange(len(labels))
     w = 0.36
-    b1 = ax.bar(x - w / 2, v2_vals, w, label="LDV2 (Py3.14t)", color=PURPLE, zorder=3)
+    b1 = ax.bar(x - w / 2, v2_vals, w, label="LitData v2 (Py3.14t)", color=PURPLE, zorder=3)
     b2 = ax.bar(x + w / 2, v1_vals, w, label="LitData v1 (Py3.14t)", color=SLATE_BAR, zorder=3)
     ax.set_title("text_4096 — Py3.14t GIL=0 (k samp/s)", fontsize=10.8, pad=12)
     ax.set_xticks(x)
@@ -159,7 +159,7 @@ def chart_pretrain_throughput() -> Path:
     labels_vlm = ["DOP=1", "DOP=4", "DOP=16", "DOP=64"]
     v2_vlm = [518.8, 406.5, 399.4, 346.5]
     v1_vlm = [24.7, 88.6, 226.5, 172.9]
-    b1 = ax.bar(x - w / 2, v2_vlm, w, label="LDV2 zero-copy mmap", color=CYAN, zorder=3)
+    b1 = ax.bar(x - w / 2, v2_vlm, w, label="LitData v2 zero-copy mmap", color=CYAN, zorder=3)
     b2 = ax.bar(x + w / 2, v1_vlm, w, label="LitData v1", color=SLATE_BAR, zorder=3)
     ax.set_title("vlm_mammoth — Py3.14t GIL=0 (k samp/s)", fontsize=10.8, pad=12)
     ax.set_xticks(x)
@@ -202,7 +202,7 @@ def chart_pretrain_throughput() -> Path:
     p313_v1 = [19.2, 20.0, 67.7, 72.9]
     y = np.arange(len(p313_labels))
     h = 0.36
-    ax.barh(y + h / 2, p313_v2, h, label="LDV2 (Py3.13 GIL)", color=EMERALD, zorder=3)
+    ax.barh(y + h / 2, p313_v2, h, label="LitData v2 (Py3.13 GIL)", color=EMERALD, zorder=3)
     ax.barh(y - h / 2, p313_v1, h, label="LitData v1 (Py3.13)", color=SLATE_BAR, zorder=3)
     ax.set_title("Standard Py3.13 GIL — thread (k samp/s)", fontsize=10.8, pad=12)
     ax.set_yticks(y)
@@ -223,12 +223,12 @@ def chart_pretrain_throughput() -> Path:
 
 
 def chart_format_comparison() -> Path:
-    """Chart 2: Storage Format Benchmarks — LDV2 Rev 10 vs Parquet vs LitData v1."""
+    """Chart 2: Storage Format Benchmarks — LitData v2 vs Parquet vs LitData v1."""
     fig, axes = plt.subplots(1, 3, figsize=(15.8, 4.9))
     fig.subplots_adjust(left=0.12, right=0.975, top=0.79, bottom=0.16, wspace=0.45)
 
     fig.suptitle(
-        "Storage Format Benchmarks — LDV2 (Rev 10) vs Parquet vs LitData v1 (H200 NVMe, Py3.14t GIL=0)",
+        "Storage Format Benchmarks — LitData v2 vs Parquet vs v1 (H200 NVMe, Py3.14t GIL=0)",
         fontsize=13.6,
         fontweight="bold",
         color=TEXT_PRIMARY,
@@ -247,7 +247,7 @@ def chart_format_comparison() -> Path:
     # Panel 1: Sequential Write (MiB/s)
     ax = axes[0]
     _style_ax(ax, grid_axis="x")
-    names = ["LitData v1", "Parquet", "LDV2\n(BP+LZ4)", "LDV2\n(NONE)", "LDV2\n(AES-256-GCM)"]
+    names = ["LitData v1", "Parquet", "LitData v2\n(BP+LZ4)", "LitData v2\n(NONE)", "LitData v2\n(AES-256-GCM)"]
     vals = [5.3, 68.9, 1356.9, 1622.4, 2009.5]
     colors = [SLATE_BAR, AMBER, CYAN, PURPLE, EMERALD]
     y = np.arange(len(names))
@@ -277,7 +277,7 @@ def chart_format_comparison() -> Path:
     # Panel 2: Full Scan Read (MiB/s)
     ax = axes[1]
     _style_ax(ax, grid_axis="x")
-    names2 = ["LitData v1", "Parquet", "LDV2\n(BP+LZ4)", "LDV2\n(AES-256-GCM)", "LDV2\n(NONE)"]
+    names2 = ["LitData v1", "Parquet", "LitData v2\n(BP+LZ4)", "LitData v2\n(AES-256-GCM)", "LitData v2\n(NONE)"]
     vals2 = [16.3, 535.7, 1469.9, 1497.1, 1814.7]
     colors2 = [SLATE_BAR, AMBER, CYAN, EMERALD, PURPLE]
     y2 = np.arange(len(names2))
@@ -304,13 +304,23 @@ def chart_format_comparison() -> Path:
             color=TEXT_PRIMARY if i >= 2 else TEXT_SECONDARY,
         )
     ax.text(
-        0.02, -0.17, "*Encrypted LDV2 vs unencrypted Parquet", transform=ax.transAxes, fontsize=7.8, color=TEXT_MUTED
+        0.02,
+        -0.17,
+        "*Encrypted LitData v2 vs unencrypted Parquet",
+        transform=ax.transAxes,
+        fontsize=7.8,
+        color=TEXT_MUTED,
     )
 
     # Panel 3: Column Projection (1/17 cols) & Sidecar Join (M rows/s)
     ax = axes[2]
     _style_ax(ax, grid_axis="x")
-    names3 = ["LitData v1\n(full row)", "LDV2 Base +\n.col.ld2 Sidecar", "Parquet\n(1/17 col)", "LDV2 mmap\n(1/17 col)"]
+    names3 = [
+        "LitData v1\n(full row)",
+        "LitData v2 +\n.col.ld2 Sidecar",
+        "Parquet\n(1/17 col)",
+        "LitData v2 mmap\n(1/17 col)",
+    ]
     vals3 = [0.053, 20.87, 29.36, 33.23]
     colors3 = [SLATE_BAR, CYAN, AMBER, PURPLE]
     y3 = np.arange(len(names3))
@@ -343,12 +353,12 @@ def chart_format_comparison() -> Path:
 
 
 def chart_cloud_and_io_reduction() -> Path:
-    """Chart 3: Contract 3 S3 Range Projection, Cold OS I/O Reduction & ImageNet-1.2M (Rev 10 + S-Tier)."""
+    """Chart 3: S3 Range Projection, Cold OS I/O Reduction & ImageNet-1.2M."""
     fig, axes = plt.subplots(1, 3, figsize=(15.8, 4.9))
     fig.subplots_adjust(left=0.06, right=0.98, top=0.79, bottom=0.17, wspace=0.30)
 
     fig.suptitle(
-        "LDV2 I/O & Vision Efficiency — Cloud Range Projection, Cold OS I/O & ImageNet-1.2M (8×H200)",
+        "LitData v2 I/O & Vision Efficiency — Cloud Range Projection, Cold OS I/O & ImageNet-1.2M (8×H200)",
         fontsize=13.6,
         fontweight="bold",
         color=TEXT_PRIMARY,
@@ -357,7 +367,7 @@ def chart_cloud_and_io_reduction() -> Path:
     fig.text(
         0.5,
         0.88,
-        "Contract 3 HTTP/2 Range Coalescing + NVMe NodeCache  ·  "
+        "HTTP/2 Range Coalescing + NVMe NodeCache  ·  "
         "Linux MADV_RANDOM cold /proc/self/io  ·  1.28M JPEGs (146.9 GB -> H200 cuda:0)",
         ha="center",
         fontsize=9.2,
@@ -407,7 +417,7 @@ def chart_cloud_and_io_reduction() -> Path:
     # Panel 2: Linux Cold NVMe OS I/O (/proc/self/io read_bytes, log scale)
     ax = axes[1]
     _style_ax(ax, grid_axis="y")
-    io_labels = ["Full Dataset\nOn Disk\n(64 chunks)", "LDV2 Projected\n['id', 'score']\n(MADV_RANDOM)"]
+    io_labels = ["Full Dataset\nOn Disk\n(64 chunks)", "LitData v2 Projected\n['id', 'score']\n(MADV_RANDOM)"]
     io_mib = [265.17, 0.75]
     ax.bar(np.arange(2), io_mib, width=0.46, color=[SLATE_BAR, CYAN], zorder=3)
     ax.set_yscale("log")
@@ -439,7 +449,7 @@ def chart_cloud_and_io_reduction() -> Path:
     _style_ax(ax_top, grid_axis="x")
     ax_top.barh([0, 1], [20848, 36895], height=0.58, color=[SLATE_BAR, PURPLE], zorder=3)
     ax_top.set_yticks([0, 1])
-    ax_top.set_yticklabels(["LitData v1", "LDV2 Rev 10"], fontsize=8.8)
+    ax_top.set_yticklabels(["LitData v1", "LitData v2"], fontsize=8.8)
     ax_top.set_xlim(0, 62500)
     ax_top.set_title("ImageNet-1.2M Py3.14t r=128 (img/s, ↑)", fontsize=9.8, pad=6)
     ax_top.text(20848 + 700, 0, "20,848 img/s", va="center", fontsize=8.0, color=TEXT_SECONDARY)
@@ -450,7 +460,7 @@ def chart_cloud_and_io_reduction() -> Path:
     _style_ax(ax_bot, grid_axis="x")
     ax_bot.barh([0, 1], [7601, 33396], height=0.58, color=[SLATE_BAR, EMERALD], zorder=3)
     ax_bot.set_yticks([0, 1])
-    ax_bot.set_yticklabels(["LitData v1", "LDV2 Rev 10"], fontsize=8.8)
+    ax_bot.set_yticklabels(["LitData v1", "LitData v2"], fontsize=8.8)
     ax_bot.set_xlim(0, 62500)
     ax_bot.set_title("ImageNet-1.2M Py3.13 GIL r=32 (img/s, ↑)", fontsize=9.8, pad=6)
     ax_bot.text(7601 + 700, 0, "7,601 img/s", va="center", fontsize=8.0, color=TEXT_SECONDARY)

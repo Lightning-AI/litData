@@ -2,7 +2,7 @@
 
 Public API: `optimize(..., key_fn=...)`, `build_keys_index`, `dataset_update`, `StreamingDataset.get_by_key` / `ds["id"]`.
 
-Requires **`polars>1.0`**. Sidecar: `keys/shard-*.parquet` next to the LDV2 repo (or v1 `index.json`). Tests: `tests/streaming/test_dataset_update.py`.
+Requires **`polars>1.0`**. Sidecar: `keys/shard-*.parquet` next to the v2 repo (or v1 `index.json`). Tests: `tests/streaming/test_dataset_update.py`.
 
 ## When to use
 

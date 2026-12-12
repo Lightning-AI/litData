@@ -6,13 +6,13 @@ Core `litdata` remains a pure-Python `py3-none-any` package with zero Rust build
 
 ## Architecture
 
-`litdata-rs` is structured as a single PyO3 (`0.30`, `gil_used = false`) extension crate (`rust/litdata-rs/`) containing both v1 acceleration and the **LDV2** versioned columnar storage engine (now the default format in `litdata.optimize()`):
+`litdata-rs` is structured as a single PyO3 (`0.30`, `gil_used = false`) extension crate (`rust/litdata-rs/`) containing both v1 acceleration and the **LitData v2** versioned columnar storage engine (now the default format in `litdata.optimize()`):
 
-- **`ldv2/`** — LDV2 Rev 10 versioned columnar storage engine (Contracts 1–3):
-  - `format.rs` / `codecs.rs` / `crypto.rs` — Rev 10 `.ld2` chunk wire format (`min_reader_ver=0x0100`, incompat/compat split flags, 2026 AI/sub-byte dtypes `bf16`/`fp8`/`fp4`/`int4`/`uint4`/`complex`), SWAR SIMD `BITPACK` (FoR/constant/63-bit) + `LZ4`/`ZSTD` + `CODEC_ADAPTIVE`, IEEE-754/FP8/bool ZoneMaps, **BLAKE3-256** content addressing, configurable per-stripe CRC32C (`stripe_shift`), and zeroizing AES-256-GCM + HKDF-SHA256 encryption (`KeyRing`, `require_encryption`).
+- **`ldv2/`** — LitData v2 versioned columnar storage engine:
+  - `format.rs` / `codecs.rs` / `crypto.rs` — `.ld2` chunk wire format (forward-compatible `min_reader_ver`, incompat/compat split flags, AI/sub-byte dtypes `bf16`/`fp8`/`fp4`/`int4`/`uint4`/`complex`), SWAR SIMD `BITPACK` (FoR/constant/63-bit) + `LZ4`/`ZSTD` + `CODEC_ADAPTIVE`, IEEE-754/FP8/bool ZoneMaps, **BLAKE3-256** content addressing, configurable per-stripe CRC32C (`stripe_shift`), and zeroizing AES-256-GCM + HKDF-SHA256 encryption (`KeyRing`, `require_encryption`).
   - `writer.rs` / `reader.rs` — Rayon-parallel chunk encoder (`write_and_put_chunk`), zero-copy `mmap` (`MADV_RANDOM`) `ChunkReaderV2` with per-stripe CRC32C verification on sparse `take()`, `SparseBacking` zero-Footer 1-RTT/2-RTT remote range reads, and batched PyO3 fast paths (`take_bytes_ptrs_and_i32_into`, `raw_mmap_memoryview`, `read_columns(..., fast_py=True)`, `take_fixed_bytes_into`, `take_vlm_batch_fast`, `take_text_meta_batch`).
   - `manifest.rs` — `LDSM` snapshot manifests, `LDPG` directory pages (112 B `DirSpanEntry`, `OMIT_SPANS` wide-schema fallback, BLAKE3-256), and Roaring-bitmap `LDSV` selection views (4 weight codecs: `F32`/`F16`/`UNIFORM_F32`/`ZSTD_F32`).
-  - `store.rs` / `cache.rs` / `planner.rs` — Apache Arrow `object_store` backend (S3/R2/GCS/Azure/HTTP/Memory), Tokio `Ldv2Prefetcher`, fork-safe credential handling, cross-platform POSIX/Windows locking, Contract 3 HTTP Range-request coalescing, crash-safe `Bytes`/mmap LRU `NodeCache` with self-healing corruption eviction, and unconditional `check_not_fuse` write guard.
+  - `store.rs` / `cache.rs` / `planner.rs` — Apache Arrow `object_store` backend (S3/R2/GCS/Azure/HTTP/Memory), Tokio `Ldv2Prefetcher`, fork-safe credential handling, cross-platform POSIX/Windows locking, HTTP Range-request coalescing, crash-safe `Bytes`/mmap LRU `NodeCache` with self-healing corruption eviction, and unconditional `check_not_fuse` write guard.
   - `py_bindings.rs` — GIL-free PyO3 bindings (typed stub in `src/litdata/_litdata_rs.pyi`).
 - **`serializers.rs`** — High-ROI pure-Rust serializers: SIMD `zune-jpeg` with native EXIF orientation (1..8) and Rayon-parallel `JPEGArraySerializer`, binary `JsonSerializer` (`nested_dumps`/`nested_loads`), `GraphSerializer` (`LDGR` v1/v2/v3), and `TensorSerializer`/`NumpySerializer` header codecs — all with full `LITDATA_USE_RUST=0` parity.
 - **`chunk_reader.rs`** — Fork-safe, identity-validated `mmap` chunk cache (`ChunkCache`) and bounded LRU frame cache for classic v1 `.bin`, batch-framed `LDFZ01` zstd, and per-sample zstd chunks:
@@ -67,15 +67,15 @@ cargo test --manifest-path rust/litdata-rs/Cargo.toml --all-targets
 
 ## Verified H200 Benchmark Summary
 
-### LDV2 Storage Engine (Default Format) — 8×H200 Pure NVMe & Remote S3
+### LitData v2 Storage Engine (Default Format) — 8×H200 Pure NVMe & Remote S3
 
-![LDV2 vs LitData v1 Local NVMe Pretrain Streaming](../../docs/source/_static/images/benchmarks/ldv2_pretrain_throughput.png)
+![LitData v2 vs v1 Local NVMe Pretrain Streaming](../../docs/source/_static/images/benchmarks/ldv2_pretrain_throughput.png)
 
-![Storage Format Benchmarks: LDV2 vs Parquet vs LitData v1](../../docs/source/_static/images/benchmarks/ldv2_format_comparison.png)
+![Storage Format Benchmarks: LitData v2 vs Parquet vs v1](../../docs/source/_static/images/benchmarks/ldv2_format_comparison.png)
 
-![LDV2 Remote S3 Egress, Cold OS I/O & ImageNet-1.2M](../../docs/source/_static/images/benchmarks/ldv2_cloud_io_reduction.png)
+![LitData v2 Remote S3 Egress, Cold OS I/O & ImageNet-1.2M](../../docs/source/_static/images/benchmarks/ldv2_cloud_io_reduction.png)
 
-| Workload (8×H200, Pure NVMe / S3, Zero FUSE, Rev 10 + S-Tier) | LDV2 Result | Baseline / Speedup |
+| Workload (8×H200, Pure NVMe / S3, Zero FUSE) | v2 Result | Baseline / Speedup |
 | --- | ---: | --- |
 | `text_4096` (8 GiB, `bs=64`, Py3.14t `GIL=0`, `thread`, DOP=4 / 16) | **1,445k / 1,494k samp/s** (`5.92 / 6.12 BTok/s`, `23.3 GB/s`) | **2.84×** (DOP=4) / **1.12×** (DOP=16) vs v1 |
 | `text_4096` (8 GiB, `bs=64`, Py3.13 GIL, `thread`, DOP=4 / 16) | **648.7k / 540.1k samp/s** (`2.66 / 2.21 BTok/s`) | **8.90× / 7.98×** vs v1 |
@@ -83,7 +83,7 @@ cargo test --manifest-path rust/litdata-rs/Cargo.toml --all-targets
 | `vlm_mammoth` (7 GiB, `bs=16`, Py3.13 GIL, `thread`, DOP=1 / 4) | **253.9k / 262.5k samp/s** (`52.5 / 54.3 GiB/s`) | **13.9× / 13.1×** vs v1 |
 | ImageNet-1.2M (146.9 GB → H200 `cuda:0`, `bs=256`, `64w`, Py3.14t `r=128`) | **36,895 img/s** (`34.5 s`/epoch) | **1.77×** vs v1 peak (`20,848 img/s`) |
 | ImageNet-1.2M (146.9 GB → H200 `cuda:0`, `bs=256`, `64w`, Py3.13 GIL `r=32`) | **33,396 img/s** (`38.1 s`/epoch, `fp32`) | **4.39×** vs v1 (`7,601 img/s`) |
-| ImageNet-1.2M Rev 10 ingest (`train` 1.28M / `val` 50k / `val` AES-256-GCM) | **03:35 min** (`5,956 img/s`) · `11.76 s` / `12.19 s` | **2.0× faster** than v1 `optimize()` (`07:03`); +3.7% crypto overhead |
+| ImageNet-1.2M v2 ingest (`train` 1.28M / `val` 50k / `val` AES-256-GCM) | **03:35 min** (`5,956 img/s`) · `11.76 s` / `12.19 s` | **2.0× faster** than v1 `optimize()` (`07:03`); +3.7% crypto overhead |
 | Sequential Write (`bench_ldv2_e2e.py`, 100k×17 cols, `NONE` / `BP+LZ4` / `AES-256-GCM`) | **1,622 / 1,357 / 2,010 MiB/s** | **23.5× / 19.7× / 29.2×** vs Parquet (`68.9 MiB/s`) |
 | Full Scan (`NONE` / `AES-256-GCM` / `BP+LZ4`) | **1,815 / 1,497 / 1,470 MiB/s** | **3.39× / 2.79×** vs unencrypted Parquet (`535.7 MiB/s`) |
 | 1/17 Column Projection (mmap) / `.col.ld2` Sidecar Join | **33.23M** (`3.01 ms`) / **20.87M rows/s** | **Beats Parquet** (`29.36M`), **626.5×** vs v1; **80.3×** less sidecar write I/O |
