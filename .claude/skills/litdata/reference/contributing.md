@@ -1,6 +1,6 @@
 # Contributing to LitData
 
-Full reference: `CONTRIBUTING.md`. This is the fast path.
+Full reference: `CONTRIBUTING.md`. Repo contributor summary: root `CLAUDE.md` and `.claude/rules/`.
 
 ## Environment setup
 
@@ -48,11 +48,12 @@ LitData is used by researchers, not just engineers:
 ## Before you push — run these locally
 
 ```bash
-pre-commit run --all-files      # lint + format + all hooks (auto-fixes most issues)
-ruff check .                    # add --fix to auto-fix
-ruff format .
-mypy                            # config: files=["src"], disallow_untyped_defs=true
-pytest tests/path/test_x.py::test_name -v --capture=no    # see testing.md
+pre-commit run --all-files                              # lint + format + all hooks
+ruff check .                                            # add --fix to auto-fix
+ruff format --check .
+mypy                                                    # files=["src"], disallow_untyped_defs=true
+python3 .github/scripts/torch_support.py check          # validates .github/torch-support.json & README
+pytest tests/path/test_x.py::test_name -v --capture=no  # see testing.md
 ```
 
 ## Style rules enforced (`pyproject.toml [tool.ruff]`)
@@ -67,17 +68,17 @@ pytest tests/path/test_x.py::test_name -v --capture=no    # see testing.md
 
 **`ci-testing.yml`** — job `pytester` (matrix, `fail-fast: false`):
 
-- OS: `ubuntu-22.04`, `macos-14`, `windows-2022`. Python: `3.10–3.14` (windows excludes 3.13/3.14).
-- Two phases: fast tests parallel (`pytest tests --ignore=tests/processing --ignore=tests/raw -n 2 ...`), then processing/raw sequential.
-- `--timeout=120` per test; FFmpeg installed for video tests; `UV_TORCH_BACKEND=cpu`.
+- OS: `ubuntu-24.04`, `macos-26`, `windows-2025`. Python: `3.10–3.14` (see `.github/workflows/ci-testing.yml` for OS/torch combinations driven by `.github/torch-support.json`).
+- Single xdist run: `pytest tests -n 4 --cov=litdata --durations=0 --timeout=120 --capture=no --verbose`.
+- FFmpeg installed for video tests; `UV_TORCH_BACKEND=cpu`.
 - `testing-guardian` job is the required gate — fails the PR if any leg fails.
 
-**`ci-checks.yml`** — reusable Lightning workflows: `check-typing` (mypy), `check-schema`, `check-package` (import test), `check-docs`, `check-md-links`.
+**`ci-checks.yml`** — reusable Lightning workflows: `check-typing` (mypy), `check-schema`, `check-package` (import test across `ubuntu-24.04`, `macos-26`, `windows-2025`), `check-docs`, `check-md-links`.
 
-**pre-commit.ci** runs hooks on the PR and auto-fixes. Hooks: ruff + ruff-format, codespell, mdformat, prettier (json/yml/toml), pyproject-fmt, validate-pyproject, large-file guard (max 350 kb).
+**pre-commit.ci** runs hooks on the PR and auto-fixes: `ruff`, `ruff-format`, `codespell`, `mdformat` (`mdformat-gfm`, `mdformat_frontmatter`, `--number`), `prettier` (`json`/`yml`/`yaml`/`toml`), `pyproject-fmt`, `validate-pyproject`, large-file guard (`--maxkb=350`).
 
 ## Adding examples / docs
 
-- Runnable examples → `examples/` (modality recipes in `examples/modality/`). Keep minimal; use public or synthetic data. Do not name a file `numpy.py` (it shadows the numpy package — use `numpy_array.py`).
-- README is the primary narrative doc; feature sections are `<details>` blocks. `README.md` is exempt from `mdformat`/`trailing-whitespace` hooks — keep its formatting consistent manually.
-- Sphinx docs build from `docs/source` (`make docs`).
+- Runnable examples → `examples/` (modality recipes in `examples/modality/`). Keep minimal; use public or synthetic data. Do not name a file `numpy.py` (it shadows the `numpy` package — use `numpy_array.py`).
+- `README.md` is the primary narrative doc; feature sections are `<details>` blocks. `README.md` is exempt from `mdformat`/`trailing-whitespace` hooks, but must keep `<!-- torch-support -->` compliant (`torch_support.py check`) and preserve `<a id="...">` anchors.
+- Sphinx docs build from `docs/source` (`make docs`), converting `README.md` via `pypandoc`.

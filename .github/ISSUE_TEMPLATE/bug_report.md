@@ -28,7 +28,7 @@ Steps to reproduce the behavior...
 
 Alternatively, you can share a fully reproducible [Lightning Studio](https://lightning.ai/studios) environment:
 
-> A simple guide on how to create such a studio can be found [here](https://www.youtube.com/watch?v=YcW-2Zt_bFg&ab_channel=LightningAI).
+> Follow the [guide to starting a Studio](https://lightning.ai/docs/platform/build/ai-studio/start-and-stop-studio).
 
 1. Create a [Studio](https://lightning.ai/studios).
 2. Reproduce the issue in the Studio.

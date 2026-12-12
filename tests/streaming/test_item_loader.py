@@ -1251,3 +1251,23 @@ def test_tokens_loader_stride(tmp_path, stride, starts):
     assert [dataset[i].tolist() for i in range(len(dataset))] == expected
     assert [window.tolist() for window in dataset] == expected
     assert (loader.state_dict() == TokensLoader(4).state_dict()) == (stride == 4)
+
+
+def test_overlapping_token_windows_with_vectorized_chunk_lengths():
+    class IndexedChunks(list):
+        def dims_array(self):
+            return np.asarray([chunk["dim"] for chunk in self], dtype=np.int64)
+
+    loader = TokensLoader(4, stride=2)
+    loader.region_of_interest = None
+    loader._chunks = IndexedChunks([{"dim": 10}, {"dim": 3}, {"dim": 8}])
+    assert [interval.chunk_end for interval in loader.generate_intervals()] == [4, 4, 7]
+
+
+def test_overlapping_token_windows_bypass_contiguous_block_fast_paths():
+    loader = TokensLoader(4, stride=2)
+    loader._dtype = torch.int32
+    slot = torch.empty(2, 4, dtype=torch.int32)
+    assert loader.load_item_into(slot[0], 1, 0, "unused", 0, 0) is False
+    assert loader.load_batch_into(slot, 0, [0, 1], 0, "unused", 0, 0) is False
+    assert loader.load_batch([0, 1], 0, "unused", 0, 0) is None

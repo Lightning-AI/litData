@@ -1,0 +1,313 @@
+name: CI Rust Accelerator (litdata-rs)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/litdata-rs/**"
+      - "src/litdata/_rust.py"
+      - "src/litdata/streaming/rust_ingest.py"
+      - "tests/streaming/test_rust_accel.py"
+      - ".github/workflows/ci-rust.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "rust/litdata-rs/**"
+      - "src/litdata/_rust.py"
+      - "src/litdata/streaming/rust_ingest.py"
+      - "tests/streaming/test_rust_accel.py"
+      - ".github/workflows/ci-rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_TORCH_BACKEND: "cpu"
+  UV_EXCLUDE_NEWER: "2 days"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  rust-checks:
+    name: Rust fmt, clippy, unit tests & pure-Python core check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/litdata-rs -> target"
+
+      - name: Install uv and setup Python 3.13
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          activate-environment: true
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path rust/litdata-rs/Cargo.toml --check
+
+      - name: Run cargo clippy (pure Rust)
+        run: cargo clippy --manifest-path rust/litdata-rs/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run cargo clippy (with PyO3 python feature)
+        run: |
+          PYO3_PYTHON="$(python -c 'import sys; print(sys.executable)')" \
+            cargo clippy --manifest-path rust/litdata-rs/Cargo.toml --features python --all-targets -- -D warnings
+
+      - name: Run cargo test
+        run: cargo test --manifest-path rust/litdata-rs/Cargo.toml --all-targets
+
+      - name: Verify core litdata remains a pure-Python py3-none-any wheel
+        run: |
+          uv pip install build
+          python -m build --wheel --outdir dist-core
+          ls -lh dist-core/
+          test "$(find dist-core -maxdepth 1 -name 'litdata-*-py3-none-any.whl' | wc -l)" -eq 1
+
+  build-linux-wheels:
+    name: Build Linux manylinux wheels (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build manylinux wheels (CPython 3.10-3.14 & 3.14t)
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: rust/litdata-rs
+          target: ${{ matrix.target }}
+          manylinux: 2_28
+          args: --release --out dist --find-interpreter
+          sccache: "true"
+
+      - name: Verify expected Python wheel tags were built
+        run: |
+          ls -lh rust/litdata-rs/dist/
+          for tag in cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp314-cp314t; do
+            if ! ls rust/litdata-rs/dist/litdata_rs-*-"${tag}"-*.whl >/dev/null 2>&1; then
+              echo "::error::Missing expected wheel for ${tag}"
+              exit 1
+            fi
+          done
+
+      - name: Upload Linux wheels
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: rust/litdata-rs/dist/*.whl
+
+  test-linux-wheels:
+    name: Smoke-test Linux wheel (Python ${{ matrix.python-version }})
+    needs: build-linux-wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download Linux wheels
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: wheels-linux-x86_64
+          path: dist-wheels
+
+      - name: Install uv and setup Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          activate-environment: true
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install litdata-rs wheel and run core smoke test
+        env:
+          EXPECT_FREE_THREADED: ${{ endsWith(matrix.python-version, 't') && '1' || '0' }}
+          PYTHON_GIL: ${{ endsWith(matrix.python-version, 't') && '0' || '1' }}
+        run: |
+          uv pip install --no-index --find-links dist-wheels litdata-rs
+          uv pip install numpy
+          python - <<'PY'
+          import os, sys, tempfile
+          from pathlib import Path
+          import numpy as np
+          import _litdata_rs as rs
+
+          if os.environ.get("EXPECT_FREE_THREADED") == "1":
+              assert hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled(), (
+                  "Expected GIL to remain disabled after importing _litdata_rs on free-threaded Python"
+              )
+
+          idx = np.arange(128, dtype=np.int64)
+          perm = np.empty_like(idx)
+          rs.feistel_permute_batch(idx, 128, 42, out=perm)
+          inv = np.empty_like(idx)
+          rs.feistel_permute_batch(perm, 128, 42, inverse=True, out=inv)
+          np.testing.assert_array_equal(inv, idx)
+
+          packer = rs.RustSequencePacker(16, strategy="wrap", homogeneity="none")
+          doc = np.arange(1, 17, dtype=np.int64)
+          emitted = packer.push_batch(doc, np.array([0, 16], dtype=np.int64))
+          assert emitted["num_emitted"] == 1
+
+          with tempfile.TemporaryDirectory() as td:
+              src = Path(td) / "sample.bin"
+              src.write_bytes(b"hello")
+              out_dir = Path(td) / "chunks"
+              meta = rs.write_chunks_from_files([str(src)], str(out_dir), schema="bytes")
+              assert len(meta["chunks"]) == 1
+              chunk_path = str(out_dir / meta["chunks"][0]["filename"])
+              out = rs.read_pytree_items(chunk_path, [0], ["bytes"])
+              assert out == [("bytes", [b"hello"])]
+          print("litdata-rs wheel smoke test PASSED on", sys.version)
+          PY
+
+      - name: Run full Rust parity test suite (GIL & Rust=0/1)
+        if: matrix.python-version == '3.10' || matrix.python-version == '3.12' || matrix.python-version == '3.13' || matrix.python-version == '3.14'
+        run: |
+          uv pip install -e . pytest torch pillow
+          if python -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
+            uv pip install zstd
+          fi
+          LITDATA_USE_RUST=1 pytest -q tests/streaming/test_rust_accel.py
+          LITDATA_USE_RUST=0 pytest -q tests/streaming/test_rust_accel.py
+
+  build-and-test-native:
+    name: Build & test ${{ matrix.label }} wheel (Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      UV_PYTHON_PREFERENCE: ${{ startsWith(matrix.os, 'macos') && 'only-managed' || 'managed' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: "macos-26", target: "aarch64-apple-darwin", label: "macOS-arm64", python-version: "3.10" }
+          - { os: "macos-26", target: "aarch64-apple-darwin", label: "macOS-arm64", python-version: "3.11" }
+          - { os: "macos-26", target: "aarch64-apple-darwin", label: "macOS-arm64", python-version: "3.12" }
+          - { os: "macos-26", target: "aarch64-apple-darwin", label: "macOS-arm64", python-version: "3.13" }
+          - { os: "macos-26", target: "aarch64-apple-darwin", label: "macOS-arm64", python-version: "3.14" }
+          - { os: "macos-26", target: "aarch64-apple-darwin", label: "macOS-arm64", python-version: "3.14t" }
+          - { os: "windows-2025", target: "x64", label: "Windows-x64", python-version: "3.10" }
+          - { os: "windows-2025", target: "x64", label: "Windows-x64", python-version: "3.11" }
+          - { os: "windows-2025", target: "x64", label: "Windows-x64", python-version: "3.12" }
+          - { os: "windows-2025", target: "x64", label: "Windows-x64", python-version: "3.13" }
+          - { os: "windows-2025", target: "x64", label: "Windows-x64", python-version: "3.14" }
+          - { os: "windows-2025", target: "x64", label: "Windows-x64", python-version: "3.14t" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/litdata-rs -> target"
+
+      - name: Install uv and setup Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          activate-environment: true
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Resolve active Python interpreter
+        id: py
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, sys
+          print("exe=" + sys.executable.replace("\\", "/"))
+          print("dir=" + os.path.dirname(sys.executable))
+          PY
+
+      - name: Build litdata-rs wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: rust/litdata-rs
+          target: ${{ matrix.target }}
+          args: --release --out dist --interpreter "${{ steps.py.outputs.exe }}"
+
+      - name: Restore venv on PATH after maturin-action
+        run: echo "${{ steps.py.outputs.dir }}" >> "$GITHUB_PATH"
+
+      - name: Smoke-test built wheel in isolated environment
+        env:
+          EXPECT_FREE_THREADED: ${{ endsWith(matrix.python-version, 't') && '1' || '0' }}
+          PYTHON_GIL: ${{ endsWith(matrix.python-version, 't') && '0' || '1' }}
+        run: |
+          ls -lh rust/litdata-rs/dist/
+          uv pip install --no-index --find-links rust/litdata-rs/dist litdata-rs
+          uv pip install numpy
+          "${{ steps.py.outputs.exe }}" - <<'PY'
+          import os, sys, tempfile
+          from pathlib import Path
+          import numpy as np
+          import _litdata_rs as rs
+
+          if os.environ.get("EXPECT_FREE_THREADED") == "1":
+              assert hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled(), (
+                  "Expected GIL to remain disabled after importing _litdata_rs on free-threaded Python"
+              )
+
+          idx = np.arange(128, dtype=np.int64)
+          perm = np.empty_like(idx)
+          rs.feistel_permute_batch(idx, 128, 42, out=perm)
+          inv = np.empty_like(idx)
+          rs.feistel_permute_batch(perm, 128, 42, inverse=True, out=inv)
+          np.testing.assert_array_equal(inv, idx)
+
+          packer = rs.RustSequencePacker(16, strategy="wrap", homogeneity="none")
+          doc = np.arange(1, 17, dtype=np.int64)
+          emitted = packer.push_batch(doc, np.array([0, 16], dtype=np.int64))
+          assert emitted["num_emitted"] == 1
+
+          with tempfile.TemporaryDirectory() as td:
+              src = Path(td) / "sample.bin"
+              src.write_bytes(b"hello")
+              out_dir = Path(td) / "chunks"
+              meta = rs.write_chunks_from_files([str(src)], str(out_dir), schema="bytes")
+              assert len(meta["chunks"]) == 1
+              chunk_path = str(out_dir / meta["chunks"][0]["filename"])
+              out = rs.read_pytree_items(chunk_path, [0], ["bytes"])
+              assert out == [("bytes", [b"hello"])]
+          print("litdata-rs wheel smoke test PASSED on", sys.version)
+          PY
+
+      - name: Run full Rust parity test suite
+        if: (matrix.os == 'macos-26' && (matrix.python-version == '3.12' || matrix.python-version == '3.13')) || (matrix.os == 'windows-2025' && matrix.python-version == '3.12')
+        run: |
+          uv pip install -e . pytest torch pillow
+          if "${{ steps.py.outputs.exe }}" -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 14) else 1)'; then
+            uv pip install zstd
+          fi
+          LITDATA_USE_RUST=1 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py
+          LITDATA_USE_RUST=0 "${{ steps.py.outputs.exe }}" -m pytest -q tests/streaming/test_rust_accel.py
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wheels-${{ matrix.label }}-py${{ matrix.python-version }}
+          path: rust/litdata-rs/dist/*.whl

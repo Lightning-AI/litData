@@ -11,9 +11,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import copy
+import itertools
 import logging
 import os
-from collections import deque
+import threading
+from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from time import time
 from typing import Any
@@ -23,7 +27,7 @@ from torch.utils.data import IterableDataset
 
 from litdata import __version__
 from litdata.constants import _INDEX_FILENAME
-from litdata.debugger import CAT_SAMPLE, emit_trace, is_tracing
+from litdata.debugger import CAT_READ, CAT_SAMPLE, emit_trace, is_tracing
 from litdata.helpers import _check_version_and_prompt_upgrade
 from litdata.streaming import Cache
 from litdata.streaming.config import ChunksConfig
@@ -50,7 +54,15 @@ from litdata.utilities.dataset_utilities import (
     subsample_streaming_dataset,
 )
 from litdata.utilities.encryption import Encryption
-from litdata.utilities.env import _DistributedEnv, _is_in_dataloader_worker, _WorkerEnv
+from litdata.utilities.env import (
+    _DistributedEnv,
+    _is_in_dataloader_worker,
+    _WorkerEnv,
+    get_thread_worker_env,
+)
+from litdata.utilities.env import (
+    set_thread_worker_env as set_thread_worker_env,
+)
 from litdata.utilities.format import _convert_bytes_to_int, _is_absolute_cache_size, _parse_max_cache_size
 from litdata.utilities.hf_dataset import index_hf_dataset
 from litdata.utilities.shuffle import _get_shared_chunks
@@ -83,6 +95,8 @@ class StreamingDataset(IterableDataset):
         batch_decode: int | str | bool = "auto",
         item_shuffle_window: int | str | None = None,
         window_direct_io: bool = False,
+        *,
+        allow_pickle: bool = False,
     ) -> None:
         """The streaming dataset can be used once your data have been optimised using the DatasetOptimiser class.
 
@@ -130,6 +144,8 @@ class StreamingDataset(IterableDataset):
                 ``None`` / ``"auto"`` (default) is 256, or ``LITDATA_ITEM_SHUFFLE_WINDOW``.
                 ``0`` / ``"full"`` is a full in-chunk permutation. Blocks are shuffled,
                 then items inside each block.
+            allow_pickle: Enable pickle deserialization for trusted datasets only. Defaults to False.
+                This includes pickle-backed graph metadata. Pickle can execute arbitrary code.
         """
         _check_version_and_prompt_upgrade(__version__)
 
@@ -197,6 +213,7 @@ class StreamingDataset(IterableDataset):
         )
 
         self.batch_decode = batch_decode
+        self._allow_pickle = allow_pickle
         self.item_shuffle_window = item_shuffle_window
         self._item_shuffle_window = resolve_item_shuffle_window(item_shuffle_window)
         self.item_loader = item_loader
@@ -242,6 +259,9 @@ class StreamingDataset(IterableDataset):
         # Upcoming in-chunk sample indexes for this worker. ``deque`` keeps ``popleft`` O(1);
         # a list ``pop(0)`` would be O(n) per sample for large chunks.
         self.upcoming_indexes: deque[int] = deque()
+        # Stashed ``(chunk_index, item_index, decoded_item)`` when ``_next_batch_into`` decodes
+        # a spillover item that does not fit the ring slot, preventing a double decode on fallback.
+        self._stashed_into_item: tuple[int, int, Any] | None = None
         # Lazy parquet key index (``keys/shard-*.parquet``) for ``dataset[key]`` lookups.
         self._key_index: Any | None = None
 
@@ -350,6 +370,29 @@ class StreamingDataset(IterableDataset):
             self.current_epoch = current_epoch
 
     def _create_cache(self, worker_env: _WorkerEnv) -> Cache:
+        shared_reader = getattr(self, "_thread_shared_reader", None)
+        if shared_reader is not None:
+            cache = object.__new__(Cache)
+            cache._cache_dir = shared_reader._cache_dir
+            cache._writer = None  # type: ignore[assignment]
+            cache._reader = shared_reader.shallow_clone_for_thread(worker_env)
+            cache._is_done = True
+            cache._distributed_env = self.distributed_env
+            cache._worker_env = worker_env
+            cache._rank = self.distributed_env.global_rank * worker_env.world_size + worker_env.rank
+            if (
+                not self.window_direct_io
+                and self.posix_fast is not None
+                and self.posix_fast.in_place
+                and cache._reader._config is not None
+            ):
+                chunks = cache._reader._config._chunks or []
+                cache._reader.enable_posix_fast(
+                    list(range(len(chunks))), keep=max(4, self.max_pre_download), prefetch=False
+                )
+            return cache
+
+        allow_pickle = getattr(self, "_allow_pickle", False)
         skip_copy = self.window_direct_io or (self.posix_fast is not None and self.posix_fast.skip_cache_copy)
         if not skip_copy and _should_replace_path(self.input_dir.path):
             cache_path = _try_create_cache_dir(
@@ -363,7 +406,7 @@ class StreamingDataset(IterableDataset):
             # Load the config to know whether the dataset has been compressed
             config = ChunksConfig.load(
                 self.input_dir.path or "",
-                _get_serializers(self.serializers),
+                _get_serializers(self.serializers, allow_pickle=allow_pickle),
                 None,
                 self.item_loader or PyTreeLoader(batch_decode=self.batch_decode),
                 self.subsampled_files,
@@ -409,6 +452,7 @@ class StreamingDataset(IterableDataset):
             session_options=self.session_options,
             max_pre_download=self.max_pre_download,
             on_demand_bytes=self._on_demand_bytes,
+            allow_pickle=allow_pickle,
         )
         cache._reader._try_load_config()
 
@@ -552,16 +596,178 @@ class StreamingDataset(IterableDataset):
             granularity=granularity,
         )
 
+    def _make_plan_key(
+        self,
+        num_workers: int,
+        batch_size: int,
+        epoch: int,
+        seed: int,
+        drop_last: bool,
+        item_window: int,
+    ) -> tuple[Any, ...]:
+        return (
+            epoch,
+            num_workers,
+            batch_size,
+            self.distributed_env.world_size,
+            self.distributed_env.global_rank,
+            self.distributed_env.num_nodes,
+            seed,
+            self.shuffle,
+            drop_last,
+            item_window,
+            self.posix_fast.window_shuffle if self.posix_fast is not None else False,
+            self.input_dir.path,
+            tuple(self.subsampled_files) if self.subsampled_files is not None else None,
+            tuple(self.region_of_interest) if self.region_of_interest is not None else None,
+            self.max_cache_size,
+        )
+
+    def prepare_shared_plan(
+        self,
+        num_workers: int,
+        batch_size: int,
+        *,
+        keep_reader: bool = False,
+    ) -> Any:
+        """Pre-load index metadata and compute the worker chunk plan ONCE in the parent.
+
+        All forked workers (via CoW + ``_INDEX_CACHE``) or threaded workers (via shared
+        ``ChunksConfig`` + ``_precomputed_plan``) reuse this work in O(1), slashing
+        64-worker TTFB.
+        """
+        if self.window_direct_io:
+            return None
+        if os.getenv("DATA_OPTIMIZER_GLOBAL_RANK"):
+            self.distributed_env = _DistributedEnv.detect()
+
+        eff_workers = max(1, int(num_workers or 1))
+        eff_batch = max(1, int(batch_size or self.batch_size or 1))
+        worker_env = _WorkerEnv(world_size=eff_workers, rank=0)
+
+        created_temp_cache = False
+        cache = self.cache
+        if cache is None:
+            cache = self._create_cache(worker_env=worker_env)
+            created_temp_cache = True
+        if cache._reader._config is None:
+            cache._reader._try_load_config()
+        if cache._reader._config is not None:
+            cache._reader._config.prepopulate_chunk_meta()
+
+        use_canonical = False
+        epoch = self.current_epoch
+        seed = self.seed
+        drop_last = self.drop_last
+        item_window = self._item_shuffle_window
+        if self._state_dict:
+            state: dict[str, Any] = self._state_dict
+            epoch = state.get("current_epoch", epoch)
+            seed = state.get("seed", seed)
+            drop_last = state.get("drop_last", drop_last)
+            item_window = self._resume_item_shuffle_window(state)
+            same_topology = not topology_changed(
+                state,
+                world_size=self.distributed_env.world_size,
+                num_workers=eff_workers,
+                batch_size=eff_batch,
+            )
+            if (not same_topology) or state.get("resume_mode") == "elastic":
+                use_canonical = True
+
+        if not use_canonical:
+            plan_key = self._make_plan_key(eff_workers, eff_batch, epoch, seed, drop_last, item_window)
+            existing = getattr(self, "_precomputed_plan", None)
+            if existing is None or existing[0] != plan_key:
+                shuffler = self._create_shuffler(cache)
+                workers_chunks, workers_intervals = shuffler.get_chunks_and_intervals_per_workers(
+                    self.distributed_env, eff_workers, eff_batch, epoch
+                )
+                node_size = self.distributed_env.world_size // self.distributed_env.num_nodes
+                first_rank_this_node = (self.distributed_env.global_rank // node_size) * node_size
+                worker_start = first_rank_this_node * eff_workers
+                worker_end = worker_start + node_size * eff_workers
+                shared_chunks = _get_shared_chunks(workers_chunks[worker_start:worker_end])
+                keep_shard = getattr(shuffler, "node_shard_fits", None)
+                self._precomputed_plan: Any = (plan_key, workers_chunks, workers_intervals, shared_chunks, keep_shard)
+        else:
+            self._precomputed_plan = None
+
+        if keep_reader:
+            self.cache = cache
+            return cache._reader
+
+        # For fork(), do not retain open file descriptors or Cache locks on the parent dataset.
+        if created_temp_cache:
+            closer = getattr(cache._reader._item_loader, "_close_open_chunk", None)
+            if closer is not None:
+                closer()
+        return None
+
+    def _make_thread_worker_dataset(
+        self,
+        worker_id: int,
+        num_workers: int,
+        shared_reader: Any = None,
+    ) -> "StreamingDataset":
+        """Create an isolated per-thread dataset view sharing read-only metadata."""
+        worker_ds = copy.copy(self)
+        worker_ds._forced_worker_env = _WorkerEnv(world_size=num_workers, rank=worker_id)
+        worker_ds._thread_shared_reader = shared_reader
+        worker_ds.cache = None
+        worker_ds.shuffler = None
+        worker_ds.upcoming_indexes = deque()
+        worker_ds._stashed_into_item = None
+        worker_ds.worker_chunks = []
+        worker_ds.worker_intervals = []
+        worker_ds._elastic_item_lists = None
+        worker_ds._state_dict = copy.deepcopy(self._state_dict) if self._state_dict is not None else None
+        return worker_ds
+
+    def _close_reader(self) -> None:
+        """Release reader mmaps, fds, and shared locks held by this dataset instance."""
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            return
+        reader = getattr(cache, "_reader", None)
+        if reader is None:
+            return
+        if hasattr(reader, "close"):
+            with contextlib.suppress(Exception):
+                reader.close()
+            return
+        prep = getattr(reader, "_prepare_thread", None)
+        if prep is not None:
+            reader._prepare_thread = None
+            if not getattr(prep, "_has_exited", True):
+                with contextlib.suppress(Exception):
+                    prep.force_stop()
+                if prep.is_alive() and prep is not threading.current_thread():
+                    with contextlib.suppress(Exception):
+                        prep.join(timeout=5.0)
+        closer = getattr(reader._item_loader, "_close_open_chunk", None)
+        if closer is not None:
+            with contextlib.suppress(Exception):
+                closer()
+        with contextlib.suppress(Exception):
+            reader._release_all_locks()
+        reader._remaining_chunk_visits = None
+        reader._remaining_chunk_items = None
+
     def __iter__(self) -> "StreamingDataset":
         if self.window_direct_io:
             raise RuntimeError("Use read_window/aread_window when window_direct_io=True.")
+        # Release any locks/threads left over from an earlier aborted epoch on this dataset
+        # instance (e.g. early break with num_workers=0 or persistent workers).
+        if self.cache is not None:
+            self._close_reader()
         # When the StreamingDataset is used within map or optimize, let's refetch the distributed env.
         if os.getenv("DATA_OPTIMIZER_GLOBAL_RANK"):
             self.distributed_env = _DistributedEnv.detect()
 
-        # Threaded StreamingDataLoader sets ``_forced_worker_env`` so each loader thread
-        # gets a distinct rank without relying on torch's process-worker ``get_worker_info``.
-        forced_worker_env = getattr(self, "_forced_worker_env", None)
+        # Threaded StreamingDataLoader sets ``_forced_worker_env`` (or thread-local worker env) so
+        # each loader thread gets a distinct rank without touching os.environ or torch's process info.
+        forced_worker_env = getattr(self, "_forced_worker_env", None) or get_thread_worker_env()
         self.worker_env = forced_worker_env if forced_worker_env is not None else _WorkerEnv.detect()
         self.cache = self._create_cache(worker_env=self.worker_env)
         self.shuffler = self._create_shuffler(self.cache)
@@ -571,10 +777,16 @@ class StreamingDataset(IterableDataset):
         # Handle restart. Fresh epochs and same-topology resume keep today's shuffler order.
         use_canonical = False
         same_topology = True
+        eff_seed = self.seed
+        eff_drop_last = self.drop_last
+        eff_item_window = self._item_shuffle_window
         if self._state_dict:
             self._validate_state_dict()
             state: dict[str, Any] = self._state_dict
             self.current_epoch = state["current_epoch"]
+            eff_seed = state["seed"]
+            eff_drop_last = state["drop_last"]
+            eff_item_window = self._resume_item_shuffle_window(state)
             same_topology = not topology_changed(
                 state,
                 world_size=self.distributed_env.world_size,
@@ -589,12 +801,28 @@ class StreamingDataset(IterableDataset):
             self._elastic_drop_first = None
 
         workers_intervals: list[Any] | None = None
+        precomputed_shared_chunks: dict[int, list[int]] | None = None
+        keep_shard: Any = None
         if use_canonical:
             workers_chunks = self._setup_elastic_resume(replay_workers=bool(self._state_dict) and same_topology)
+            keep_shard = getattr(self.shuffler, "node_shard_fits", None)
         else:
-            workers_chunks, workers_intervals = self.shuffler.get_chunks_and_intervals_per_workers(
-                self.distributed_env, self.worker_env.world_size, self.batch_size, self.current_epoch
+            plan = getattr(self, "_precomputed_plan", None)
+            plan_key = self._make_plan_key(
+                self.worker_env.world_size,
+                self.batch_size,
+                self.current_epoch,
+                eff_seed,
+                eff_drop_last,
+                eff_item_window,
             )
+            if plan is not None and plan[0] == plan_key:
+                _, workers_chunks, workers_intervals, precomputed_shared_chunks, keep_shard = plan
+            else:
+                workers_chunks, workers_intervals = self.shuffler.get_chunks_and_intervals_per_workers(
+                    self.distributed_env, self.worker_env.world_size, self.batch_size, self.current_epoch
+                )
+                keep_shard = getattr(self.shuffler, "node_shard_fits", None)
 
             worker_rank = self.distributed_env.global_rank * self.worker_env.world_size + self.worker_env.rank
             self.worker_chunks = workers_chunks[worker_rank]
@@ -603,45 +831,33 @@ class StreamingDataset(IterableDataset):
             # The max number of samples to return from `__next__` (in worker)
             self.stop_length = sum(interval[2] - interval[1] for interval in self.worker_intervals)
 
-        keep_shard = getattr(self.shuffler, "node_shard_fits", None)
         if keep_shard is not None:
             self.cache._reader.set_keep_node_shard(bool(keep_shard))
 
-        # Eagerly reference-count the chunks this worker shares with other workers on the node.
-        # A chunk can straddle worker boundaries and therefore be read by several workers; if a
-        # worker deletes it after finishing its own slice while a co-worker still needs it, the
-        # co-worker hits `FileNotFoundError`. Incrementing the shared chunks' reference counts now —
-        # before any item is read — guarantees every co-reader has claimed a shared chunk before any
-        # worker can finish and delete it (the reader releases them as it goes; see
-        # BinaryReader.acquire_shared_locks). This runs for BOTH fresh and resumed epochs.
-        node_size = self.distributed_env.world_size // self.distributed_env.num_nodes
-        first_rank_this_node = (self.distributed_env.global_rank // node_size) * node_size
-        workers_per_rank = self.worker_env.world_size
-        num_workers_per_node = node_size * workers_per_rank
-        # `workers_chunks` is a flat list indexed by `rank * num_workers + worker`, so the workers
-        # belonging to this node begin at `first_rank_this_node * workers_per_rank`.
-        worker_start = first_rank_this_node * workers_per_rank
-        worker_end = worker_start + num_workers_per_node
-
-        shared_chunks = _get_shared_chunks(workers_chunks[worker_start:worker_end])
-        my_shared_chunks = {chunk_index for chunk_index in self.worker_chunks if chunk_index in shared_chunks}
-
+        if precomputed_shared_chunks is not None:
+            shared_chunks = precomputed_shared_chunks
+        else:
+            node_size = self.distributed_env.world_size // self.distributed_env.num_nodes
+            first_rank_this_node = (self.distributed_env.global_rank // node_size) * node_size
+            workers_per_rank = self.worker_env.world_size
+            num_workers_per_node = node_size * workers_per_rank
+            worker_start = first_rank_this_node * workers_per_rank
+            worker_end = worker_start + num_workers_per_node
+            shared_chunks = _get_shared_chunks(workers_chunks[worker_start:worker_end])
         posix = self.posix_fast is not None and self.posix_fast.in_place
         if posix:
             # Source chunks are never deleted, so shared mmap is safe (FFCV OS-cache model).
-            # Skip .cnt lock files — they are extra metadata IOPS on Vast/NFS.
+            # Defer upfront prefetch to first chunk access so 64 workers don't synchronously
+            # open 256 files before yielding batch 0.
             self.cache._reader.enable_posix_fast(
                 list(dict.fromkeys(self.worker_chunks)),
                 keep=max(4, self.max_pre_download),
+                prefetch=False,
             )
-        else:
-            self.cache._reader.acquire_shared_locks(my_shared_chunks)
-            my_nonshared_chunks = {
-                chunk_index for chunk_index in self.worker_chunks if chunk_index not in shared_chunks
-            }
-            self.cache._reader.enable_mmap_for_chunks(my_nonshared_chunks)
 
-        # Handle restart (strict replay). Elastic already applied drop_first in _setup_elastic_resume.
+        # Handle restart (strict replay) BEFORE acquiring shared locks so only chunks this
+        # worker will actually still visit are locked and counted. Elastic already applied
+        # drop_first in _setup_elastic_resume.
         if self._state_dict and not use_canonical:
             assert workers_intervals is not None
             self._resume(workers_chunks, workers_intervals)
@@ -652,8 +868,43 @@ class StreamingDataset(IterableDataset):
             self.global_index = 0
             self.consumed_sample_count_in_curr_chunk = 0
 
+        if not posix and self.cache is not None:
+            start_pos = max(0, self.worker_next_chunk_index - (1 if self.upcoming_indexes else 0))
+            rem_chunks = [int(c) for c in self.worker_chunks[start_pos:]]
+            rem_set = set(rem_chunks)
+            my_shared_chunks = {chunk_index for chunk_index in rem_set if chunk_index in shared_chunks}
+            self.cache._reader.acquire_shared_locks(my_shared_chunks)
+            my_nonshared_chunks = rem_set - shared_chunks.keys()
+            self.cache._reader.enable_mmap_for_chunks(my_nonshared_chunks)
+
+            # Collapse consecutive identical chunks (BinaryReader only releases on chunk change).
+            collapsed_visits = [cid for cid, _ in itertools.groupby(rem_chunks)]
+            if len(collapsed_visits) > len(rem_set):
+                # Peak simultaneously-live chunks across repeated visits sets the min prefetch floor.
+                last_pos = {cid: i for i, cid in enumerate(collapsed_visits)}
+                live: set[int] = set()
+                peak_live = 2
+                for i, cid in enumerate(collapsed_visits):
+                    live.add(cid)
+                    if len(live) > peak_live:
+                        peak_live = len(live)
+                    if i == last_pos[cid]:
+                        live.discard(cid)
+                self.cache._reader.set_chunk_visit_counts(dict(Counter(collapsed_visits)), min_active_chunks=peak_live)
+            else:
+                self.cache._reader.set_chunk_visit_counts(None)
+
         self.has_triggered_download = False
+        self._stashed_into_item = None
         self.last_time = time()
+        self._has_transform = hasattr(self, "transform")
+        self._fast_local_ready = (
+            type(self) is StreamingDataset
+            and self.cache is not None
+            and self.cache._reader.can_fast_local_read()
+            and not is_tracing(CAT_SAMPLE)
+            and not is_tracing(CAT_READ)
+        )
 
         return self
 
@@ -692,6 +943,9 @@ class StreamingDataset(IterableDataset):
             # This can happen when interrupting and resuming after some but not all workers are done.
             # Proceeding would result in an indexing error when attempting to access the next chunk.
             # To prevent this we exit early and let the worker raise a StopIteration in __next__.
+            self.upcoming_indexes = deque()
+            self.global_index = 0
+            self.consumed_sample_count_in_curr_chunk = 0
             return
 
         assert self.cache is not None
@@ -815,7 +1069,8 @@ class StreamingDataset(IterableDataset):
         if self.window_direct_io:
             raise RuntimeError("Use read_window/aread_window when window_direct_io=True.")
         if self.cache is None:
-            self.worker_env = _WorkerEnv.detect()
+            forced_worker_env = getattr(self, "_forced_worker_env", None) or get_thread_worker_env()
+            self.worker_env = forced_worker_env if forced_worker_env is not None else _WorkerEnv.detect()
             self.cache = self._create_cache(worker_env=self.worker_env)
             self.shuffler = self._create_shuffler(self.cache)
         # String keys go through the keys/ store. Int remains a global sample index;
@@ -1074,20 +1329,40 @@ class StreamingDataset(IterableDataset):
 
             self.worker_next_chunk_index += 1  # bump the chunk_index
             if self.posix_fast is not None and self.posix_fast.in_place and self.cache is not None:
-                keep = max(4, self.max_pre_download)
                 start = self.worker_next_chunk_index - 1
+                keep = 1 if start == 0 else max(4, self.max_pre_download)
                 self.cache._reader.prefetch_posix_window(self.worker_chunks[start : start + keep])
 
         # Get the first index (O(1) with deque)
         index = self.upcoming_indexes.popleft()
 
-        chunk_indexes = None if self.has_triggered_download else self.worker_chunks[self.worker_next_chunk_index - 1 :]
+        chunk_indexes = (
+            None
+            if self.has_triggered_download
+            else list(dict.fromkeys(self.worker_chunks[self.worker_next_chunk_index - 1 :]))
+        )
         is_last_index = (self.worker_next_chunk_index) == self.num_chunks and len(self.upcoming_indexes) == 0
         chunk_index = self.worker_chunks[self.worker_next_chunk_index - 1]
         chunk_size = (
             self.worker_intervals[self.worker_next_chunk_index - 1][2]
             - self.worker_intervals[self.worker_next_chunk_index - 1][1]
         )
+
+        stashed = getattr(self, "_stashed_into_item", None)
+        if stashed is not None:
+            self._stashed_into_item = None
+            if stashed[0] == chunk_index and stashed[1] == index:
+                data = stashed[2]
+                if hasattr(self, "transform"):
+                    if isinstance(self.transform, list):
+                        for t in self.transform:
+                            data = t(data)
+                    else:
+                        data = self.transform(data)
+                self.has_triggered_download = True
+                self.global_index += 1
+                self.consumed_sample_count_in_curr_chunk += 1
+                return data
 
         # Call the `__getitem__` method.
         data = self.__getitem__(
@@ -1106,6 +1381,233 @@ class StreamingDataset(IterableDataset):
         self.consumed_sample_count_in_curr_chunk += 1  # number of samples processed in the current chunk
 
         return data
+
+    def _advance_chunk_for_batch(self) -> bool:
+        """Load the next chunk's index deque. Returns False if this worker is exhausted."""
+        if self.num_chunks is not None and self.worker_next_chunk_index >= self.num_chunks:
+            return False
+
+        self.consumed_sample_count_in_curr_chunk = 0
+        if self._elastic_item_lists is not None:
+            self.upcoming_indexes = deque(self._elastic_item_lists[self.worker_next_chunk_index])
+        else:
+            interval = self.worker_intervals[self.worker_next_chunk_index]
+            current_indexes = np.arange(interval[1], interval[2])
+            assert self.shuffler is not None
+            self.upcoming_indexes = deque(
+                self.shuffler(
+                    current_indexes,
+                    self._shuffle_num_chunks,
+                    self.current_epoch,
+                    int(self.worker_chunks[self.worker_next_chunk_index]),
+                )
+            )
+        self.worker_next_chunk_index += 1
+        if self.posix_fast is not None and self.posix_fast.in_place and self.cache is not None:
+            start = self.worker_next_chunk_index - 1
+            keep = 1 if start == 0 else max(4, self.max_pre_download)
+            self.cache._reader.prefetch_posix_window(self.worker_chunks[start : start + keep])
+        return True
+
+    def _next_batch(self, batch_size: int, drop_last: bool) -> list[Any]:
+        """Fetch up to ``batch_size`` items with minimal per-sample Python overhead."""
+        if not getattr(self, "_fast_local_ready", False):
+            items: list[Any] = []
+            for _ in range(batch_size):
+                try:
+                    items.append(self.__next__())
+                except StopIteration:
+                    break
+            if not items or (drop_last and len(items) < batch_size):
+                raise StopIteration
+            return items
+
+        assert self.cache is not None
+        reader = self.cache._reader
+        read_fast = reader.read_fast_local
+        has_transform = self._has_transform
+        transform = self.transform if has_transform else None
+        is_transform_list = isinstance(transform, list)
+        worker_chunks = self.worker_chunks
+
+        items = []
+        append = items.append
+        remaining = batch_size
+        while remaining > 0:
+            upcoming = self.upcoming_indexes
+            while not upcoming:
+                if not self._advance_chunk_for_batch():
+                    if not items or (drop_last and len(items) < batch_size):
+                        self.current_epoch += 1
+                        self.reset_state_dict()
+                        self.on_demand_bytes = True
+                        raise StopIteration
+                    return items
+                upcoming = self.upcoming_indexes
+
+            chunk_index = worker_chunks[self.worker_next_chunk_index - 1]
+            take = remaining if len(upcoming) >= remaining else len(upcoming)
+            popleft = upcoming.popleft
+
+            stashed = getattr(self, "_stashed_into_item", None)
+            if stashed is not None:
+                self._stashed_into_item = None
+                if stashed[0] == chunk_index and stashed[1] == upcoming[0]:
+                    popleft()
+                    item = stashed[2]
+                    if has_transform:
+                        if is_transform_list:
+                            for fn in transform:  # type: ignore[union-attr]
+                                item = fn(item)
+                        else:
+                            item = transform(item)  # type: ignore[misc,operator]
+                    append(item)
+                    self.has_triggered_download = True
+                    self.global_index += 1
+                    self.consumed_sample_count_in_curr_chunk += 1
+                    remaining -= 1
+                    take -= 1
+                    if take == 0:
+                        continue
+
+            if take >= 2:
+                read_batch = getattr(reader, "read_fast_local_batch", None)
+                if read_batch is not None:
+                    batch_indices = [upcoming[i] for i in range(take)]
+                    batch_items = read_batch(batch_indices, chunk_index)
+                    if batch_items is not None:
+                        for _ in range(take):
+                            popleft()
+                        if not has_transform:
+                            items.extend(batch_items)
+                        elif is_transform_list:
+                            for item in batch_items:
+                                for fn in transform:  # type: ignore[union-attr]
+                                    item = fn(item)
+                                append(item)
+                        else:
+                            for item in batch_items:
+                                append(transform(item))  # type: ignore[misc,operator]
+                        self.has_triggered_download = True
+                        self.global_index += take
+                        self.consumed_sample_count_in_curr_chunk += take
+                        remaining -= take
+                        continue
+
+            if not has_transform:
+                for _ in range(take):
+                    append(read_fast(popleft(), chunk_index))
+            elif is_transform_list:
+                for _ in range(take):
+                    item = read_fast(popleft(), chunk_index)
+                    for fn in transform:  # type: ignore[union-attr]
+                        item = fn(item)
+                    append(item)
+            else:
+                for _ in range(take):
+                    append(transform(read_fast(popleft(), chunk_index)))  # type: ignore[misc,operator]
+
+            self.has_triggered_download = True
+            self.global_index += take
+            self.consumed_sample_count_in_curr_chunk += take
+            remaining -= take
+
+        return items
+
+    def _next_batch_into(self, slot: Any, batch_size: int, drop_last: bool) -> int:
+        """Fill up to ``batch_size`` items directly into preallocated ``slot`` with zero per-sample allocation.
+
+        Returns the number of items written (``1..batch_size``), or ``-1`` (without consuming any
+        item) if direct-into-slot decoding is unsupported for this dataset/item loader.
+        Raises ``StopIteration`` when the epoch is exhausted.
+        """
+        if not getattr(self, "_fast_local_ready", False) or self._has_transform:
+            return -1
+
+        assert self.cache is not None
+        reader = self.cache._reader
+        read_into = reader.read_fast_local_into
+        has_batch_into = hasattr(reader._item_loader, "load_batch_into")
+        read_batch_into = reader.read_fast_local_batch_into if has_batch_into else None
+        worker_chunks = self.worker_chunks
+
+        written = 0
+        while written < batch_size:
+            upcoming = self.upcoming_indexes
+            while not upcoming:
+                if not self._advance_chunk_for_batch():
+                    if written == 0 or (drop_last and written < batch_size):
+                        self.current_epoch += 1
+                        self.reset_state_dict()
+                        self.on_demand_bytes = True
+                        raise StopIteration
+                    return written
+                upcoming = self.upcoming_indexes
+
+            chunk_index = worker_chunks[self.worker_next_chunk_index - 1]
+            take = min(batch_size - written, len(upcoming))
+            popleft = upcoming.popleft
+
+            stashed = getattr(self, "_stashed_into_item", None)
+            if stashed is not None:
+                self._stashed_into_item = None
+                if stashed[0] == chunk_index and stashed[1] == upcoming[0]:
+                    from litdata.streaming.pinned_ring import copy_items_into_slot, slice_slot_range
+
+                    row_slice = slice_slot_range(slot, written, written + 1)
+                    _, ok = copy_items_into_slot(row_slice, [stashed[2]])
+                    if not ok:
+                        self._stashed_into_item = stashed
+                        return -1 if written == 0 else -2 - written
+                    popleft()
+                    written += 1
+                    self.has_triggered_download = True
+                    self.global_index += 1
+                    self.consumed_sample_count_in_curr_chunk += 1
+                    continue
+
+            if read_batch_into is not None:
+                batch_indices = [upcoming[i] for i in range(take)]
+                if read_batch_into(slot, written, batch_indices, chunk_index):
+                    for _ in range(take):
+                        popleft()
+                    written += take
+                    self.has_triggered_download = True
+                    self.global_index += take
+                    self.consumed_sample_count_in_curr_chunk += take
+                    continue
+
+            chunk_written = 0
+            for _ in range(take):
+                idx = upcoming[0]
+                if not read_into(slot, written, idx, chunk_index):
+                    if written == 0:
+                        return -1
+                    # Mid-batch schema/chunk change (e.g. switch to Arrow/compressed chunk):
+                    # fall back for this single item via read_fast_local + copy_items_into_slot.
+                    from litdata.streaming.pinned_ring import copy_items_into_slot, slice_slot_range
+
+                    item = reader.read_fast_local(idx, chunk_index)
+                    row_slice = slice_slot_range(slot, written, written + 1)
+                    _, ok = copy_items_into_slot(row_slice, [item])
+                    if not ok:
+                        # Stash the decoded item so the fallback _next_batch/__next__ never double-decodes it.
+                        self._stashed_into_item = (chunk_index, idx, item)
+                        if chunk_written > 0:
+                            self.has_triggered_download = True
+                            self.global_index += chunk_written
+                            self.consumed_sample_count_in_curr_chunk += chunk_written
+                        return -2 - written
+                popleft()
+                written += 1
+                chunk_written += 1
+
+            if chunk_written > 0:
+                self.has_triggered_download = True
+                self.global_index += chunk_written
+                self.consumed_sample_count_in_curr_chunk += chunk_written
+
+        return written
 
     def state_dict(self, num_samples_yielded: int, num_workers: int, batch_size: int) -> dict[str, Any]:
         if _is_in_dataloader_worker():
@@ -1162,6 +1664,7 @@ class StreamingDataset(IterableDataset):
         self._state_dict = None
         self._elastic_item_lists = None
         self._elastic_drop_first = None
+        self._stashed_into_item = None
 
     def _validate_state_dict(self) -> None:
         if self._force_override_state_dict:
@@ -1298,6 +1801,7 @@ class StreamingDataset(IterableDataset):
         return subset_dataset(self, indices)
 
     def reset(self) -> None:
+        self._close_reader()
         # undo all the properties associated with original dataset
         default_properties: dict[str, Any] = {
             "cache": None,
@@ -1305,7 +1809,9 @@ class StreamingDataset(IterableDataset):
             "worker_chunks": [],
             "worker_intervals": [],
             "current_indexes": [],
+            "upcoming_indexes": deque(),
             "chunk_index": 0,
+            "worker_next_chunk_index": 0,
             "num_chunks": None,
             "global_index": 0,
             "index": 0,
@@ -1315,6 +1821,12 @@ class StreamingDataset(IterableDataset):
             "random_state": None,
             "shuffler": None,
             "_state_dict": None,
+            "_precomputed_plan": None,
+            "_thread_shared_reader": None,
+            "_forced_worker_env": None,
+            "_fast_local_ready": False,
+            "_elastic_item_lists": None,
+            "_elastic_drop_first": None,
             "num_workers": 1,
             "batch_size": 1,
         }

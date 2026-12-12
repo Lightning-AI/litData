@@ -869,6 +869,51 @@ def test_obstore_credential_provider_rejects_incomplete_credentials():
         _obstore_credential_provider(s3_client)()
 
 
+def test_obstore_credential_provider_rejects_missing_credentials():
+    s3_client = MagicMock()
+    s3_client.client._get_credentials.return_value = None
+
+    with pytest.raises(ValueError, match="no credentials"):
+        _obstore_credential_provider(s3_client)()
+
+
+def test_build_obstore_s3_store_unsigned_public_bucket(monkeypatch):
+    """Unsigned boto3 clients (botocore.UNSIGNED or no credentials) must set skip_signature=True."""
+    import botocore
+
+    from litdata.streaming.downloader import _build_obstore_s3_store
+
+    captured: dict = {}
+
+    def fake_s3store(bucket, **kwargs):
+        captured["bucket"] = bucket
+        captured["kwargs"] = kwargs
+        return MagicMock()
+
+    monkeypatch.setattr("obstore.store.S3Store", fake_s3store)
+
+    # Case 1: Explicit botocore.UNSIGNED signature_version
+    wrapper = MagicMock()
+    wrapper.client = _fake_boto_s3_client(endpoint="https://s3.us-east-1.amazonaws.com", region="us-east-1")
+    wrapper.client.meta.config.signature_version = botocore.UNSIGNED
+    wrapper.client._get_credentials.return_value = None
+    _build_obstore_s3_store("imagenet-1m-template", wrapper)
+    assert captured["bucket"] == "imagenet-1m-template"
+    assert captured["kwargs"]["config"]["skip_signature"] is True
+    assert "credential_provider" not in captured["kwargs"]
+
+    # Case 2: No credentials available on boto3 client
+    captured.clear()
+    wrapper2 = MagicMock()
+    wrapper2.client = _fake_boto_s3_client(endpoint="https://s3.us-east-1.amazonaws.com", region="us-east-1")
+    wrapper2.client.meta.config.signature_version = "s3v4"
+    wrapper2.client._get_credentials.return_value = None
+    _build_obstore_s3_store("public-bucket", wrapper2)
+    assert captured["bucket"] == "public-bucket"
+    assert captured["kwargs"]["config"]["skip_signature"] is True
+    assert "credential_provider" not in captured["kwargs"]
+
+
 @pytest.mark.parametrize(("cls", "scheme"), [(S3Downloader, "s3"), (R2Downloader, "r2")])
 def test_range_response_body_is_closed_even_on_failure(cls, scheme, tmp_path):
     downloader = cls(f"{scheme}://bucket", str(tmp_path), [])

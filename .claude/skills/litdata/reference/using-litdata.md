@@ -8,17 +8,18 @@ ______________________________________________________________________
 
 ## 1. Choose a workflow
 
-| Goal                                             | API                                                                                                                    |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| Stream files as-is (no preprocess)               | **`StreamingRawDataset`** + torch `DataLoader`                                                                         |
-| Full control / per-file access & grouping        | **`StreamingRawDataset`** (`setup` for groups; raw `bytes`) — tradeoff: optimized still faster, raw not too far behind |
-| Fastest training I/O                             | `optimize` → `StreamingDataset` + `StreamingDataLoader`                                                                |
-| Strong source ordering / need file-level shuffle | Prefer **`StreamingRawDataset`** + `DataLoader(shuffle=True)`, **or** **shuffle the sample list before** `optimize`    |
-| Parallel side effects (resize, scrape, embed)    | `map`                                                                                                                  |
-| Weighted mix                                     | `CombinedStreamingDataset`                                                                                             |
-| One sample from each dataset / cycle length      | `ParallelStreamingDataset`                                                                                             |
-| Existing MDS / Parquet / HF parquet              | `StreamingDataset` (+ `ParquetLoader` when needed)                                                                     |
-| LLM token windows                                | `TokensLoader` on optimize **and** stream                                                                              |
+| Goal                                                           | API                                                                                                                    |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Stream files as-is (no preprocess)                             | **`StreamingRawDataset`** + torch `DataLoader`                                                                         |
+| Full control / per-file access & grouping                      | **`StreamingRawDataset`** (`setup` for groups; raw `bytes`) — tradeoff: optimized still faster, raw not too far behind |
+| Fastest training I/O                                           | `optimize` → `StreamingDataset` + `StreamingDataLoader`                                                                |
+| Strong source ordering / need file-level shuffle               | Prefer **`StreamingRawDataset`** + `DataLoader(shuffle=True)`, **or** **shuffle the sample list before** `optimize`    |
+| Parallel side effects (resize, scrape, embed)                  | `map`                                                                                                                  |
+| Weighted mix & live curricula                                  | `CombinedStreamingDataset` (+ `WeightSchedule` / `WeightScheduler`)                                                    |
+| Composable pretraining / RL DAG (tokenize, pack, GRPO, replay) | `Pipeline` ([pipeline.md](pipeline.md))                                                                                |
+| One sample from each dataset / cycle length                    | `ParallelStreamingDataset`                                                                                             |
+| Existing MDS / Parquet / HF parquet                            | `StreamingDataset` (+ `ParquetLoader` when needed)                                                                     |
+| LLM token windows                                              | `TokensLoader` on optimize **and** stream                                                                              |
 
 **Rule:** `StreamingRawDataset` = zero prep, native files, full control over grouping/order (often enough to ship). Optimized = chunk once, then stream fastest. Many teams start raw, then `optimize` when I/O binds.
 
@@ -131,6 +132,38 @@ dataset = StreamingDataset(..., serializers={"my_type": MySerializer()})
 
 Subclass `Serializer` with `serialize` / `deserialize` / `can_serialize`. Keys you pass are merged ahead of built-ins (win over `pickle`). `optimize()` picks built-ins from the types your `fn` returns — prefer **typed wrappers** / JPEG / numpy / tensor leaves.
 
+### Fused JPEG decode + crop + resize (`FusedJPEGDecoder`)
+
+For JPEG-heavy vision and VLM datasets, pass `FusedJPEGDecoder` via `serializers=` (it subclasses `Serializer` and works on both classic LitData chunks and Arrow IPC chunks). Match the serializer key to how the dataset was written: `"jpeg"` matches `Jpeg(...)` / `PIL.JpegImageFile`, `"jpg"` (or `"image"`) matches `ld.Image(..., format="jpeg")` / `.jpg` files, and `"bytes"` matches raw JPEG byte leaves:
+
+```python
+from litdata import FusedJPEGDecoder, StreamingDataLoader, StreamingDataset
+
+dec = FusedJPEGDecoder(
+    output_size=224,             # int or (H, W)
+    mode="rrc",                  # "rrc" (RandomResizedCrop), "center", "full", or "explicit"
+    scale=(0.08, 1.0),
+    ratio=(3.0 / 4.0, 4.0 / 3.0),
+    layout="HWC",                # "HWC" (default uint8) or "CHW"
+    seed=42,
+)
+# Local uncompressed chunks decode directly into pinned ring slots under backend="thread";
+# remote datasets, backend="process", and num_workers=0 still use the ring via slot copies.
+ds = StreamingDataset(
+    "/path/to/imagenet",
+    serializers={"jpeg": dec, "jpg": dec},  # pass "bytes": dec for raw JPEG byte leaves
+    shuffle=True,
+    drop_last=True,
+)
+loader = StreamingDataLoader(
+    ds, batch_size=256, num_workers=16, backend="thread", pinned_ring_size=32, prefetch_device="cuda"
+)
+```
+
+- Runs GIL-free C++17 `libjpeg-turbo` ROI decode + power-of-two SIMD IDCT (`{1,2,4,8}/8`) + 2-row Q8 bilinear resize into preallocated buffers, scaling cleanly across threads even on standard GIL Python 3.10–3.13.
+- Resolves `libjpeg` at runtime via `dlopen`/`dlsym` across ABI v62/v70/v80 (no `<jpeglib.h>` build dependency) and falls back automatically to Pillow (`ImageOps.exif_transpose` + RGB) when unavailable or on rotated EXIF JPEGs (`dec.is_native_available`, `dec.backend_info`).
+- Also usable standalone (`dec(raw_jpeg_bytes)` or zero-alloc `dec.decode_into(raw_jpeg_bytes, dst_uint8_tensor)`). Env overrides: `LITDATA_FUSED_JPEG_DISABLE`, `LITDATA_LIBJPEG_PATH`, `LITDATA_NATIVE_CACHE_DIR`, `LITDATA_CXX`.
+
 ______________________________________________________________________
 
 ## 4. Paths & resolver (load [resolver.md](resolver.md))
@@ -174,7 +207,7 @@ ______________________________________________________________________
 - Default `seed=42`. Keep it fixed across ranks and when resuming.
 - `drop_last=None` → **True under DDP**, else False. Train should set `drop_last=True` so every rank/worker sees the same length.
 - `StreamingDataLoader(shuffle=..., drop_last=...)` **overrides** the dataset.
-- Resume: `torch.save(loader.state_dict(), ...)`; `loader.load_state_dict(...)`. Matching `seed` / shuffle required. For **`StreamingDataset`**, **`num_workers` / `world_size` may change** (elastic restripe via `sample_in_epoch`; remaining samples are never duplicated). Fresh epochs keep the usual shuffler assignment; a topology change restripes the unconsumed suffix. v1 checkpoints with the same topology still use prefix replay. Keep global batch size constant for a matching loss curve. `force_override_state_dict=True` overrides seed/shuffle/paths/`drop_last`, not worker count (that is always elastic). **Combined / Parallel resume only with the same topology.**
+- Resume: `torch.save(loader.state_dict(), ...)`; `loader.load_state_dict(...)`. Matching `seed` / shuffle required. For **`StreamingDataset`**, **`num_workers` / `world_size` may change** (elastic restripe via `sample_in_epoch`; remaining samples are never duplicated). Fresh epochs keep the usual shuffler assignment; a topology change restripes the unconsumed suffix. v1 checkpoints with the same topology still use prefix replay. Keep global batch size constant for a matching loss curve. `force_override_state_dict=True` overrides seed/shuffle/paths/`drop_last`, not worker count (that is always elastic). **`CombinedStreamingDataset(..., num_lanes=64, rng_mode="counter")` and `Pipeline` also support elastic rank/worker resize** via O(L) lane checkpoints (`merge_elastic_state_dicts` / `Pipeline.merge_state_dicts`); legacy `CombinedStreamingDataset` (without `num_lanes`) and `ParallelStreamingDataset` require the same topology.
 - `num_canonical_nodes`: frozen first-run `world_size` recorded in the checkpoint (constructor override optional). WindowShuffle uses chunk-level restripe.
 
 **If source data has structure** (same subject/set contiguous, class blocks, etc.) and you cannot embed that grouping as the sample unit:
@@ -204,6 +237,10 @@ ______________________________________________________________________
 | `force_override_state_dict`           | `False`                     | Local args win for seed/shuffle/paths/`drop_last`                                              |
 | `num_canonical_nodes`                 | `None`                      | Frozen first-run `world_size` in checkpoints                                                   |
 | `transform`                           | `None`                      | Callable or list applied per sample                                                            |
+| `batch_decode`                        | `"auto"`                    | Items decoded together (`"auto"` / `0` / `N` / `"all"`). Pairs with `item_shuffle_window`      |
+| `item_shuffle_window`                 | `None` (`"auto"` → 256)     | In-chunk shuffle block size (`0` / `"full"` = full permutation)                                |
+| `window_direct_io`                    | `False`                     | Linux NFS `O_DIRECT` window reads (`read_window`/`aread_window` only)                          |
+| `allow_pickle`                        | `False` (kw-only)           | Opt in for trusted pickle-serialized datasets / pickle-backed graph metadata only              |
 
 ______________________________________________________________________
 
@@ -211,12 +248,18 @@ ______________________________________________________________________
 
 Torch `DataLoader` args plus:
 
-| Arg                       | Notes                                                                                                           |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `shuffle` / `drop_last`   | Forwarded onto the streaming dataset                                                                            |
-| `multiprocessing_context` | **Required `'spawn'` (or forkserver)** with `ParquetLoader` + `num_workers>0` on Linux (Polars + fork deadlock) |
+| Arg                       | Default     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shuffle` / `drop_last`   | `None`      | Forwarded onto the streaming dataset                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `backend`                 | `"process"` | `"process"`, `"thread"` (shared mmaps, zero pickling, fork-free Parquet), or `"auto"` (`"thread"` on Python 3.13t/3.14t)                                                                                                                                                                                                                                                                                                                                          |
+| `shm_coalesce`            | `"auto"`    | Process mode: pack large multi-leaf batches into one `/dev/shm` segment (`shm_coalesce_threshold_bytes=64 KiB`)                                                                                                                                                                                                                                                                                                                                                   |
+| `ipc_backend`             | `"auto"`    | `"auto"`, `"shm"`, `"iceoryx2"` (`pip install iceoryx2 msgpack`, optional `iceoryx2_zero_copy=True`), or `"pickle"`                                                                                                                                                                                                                                                                                                                                               |
+| `pinned_ring_size`        | `0`         | Pinned host batch ring slots (`0` = off; recommend `>= 2 * num_workers`, e.g. `32`), allocated lazily on the first batch (reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). Direct-into-slot decode for local uncompressed `StreamingDataset` chunks under `backend="thread"` (no custom `collate_fn`/`transform`); remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` use slot copies |
+| `prefetch_device`         | `None`      | Target CUDA device (`"cuda"`, `"cuda:0"`, `torch.device("cuda")`) for overlapped non-blocking H2D copies on a dedicated CUDA stream                                                                                                                                                                                                                                                                                                                               |
+| `device_prefetch_depth`   | `2`         | Number of batches prefetched ahead onto `prefetch_device` (when `prefetch_device` is set)                                                                                                                                                                                                                                                                                                                                                                         |
+| `multiprocessing_context` | `None`      | **Required `'spawn'` (or `'forkserver'`)** with `ParquetLoader` + `num_workers>0` under `backend="process"` on Linux                                                                                                                                                                                                                                                                                                                                              |
 
-Use `StreamingDataLoader` (not plain `DataLoader`) for optimized / combined / parallel datasets so batch metadata and `state_dict` work.
+Use `StreamingDataLoader` (not plain `DataLoader`) for optimized / combined / parallel datasets so batch metadata and `state_dict` work. When `pinned_ring_size > 0` and `prefetch_device="cuda"`, `StreamingDataLoader` automatically synchronizes slot reuse with CUDA events, calls `record_stream()` on transferred tensors, and preserves sample-exact `state_dict()` parity.
 
 ### Profiling (`profile_batches`) — viztracer
 
@@ -532,15 +575,27 @@ ______________________________________________________________________
 | `iterate_over_all=False`          | Stop when **any** dataset ends. Pass explicit `weights` for mixtures (TinyLlama-style).           |
 
 ```python
-CombinedStreamingDataset(
-    [ds_a, ds_b],
+from litdata import CombinedStreamingDataset, MultiStepWeightScheduler, StreamingDataLoader
+
+combined = CombinedStreamingDataset(
+    {"web": ds_a, "code": ds_b},  # list or named dict
     seed=42,
-    weights=(0.7, 0.3),
-    iterate_over_all=False,
+    weights={"web": 0.7, "code": 0.3},  # static, WeightSchedule, or milestone dict {step: ...}
+    num_lanes=64,  # O(L) elastic logical lanes across arbitrary rank/worker resizes
+    rng_mode="counter",
+    exhaustion_policy="repeat",  # "stop" | "repeat" | "reshuffle_on_repeat" | "redistribute"
     batching_method="stratified",  # or "per_stream" (one source per batch)
-    force_override_state_dict=False,
 )
+loader = StreamingDataLoader(combined, batch_size=64, num_workers=4, backend="auto")
+scheduler = MultiStepWeightScheduler(
+    loader,
+    milestones={0: {"web": 0.7, "code": 0.3}, 50_000: {"web": 0.3, "code": 0.7}},
+    interpolation="cosine",
+)
+# combined.set_weights({"web": 0.4, "code": 0.6}) updates both thread & process workers live
 ```
+
+Full mixture, `WeightSchedule` / `WeightScheduler`, and composable `Pipeline` reference → [pipeline.md](pipeline.md).
 
 **`ParallelStreamingDataset`** — one sample from **each** dataset per step; optional `transform(samples)` or `transform(samples, rngs)` with `rngs["random"|"numpy"|"torch"]`.
 
