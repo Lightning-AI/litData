@@ -11,6 +11,7 @@ use std::sync::Mutex;
 pub mod cache;
 pub mod codecs;
 pub mod crypto;
+pub mod dlpack;
 pub mod format;
 pub mod manifest;
 pub mod planner;

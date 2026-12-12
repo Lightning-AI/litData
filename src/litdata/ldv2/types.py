@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -230,6 +231,10 @@ PRIM_BYTE_WIDTH: dict[int, int] = {
 
 _SUB_BYTE_4BIT_TYPES = frozenset({TYPE_FP4_E2M1, TYPE_INT4, TYPE_UINT4})
 _FP8_RAW_BYTE_TYPES = frozenset({TYPE_FP8_E4M3FN, TYPE_FP8_E5M2, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0})
+
+# All Contract 1 primitive logical_type_ids supported for zero-copy DLPack export
+# (matches `ldv2::dlpack::ldv2_dtype_to_dlpack` in Rust).
+DLPACK_SUPPORTED_TYPE_IDS: frozenset[int] = frozenset(PRIM_BYTE_WIDTH.keys())
 
 
 @dataclass(frozen=True)
@@ -1631,3 +1636,82 @@ def decode_rust_column(
         return raw_col["frames"]
 
     raise ValueError(f"Unknown decoded column kind: {kind!r}")
+
+
+def to_dlpack_view(
+    buf: Any,
+    logical_type_id: int,
+    shape: Sequence[int] | None = None,
+    byte_offset: int = 0,
+    *,
+    readonly: bool | None = None,
+) -> Any:
+    """Wrap an ``Ldv2OwnedBuffer`` or ``Ldv2BufferSlice`` in a typed zero-copy ``Ldv2DlpackView``.
+
+    Supports all byte-aligned LDV2 primitive types — including ``TYPE_BF16``, ``TYPE_FP8_E4M3FN``,
+    ``TYPE_FP8_E5M2``, ``TYPE_FP8_E4M3FNUZ``, ``TYPE_FP8_E5M2FNUZ``, ``TYPE_FP8_E8M0``,
+    ``TYPE_F16``, ``TYPE_F32``, ``TYPE_F64``, ``TYPE_I8``..``TYPE_I64``, ``TYPE_U8``..``TYPE_U64``,
+    ``TYPE_BOOL``, ``TYPE_COMPLEX64``, and ``TYPE_COMPLEX128`` — without copying bytes or
+    importing ``torch``. The returned view can be passed straight to ``torch.from_dlpack(view)``
+    or ``np.from_dlpack(view)``.
+    """
+    tid = int(logical_type_id)
+    if tid not in DLPACK_SUPPORTED_TYPE_IDS:
+        raise ValueError(f"Unsupported LDV2 logical_type_id {tid} for zero-copy DLPack view")
+    buf_type_name = type(buf).__name__
+    if buf_type_name not in ("Ldv2OwnedBuffer", "Ldv2BufferSlice"):
+        raise TypeError(f"Expected an Ldv2OwnedBuffer or Ldv2BufferSlice, got {buf_type_name}")
+    view_fn = getattr(buf, "view", None)
+    if not callable(view_fn):
+        raise TypeError(f"Expected an Ldv2OwnedBuffer or Ldv2BufferSlice with .view(), got {buf_type_name}")
+    if byte_offset < 0:
+        raise ValueError(f"byte_offset must be non-negative (got {byte_offset})")
+    itemsize = PRIM_BYTE_WIDTH[tid]
+    if shape is None:
+        buf_len = len(buf)
+        if byte_offset > buf_len:
+            raise ValueError(f"byte_offset {byte_offset} exceeds buffer length {buf_len}")
+        avail = buf_len - byte_offset
+        if avail % itemsize != 0:
+            raise ValueError(
+                f"Buffer tail length {avail} is not divisible by itemsize {itemsize} for logical_type_id {tid}"
+            )
+        resolved_shape = [avail // itemsize]
+    else:
+        resolved_shape = [int(d) for d in shape]
+
+    # ``Ldv2OwnedBuffer.view`` accepts ``(dtype_id, shape, byte_offset, readonly)`` while
+    # ``Ldv2BufferSlice.view`` is always read-only and accepts ``(dtype_id, shape, byte_offset)``.
+    if buf_type_name == "Ldv2BufferSlice":
+        if readonly is False:
+            raise ValueError("Cannot create a writable DLPack view over a read-only Ldv2BufferSlice")
+        return view_fn(tid, resolved_shape, byte_offset)
+    if readonly is None:
+        return view_fn(tid, resolved_shape, byte_offset)
+    return view_fn(tid, resolved_shape, byte_offset, readonly)
+
+
+def decode_dlpack_view(
+    raw_col: dict[str, Any],
+    *,
+    readonly: bool | None = None,
+) -> Any:
+    """Convert a non-nullable fixed-width decoded ``ChunkReaderV2`` column dict to a zero-copy ``Ldv2DlpackView``.
+
+    Pass the returned view directly to ``torch.from_dlpack(...)`` (including native ``torch.bfloat16``
+    and ``torch.float8_*`` tensors) or ``np.from_dlpack(...)`` with zero byte copies and zero eager
+    ``torch`` imports.
+    """
+    kind = raw_col.get("kind")
+    if kind != "fixed":
+        raise ValueError(f"DLPack zero-copy view requires kind='fixed', got {kind!r}")
+    if raw_col.get("validity") is not None:
+        raise ValueError("Cannot expose a nullable column as a dense zero-copy DLPack tensor")
+    num_rows = int(raw_col["num_rows"])
+    ltype = int(raw_col["logical_type_id"])
+    data = raw_col["data"]
+    if ltype == TYPE_FIXED_TENSOR:
+        edtype = int(raw_col["elem_dtype_id"])
+        shape = [num_rows, *(int(d) for d in raw_col["shape"])]
+        return to_dlpack_view(data, edtype, shape, readonly=readonly)
+    return to_dlpack_view(data, ltype, [num_rows], readonly=readonly)
