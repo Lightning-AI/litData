@@ -111,21 +111,19 @@ jobs:
             VENV_PY="${PWD}/.pkg-check-venv/bin/python"
           fi
           uv pip install --python "${VENV_PY}" dist/litdata-*.whl
-          (
-            cd "${RUNNER_TEMP}"
-            "${VENV_PY}" - <<'PY'
-            import litdata
-            import litdata._litdata_rs as rs
-            from litdata import DatasetRepo, StreamingDataset, optimize
-            from litdata._rust import get_rust_module, rust_available
+          cd "${RUNNER_TEMP}"
+          "${VENV_PY}" - <<'PY'
+          import litdata
+          import litdata._litdata_rs as rs
+          from litdata import DatasetRepo, StreamingDataset, optimize
+          from litdata._rust import get_rust_module, rust_available
 
-            assert rust_available(), "Expected bundled Rust extension to be available"
-            assert get_rust_module() is rs
-            assert litdata.__version__ == rs.version(), f"{litdata.__version__} != {rs.version()}"
-            assert DatasetRepo is not None and StreamingDataset is not None and optimize is not None
-            print("Unified litdata wheel smoke test PASSED:", litdata.__version__, rs.__file__)
-            PY
-          )
+          assert rust_available(), "Expected bundled Rust extension to be available"
+          assert get_rust_module() is rs
+          assert litdata.__version__ == rs.version(), f"{litdata.__version__} != {rs.version()}"
+          assert DatasetRepo is not None and StreamingDataset is not None and optimize is not None
+          print("Unified litdata wheel smoke test PASSED:", litdata.__version__, rs.__file__)
+          PY
 
       - name: Download sdist for source-build check
         if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.10'
