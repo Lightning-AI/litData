@@ -78,13 +78,55 @@ ckpt = mix_loader.state_dict()  # includes elastic lane cursors + weight_schedul
 
 # 3. Composable stateful pretraining pipeline with elastic O(L) checkpointing
 pipe = (
-    Pipeline.from_mixture({"web": ds_web, "code": ds_code}, weights={"web": 0.7, "code": 0.3}, num_lanes=64)
-    .tokenize(tokenizer, field="text", output_field="input_ids")
-    .pack(seq_len=4096, flat=True)
+    Pipeline.from_mixture(
+        {"web": ds_web, "code": ds_code, "math": ds_math},
+        weights={"web": 0.7, "code": 0.2, "math": 0.1},
+        weight_mode="tokens",
+        exhaustion_policy="reshuffle_on_repeat",
+        num_lanes=64,
+    )
+    .filter(lambda x: len(x["text"]) > 200)
+    .tokenize(tokenizer, field="text", output_field="input_ids", parallelism=4)
+    .pack(seq_len=4096, strategy="best_fit", flat=True)  # FlashAttention cu_seqlens
+    .ensure_mixture({"web": 0.7, "code": 0.2, "math": 0.1})  # SWRR post-filter/pack ratio correction
+    .shuffle(buffer_size=1024)
     .batch(batch_size=8)
+    .with_runtime(runner="thread", num_workers=4)  # parity across "inline" | "thread" | "process"
+)
+print(pipe.explain())
+ckpt = Pipeline.merge_state_dicts(all_rank_ckpts)  # resume losslessly on any rank/worker count
+pipe.load_state_dict(ckpt)
+
+# 4. Post-training & RL pipeline: GRPO/RLOO group rollouts, live replay, reward-driven curriculum
+from litdata.pipeline import DynamicMixtureController, ReplayBuffer
+
+controller = DynamicMixtureController({"easy": 0.8, "hard": 0.2})
+replay = ReplayBuffer(capacity=10_000, prioritized=True)
+rl_pipe = (
+    Pipeline.from_mixture({"easy": easy_ds, "hard": hard_ds}, controller=controller, num_lanes=64)
+    .group_repeat(group_size=8, id_field="prompt_id")
+    .mix_replay(replay, replay_ratio=0.2)
+    .batch(batch_size=16)
     .with_runtime(runner="thread", num_workers=4)
 )
+replay.push(trajectory, priority=2.0)
+controller.update_from_rewards({"easy": 0.95, "hard": 0.15}, mode="inverse_reward")
 ```
+
+**`Pipeline` operators at a glance:**
+
+| Stage / method | Purpose |
+| --- | --- |
+| `Pipeline.from_path` / `from_dataset` / `from_mixture` (`mix`) | Single-source or 50+ source named lane pipelines (`weight_mode="samples" \| "tokens"`, `schedule=`, `controller=`, `exhaustion_policy=`) |
+| `.map(fn, parallelism=..., ordered=True)` / `.filter(predicate)` | Parallel stateless transforms with ordered reordering and lineage-preserving filtering |
+| `.tokenize(tokenizer, field="text", parallelism=...)` | Auto-accelerates `fastokens`, `tuetoken`, `tiktoken`, HuggingFace `tokenizers`, or any callable |
+| `.pack(seq_len, strategy="wrap" \| "first_fit" \| "best_fit", flat=True)` | Online bin packing emitting FlashAttention `cu_seqlens`, `position_ids`, and `attention_mask` with resumable buffers |
+| `.ensure_mixture(target_weights, max_buffer_size=4096)` | Online SWRR buffer that restores exact target mixture ratios after filtering or length-skewed packing |
+| `.shuffle(buffer_size=1024)` / `.batch(batch_size)` | Deterministic lane-aware reservoir shuffle and PyTree/ragged-key collation |
+| `.group_repeat(group_size)` / `.mix_replay(ReplayBuffer)` | Deterministic GRPO/RLOO rollout expansion and thread-safe prioritized/uniform live replay interleaving |
+| `.dynamic_mixture(controller)` / `.set_weights(...)` / `WeightScheduler` | Live mid-epoch curriculum steering and auto-checkpointed weight schedules without restarting workers |
+| `.with_runtime(runner=..., num_workers=...)` / `.explain()` | Switch `"inline"` / `"thread"` / `"process"` without changing per-lane output; inspect plan &amp; memory |
+| `.state_dict()` / `.load_state_dict()` / `Pipeline.merge_state_dicts()` | Strictly `O(num_lanes)` (~KB) checkpoints with exact parity across GPU/worker resizes |
 
 </details>
 

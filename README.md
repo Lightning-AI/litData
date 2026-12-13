@@ -15,6 +15,7 @@
   <a href="#install">Install</a> &middot;
   <a href="#quick-start">Quick start</a> &middot;
   <a href="#dataset-repo">DatasetRepo</a> &middot;
+  <a href="#pipelines">Pipeline</a> &middot;
   <a href="#huggingface-datasets">Hugging Face</a> &middot;
   <a href="#benchmarks">Benchmarks</a> &middot;
   <a href="#guides">Guides</a> &middot;
@@ -27,7 +28,7 @@
 
 LitData streams training data from cloud object storage (S3, GCS, R2, Azure, Hugging Face Hub) or local disks directly into PyTorch without downloading the full dataset first.
 
-Use it to stream existing files as-is, pack raw data into fast chunked datasets, version and filter datasets without rewriting them, or transform data across multiple machines. It works with any PyTorch training loop and requires no framework wrapper.
+Use it to stream existing files as-is, pack raw data into fast chunked datasets, version and filter datasets without rewriting them, run elastic pretraining and RL pipelines, or transform data across multiple machines. It works with any PyTorch training loop and requires no framework wrapper.
 
 # Install
 
@@ -109,78 +110,123 @@ for batch in dataloader:
 
 ## 3. Version, add columns, and filter datasets <a id="dataset-repo"></a>
 
-Any optimized dataset can be opened as a versioned `DatasetRepo`. You can branch experiments, attach new columns (such as embeddings or quality scores) without rewriting existing chunks, save filtered views, and stream only the columns your training job needs:
+Any optimized dataset can be opened as a versioned `DatasetRepo`. You can branch experiments, attach new columns (such as embeddings or quality scores) as zero-rewrite sidecars, save filtered views with ZoneMap chunk pruning, and stream only the columns your training job needs:
 
 ```python
+import numpy as np
 import litdata as ld
 
-repo = ld.DatasetRepo.open("s3://my-bucket/my-dataset")
+repo = ld.DatasetRepo("s3://my-bucket/my-dataset")
 
 # Branch without copying data
-repo.create_branch("exp/quality-filter")
+exp = repo.create_branch("exp-quality-filter")
 
 # Attach new columns without rewriting existing chunks
-repo.add_columns(
-    {"quality_score": scores_array, "caption": captions_list},
-    branch="exp/quality-filter",
+def score_batch(batch):
+    return {"quality_score": np.random.rand(len(batch["index"])).astype(np.float32)}
+
+exp.add_columns(score_batch, input_columns=["index"], max_workers=16)
+
+# Save a zero-copy filtered view (ZoneMaps skip non-matching chunks)
+exp.create_view("hq", where=ld.col("quality_score") >= 0.85)
+
+# Stream only the columns and rows you need (HTTP Range projection on cloud storage)
+dataset = ld.StreamingDataset(
+    "s3://my-bucket/my-dataset",
+    branch="exp-quality-filter",
+    view="hq",
+    columns=["image", "label"],
+    shuffle=True,
 )
-
-# Save a filtered view
-repo.create_view("hq", where=ld.col("quality_score") >= 0.85, branch="exp/quality-filter")
-
-# Stream only the columns and rows you need
-dataset = repo.stream(ref="exp/quality-filter", view="hq", columns=["image", "caption"])
 for batch in ld.StreamingDataLoader(dataset, batch_size=64, num_workers=4):
     ...
 
-# Merge back to main and tag a release
-repo.merge("exp/quality-filter", into="main")
-repo.create_tag("v1.0")
+# Merge back to main, tag a release, or roll back non-destructively
+repo.branch("main").merge("exp-quality-filter")
+repo.create_tag("v1.0", ref="main")
 ```
 
 You can also inspect and manage repositories from the terminal:
 
 ```bash
 litdata repo info s3://my-bucket/my-dataset
-litdata repo log s3://my-bucket/my-dataset -n 10
-litdata repo diff s3://my-bucket/my-dataset main exp/quality-filter
+litdata repo log s3://my-bucket/my-dataset --limit 10
+litdata repo diff s3://my-bucket/my-dataset main exp-quality-filter
 ```
 
-## 4. Mix datasets and run pipelines
+## 4. Mix datasets and run elastic pipelines <a id="pipelines"></a>
 
-Combine multiple datasets with scheduled mixing weights, or chain tokenization and sequence packing with `Pipeline`:
+`Pipeline` is LitData's composable, elastically deterministic streaming engine for **LLM/VLM pretraining, post-training, and RL**. Built on fixed logical lanes (`num_lanes`), per-lane output is bit-for-bit invariant to `world_size`, `num_workers`, and execution `runner` (`"inline"`, `"thread"`, `"process"`). Checkpoints are strictly `O(num_lanes)` (~KB), so you can pause on 8 GPUs and resume on 32 GPUs mid-epoch with zero duplicates and zero skips.
+
+**Pretraining — mix datasets, schedule weights, tokenize, pack (`cu_seqlens`), and checkpoint elastically:**
 
 ```python
 import litdata as ld
 
-mixture = ld.CombinedStreamingDataset(
-    datasets={"web": web_ds, "code": code_ds},
-    weights={"web": 0.7, "code": 0.3},
-    iterate_over_all=False,
+pipe = (
+    ld.Pipeline.from_mixture(  # alias: ld.Pipeline.mix(...)
+        {"web": web_ds, "code": code_ds, "math": math_ds},
+        weights={"web": 0.7, "code": 0.2, "math": 0.1},
+        weight_mode="tokens",  # mix by token budget or "samples"
+        exhaustion_policy="reshuffle_on_repeat",
+        num_lanes=64,
+    )
+    .filter(lambda x: len(x["text"]) > 200)
+    .tokenize(tokenizer, field="text", output_field="input_ids", parallelism=4)
+    .pack(seq_len=4096, strategy="best_fit", flat=True)  # emits FlashAttention cu_seqlens
+    .shuffle(buffer_size=1024)
+    .batch(batch_size=8)
+    .with_runtime(runner="thread", num_workers=4)  # exact parity across "inline" | "thread" | "process"
 )
-scheduler = ld.MultiStepWeightScheduler(
-    mixture,
-    milestones=[10_000, 30_000],
-    weights=[{"web": 0.5, "code": 0.5}, {"web": 0.2, "code": 0.8}],
-)
-loader = ld.StreamingDataLoader(mixture, batch_size=32, num_workers=4)
 
-for step, batch in enumerate(loader):
+# PyTorch lr_scheduler-style curriculum (saved automatically in pipe.state_dict())
+scheduler = ld.MultiStepWeightScheduler(
+    pipe,
+    milestones={
+        10_000: {"web": 0.4, "code": 0.4, "math": 0.2},
+        30_000: {"web": 0.2, "code": 0.4, "math": 0.4},
+    },
+    interpolation="cosine",
+)
+
+print(pipe.explain())  # topology, stages, parallelism, and estimated memory
+
+for batch in pipe:
+    train_step(batch)
     scheduler.step()
+
+# Elastic O(num_lanes) checkpoint — merge across ranks and resume on any GPU/worker count
+ckpt = ld.Pipeline.merge_state_dicts(all_rank_ckpts)  # each rank calls pipe.state_dict()
+pipe.load_state_dict(ckpt)
 ```
 
-For LLM pretraining or RL rollouts, compose stages with `Pipeline`:
+- **Mixtures &amp; ratio guarantees:** Scale to 50+ named datasets with `WeightSchedule.cooldown(...)`, `MultiStepWeightScheduler`, `CosineAnnealingWeightScheduler`, `LossAdaptiveWeightScheduler`, live `pipe.set_weights(...)`, and `.ensure_mixture(...)` (online SWRR buffer restoring exact ratios after aggressive filtering or length-skewed packing).
+- **Accelerated tokenization &amp; packing:** `.tokenize()` auto-accelerates `fastokens`, `tuetoken`, `tiktoken`, and HuggingFace `tokenizers`; `.pack()` supports `"wrap"`, `"first_fit"`, and `"best_fit"` bin packing with FlashAttention `cu_seqlens`, `position_ids`, and resumable segment buffers.
+
+**Post-training &amp; RL — GRPO/RLOO group rollouts, live replay buffers, and reward-driven curricula:**
 
 ```python
-pipe = (
-    ld.Pipeline(mixture)
-    .tokenize(tokenizer, column="text")
-    .pack(seq_len=4096, flat=True)
-    .batch(8)
+import litdata as ld
+from litdata.pipeline import DynamicMixtureController, ReplayBuffer
+
+controller = DynamicMixtureController({"easy": 0.8, "hard": 0.2})
+replay = ReplayBuffer(capacity=10_000, prioritized=True)
+
+rl_pipe = (
+    ld.Pipeline.from_mixture({"easy": easy_ds, "hard": hard_ds}, controller=controller, num_lanes=64)
+    .group_repeat(group_size=8, id_field="prompt_id")  # deterministic GRPO / RLOO expansion
+    .mix_replay(replay, replay_ratio=0.2)              # interleave live actor rollouts
+    .batch(batch_size=16)
+    .with_runtime(runner="thread", num_workers=4)
 )
-for batch in ld.StreamingDataLoader(pipe, num_workers=4):
-    ...
+
+# Push live trajectories and steer the curriculum mid-epoch without restarting workers
+replay.push(trajectory, priority=2.0)
+controller.update_from_rewards({"easy": 0.95, "hard": 0.15}, mode="inverse_reward")
+# Or steer directly: rl_pipe.set_weights({"easy": 0.3, "hard": 0.7})
 ```
+
+If you only need weighted dataset mixing inside a standard `StreamingDataLoader` without online transforms or packing, use `ld.CombinedStreamingDataset` with any `WeightScheduler`. See the [streaming, mixtures, and pipelines guide](docs/guides/streaming-and-mixtures.md#pipeline-and-threads) for the full operator table and multi-GPU recipes.
 
 ## 5. Transform datasets <a id="transform-datasets"></a>
 
