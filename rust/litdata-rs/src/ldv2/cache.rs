@@ -525,14 +525,12 @@ impl NodeCache {
         }
     }
 
-    /// Zero-copy `mmap` lookup for immutable full-chunk `.ldcb` entries.
-    /// Verifies the trailing `LDCB` footer and `xxh3_64` digest directly over the mapped payload
-    /// (evicting corrupt entries automatically) while avoiding a 64 MB heap allocation and copy.
     #[cfg(unix)]
-    pub fn try_mmap_verified_entry(
+    fn try_mmap_entry_inner(
         &self,
         cache_key: &str,
-    ) -> Ldv2Result<Option<(Arc<Mmap>, usize)>> {
+        verify_xxh3: bool,
+    ) -> Ldv2Result<Option<(Arc<Mmap>, usize, u64)>> {
         let key_hash = cache_key_hash16(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
         let f = match File::open(&path) {
@@ -565,11 +563,8 @@ impl NodeCache {
         let magic = &footer[0..4];
         let ver_flags = u32::from_le_bytes(footer[4..8].try_into().unwrap());
         let expected_hash = u64::from_le_bytes(footer[8..16].try_into().unwrap());
-        let actual_hash = xxh3_64(&mmap[..payload_len]);
-        if magic != CACHE_FOOTER_MAGIC
-            || ver_flags != CACHE_FOOTER_VER_FLAGS
-            || actual_hash != expected_hash
-        {
+        let magic_ok = magic == CACHE_FOOTER_MAGIC && ver_flags == CACHE_FOOTER_VER_FLAGS;
+        if !magic_ok || (verify_xxh3 && xxh3_64(&mmap[..payload_len]) != expected_hash) {
             drop(mmap);
             drop(f);
             let _ = fs::remove_file(&path);
@@ -590,7 +585,33 @@ impl NodeCache {
         self.stats
             .cache_hit_bytes
             .fetch_add(payload_len as u64, Ordering::Relaxed);
-        Ok(Some((Arc::new(mmap), payload_len)))
+        Ok(Some((Arc::new(mmap), payload_len, expected_hash)))
+    }
+
+    /// Zero-copy `mmap` lookup for immutable full-chunk `.ldcb` entries.
+    /// Verifies the trailing `LDCB` footer and `xxh3_64` digest directly over the mapped payload
+    /// (evicting corrupt entries automatically) while avoiding a 64 MB heap allocation and copy.
+    #[cfg(unix)]
+    pub fn try_mmap_verified_entry(
+        &self,
+        cache_key: &str,
+    ) -> Ldv2Result<Option<(Arc<Mmap>, usize)>> {
+        Ok(self
+            .try_mmap_entry_inner(cache_key, true)?
+            .map(|(mmap, payload_len, _)| (mmap, payload_len)))
+    }
+
+    /// Fast zero-copy `mmap` lookup that validates the trailing `LDCB` magic/version footer and
+    /// returns `(mmap, payload_len, expected_xxh3)` without sweeping the entire payload with
+    /// `xxh3_64`. ONLY safe when the caller verifies LDV2 header/footer integrity immediately and
+    /// either confirms every payload region is end-to-end CRC32C/AEAD-protected or falls back to
+    /// verifying `xxh3_64(&mmap[..payload_len]) == expected_xxh3`.
+    #[cfg(unix)]
+    pub fn try_mmap_magic_checked(
+        &self,
+        cache_key: &str,
+    ) -> Ldv2Result<Option<(Arc<Mmap>, usize, u64)>> {
+        self.try_mmap_entry_inner(cache_key, false)
     }
 
     #[cfg(not(unix))]
@@ -598,6 +619,14 @@ impl NodeCache {
         &self,
         _cache_key: &str,
     ) -> Ldv2Result<Option<(Arc<memmap2::Mmap>, usize)>> {
+        Ok(None)
+    }
+
+    #[cfg(not(unix))]
+    pub fn try_mmap_magic_checked(
+        &self,
+        _cache_key: &str,
+    ) -> Ldv2Result<Option<(Arc<memmap2::Mmap>, usize, u64)>> {
         Ok(None)
     }
 
@@ -615,11 +644,14 @@ impl NodeCache {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Fast cached entry lookup that validates the 16-byte `LDCB` magic/version trailer but skips
-    /// `xxh3_64` hashing. ONLY safe when the caller immediately verifies every returned byte
-    /// against an authenticated LDV2 CRC32C / BLAKE3 / AES-256-GCM tag and evicts + re-fetches
-    /// on mismatch.
-    pub fn try_get_magic_checked(&self, cache_key: &str) -> Ldv2Result<Option<Vec<u8>>> {
+    /// Fast cached entry lookup that validates the 16-byte `LDCB` magic/version trailer and
+    /// returns `(payload, expected_xxh3)` without computing `xxh3_64`. ONLY safe when the caller
+    /// verifies every returned byte via CRC32C / BLAKE3 / AES-256-GCM or checks `expected_xxh3`
+    /// on fallback, evicting and re-fetching on mismatch.
+    pub fn try_get_magic_checked_with_hash(
+        &self,
+        cache_key: &str,
+    ) -> Ldv2Result<Option<(Vec<u8>, u64)>> {
         let key_hash = cache_key_hash16(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
         let mut f = match File::open(&path) {
@@ -651,6 +683,7 @@ impl NodeCache {
         let footer = &buf[payload_len..];
         let magic = &footer[0..4];
         let ver_flags = u32::from_le_bytes(footer[4..8].try_into().unwrap());
+        let expected_hash = u64::from_le_bytes(footer[8..16].try_into().unwrap());
         if magic != CACHE_FOOTER_MAGIC || ver_flags != CACHE_FOOTER_VER_FLAGS {
             let _ = fs::remove_file(&path);
             self.stats
@@ -670,7 +703,17 @@ impl NodeCache {
         self.stats
             .cache_hit_bytes
             .fetch_add(payload_len as u64, Ordering::Relaxed);
-        Ok(Some(buf))
+        Ok(Some((buf, expected_hash)))
+    }
+
+    /// Fast cached entry lookup that validates the 16-byte `LDCB` magic/version trailer but skips
+    /// `xxh3_64` hashing. ONLY safe when the caller immediately verifies every returned byte
+    /// against an authenticated LDV2 CRC32C / BLAKE3 / AES-256-GCM tag and evicts + re-fetches
+    /// on mismatch.
+    pub fn try_get_magic_checked(&self, cache_key: &str) -> Ldv2Result<Option<Vec<u8>>> {
+        Ok(self
+            .try_get_magic_checked_with_hash(cache_key)?
+            .map(|(buf, _)| buf))
     }
 
     /// Lock-free verified lookup of a cached entry without fetching on miss.

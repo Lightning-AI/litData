@@ -903,13 +903,21 @@ class _Ldv2StreamingDatasetBase:
                         )
             elif is_image_label:
                 if _phys_matches(["image", "label"]):
-                    pair = reader.take_bytes_slices_and_i32("image", "label", [local_row])
-                    if pair is not None:
-                        slices, labels = pair
-                        assert serializers is not None
-                        dec = serializers.get("jpeg") or serializers.get("jpg")
-                        assert dec is not None
-                        return (dec.deserialize(memoryview(slices[0])), int(labels[0]))
+                    assert serializers is not None
+                    dec = serializers.get("jpeg") or serializers.get("jpg")
+                    assert dec is not None
+                    is_passthrough = _is_passthrough_bytes_decoder(dec)
+                    if hasattr(reader, "take_bytes_views_and_i64"):
+                        pair = reader.take_bytes_views_and_i64("image", "label", [local_row], is_passthrough, None)
+                        if pair is not None:
+                            views, labels = pair
+                            return (views[0] if is_passthrough else dec.deserialize(views[0]), labels[0])
+                    else:
+                        pair = reader.take_bytes_slices_and_i32("image", "label", [local_row])
+                        if pair is not None:
+                            slices, labels = pair
+                            val = slices[0].tobytes() if is_passthrough else dec.deserialize(memoryview(slices[0]))
+                            return (val, int(labels[0]))
             elif is_vlm and _phys_matches(["id", "text", "images"]):
                 batch = reader.take_vlm_batch_fast("id", "text", "images", [local_row])
                 if batch is not None:
@@ -923,7 +931,9 @@ class _Ldv2StreamingDatasetBase:
             assert serializers is not None
             dec = serializers.get("jpeg") or serializers.get("jpg")
             assert dec is not None
-            return (dec.deserialize(memoryview(cols["image"][local_row])), int(cols["label"][local_row]))
+            raw_val = cols["image"][local_row]
+            val = bytes(raw_val) if _is_passthrough_bytes_decoder(dec) else dec.deserialize(memoryview(raw_val))
+            return (val, int(cols["label"][local_row]))
         row_d = {c: _unwrap_scalar(cols[c][local_row]) for c in col_names}
         if has_pytree:
             return self._get_pytree_decoder(meta, serializers).decode_row(row_d, projected_columns=self._columns)
@@ -1519,6 +1529,15 @@ def _resolve_media_serializer(fmt: str, serializers: dict[str, Any] | None) -> A
     return None
 
 
+def _is_passthrough_bytes_decoder(dec: Any) -> bool:
+    """Return ``True`` when ``dec`` is an unmodified ``BytesSerializer`` or marks ``passthrough_bytes=True``."""
+    if dec is None:
+        return False
+    from litdata.streaming.serializers import BytesSerializer
+
+    return type(dec) is BytesSerializer or bool(getattr(dec, "passthrough_bytes", False))
+
+
 @dataclass(frozen=True)
 class Ldv2SharedPlan:
     """Immutable parent-built LDV2 shard plan shared across all threaded/process workers."""
@@ -1983,13 +2002,13 @@ class Ldv2FastWorkerIter:
             elif _resolve_torch_dtype_for_np(np.dtype(plan.token_np_dtype)) is not None:
                 self._direct_batch_mode = "tokens"
             return
-        if (
-            plan.mode == "image_label"
-            and plan.jpeg_decoder is not None
-            and hasattr(plan.jpeg_decoder, "decode_batch_ptrs_into")
-        ):
-            self._direct_batch_mode = "image_label"
-            return
+        if plan.mode == "image_label" and plan.jpeg_decoder is not None:
+            if hasattr(plan.jpeg_decoder, "decode_batch_ptrs_into"):
+                self._direct_batch_mode = "image_label"
+                return
+            if _is_passthrough_bytes_decoder(plan.jpeg_decoder):
+                self._direct_batch_mode = "image_label_raw"
+                return
         is_native_flat_dict = not plan.pytree_spec_json or plan.pytree_spec_json == "{}"
         is_typed_native_dict = plan.has_only_native_dict_codecs
         if (
@@ -2170,7 +2189,7 @@ class Ldv2FastWorkerIter:
 
     def _advance_shard(self) -> bool:
         row_maps = self._plan.chunk_row_maps
-        use_del = self._plan.use_delegate_cols
+        use_del: bool = self._plan.use_delegate_cols
         if self._elastic_visits is not None:
             while self._shard_cursor < len(self._elastic_visits):
                 s_idx, local_rows = self._elastic_visits[self._shard_cursor]
@@ -2489,30 +2508,59 @@ class Ldv2FastWorkerIter:
                         items.append(self._apply_transform(val))
             elif mode == "image_label":
                 img_col, lbl_col = plan.image_label_cols
-                pair = reader.take_bytes_slices_and_i32(img_col, lbl_col, rows) if reader is not None else None
                 dec = plan.jpeg_decoder
+                is_passthrough = _is_passthrough_bytes_decoder(dec)
+                pair = None
+                if reader is not None:
+                    if hasattr(reader, "take_bytes_views_and_i64"):
+                        if not is_passthrough and self._chunk_mv is None and hasattr(reader, "raw_mmap_memoryview"):
+                            self._chunk_mv = reader.raw_mmap_memoryview()
+                        pair = reader.take_bytes_views_and_i64(
+                            img_col,
+                            lbl_col,
+                            rows,
+                            is_passthrough,
+                            None if is_passthrough else self._chunk_mv,
+                        )
+                    else:
+                        raw_pair = reader.take_bytes_slices_and_i32(img_col, lbl_col, rows)
+                        if raw_pair is not None:
+                            raw_slices, raw_labels = raw_pair
+                            pair = (
+                                [s.tobytes() if is_passthrough else memoryview(s) for s in raw_slices],
+                                [int(lbl) for lbl in raw_labels],
+                            )
                 if pair is not None:
-                    slices, labels = pair
-                    if dec is not None:
+                    views, labels = pair
+                    if is_passthrough:
+                        if plan.transform is None:
+                            items.extend(zip(views, labels))
+                        else:
+                            for b, lbl in zip(views, labels):
+                                items.append(self._apply_transform((b, lbl)))
+                    elif dec is not None:
                         deser = dec.deserialize
                         if plan.transform is None:
-                            items.extend((deser(memoryview(s)), int(lbl)) for s, lbl in zip(slices, labels))
+                            items.extend((deser(mv), lbl) for mv, lbl in zip(views, labels))
                         else:
-                            for s, lbl in zip(slices, labels):
-                                items.append(self._apply_transform((deser(memoryview(s)), int(lbl))))
+                            for mv, lbl in zip(views, labels):
+                                items.append(self._apply_transform((deser(mv), lbl)))
                     else:
                         import io
 
                         from PIL import Image
 
-                        for s, lbl in zip(slices, labels):
-                            img = Image.open(io.BytesIO(s.tobytes()))
-                            items.append(self._apply_transform((img, int(lbl))))
+                        for mv, lbl in zip(views, labels):
+                            img = Image.open(io.BytesIO(mv))
+                            items.append(self._apply_transform((img, lbl)))
                 else:
                     cols = self._get_decoded_cols()
                     imgs_col = cols[img_col]
                     lbls_col = cols[lbl_col]
-                    if dec is not None:
+                    if is_passthrough:
+                        for r in rows:
+                            items.append(self._apply_transform((bytes(imgs_col[r]), int(lbls_col[r]))))
+                    elif dec is not None:
                         deser = dec.deserialize
                         for r in rows:
                             items.append(self._apply_transform((deser(memoryview(imgs_col[r])), int(lbls_col[r]))))
@@ -2930,6 +2978,47 @@ class Ldv2FastWorkerIter:
             written += take
         return [img_out, lbl_out]
 
+    def _next_batch_image_label_raw_tensor(self, batch_size: int, drop_last: bool) -> list[Any]:
+        import torch
+
+        img_col, lbl_col = self._plan.image_label_cols
+        lbl_out = torch.empty((batch_size,), dtype=torch.int64)
+        lbl_u8 = lbl_out.view(torch.uint8).numpy().reshape(-1)
+        imgs_out: list[bytes] | None = None
+        written = 0
+        while written < batch_size:
+            avail = self._row_len - self._row_pos
+            if avail <= 0:
+                if not self._advance_shard():
+                    if written == 0 or (drop_last and written < batch_size):
+                        raise StopIteration
+                    return [imgs_out if imgs_out is not None else [], lbl_out[:written]]
+                avail = self._row_len - self._row_pos
+            take = min(batch_size - written, avail)
+            rows = self._take_row_indices(take)
+            chunk_imgs: list[bytes] | None = None
+            if self._reader is not None and hasattr(self._reader, "take_bytes_and_i64_into"):
+                chunk_imgs = self._reader.take_bytes_and_i64_into(img_col, lbl_col, rows, lbl_u8, written, 8)
+            if chunk_imgs is not None:
+                if imgs_out is None:
+                    imgs_out = chunk_imgs
+                else:
+                    imgs_out.extend(chunk_imgs)
+                written += take
+                continue
+            cols = self._get_decoded_cols()
+            imgs_col = cols[img_col]
+            lbls_col = cols[lbl_col]
+            chunk_list = [bytes(imgs_col[r]) for r in rows]
+            if imgs_out is None:
+                imgs_out = chunk_list
+            else:
+                imgs_out.extend(chunk_list)
+            for i, r in enumerate(rows):
+                lbl_out[written + i] = int(lbls_col[r])
+            written += take
+        return [imgs_out if imgs_out is not None else [], lbl_out]
+
     def _next_batch_dict_tensor(self, batch_size: int, drop_last: bool) -> dict[str, Any]:
         import torch
 
@@ -3068,6 +3157,8 @@ class Ldv2FastWorkerIter:
         dmode = self._direct_batch_mode
         if dmode == "image_label":
             return self._next_batch_image_label_tensor(batch_size, drop_last)
+        if dmode == "image_label_raw":
+            return self._next_batch_image_label_raw_tensor(batch_size, drop_last)
         if dmode == "dict":
             return self._next_batch_dict_tensor(batch_size, drop_last)
         plan = self._plan

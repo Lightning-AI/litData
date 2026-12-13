@@ -2297,6 +2297,22 @@ impl ChunkReaderV2 {
         Ok(())
     }
 
+    /// Returns `true` when every non-empty column and column-group data region in this chunk is
+    /// covered end-to-end by AES-256-GCM, per-frame CRC32C, or per-stripe CRC32C (header/footer,
+    /// validity bitmaps, offsets arrays, and frame tables are always verified by CRC32C/BLAKE3).
+    pub fn is_payload_integrity_protected(&self) -> bool {
+        self.groups
+            .iter()
+            .all(|g| g.data_len == 0 || g.is_encrypted() || g.is_framed() || g.has_stripe_crcs())
+            && self.columns.iter().all(|c| {
+                c.encoding_id == ENC_PACKED_GROUP_MEMBER
+                    || c.data_len == 0
+                    || c.is_encrypted()
+                    || c.is_framed()
+                    || c.has_stripe_crcs()
+            })
+    }
+
     #[inline]
     fn group_index_for_id(&self, group_id: u32) -> Ldv2Result<usize> {
         let idx = group_id as usize;
