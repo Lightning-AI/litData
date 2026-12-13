@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import atexit
+import collections
 import contextlib
 import ctypes
 import errno
@@ -34,6 +35,7 @@ import sys
 import tempfile
 import threading
 import warnings
+import weakref
 from pathlib import Path
 from typing import Any, Literal
 
@@ -72,6 +74,48 @@ _NATIVE_LOCK = threading.Lock()
 _NATIVE_INITIALIZED = False
 _NATIVE_LIB: ctypes.CDLL | None = None
 _NATIVE_INFO: dict[str, Any] = dict(_EMPTY_BACKEND_INFO)
+
+_FORK_GEN = 0
+_FORK_RESET_LOCK = threading.Lock()
+_LIVE_DECODERS_LOCK = threading.Lock()
+_LIVE_DECODERS: weakref.WeakSet[FusedJPEGDecoder] = weakref.WeakSet()
+
+
+def _on_fork_child() -> None:
+    global _FORK_GEN, _NATIVE_LOCK, _FORK_RESET_LOCK, _LIVE_DECODERS_LOCK
+    _FORK_GEN += 1
+    _NATIVE_LOCK = threading.Lock()
+    _FORK_RESET_LOCK = threading.Lock()
+    _LIVE_DECODERS_LOCK = threading.Lock()
+    if "FusedJPEGDecoder" in globals():
+        FusedJPEGDecoder._CLONE_LOCK = threading.Lock()
+    cur_pid = os.getpid()
+    for dec in list(_LIVE_DECODERS):
+        dec._counter_lock = threading.Lock()
+        dec._pid = cur_pid
+        dec._thread_seq = 0
+        dec._thread_counters = weakref.WeakKeyDictionary()
+        dec._retired_counters = collections.deque()
+        dec._retired_counter = 0
+        dec._worker_mixed = False
+        dec._fork_reseed_pending = True
+
+
+def _retire_thread_counter(
+    decoder_ref: weakref.ReferenceType[FusedJPEGDecoder],
+    cell: list[int],
+    reset_gen: int,
+) -> None:
+    dec = decoder_ref()
+    if dec is None or dec._pid != os.getpid():
+        return
+    q = dec._retired_counters
+    if q is not None:
+        q.append((cell, reset_gen))
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_on_fork_child)
 _FALLBACK_WARNED = False
 _FALLBACK_CACHE_DIR: Path | None = None
 
@@ -421,6 +465,57 @@ def _load_native_lib() -> ctypes.CDLL | None:
                 ctypes.c_int,
             ]
             lib.decode_jpeg_one.restype = ctypes.c_int
+            if hasattr(lib, "decode_jpeg_batch"):
+                lib.decode_jpeg_batch.argtypes = [
+                    ctypes.c_void_p,  # const uintptr_t* jpeg_ptrs
+                    ctypes.c_void_p,  # const size_t* jpeg_lens
+                    ctypes.c_int,  # count
+                    ctypes.c_void_p,  # uint8_t* out_base
+                    ctypes.c_size_t,  # out_stride
+                    ctypes.c_int,  # out_h
+                    ctypes.c_int,  # out_w
+                    ctypes.c_int,  # layout
+                    ctypes.c_int,  # crop_mode
+                    ctypes.c_int,  # exp_x
+                    ctypes.c_int,  # exp_y
+                    ctypes.c_int,  # exp_w
+                    ctypes.c_int,  # exp_h
+                    ctypes.c_double,  # scale_min
+                    ctypes.c_double,  # scale_max
+                    ctypes.c_double,  # ratio_min
+                    ctypes.c_double,  # ratio_max
+                    ctypes.c_void_p,  # const uint64_t* seeds
+                    ctypes.c_int,  # use_roi_accel
+                    ctypes.c_int,  # fast_mode
+                    ctypes.c_void_p,  # int* rc_out
+                ]
+                lib.decode_jpeg_batch.restype = ctypes.c_int
+            if hasattr(lib, "decode_jpeg_batch_mt"):
+                lib.decode_jpeg_batch_mt.argtypes = [
+                    ctypes.c_void_p,  # const uintptr_t* jpeg_ptrs
+                    ctypes.c_void_p,  # const size_t* jpeg_lens
+                    ctypes.c_int,  # count
+                    ctypes.c_void_p,  # uint8_t* out_base
+                    ctypes.c_size_t,  # out_stride
+                    ctypes.c_int,  # out_h
+                    ctypes.c_int,  # out_w
+                    ctypes.c_int,  # layout
+                    ctypes.c_int,  # crop_mode
+                    ctypes.c_int,  # exp_x
+                    ctypes.c_int,  # exp_y
+                    ctypes.c_int,  # exp_w
+                    ctypes.c_int,  # exp_h
+                    ctypes.c_double,  # scale_min
+                    ctypes.c_double,  # scale_max
+                    ctypes.c_double,  # ratio_min
+                    ctypes.c_double,  # ratio_max
+                    ctypes.c_void_p,  # const uint64_t* seeds
+                    ctypes.c_int,  # use_roi_accel
+                    ctypes.c_int,  # fast_mode
+                    ctypes.c_void_p,  # int* rc_out
+                    ctypes.c_int,  # num_threads
+                ]
+                lib.decode_jpeg_batch_mt.restype = ctypes.c_int
         except OSError:
             _NATIVE_INITIALIZED = True
             return None
@@ -789,10 +884,18 @@ class FusedJPEGDecoder(Serializer):
         self.crop_box = validated_box
         self._seed = seed_int
         self._base_seed = (seed_int & _MASK64) if seed_int is not None else int.from_bytes(os.urandom(8), "little")
-        self._counter = 0
         self._counter_lock = threading.Lock()
+        self._thread_state = threading.local()
+        self._thread_counters: weakref.WeakKeyDictionary[threading.Thread, list[int]] = weakref.WeakKeyDictionary()
+        self._retired_counters: collections.deque[tuple[list[int], int]] = collections.deque()
+        self._retired_counter = 0
+        self._thread_seq = 0
+        self._reset_gen = 0
         self._worker_mixed = False
+        self._fork_reseed_pending = False
         self._pid = os.getpid()
+        with _LIVE_DECODERS_LOCK:
+            _LIVE_DECODERS.add(self)
 
         self._lib = _load_native_lib()
         if self._lib is None:
@@ -831,31 +934,333 @@ class FusedJPEGDecoder(Serializer):
             return dict(_EMPTY_BACKEND_INFO)
         return dict(_NATIVE_INFO)
 
-    def _next_seed(self, seed: int | None) -> int:
-        if seed is not None:
-            return _require_int(seed, "seed") & _MASK64
-        with self._counter_lock:
-            cur_pid = os.getpid()
-            if not self._worker_mixed or self._pid != cur_pid:
-                pid_changed = self._pid != cur_pid
-                self._pid = cur_pid
-                self._worker_mixed = True
+    def _ensure_fork_safe_counter_lock(self) -> tuple[int, threading.Lock]:
+        cur_pid = os.getpid()
+        if self._pid != cur_pid:
+            with _FORK_RESET_LOCK:
+                if self._pid != cur_pid:
+                    # Fork child fallback: parent's lock may be held by a vanished thread.
+                    # Reset per-process lock and counter state atomically before returning.
+                    self._counter_lock = threading.Lock()
+                    self._thread_seq = 0
+                    self._thread_counters = weakref.WeakKeyDictionary()
+                    self._retired_counters = collections.deque()
+                    self._retired_counter = 0
+                    self._worker_mixed = False
+                    self._fork_reseed_pending = True
+                    self._pid = cur_pid
+        return cur_pid, self._counter_lock
+
+    def _drain_retired_counters_locked(self) -> None:
+        q = self._retired_counters
+        while True:
+            try:
+                cell, rgen = q.popleft()
+            except IndexError:
+                break
+            if rgen == self._reset_gen and cell[0]:
+                self._retired_counter += cell[0]
+                cell[0] = 0
+
+    def _prune_dead_thread_counters_locked(self) -> None:
+        self._drain_retired_counters_locked()
+        dead = [(th, cell) for th, cell in list(self._thread_counters.items()) if not th.is_alive()]
+        for th, cell in dead:
+            self._thread_counters.pop(th, None)
+            if cell[0]:
+                self._retired_counter += cell[0]
+                cell[0] = 0
+        self._drain_retired_counters_locked()
+
+    @property
+    def _counter(self) -> int:
+        _, lock = self._ensure_fork_safe_counter_lock()
+        with lock:
+            self._prune_dead_thread_counters_locked()
+            items = list(self._thread_counters.items())
+            self._drain_retired_counters_locked()
+            return self._retired_counter + sum(cell[0] for _, cell in items)
+
+    @_counter.setter
+    def _counter(self, value: int) -> None:
+        cur_pid, lock = self._ensure_fork_safe_counter_lock()
+        with lock:
+            self._pid = cur_pid
+            self._reset_gen += 1
+            for cell in list(self._thread_counters.values()):
+                cell[0] = 0
+            self._thread_counters = weakref.WeakKeyDictionary()
+            self._retired_counters.clear()
+            self._retired_counter = int(value)
+            self._thread_seq = 0
+
+    def _get_thread_rng_state(self) -> Any:
+        """Return lock-free per-thread ``(base_seed, counter)`` state, re-seeding cleanly on fork."""
+        tl = self._thread_state
+        fgen = _FORK_GEN
+        rgen = self._reset_gen
+        if getattr(tl, "fork_gen", -1) != fgen or getattr(tl, "reset_gen", -1) != rgen:
+            cur_pid, lock = self._ensure_fork_safe_counter_lock()
+            with lock:
+                rgen = self._reset_gen
+                fork_reseed = self._fork_reseed_pending
+                self._prune_dead_thread_counters_locked()
+                thread_idx = self._thread_seq
+                self._thread_seq += 1
+                base = self._base_seed
                 worker_info = torch.utils.data.get_worker_info()
-                if worker_info is not None:
+                if not self._worker_mixed and worker_info is not None:
                     worker_id = int(worker_info.id)
                     worker_seed = int(getattr(worker_info, "seed", 0)) & _MASK64
                     worker_mix = ((worker_id + 1) * 0x9E3779B97F4A7C15 + worker_seed * 0xBF58476D1CE4E5B9) & _MASK64
-                    self._base_seed = _splitmix64(self._base_seed ^ worker_mix)
-                    self._counter = 0
-                elif pid_changed:
+                    base = _splitmix64(base ^ worker_mix)
+                    self._base_seed = base
+                    self._worker_mixed = True
+                    self._fork_reseed_pending = False
+                elif fork_reseed:
                     entropy = int.from_bytes(os.urandom(8), "little") if self._seed is None else cur_pid
-                    self._base_seed = _splitmix64(self._base_seed ^ (entropy & _MASK64))
-                    self._counter = 0
-            seq = self._counter
-            self._counter += 1
+                    base = _splitmix64(base ^ (entropy & _MASK64))
+                    self._base_seed = base
+                    self._worker_mixed = True
+                    self._fork_reseed_pending = False
+                if thread_idx > 0:
+                    base = _splitmix64(base ^ ((thread_idx * 0x9E3779B97F4A7C15) & _MASK64))
+                cur_thread = threading.current_thread()
+                prev_cell = self._thread_counters.get(cur_thread)
+                if prev_cell is not None and prev_cell[0]:
+                    self._retired_counter += prev_cell[0]
+                    prev_cell[0] = 0
+                cell = [0]
+                self._thread_counters[cur_thread] = cell
+                weakref.finalize(cur_thread, _retire_thread_counter, weakref.ref(self), cell, rgen)
+            tl.fork_gen = fgen
+            tl.reset_gen = rgen
+            tl.base_seed = base
+            tl.cell = cell
+        return tl
+
+    def _next_seed(self, seed: int | None) -> int:
+        if seed is not None:
+            return _require_int(seed, "seed") & _MASK64
+        tl = self._get_thread_rng_state()
+        cell = tl.cell
+        seq = cell[0]
+        cell[0] = seq + 1
         # SplitMix64 mixing so sequential worker calls never collide across threads.
-        z = (self._base_seed + seq * 0x9E3779B97F4A7C15) & _MASK64
+        z = (tl.base_seed + seq * 0x9E3779B97F4A7C15) & _MASK64
         return ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+
+    def _next_seeds_u64(self, count: int) -> np.ndarray:
+        tl = self._get_thread_rng_state()
+        cell = tl.cell
+        seq0 = cell[0]
+        cell[0] = seq0 + count
+        base = tl.base_seed
+        idx = np.arange(count, dtype=np.uint64)
+        with np.errstate(over="ignore"):
+            z = np.uint64(base & _MASK64) + (np.uint64(seq0 & _MASK64) + idx) * np.uint64(0x9E3779B97F4A7C15)
+            return (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+
+    def _validate_batch_dst(self, dst: torch.Tensor, count: int) -> None:
+        expected = (count, *self.output_shape)
+        if dst.dtype != torch.uint8 or dst.device.type != "cpu" or tuple(dst.shape) != expected:
+            raise ValueError(
+                f"`dst` must be a CPU uint8 tensor with shape {expected}, "
+                f"got dtype={dst.dtype}, device={dst.device}, shape={tuple(dst.shape)}."
+            )
+        if dst.layout != torch.strided or not dst.is_contiguous():
+            raise ValueError("`dst` must be a contiguous strided tensor in memory.")
+        if dst.is_inference() and not torch.is_inference_mode_enabled():
+            raise ValueError("Cannot write into an inference tensor outside `torch.inference_mode()`.")
+        if not dst.numpy().flags.writeable:
+            raise ValueError("`dst` must be backed by a writable buffer.")
+
+    def _dispatch_native_batch(
+        self,
+        lib: Any,
+        ptrs: np.ndarray,
+        lens: np.ndarray,
+        count: int,
+        dst: torch.Tensor,
+        seeds: np.ndarray,
+        rc_out: np.ndarray,
+        num_threads: int,
+    ) -> int:
+        ex, ey, ew, eh = self.crop_box if self.crop_box is not None else (0, 0, 0, 0)
+        scale_min = self.crop_ratio if self._mode_id == 1 else self.scale[0]
+        stride = int(self.out_h) * int(self.out_w) * 3
+        eff_threads = int(num_threads) if num_threads > 1 else 1
+        args = (
+            int(ptrs.ctypes.data),
+            int(lens.ctypes.data),
+            count,
+            int(dst.data_ptr()),
+            stride,
+            self.out_h,
+            self.out_w,
+            self._layout_id,
+            self._mode_id,
+            ex,
+            ey,
+            ew,
+            eh,
+            scale_min,
+            self.scale[1],
+            self.ratio[0],
+            self.ratio[1],
+            int(seeds.ctypes.data),
+            1 if self.use_roi_accel else 0,
+            1 if self.fast_mode else 0,
+            int(rc_out.ctypes.data),
+        )
+        if eff_threads > 1 and hasattr(lib, "decode_jpeg_batch_mt"):
+            return int(lib.decode_jpeg_batch_mt(*args, eff_threads))
+        return int(lib.decode_jpeg_batch(*args))
+
+    def decode_batch_ptrs_into(
+        self,
+        ptrs: np.ndarray,
+        lens: np.ndarray,
+        count: int,
+        dst: torch.Tensor,
+        *,
+        num_threads: int = 1,
+    ) -> torch.Tensor:
+        """Decode ``count`` JPEG buffers addressed by raw C pointers ``(ptrs, lens)`` directly into ``dst``.
+
+        Caller MUST keep the underlying backing memory (e.g. the Rust ``PyLdv2BufferSlice`` keepalive)
+        alive for the duration of this call. Zero per-image Python objects are allocated on the fast path.
+        """
+        if count <= 0:
+            return dst
+        self._validate_batch_dst(dst, count)
+        if not isinstance(ptrs, np.ndarray) or not isinstance(lens, np.ndarray):
+            raise ValueError("`ptrs` and `lens` must be 1-D C-contiguous uintp NumPy arrays.")
+        if ptrs.ndim != 1 or lens.ndim != 1:
+            raise ValueError(f"`ptrs` and `lens` must be 1-D arrays, got ndim={ptrs.ndim} and {lens.ndim}.")
+        if not ptrs.flags.c_contiguous or not lens.flags.c_contiguous:
+            raise ValueError("`ptrs` and `lens` must be C-contiguous NumPy arrays.")
+        ptr_size = ctypes.sizeof(ctypes.c_void_p)
+        valid_dtypes = (np.dtype(np.uintp), np.dtype(np.uint64)) if ptr_size == 8 else (np.dtype(np.uintp),)
+        if ptrs.dtype not in valid_dtypes or lens.dtype not in valid_dtypes:
+            raise ValueError(
+                f"`ptrs` and `lens` must have pointer-width unsigned integer dtype (uintp), "
+                f"got {ptrs.dtype} and {lens.dtype}."
+            )
+        if len(ptrs) < count or len(lens) < count:
+            raise ValueError("`ptrs` and `lens` must have length >= `count`.")
+
+        lib = self._lib
+        if lib is None or not hasattr(lib, "decode_jpeg_batch"):
+            for i in range(count):
+                ln = int(lens[i])
+                p = int(ptrs[i])
+                raw = ctypes.string_at(p, ln) if (p != 0 and ln > 0) else b""
+                self.decode_into(raw, dst[i])
+            return dst
+
+        seeds = self._next_seeds_u64(count)
+        rc_out = np.empty(count, dtype=np.int32)
+        non_zero = self._dispatch_native_batch(lib, ptrs, lens, count, dst, seeds, rc_out, num_threads)
+        if non_zero < 0:
+            raise RuntimeError(f"Native JPEG batch decode failed (error code {non_zero}).")
+
+        if non_zero > 0:
+            for i in range(count):
+                rc = int(rc_out[i])
+                if rc == 0:
+                    continue
+                ln = int(lens[i])
+                p = int(ptrs[i])
+                if rc == -99 and p != 0 and ln > 0:
+                    decoded = _decode_fallback(
+                        ctypes.string_at(p, ln),
+                        self.out_h,
+                        self.out_w,
+                        layout=self.layout,
+                        mode=self.mode,
+                        scale=self.scale,
+                        ratio=self.ratio,
+                        crop_ratio=self.crop_ratio,
+                        crop_box=self.crop_box,
+                        seed=int(seeds[i]),
+                    )
+                    dst[i].copy_(decoded)
+                else:
+                    if ln == 0:
+                        raise ValueError("Failed to decode JPEG: empty buffer.")
+                    raise ValueError(f"Failed to decode JPEG image (native error code {rc}).")
+        return dst
+
+    def decode_batch_into(
+        self,
+        buffers: Any,
+        dst: torch.Tensor,
+        *,
+        num_threads: int = 1,
+    ) -> torch.Tensor:
+        """Decode a batch of JPEG buffers directly into a contiguous 4D ``uint8`` CPU tensor ``dst``.
+
+        Uses a single GIL-free native C++ batch call when ``libjpeg-turbo`` is available,
+        falling back cleanly to PIL only for individual images with non-identity EXIF orientation.
+        """
+        count = len(buffers)
+        if count == 0:
+            return dst
+        self._validate_batch_dst(dst, count)
+
+        lib = self._lib
+        if lib is None or not hasattr(lib, "decode_jpeg_batch"):
+            for i in range(count):
+                self.decode_into(buffers[i], dst[i])
+            return dst
+
+        ptrs = np.empty(count, dtype=np.uintp)
+        lens = np.empty(count, dtype=np.uintp)
+        # Hold references to any temporary NumPy views/copies until the C++ batch returns.
+        keepalive: list[Any] = []
+        for i in range(count):
+            buf = buffers[i]
+            if isinstance(buf, memoryview):
+                if not buf.c_contiguous:
+                    buf = buf.tobytes()
+                elif buf.ndim != 1 or buf.format != "B":
+                    buf = buf.cast("B")
+            arr = np.frombuffer(buf, dtype=np.uint8)
+            keepalive.append(arr)
+            ptrs[i] = int(arr.ctypes.data) if arr.size > 0 else 0
+            lens[i] = int(arr.size)
+
+        seeds = self._next_seeds_u64(count)
+        rc_out = np.empty(count, dtype=np.int32)
+        non_zero = self._dispatch_native_batch(lib, ptrs, lens, count, dst, seeds, rc_out, num_threads)
+        del keepalive
+        if non_zero < 0:
+            raise RuntimeError(f"Native JPEG batch decode failed (error code {non_zero}).")
+        if non_zero > 0:
+            for i in range(count):
+                rc = int(rc_out[i])
+                if rc == 0:
+                    continue
+                if rc == -99:
+                    decoded = _decode_fallback(
+                        buffers[i],
+                        self.out_h,
+                        self.out_w,
+                        layout=self.layout,
+                        mode=self.mode,
+                        scale=self.scale,
+                        ratio=self.ratio,
+                        crop_ratio=self.crop_ratio,
+                        crop_box=self.crop_box,
+                        seed=int(seeds[i]),
+                    )
+                    dst[i].copy_(decoded)
+                else:
+                    if lens[i] == 0:
+                        raise ValueError("Failed to decode JPEG: empty buffer.")
+                    raise ValueError(f"Failed to decode JPEG image (native error code {rc}).")
+        return dst
 
     def decode_into(
         self,
@@ -971,9 +1376,17 @@ class FusedJPEGDecoder(Serializer):
         clone = object.__new__(type(self))
         clone.__dict__.update(self.__dict__)
         clone._counter_lock = threading.Lock()
-        clone._counter = 0
+        clone._thread_state = threading.local()
+        clone._thread_counters = weakref.WeakKeyDictionary()
+        clone._retired_counters = collections.deque()
+        clone._retired_counter = 0
+        clone._thread_seq = 0
+        clone._reset_gen = 0
         clone._worker_mixed = False
+        clone._fork_reseed_pending = False
         clone._pid = os.getpid()
+        with _LIVE_DECODERS_LOCK:
+            _LIVE_DECODERS.add(clone)
         if self._seed is not None:
             with FusedJPEGDecoder._CLONE_LOCK:
                 FusedJPEGDecoder._CLONE_COUNTER += 1
@@ -987,14 +1400,27 @@ class FusedJPEGDecoder(Serializer):
         state = self.__dict__.copy()
         state["_lib"] = None
         state["_counter_lock"] = None
+        state["_thread_state"] = None
+        state["_thread_counters"] = None
+        state["_retired_counters"] = None
+        state["_retired_counter"] = 0
+        state["_fork_reseed_pending"] = False
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._counter_lock = threading.Lock()
+        self._thread_state = threading.local()
+        self._thread_counters = weakref.WeakKeyDictionary()
+        self._retired_counters = collections.deque()
+        self._retired_counter = 0
+        self._thread_seq = 0
+        self._reset_gen = 0
         self._worker_mixed = False
+        self._fork_reseed_pending = False
         self._pid = os.getpid()
+        with _LIVE_DECODERS_LOCK:
+            _LIVE_DECODERS.add(self)
         if getattr(self, "_seed", None) is None:
             self._base_seed = _splitmix64(self._base_seed ^ int.from_bytes(os.urandom(8), "little"))
-            self._counter = 0
         self._lib = _load_native_lib()

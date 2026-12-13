@@ -25,6 +25,7 @@ import signal
 import sys
 import tempfile
 import traceback
+import uuid
 import warnings
 from abc import abstractmethod
 from collections.abc import Callable
@@ -32,11 +33,11 @@ from contextlib import suppress
 from dataclasses import dataclass
 from multiprocessing import Process, Queue
 from pathlib import Path
-from queue import Empty
+from queue import Empty, Full
 from queue import Queue as ThreadQueue
 from threading import Thread
-from time import sleep, time
-from typing import Any, TypeVar
+from time import monotonic, sleep, time
+from typing import Any, Literal, TypeVar
 from urllib import parse
 
 import numpy as np
@@ -247,6 +248,13 @@ def _get_num_nodes() -> int:
 def _get_node_rank() -> int:
     """Returns the current node rank of the instance."""
     return int(os.getenv("DATA_OPTIMIZER_NODE_RANK", 0))
+
+
+def _checkpoint_config_filename() -> str:
+    """Return the per-node checkpoint config filename to avoid multi-node collisions."""
+    if _get_num_nodes() <= 1:
+        return "config.json"
+    return f"config-node-{_get_node_rank()}.json"
 
 
 def _get_fast_dev_run() -> int:
@@ -982,7 +990,8 @@ class BaseWorker:
         except Exception:
             traceback_format = traceback.format_exc()
             self.error_queue.put(traceback_format)
-        self.msg_queue.put_nowait(f"Worker {str(_get_node_rank() * self.num_workers + self.worker_index)} is done.")
+        with suppress(Full):
+            self.msg_queue.put_nowait(f"Worker {str(_get_node_rank() * self.num_workers + self.worker_index)} is done.")
 
     def _setup(self) -> None:
         self._set_environ_variables()
@@ -1044,9 +1053,10 @@ class BaseWorker:
                     or combined_data == ALL_DONE
                     or (self.keep_data_ordered and num_downloader_finished == self.num_downloaders)
                 ):
-                    self.msg_queue.put_nowait(
-                        f"Worker {str(_get_node_rank() * self.num_workers + self.worker_index)} is terminating."
-                    )
+                    with suppress(Full):
+                        self.msg_queue.put_nowait(
+                            f"Worker {str(_get_node_rank() * self.num_workers + self.worker_index)} is terminating."
+                        )
 
                     if isinstance(self.data_recipe, DataChunkRecipe):
                         self._handle_data_chunk_recipe_end()
@@ -1127,39 +1137,21 @@ class BaseWorker:
         if isinstance(self.data_recipe, MapRecipe):
             return
 
-        self.cache = Cache(
-            self.cache_chunks_dir,
-            chunk_bytes=self.data_recipe.chunk_bytes,
-            chunk_size=self.data_recipe.chunk_size,
-            compression=self.data_recipe.compression,
-            compression_level=getattr(self.data_recipe, "compression_level", None),
-            compression_batch_size=getattr(self.data_recipe, "compression_batch_size", None),
-            encryption=self.data_recipe.encryption,
-            writer_chunk_index=self.writer_starting_chunk_index,
+        rank = _get_node_rank() * self.num_workers + self.worker_index
+        self.cache = self.data_recipe.create_worker_writer(
+            cache_chunks_dir=self.cache_chunks_dir,
+            output_dir=self.output_dir,
+            rank=rank,
+            writer_starting_chunk_index=self.writer_starting_chunk_index,
             item_loader=self.item_loader,
             msg_queue=self.msg_queue,
+            storage_options=self.storage_options,
+            use_checkpoint=self.use_checkpoint,
+            checkpoint_chunks_info=self.checkpoint_chunks_info,
+            checkpoint_next_index=self.checkpoint_next_index,
+            checkpoint_next_chunk_index=self.checkpoint_next_chunk_index,
+            checkpoint_config=self.checkpoint_config,
         )
-        rank = _get_node_rank() * self.num_workers + self.worker_index
-        self.cache._reader._rank = rank
-        self.cache._writer._rank = rank
-
-        # return
-        if self.use_checkpoint and all(
-            [
-                self.checkpoint_chunks_info is not None,
-                self.checkpoint_next_index is not None,
-            ]
-        ):
-            assert isinstance(self.checkpoint_next_index, int)
-            assert isinstance(self.checkpoint_chunks_info, list)
-
-            self.cache._writer._chunks_info = self.checkpoint_chunks_info
-            self.cache._writer._checkpoint_config = self.checkpoint_config
-            self.cache._writer._chunk_index = _writer_chunk_index_from_checkpoint(
-                self.writer_starting_chunk_index,
-                self.checkpoint_chunks_info,
-                self.checkpoint_next_chunk_index,
-            )
 
     def _try_upload(self, data: str | tuple[str, str] | None) -> None:
         if not data or (self.output_dir.url if self.output_dir.url else self.output_dir.path) is None:
@@ -1247,6 +1239,8 @@ class BaseWorker:
 
     def _start_uploaders(self) -> None:
         if self._node_io or (self.output_dir.path is None and self.output_dir.url is None):
+            return
+        if getattr(self.data_recipe, "uses_direct_store_upload", False):
             return
         if _is_local_write_through(self.output_dir) and not isinstance(self.data_recipe, MapRecipe):
             return
@@ -1509,10 +1503,14 @@ class DataChunkRecipe(DataRecipe):
         encryption: Encryption | None = None,
         storage_options: dict[str, Any] = {},
         key_fn: Callable[[Any], Any] | None = None,
+        output_format: Literal["v1", "v2"] = "v2",
+        mode: str | None = None,
     ):
         super().__init__(storage_options)
         if chunk_size is not None and chunk_bytes is not None:
             raise ValueError("Either one of the `chunk_size` or the `chunk_bytes` need to be provided.")
+        if output_format not in ("v1", "v2"):
+            raise ValueError(f"Unsupported `output_format`: {output_format!r}. Expected 'v1' or 'v2'.")
 
         self.chunk_size = chunk_size
         self.chunk_bytes = 1 << 26 if chunk_size is None and chunk_bytes is None else chunk_bytes  # 1<<26 = 64 MB
@@ -1521,6 +1519,96 @@ class DataChunkRecipe(DataRecipe):
         self.compression_batch_size = compression_batch_size
         self.encryption = encryption
         self.key_fn = key_fn
+        self.output_format: Literal["v1", "v2"] = output_format
+        self.mode = mode
+        # Multi-node runs share a deterministic staging namespace across independent node processes.
+        if _get_num_nodes() > 1:
+            job_tag = (
+                os.getenv("LITDATA_V2_RUN_ID")
+                or os.getenv("SLURM_JOB_ID")
+                or os.getenv("LIGHTNING_CLOUD_JOB_ID")
+                or (
+                    f"{os.getenv('MASTER_ADDR')}-{os.getenv('MASTER_PORT', '0')}"
+                    if os.getenv("MASTER_ADDR")
+                    else "multinode"
+                )
+            )
+            self._v2_run_id: str = str(job_tag)
+        else:
+            self._v2_run_id = uuid.uuid4().hex[:12]
+
+    @property
+    def uses_direct_store_upload(self) -> bool:
+        """True when per-worker sinks write directly to the destination store (no v1 upload pool)."""
+        return self.output_format == "v2"
+
+    def create_worker_writer(
+        self,
+        *,
+        cache_chunks_dir: str,
+        output_dir: Dir,
+        rank: int,
+        writer_starting_chunk_index: int,
+        item_loader: BaseItemLoader | None,
+        msg_queue: Any,
+        storage_options: dict[str, Any] | None,
+        use_checkpoint: bool,
+        checkpoint_chunks_info: list[dict[str, Any]] | None,
+        checkpoint_next_index: int | None,
+        checkpoint_next_chunk_index: int | None,
+        checkpoint_config: dict[str, Any] | None,
+    ) -> Any:
+        if self.output_format == "v2":
+            from litdata.processing.writer_backend import V2ChunkSink
+
+            return V2ChunkSink(
+                cache_dir=cache_chunks_dir,
+                output_dir=output_dir,
+                rank=rank,
+                node_rank=_get_node_rank(),
+                chunk_size=self.chunk_size,
+                chunk_bytes=self.chunk_bytes,
+                compression=self.compression,
+                compression_level=self.compression_level,
+                compression_batch_size=self.compression_batch_size,
+                encryption=self.encryption,
+                storage_options=storage_options or self.storage_options,
+                mode=self.mode,
+                run_id=self._v2_run_id,
+                serializers=getattr(self, "serializers", None),
+                use_checkpoint=use_checkpoint,
+                checkpoint_chunks_info=checkpoint_chunks_info,
+                checkpoint_next_index=checkpoint_next_index,
+                checkpoint_config=checkpoint_config,
+            )
+
+        cache = Cache(
+            cache_chunks_dir,
+            chunk_bytes=self.chunk_bytes,
+            chunk_size=self.chunk_size,
+            compression=self.compression,
+            compression_level=getattr(self, "compression_level", None),
+            compression_batch_size=getattr(self, "compression_batch_size", None),
+            encryption=self.encryption,
+            writer_chunk_index=writer_starting_chunk_index,
+            item_loader=item_loader,
+            msg_queue=msg_queue,
+        )
+        cache._reader._rank = rank
+        cache._writer._rank = rank
+
+        if use_checkpoint and all([checkpoint_chunks_info is not None, checkpoint_next_index is not None]):
+            assert isinstance(checkpoint_next_index, int)
+            assert isinstance(checkpoint_chunks_info, list)
+
+            cache._writer._chunks_info = checkpoint_chunks_info
+            cache._writer._checkpoint_config = checkpoint_config
+            cache._writer._chunk_index = _writer_chunk_index_from_checkpoint(
+                writer_starting_chunk_index,
+                checkpoint_chunks_info,
+                checkpoint_next_chunk_index,
+            )
+        return cache
 
     @abstractmethod
     def prepare_structure(self, input_dir: str | None) -> list[T]:
@@ -1537,6 +1625,53 @@ class DataChunkRecipe(DataRecipe):
     def _done(self, size: int | None, delete_cached_files: bool, output_dir: Dir) -> _Result:
         num_nodes = _get_num_nodes()
         cache_dir = _chunks_dir(output_dir)
+
+        if self.output_format == "v2":
+            from litdata.processing.writer_backend import (
+                finalize_v2_dataset,
+                mark_v2_node_ready,
+                wait_for_v2_nodes,
+            )
+
+            node_rank = _get_node_rank()
+            if num_nodes > 1:
+                if num_nodes != node_rank + 1:
+                    self._merge_and_upload_keys(output_dir, cache_dir, num_nodes, node_rank)
+                    mark_v2_node_ready(
+                        output_dir=output_dir,
+                        node_rank=node_rank,
+                        run_id=self._v2_run_id,
+                        storage_options=self.storage_options,
+                    )
+                    return _Result(size=size)
+                mark_v2_node_ready(
+                    output_dir=output_dir,
+                    node_rank=node_rank,
+                    run_id=self._v2_run_id,
+                    storage_options=self.storage_options,
+                )
+                wait_for_v2_nodes(
+                    output_dir=output_dir,
+                    num_nodes=num_nodes,
+                    run_id=self._v2_run_id,
+                    storage_options=self.storage_options,
+                )
+
+            summary = finalize_v2_dataset(
+                output_dir=output_dir,
+                cache_dir=cache_dir,
+                mode=self.mode,
+                storage_options=self.storage_options,
+                encryption=self.encryption,
+                run_id=self._v2_run_id,
+            )
+            self._merge_and_upload_keys(output_dir, cache_dir, num_nodes, node_rank)
+            return _Result(
+                size=summary["size"],
+                num_bytes=summary["num_bytes"],
+                compression=self.compression,
+                num_chunks=summary["num_chunks"],
+            )
 
         chunks = [file for file in os.listdir(cache_dir) if file.endswith(".bin")] if os.path.isdir(cache_dir) else []
         # Remote dests (url set), including lightning_storage (FUSE path + R2 url), write
@@ -1608,6 +1743,15 @@ class DataChunkRecipe(DataRecipe):
         )
 
         def _enrich_if_index(dataset_dir: str) -> None:
+            if self.output_format == "v2" and (output_dir.url or output_dir.path):
+                from litdata.utilities.keys_index import _v2_chunk_layout_for_keys
+
+                v2_target = output_dir.url or output_dir.path
+                assert v2_target is not None
+                v2_layout = _v2_chunk_layout_for_keys(v2_target, storage_options=self.storage_options)
+                if v2_layout is not None:
+                    enrich_keys_with_chunks(dataset_dir, v2_layout)
+                    return
             index_path = os.path.join(cache_dir, _INDEX_FILENAME)
             if os.path.isfile(index_path):
                 # Close before enrich: enrich rewrites index.json, and Windows cannot
@@ -1615,22 +1759,40 @@ class DataChunkRecipe(DataRecipe):
                 with open(index_path, encoding="utf-8") as f:
                     index_json = json.load(f)
                 enrich_keys_with_chunks(dataset_dir, index_json)
+            elif output_dir.path:
+                from litdata.utilities.keys_index import _v2_chunk_layout_for_keys
+
+                v2_layout = _v2_chunk_layout_for_keys(output_dir.path, storage_options=self.storage_options)
+                if v2_layout is not None:
+                    enrich_keys_with_chunks(dataset_dir, v2_layout)
 
         # Single-node (or per-node partial): merge rank files present in this cache.
         if num_nodes <= 1:
-            merged = merge_rank_key_files(cache_dir)
-            if merged is None:
-                return
             existing = getattr(self, "existing_index", None)
-            # Append mode: prepend keys from the previous dataset if present on output_dir.
-            if existing is not None and output_dir.path and has_keys_index(output_dir.path):
-                concatenate_key_files(
-                    list_key_parquet_files(output_dir.path) + list_key_parquet_files(cache_dir),
-                    cache_dir,
-                )
-            _enrich_if_index(cache_dir)
-            self._upload_keys_store(output_dir, cache_dir)
-            return
+            is_append = existing is not None or getattr(self, "mode", None) == "append"
+            prev_tmp_dir: str | None = None
+            prev_files: list[str] = []
+            if is_append and output_dir.path and has_keys_index(output_dir.path):
+                src_prev = list_key_parquet_files(output_dir.path)
+                if src_prev:
+                    prev_tmp_dir = tempfile.mkdtemp(prefix="litdata-prev-keys-")
+                    for p in src_prev:
+                        dst_p = os.path.join(prev_tmp_dir, os.path.basename(p))
+                        shutil.copyfile(p, dst_p)
+                        prev_files.append(dst_p)
+            try:
+                merged = merge_rank_key_files(cache_dir)
+                if merged is None:
+                    return
+                if prev_files:
+                    new_files = list_key_parquet_files(cache_dir)
+                    concatenate_key_files(prev_files + new_files, cache_dir)
+                _enrich_if_index(cache_dir)
+                self._upload_keys_store(output_dir, cache_dir)
+                return
+            finally:
+                if prev_tmp_dir is not None:
+                    shutil.rmtree(prev_tmp_dir, ignore_errors=True)
 
         # Multi-node: each node merges local rank keys into ``{node_rank}-keys.parquet``,
         # then the last node concatenates into the final ``keys/`` store.
@@ -1644,7 +1806,21 @@ class DataChunkRecipe(DataRecipe):
         if num_nodes != node_rank + 1:
             return
 
+        from litdata.utilities.uri import CLOUD_SCHEMES
+
         obj = parse.urlparse(output_dir.url if output_dir.url else output_dir.path)
+        is_v2_cloud = (
+            self.output_format == "v2"
+            and output_dir.url is not None
+            and output_dir.url.startswith(CLOUD_SCHEMES)
+            and obj.scheme not in _SUPPORTED_PROVIDERS
+        )
+        v2_store = None
+        if is_v2_cloud:
+            from litdata.ldv2.repo import DatasetRepo
+
+            v2_store = DatasetRepo(output_dir, storage_options=self.storage_options)._get_store()
+
         local_paths: list[str] = []
         for nr in range(num_nodes):
             name = f"{nr}-keys.parquet"
@@ -1658,6 +1834,23 @@ class DataChunkRecipe(DataRecipe):
                     _wait_for_file_to_exist(remote_filepath, storage_options=merged_storage_options)
                     fs_provider = _get_fs_provider(remote_filepath, merged_storage_options)
                     fs_provider.download_file(remote_filepath, local_path)
+                elif v2_store is not None:
+                    from litdata.processing.writer_backend import _resolve_node_wait_timeout_s
+
+                    eff_timeout = _resolve_node_wait_timeout_s(None)
+                    deadline = (monotonic() + eff_timeout) if eff_timeout > 0 else None
+                    while True:
+                        try:
+                            raw_keys, _ = v2_store.get(name)
+                            with open(local_path, "wb") as f:
+                                f.write(raw_keys)
+                            break
+                        except FileNotFoundError:
+                            if deadline is not None and monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out after {eff_timeout:.1f}s waiting for peer node keys {name!r}."
+                                ) from None
+                            sleep(1.0)
                 elif output_dir.path and os.path.isdir(output_dir.path):
                     shutil.copyfile(remote_filepath, local_path)
             local_paths.append(local_path)
@@ -1670,6 +1863,7 @@ class DataChunkRecipe(DataRecipe):
         """Upload ``keys/shard-*.parquet`` next to the dataset (layout lives in ``index.json``)."""
         from litdata.constants import _KEYS_DIRNAME
         from litdata.utilities.keys_index import keys_dir, list_shard_files
+        from litdata.utilities.uri import CLOUD_SCHEMES
 
         if output_dir.path is None and output_dir.url is None:
             return
@@ -1679,6 +1873,18 @@ class DataChunkRecipe(DataRecipe):
 
         rel_files = [os.path.basename(p) for p in list_shard_files(local_keys)]
         obj = parse.urlparse(output_dir.url if output_dir.url else output_dir.path)
+        is_v2_cloud = (
+            self.output_format == "v2"
+            and output_dir.url is not None
+            and output_dir.url.startswith(CLOUD_SCHEMES)
+            and obj.scheme not in _SUPPORTED_PROVIDERS
+        )
+        v2_store = None
+        if is_v2_cloud:
+            from litdata.ldv2.repo import DatasetRepo
+
+            v2_store = DatasetRepo(output_dir, storage_options=self.storage_options)._get_store()
+
         remote_jobs: list[tuple[str, str]] = []
         for name in rel_files:
             local_filepath = os.path.join(local_keys, name)
@@ -1688,6 +1894,9 @@ class DataChunkRecipe(DataRecipe):
             if obj.scheme in _SUPPORTED_PROVIDERS:
                 assert output_dir.url
                 remote_jobs.append((local_filepath, os.path.join(output_dir.url, remote_rel)))
+            elif v2_store is not None:
+                with open(local_filepath, "rb") as f:
+                    v2_store.put(f"{_KEYS_DIRNAME}/{name}", f.read(), False)
             elif output_dir.path and os.path.isdir(output_dir.path):
                 dest_dir = os.path.join(output_dir.path, _KEYS_DIRNAME)
                 os.makedirs(dest_dir, exist_ok=True)
@@ -1698,6 +1907,8 @@ class DataChunkRecipe(DataRecipe):
             _put_files_remote(output_dir, remote_jobs, self.storage_options, cache_dir)
 
     def _upload_file(self, output_dir: Dir, cache_dir: str, filename: str) -> None:
+        from litdata.utilities.uri import CLOUD_SCHEMES
+
         if output_dir.path is None and output_dir.url is None:
             return
         local_filepath = os.path.join(cache_dir, filename)
@@ -1712,6 +1923,12 @@ class DataChunkRecipe(DataRecipe):
                 self.storage_options,
                 cache_dir,
             )
+        elif self.output_format == "v2" and output_dir.url is not None and output_dir.url.startswith(CLOUD_SCHEMES):
+            from litdata.ldv2.repo import DatasetRepo
+
+            v2_store = DatasetRepo(output_dir, storage_options=self.storage_options)._get_store()
+            with open(local_filepath, "rb") as f:
+                v2_store.put(filename, f.read(), False)
         elif output_dir.path and os.path.isdir(output_dir.path):
             dest = os.path.join(output_dir.path, filename)
             if not _same_local_file(local_filepath, dest):
@@ -1937,14 +2154,27 @@ class DataProcessor:
 
         self.random_seed = random_seed
         self.verbose = verbose
+        self._active_output_format: str = "v1"
 
     def run(self, data_recipe: DataRecipe) -> None:
         """Triggers the data recipe processing over your dataset."""
         if not isinstance(data_recipe, DataRecipe):
             raise ValueError("The provided value should be a data recipe.")
+        self._active_output_format = getattr(data_recipe, "output_format", "v1")
         if not self.use_checkpoint and isinstance(data_recipe, DataChunkRecipe):
-            # clean up checkpoints if not using checkpoints
-            self._cleanup_checkpoints()
+            # clean up checkpoints if not using checkpoints (node 0 only to avoid multi-node rmtree races)
+            if _get_node_rank() == 0:
+                self._cleanup_checkpoints()
+            if self._active_output_format == "v2" and self.output_dir is not None:
+                from litdata.processing.writer_backend import cleanup_v2_staging
+
+                cleanup_v2_staging(
+                    output_dir=self.output_dir,
+                    cache_dir=_chunks_dir(self.output_dir),
+                    run_id=data_recipe._v2_run_id,
+                    storage_options=self.storage_options,
+                    node_rank=_get_node_rank(),
+                )
 
         t0 = time()
         os.environ["DATA_OPTIMIZER_NUM_WORKERS"] = str(self.num_workers)
@@ -2173,6 +2403,13 @@ class DataProcessor:
         self._stop_chunk_writers()
         self._stop_node_io_pools()
 
+        # Drain any errors emitted during worker/writer teardown (`done()` / `_flush_chunk()`).
+        try:
+            error = self.error_queue.get_nowait()
+            self._exit_on_error(error)
+        except Empty:
+            pass
+
         if self.verbose:
             print("Workers are finished.")
         size = self.num_workers if workers_user_items is not None or self.node_user_items is not None else None
@@ -2180,8 +2417,12 @@ class DataProcessor:
 
         if self.verbose:
             print("Finished data processing!")
-        if self.use_checkpoint and isinstance(data_recipe, DataChunkRecipe):
-            # clean up checkpoints
+        if (
+            self.use_checkpoint
+            and isinstance(data_recipe, DataChunkRecipe)
+            and _get_node_rank() + 1 == _get_num_nodes()
+        ):
+            # Only the final coordinator node cleans up `.checkpoints/` after all peers finish.
             self._cleanup_checkpoints()
 
     def _drain_shared_queue(self) -> None:
@@ -2222,6 +2463,8 @@ class DataProcessor:
     def _n_upload_threads(self) -> int:
         if self.output_dir.path is None and self.output_dir.url is None:
             return 0
+        if getattr(self.data_recipe, "uses_direct_store_upload", False):
+            return 0
         # Chunk write-through already lands ``chunk-*.bin`` in the output dir.
         # ``map`` still writes into a temp dir and must copy those files out.
         if _is_local_write_through(self.output_dir) and not isinstance(getattr(self, "data_recipe", None), MapRecipe):
@@ -2231,6 +2474,8 @@ class DataProcessor:
     def _n_chunk_writers(self) -> int:
         # Opt-in: shipping samples to a writer process is a win when serialize/compress
         # dominates ``fn``. The local hash bench regresses if this is always on.
+        if getattr(self.data_recipe, "uses_direct_store_upload", False):
+            return 0
         if os.getenv("LITDATA_OPTIMIZE_SPLIT_WRITERS", "0") not in {"1", "true", "True"}:
             return 0
         if self.keep_data_ordered or self.use_checkpoint or self._queue_input:
@@ -2500,6 +2745,14 @@ class DataProcessor:
 
         obj = parse.urlparse(self.output_dir.url)
         if obj.scheme not in _SUPPORTED_PROVIDERS:
+            if self._active_output_format == "v2":
+                from litdata.ldv2.repo import DatasetRepo
+
+                store = DatasetRepo(self.output_dir, storage_options=self.storage_options)._get_store()
+                for entry in json.loads(store.list_prefix(".checkpoints/")):
+                    with suppress(OSError, FileNotFoundError):
+                        store.delete(entry["path"])
+                return
             not_supported_provider(self.output_dir.url)
 
         prefix = self.output_dir.url.rstrip("/") + "/"
@@ -2512,7 +2765,8 @@ class DataProcessor:
         if not self.use_checkpoint:
             return
 
-        # save the current configuration in the config.json file
+        cfg_name = _checkpoint_config_filename()
+        # save the current configuration in the checkpoint config file
         config = {
             "num_workers": self.num_workers,
             "workers_user_items": workers_user_items,
@@ -2522,10 +2776,9 @@ class DataProcessor:
             if self.output_dir.url is None:
                 assert self.output_dir.path
 
-                if not os.path.exists(os.path.join(self.output_dir.path, ".checkpoints")):
-                    os.makedirs(os.path.join(self.output_dir.path, ".checkpoints"))
+                os.makedirs(os.path.join(self.output_dir.path, ".checkpoints"), exist_ok=True)
 
-                with open(os.path.join(self.output_dir.path, ".checkpoints", "config.json"), "w") as f:
+                with open(os.path.join(self.output_dir.path, ".checkpoints", cfg_name), "w") as f:
                     json.dump(config, f)
 
                 return
@@ -2533,23 +2786,29 @@ class DataProcessor:
             obj = parse.urlparse(self.output_dir.url)
 
             if obj.scheme not in _SUPPORTED_PROVIDERS:
+                if self._active_output_format == "v2":
+                    from litdata.ldv2.repo import DatasetRepo
+
+                    store = DatasetRepo(self.output_dir, storage_options=self.storage_options)._get_store()
+                    store.put(f".checkpoints/{cfg_name}", json.dumps(config).encode("utf-8"), False)
+                    return
                 not_supported_provider(self.output_dir.url)
             merged_storage_options = construct_storage_options(self.storage_options, self.output_dir)
             fs_provider = _get_fs_provider(self.output_dir.url, merged_storage_options)
 
             prefix = self.output_dir.url.rstrip("/") + "/" + ".checkpoints/"
 
-            # write config.json file to temp directory and upload it to the cloud provider
+            # write checkpoint config file to temp directory and upload it to the cloud provider
             with tempfile.TemporaryDirectory() as temp_dir:
-                temp_file_name = os.path.join(temp_dir, "config.json")
+                temp_file_name = os.path.join(temp_dir, cfg_name)
                 with open(temp_file_name, "w") as f:
                     json.dump(config, f)
                 fs_provider.upload_file(
                     temp_file_name,
-                    os.path.join(prefix, "config.json"),
+                    os.path.join(prefix, cfg_name),
                 )
         except Exception:
-            logger.exception("Failed to persist optimize checkpoint config.json")
+            logger.exception("Failed to persist optimize checkpoint %s", cfg_name)
             raise
 
     def _load_checkpoint_config(self, workers_user_items: list[list[Any]]) -> None:
@@ -2563,17 +2822,21 @@ class DataProcessor:
         self.checkpoint_next_chunk_index = [None for _ in range(self.num_workers)]
         self.checkpoint_configs = [None for _ in range(self.num_workers)]
 
+        node_rank = _get_node_rank()
+        cfg_name = _checkpoint_config_filename()
+
         if self.output_dir.url is None:
             assert self.output_dir.path
 
             if not os.path.exists(os.path.join(self.output_dir.path, ".checkpoints")):
                 return
 
-            if not os.path.exists(os.path.join(self.output_dir.path, ".checkpoints", "config.json")):
-                # if the config.json file doesn't exist, we don't have any checkpoint saved
+            cfg_path = os.path.join(self.output_dir.path, ".checkpoints", cfg_name)
+            if not os.path.exists(cfg_path):
+                # if the checkpoint config file doesn't exist, we don't have any checkpoint saved
                 return
 
-            with open(os.path.join(self.output_dir.path, ".checkpoints", "config.json")) as f:
+            with open(cfg_path) as f:
                 config = json.load(f)
 
             if config["num_workers"] != self.num_workers:
@@ -2584,7 +2847,9 @@ class DataProcessor:
             if config["workers_user_items"] != workers_user_items:
                 raise ValueError("Existing checkpoints are not compatible with the current configuration.")
 
-            checkpoint_file_names = [f"checkpoint-{worker_idx}.json" for worker_idx in range(self.num_workers)]
+            checkpoint_file_names = [
+                f"checkpoint-{node_rank * self.num_workers + worker_idx}.json" for worker_idx in range(self.num_workers)
+            ]
 
             for i, checkpoint_file_name in enumerate(checkpoint_file_names):
                 if not os.path.exists(os.path.join(self.output_dir.path, ".checkpoints", checkpoint_file_name)):
@@ -2603,6 +2868,35 @@ class DataProcessor:
         obj = parse.urlparse(self.output_dir.url)
 
         if obj.scheme not in _SUPPORTED_PROVIDERS:
+            if self._active_output_format == "v2":
+                from litdata.ldv2.repo import DatasetRepo
+
+                store = DatasetRepo(self.output_dir, storage_options=self.storage_options)._get_store()
+                try:
+                    raw_cfg, _ = store.get(f".checkpoints/{cfg_name}")
+                except FileNotFoundError:
+                    return
+                config = json.loads(raw_cfg.decode("utf-8"))
+                if config["num_workers"] != self.num_workers:
+                    raise ValueError(
+                        "The number of workers in the checkpoints doesn't match the current number of workers."
+                    )
+                if config["workers_user_items"] != workers_user_items:
+                    raise ValueError("Existing checkpoints are not compatible with the current configuration.")
+                for i in range(self.num_workers):
+                    global_rank = node_rank * self.num_workers + i
+                    try:
+                        raw_cp, _ = store.get(f".checkpoints/checkpoint-{global_rank}.json")
+                    except FileNotFoundError:
+                        continue
+                    checkpoint = json.loads(raw_cp.decode("utf-8"))
+                    self.checkpoint_configs[i] = checkpoint.get("config")
+                    (
+                        self.checkpoint_chunks_info[i],
+                        self.checkpoint_next_index[i],
+                        self.checkpoint_next_chunk_index[i],
+                    ) = _resume_fields_from_checkpoint(checkpoint)
+                return
             not_supported_provider(self.output_dir.url)
 
         prefix = self.output_dir.url.rstrip("/") + "/" + ".checkpoints/"
@@ -2615,12 +2909,13 @@ class DataProcessor:
             fs_provider = _get_fs_provider(self.output_dir.url, merged_storage_options)
             saved_file_dir = fs_provider.download_directory(prefix, temp_dir)
 
-            if not os.path.exists(os.path.join(saved_file_dir, "config.json")):
-                # if the config.json file doesn't exist, we don't have any checkpoint saved
+            saved_cfg_path = os.path.join(saved_file_dir, cfg_name)
+            if not os.path.exists(saved_cfg_path):
+                # if the checkpoint config file doesn't exist, we don't have any checkpoint saved
                 return
 
-            # read the config.json file
-            with open(os.path.join(saved_file_dir, "config.json")) as f:
+            # read the checkpoint config file
+            with open(saved_cfg_path) as f:
                 config = json.load(f)
 
             if config["num_workers"] != self.num_workers:
@@ -2631,7 +2926,9 @@ class DataProcessor:
             if config["workers_user_items"] != workers_user_items:
                 raise ValueError("Existing checkpoints are not compatible with the current configuration.")
 
-            checkpoint_file_names = [f"checkpoint-{worker_idx}.json" for worker_idx in range(self.num_workers)]
+            checkpoint_file_names = [
+                f"checkpoint-{node_rank * self.num_workers + worker_idx}.json" for worker_idx in range(self.num_workers)
+            ]
 
             for i, checkpoint_file_name in enumerate(checkpoint_file_names):
                 if not os.path.exists(os.path.join(saved_file_dir, checkpoint_file_name)):

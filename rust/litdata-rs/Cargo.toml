@@ -1,27 +1,51 @@
 [package]
 name = "litdata-rs"
-version = "0.1.0"
+version = "0.2.78"
 edition = "2021"
-description = "Optional GIL-free Rust acceleration layer for Lightning-AI/litData"
+description = "GIL-free Rust storage and acceleration engine bundled in litdata"
 license = "Apache-2.0"
+repository = "https://github.com/Lightning-AI/litdata"
+documentation = "https://lightning-ai.github.io/litdata/"
 
 [lib]
 name = "_litdata_rs"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["cloud"]
+cloud = ["dep:futures", "dep:object_store", "dep:reqwest", "dep:tokio", "dep:url"]
 python = ["dep:pyo3"]
 extension-module = ["python", "pyo3/extension-module"]
 
 [dependencies]
+blake3 = "1.5"
+bytes = "1"
+crc32c = "0.6"
 flate2 = "1.1"
+futures = { version = "0.3", optional = true }
+getrandom = "0.2"
+hkdf = "0.12"
+hmac = "0.12"
 libc = "0.2"
+lz4_flex = "0.11"
 memmap2 = "0.9"
+object_store = { version = "0.11", features = ["aws", "gcp", "azure", "http"], optional = true }
 pyo3 = { version = "0.30", optional = true }
 rayon = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"], optional = true }
+ring = "0.17"
+roaring = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+subtle = "2.6"
 tar = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
+url = { version = "2", optional = true }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zeroize = "1"
 zstd = "0.14"
+zune-jpeg = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

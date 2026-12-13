@@ -17,8 +17,10 @@ import os
 import re
 import struct
 import warnings
+from contextlib import suppress
 from dataclasses import dataclass
 from multiprocessing import Queue
+from queue import Full
 from time import sleep, time
 from typing import Any
 
@@ -348,7 +350,8 @@ class BinaryWriter:
             if worker_rank is not None:
                 msg = f"Rank {worker_rank} inferred the following `{data_format}` data format."
                 if self.msg_queue is not None:
-                    self.msg_queue.put_nowait(msg)
+                    with suppress(Full):
+                        self.msg_queue.put_nowait(msg)
                 else:
                     print(msg, flush=True)
             self._data_format = data_format

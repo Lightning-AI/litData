@@ -11,12 +11,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import contextlib
 import copy
 import itertools
 import logging
 import os
-import threading
 from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from time import time
@@ -30,6 +28,7 @@ from litdata.constants import _INDEX_FILENAME
 from litdata.debugger import CAT_READ, CAT_SAMPLE, emit_trace, is_tracing
 from litdata.helpers import _check_version_and_prompt_upgrade
 from litdata.streaming import Cache
+from litdata.streaming.backend import DatasetBackend, create_dataset_backend
 from litdata.streaming.config import ChunksConfig
 from litdata.streaming.elastic import (
     Granularity,
@@ -41,9 +40,9 @@ from litdata.streaming.elastic import (
     topology_changed,
     worker_plan_to_chunks,
 )
-from litdata.streaming.item_loader import BaseItemLoader, ParquetLoader, PyTreeLoader
-from litdata.streaming.posix_fast import PosixFastProfile, detect_posix_fast, posix_fast_supports_config
-from litdata.streaming.resolver import Dir, _resolve_dir
+from litdata.streaming.item_loader import BaseItemLoader, PyTreeLoader
+from litdata.streaming.posix_fast import PosixFastProfile, posix_fast_supports_config
+from litdata.streaming.resolver import Dir
 from litdata.streaming.sampler import ChunkedIndex
 from litdata.streaming.serializers import Serializer, _get_serializers
 from litdata.streaming.shuffle import FullShuffle, NoShuffle, Shuffle, WindowShuffle, resolve_item_shuffle_window
@@ -51,7 +50,6 @@ from litdata.utilities.dataset_utilities import (
     _should_replace_path,
     _should_replace_path_filestores,
     _try_create_cache_dir,
-    subsample_streaming_dataset,
 )
 from litdata.utilities.encryption import Encryption
 from litdata.utilities.env import (
@@ -63,8 +61,6 @@ from litdata.utilities.env import (
 from litdata.utilities.env import (
     set_thread_worker_env as set_thread_worker_env,
 )
-from litdata.utilities.format import _convert_bytes_to_int, _is_absolute_cache_size, _parse_max_cache_size
-from litdata.utilities.hf_dataset import index_hf_dataset
 from litdata.utilities.shuffle import _get_shared_chunks
 
 logger = logging.getLogger("litdata.streaming.dataset")
@@ -97,6 +93,15 @@ class StreamingDataset(IterableDataset):
         window_direct_io: bool = False,
         *,
         allow_pickle: bool = False,
+        branch: str | None = None,
+        tag: str | None = None,
+        snapshot: str | None = None,
+        ref: str | None = None,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        format: str = "auto",
+        leases: str | bool = "auto",
+        dek_map: dict[int, bytes] | None = None,
     ) -> None:
         """The streaming dataset can be used once your data have been optimised using the DatasetOptimiser class.
 
@@ -146,6 +151,16 @@ class StreamingDataset(IterableDataset):
                 then items inside each block.
             allow_pickle: Enable pickle deserialization for trusted datasets only. Defaults to False.
                 This includes pickle-backed graph metadata. Pickle can execute arbitrary code.
+            branch: LDV2 branch name to read from (activates LDV2 reader).
+            tag: LDV2 immutable release tag to read from (activates LDV2 reader).
+            snapshot: LDV2 concrete snapshot ID to pin (activates LDV2 reader).
+            ref: LDV2 ref string (branch, tag, or snapshot ID) to resolve (activates LDV2 reader).
+            columns: Optional column subset for LDV2 zero-copy column projection.
+            view: Optional LDV2 Roaring selection view name to filter rows.
+            format: Storage format selection: ``"auto"`` (default, detects LDV2 via ``refs/branches/main``),
+                ``"v1"`` (force legacy LitData v1), or ``"v2"`` (force LDV2).
+            leases: LDV2 rank-0 reader lease mode (``"auto"``, ``True``, or ``False``).
+            dek_map: Optional mapping of ``key_id -> 32-byte DEK`` for encrypted LDV2 datasets.
         """
         _check_version_and_prompt_upgrade(__version__)
 
@@ -156,74 +171,10 @@ class StreamingDataset(IterableDataset):
         if not isinstance(subsample, float) or subsample <= 0.0:
             raise ValueError("subsample must be a float with value greater than 0.")
 
-        fnmatch_pattern = None
-        if isinstance(input_dir, str) and input_dir.endswith(".parquet"):
-            input_dir, fnmatch_pattern = os.path.split(input_dir)
+        if format not in ("auto", "v1", "v2"):
+            raise ValueError(f"format must be 'auto', 'v1', or 'v2'; got {format!r}")
 
-        input_dir = _resolve_dir(input_dir)
-        cache_dir = _resolve_dir(cache_dir)
-
-        if input_dir.url is not None and input_dir.url.startswith("hf://"):
-            if index_path is None and cache_dir.path:
-                cached_index = os.path.join(cache_dir.path, _INDEX_FILENAME)
-                if os.path.isfile(cached_index):
-                    # ``index_parquet_dataset(uri, cache_dir)`` layout — no extra index_path.
-                    index_path = cache_dir.path
-            if index_path is None:
-                # No index_path was provided. Attempt to load it from cache or generate it dynamically on the fly.
-                index_path = index_hf_dataset(input_dir.url, cache_dir.path, storage_options)
-            if item_loader is not None and not isinstance(item_loader, ParquetLoader):
-                raise ValueError(
-                    "Invalid item_loader for hf://datasets. "
-                    "The item_loader must be an instance of ParquetLoader. "
-                    "Please provide a valid ParquetLoader instance."
-                )
-
-            item_loader = item_loader or ParquetLoader()
-
-        if not isinstance(window_direct_io, bool):
-            raise ValueError("window_direct_io must be a boolean.")
-        self.window_direct_io = window_direct_io
-        if window_direct_io:
-            from litdata.utilities.direct_io import _check_nfs, _check_platform
-
-            _check_platform()
-            if input_dir.url is not None or input_dir.path is None:
-                raise ValueError("window_direct_io requires a local NFS dataset path.")
-            fd = os.open(input_dir.path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            try:
-                _check_nfs(fd)
-            finally:
-                os.close(fd)
-        self.input_dir = input_dir
-        self.cache_dir = cache_dir
-        self.subsampled_files: list[str] = []
-        self.region_of_interest: list[tuple[int, int]] = []
-        self.subsampled_files, self.region_of_interest = subsample_streaming_dataset(
-            self.input_dir,
-            self.cache_dir,
-            item_loader,
-            subsample,
-            shuffle,
-            seed,
-            storage_options,
-            session_options,
-            index_path,
-            fnmatch_pattern,
-        )
-
-        self.batch_decode = batch_decode
-        self._allow_pickle = allow_pickle
-        self.item_shuffle_window = item_shuffle_window
-        self._item_shuffle_window = resolve_item_shuffle_window(item_shuffle_window)
-        self.item_loader = item_loader
-        if self.item_loader is not None:
-            set_batch = getattr(self.item_loader, "set_batch_decode", None)
-            if callable(set_batch):
-                set_batch(batch_decode)
-        self.shuffle: bool = shuffle
         self.distributed_env = _DistributedEnv.detect()
-
         if self.distributed_env.world_size > 1:
             if drop_last is False:
                 logger.warning(
@@ -233,90 +184,87 @@ class StreamingDataset(IterableDataset):
                 )
             else:
                 drop_last = True
-
         self.drop_last = drop_last or False
 
+        self.shuffle: bool = shuffle
         self.seed = seed
         self.max_cache_size = max_cache_size
+        self.serializers = serializers
+        self.item_loader = item_loader
+        self.batch_decode = batch_decode
+        self._allow_pickle = allow_pickle
+        self.item_shuffle_window = item_shuffle_window
+        self._item_shuffle_window = resolve_item_shuffle_window(item_shuffle_window)
+        self._encryption = encryption
+        self.session_options = session_options
+        self.max_pre_download = max_pre_download
+        self._force_override_state_dict = force_override_state_dict
+        self.num_canonical_nodes = num_canonical_nodes
 
-        if max_cache_size is not None and _is_absolute_cache_size(max_cache_size):
-            max_cache_size_in_bytes = _parse_max_cache_size(max_cache_size)
-            # Peak on-disk cache ≈ num_workers × max_pre_download × mean_chunk_size.
-            min_cache_size_in_bytes = _convert_bytes_to_int("25GB")
-            if max_cache_size_in_bytes < min_cache_size_in_bytes:
-                logger.warning(
-                    "The provided `max_cache_size` is less than 25GB. "
-                    "With many DataLoader workers and ~64MB chunks, peak cache is roughly "
-                    "`num_workers * max_pre_download * chunk_size` (often 5–12GB). "
-                    "Consider increasing `max_cache_size` to at least 25GB to avoid eviction thrash."
-                )
+        if transform is not None:
+            transform_list = transform if isinstance(transform, list) else [transform]
+            for t in transform_list:
+                if not callable(t):
+                    raise ValueError(f"Transform should be a callable. Found {t}")
+            self.transform = transform_list
 
+        # Runtime iteration / cache defaults (shared across backends)
         self.cache: Cache | None = None
         self._window_pid = os.getpid()
         self.worker_env: _WorkerEnv | None = None
-        self.worker_chunks: list[int] = []  # chunk indexes that the current worker will download, read & stream
-        self.worker_intervals: list[list[int]] = []  # chunk index intervals for the current worker
-        # Upcoming in-chunk sample indexes for this worker. ``deque`` keeps ``popleft`` O(1);
-        # a list ``pop(0)`` would be O(n) per sample for large chunks.
+        self._forced_worker_env: _WorkerEnv | None = None
+        self.worker_chunks: list[int] = []
+        self.worker_intervals: list[list[int]] = []
         self.upcoming_indexes: deque[int] = deque()
-        # Stashed ``(chunk_index, item_index, decoded_item)`` when ``_next_batch_into`` decodes
-        # a spillover item that does not fit the ring slot, preventing a double decode on fallback.
         self._stashed_into_item: tuple[int, int, Any] | None = None
-        # Lazy parquet key index (``keys/shard-*.parquet``) for ``dataset[key]`` lookups.
         self._key_index: Any | None = None
-
-        # which index of the array `self.worker_chunks` will we work on after this chunk is completely consumed
         self.worker_next_chunk_index = 0
-
-        self.num_chunks: int | None = None  # total number of chunks that the current worker will work on
-        # Dataset-wide chunk count for in-chunk shuffle RNG (not the worker's stripe length).
+        self.num_chunks: int | None = None
         self._shuffle_num_chunks: int = 0
-        self.global_index = 0  # total number of samples processed by the current worker up until now
-
-        # number of samples processed by the current worker in the current chunk
+        self.global_index = 0
         self.consumed_sample_count_in_curr_chunk = 0
         self.has_triggered_download = False
         self.min_items_per_replica: int | None = None
-        self.current_epoch = 1
         self.random_state = None
         self.shuffler: Shuffle | None = None
-        self.serializers = serializers
         self._state_dict: dict[str, Any] | None = None
-        self._force_override_state_dict = force_override_state_dict
-        self.num_canonical_nodes = num_canonical_nodes
         self._elastic_item_lists: list[list[int]] | None = None
         self._elastic_drop_first: int | None = None
-        # Has slightly different meaning in the context of the dataset
-        # We consider `num_workers = 0` from `torch.utils.DataLoader` still as 1 worker (the main process)
         self.num_workers: int = 1
         self.batch_size: int = 1
-        self._encryption = encryption
-        # Ensure data_connection_id is included in storage_options if available from input_dir
-        if input_dir.data_connection_id and storage_options is not None:
-            storage_options = storage_options.copy()
-            storage_options["data_connection_id"] = input_dir.data_connection_id
-        elif input_dir.data_connection_id and storage_options is None:
-            storage_options = {"data_connection_id": input_dir.data_connection_id}
-        self.storage_options = storage_options
-        self.posix_fast: PosixFastProfile | None = detect_posix_fast(
-            input_dir.path,
-            storage_options,
-            remote_url=input_dir.url,
+        self._on_demand_bytes = True
+        self.posix_fast: PosixFastProfile | None = None
+        self.subsampled_files: list[str] = []
+        self.region_of_interest: list[tuple[int, int]] = []
+        self.window_direct_io = False
+
+        self._backend: DatasetBackend = create_dataset_backend(
+            self,
+            input_dir=input_dir,
+            cache_dir=cache_dir,
+            item_loader=item_loader,
+            subsample=subsample,
+            shuffle=shuffle,
+            seed=seed,
+            storage_options=storage_options,
+            session_options=session_options,
+            index_path=index_path,
+            window_direct_io=window_direct_io,
+            batch_decode=batch_decode,
+            allow_pickle=allow_pickle,
+            max_cache_size=max_cache_size,
+            branch=branch,
+            tag=tag,
+            snapshot=snapshot,
+            ref=ref,
+            columns=columns,
+            view=view,
+            format=format,
+            leases=leases,
+            dek_map=dek_map,
+            encryption=encryption,
         )
-        if self.posix_fast is not None:
-            logger.info(
-                "StreamingDataset POSIX-fast %s: mmap chunks in place (no cache copy, no source delete).",
-                self.posix_fast.kind,
-            )
-        self.session_options = session_options
-        self.max_pre_download = max_pre_download
-        if transform is not None:
-            transform = transform if isinstance(transform, list) else [transform]
-            for t in transform:
-                if not callable(t):
-                    raise ValueError(f"Transform should be a callable. Found {t}")
-            self.transform = transform
-        self._on_demand_bytes = True  # true by default, when iterating, turn this off to store the chunks in the cache
+        self.current_epoch = self._backend.initial_epoch
 
     @property
     def on_demand_bytes(self) -> bool:
@@ -327,8 +275,7 @@ class StreamingDataset(IterableDataset):
         if not isinstance(value, bool):
             raise ValueError(f"on_demand_bytes should be a boolean. Found {value}")
         self._on_demand_bytes = value
-        assert self.cache is not None, "Cache must be initialized before setting on_demand_bytes."
-        self.cache._reader.on_demand_bytes = value
+        self._backend.on_on_demand_bytes_changed(value)
 
     def set_shuffle(self, shuffle: bool) -> None:
         """Set the shuffle parameter.
@@ -342,7 +289,7 @@ class StreamingDataset(IterableDataset):
         """
         if self.shuffle != shuffle:
             self.shuffle = shuffle
-            self.shuffler = None  # Reset shuffler to pick up new shuffle setting
+            self._backend.on_shuffle_changed(shuffle)
 
     def set_drop_last(self, drop_last: bool) -> None:
         """Set the drop_last parameter.
@@ -356,7 +303,7 @@ class StreamingDataset(IterableDataset):
         """
         if self.drop_last != drop_last:
             self.drop_last = drop_last
-            self.shuffler = None  # Reset shuffler to pick up new drop_last setting
+            self._backend.on_drop_last_changed(drop_last)
 
     def set_epoch(self, current_epoch: int) -> None:
         """Set the current epoch to the dataset on epoch starts.
@@ -364,10 +311,7 @@ class StreamingDataset(IterableDataset):
         When using the StreamingDataLoader, this is done automatically
 
         """
-        # If the state dict has been reloaded, don't override the current epoch
-        # The StreamingDataloader would clean this out
-        if self._state_dict is None:
-            self.current_epoch = current_epoch
+        self._backend.on_epoch_changed(current_epoch)
 
     def _create_cache(self, worker_env: _WorkerEnv) -> Cache:
         shared_reader = getattr(self, "_thread_shared_reader", None)
@@ -499,6 +443,50 @@ class StreamingDataset(IterableDataset):
             return WindowShuffle(cache, seed, drop_last, item_window=item_window)
         return FullShuffle(cache, seed, drop_last, item_window=item_window)
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_backend"] = self._backend.state_for_pickle()
+        return state
+
+    def _apply_transform(self, item: Any) -> Any:
+        if hasattr(self, "transform"):
+            if isinstance(self.transform, list):
+                for transform_fn in self.transform:
+                    item = transform_fn(item)
+            else:
+                item = self.transform(item)
+        return item
+
+    def _deepcopy(self) -> "StreamingDataset":
+        if self._backend.format_name == "v2":
+            copied = copy.copy(self)
+            copied._backend = self._backend.clone_for_deepcopy(copied)
+            return copied
+        has_cache = self.cache is not None
+        if has_cache:
+            assert self.cache is not None
+            original_prepare_thread = self.cache._reader._prepare_thread
+            original_force_download_queue = self.cache._reader._item_loader._force_download_queue
+            self.cache._reader._prepare_thread = None
+            self.cache._reader._item_loader._force_download_queue = None
+        try:
+            copied = copy.deepcopy(self)
+        finally:
+            if has_cache:
+                assert self.cache is not None
+                self.cache._reader._prepare_thread = original_prepare_thread
+                self.cache._reader._item_loader._force_download_queue = original_force_download_queue
+        copied._backend = self._backend.clone_for_deepcopy(copied)
+        return copied
+
+    def chunk_intervals(self) -> list[list[int]]:
+        """Return ``[[begin, start, end, chunk_end], ...]`` chunk intervals for this dataset."""
+        return self._backend.chunk_intervals()
+
+    def avg_bytes_per_sample(self) -> float | None:
+        """Estimate average on-disk bytes per sample from metadata (zero data I/O)."""
+        return self._backend.avg_bytes_per_sample()
+
     def __len__(self) -> int:
         return self.get_len(self.num_workers, self.batch_size if self.batch_size else 1)
 
@@ -511,27 +499,13 @@ class StreamingDataset(IterableDataset):
     def get_len(self, num_workers: int, batch_size: int) -> int:
         self.set_num_workers(num_workers)
         self.set_batch_size(batch_size)
-        worker_env = _WorkerEnv.detect()
-        if self.shuffler is None:
-            cache = self._create_cache(worker_env=worker_env)
-            self.shuffler = self._create_shuffler(cache)
-        return self.shuffler.get_len(self.distributed_env, self.num_workers, self.batch_size, self.current_epoch)
+        return self._backend.get_len(num_workers, batch_size)
 
     def _get_num_batches(self, num_workers: int, batch_size: int) -> int:
         """Count batches collated independently by each worker on this rank."""
-        self.get_len(num_workers, batch_size)
-        assert self.shuffler is not None
-        _, workers_intervals = self.shuffler.get_chunks_and_intervals_per_workers(
-            self.distributed_env, self.num_workers, batch_size, self.current_epoch
-        )
-        worker_start = self.distributed_env.global_rank * self.num_workers
-        worker_end = worker_start + self.num_workers
-        num_batches = 0
-        for intervals in workers_intervals[worker_start:worker_end]:
-            # With `drop_last`, the shuffler has already trimmed each worker to whole batches.
-            num_items = sum(interval[2] - interval[1] for interval in intervals)
-            num_batches += -(-num_items // batch_size)
-        return num_batches
+        self.set_num_workers(num_workers)
+        self.set_batch_size(batch_size)
+        return self._backend.get_num_batches(num_workers, batch_size)
 
     def _canonical_plans(
         self,
@@ -636,6 +610,15 @@ class StreamingDataset(IterableDataset):
         ``ChunksConfig`` + ``_precomputed_plan``) reuse this work in O(1), slashing
         64-worker TTFB.
         """
+        return self._backend.prepare_shared_plan(num_workers, batch_size, keep_reader=keep_reader)
+
+    def _v1_prepare_shared_reader(
+        self,
+        num_workers: int,
+        batch_size: int,
+        *,
+        keep_reader: bool = False,
+    ) -> Any:
         if self.window_direct_io:
             return None
         if os.getenv("DATA_OPTIMIZER_GLOBAL_RANK"):
@@ -712,49 +695,20 @@ class StreamingDataset(IterableDataset):
     ) -> "StreamingDataset":
         """Create an isolated per-thread dataset view sharing read-only metadata."""
         worker_ds = copy.copy(self)
-        worker_ds._forced_worker_env = _WorkerEnv(world_size=num_workers, rank=worker_id)
-        worker_ds._thread_shared_reader = shared_reader
-        worker_ds.cache = None
-        worker_ds.shuffler = None
-        worker_ds.upcoming_indexes = deque()
-        worker_ds._stashed_into_item = None
-        worker_ds.worker_chunks = []
-        worker_ds.worker_intervals = []
-        worker_ds._elastic_item_lists = None
-        worker_ds._state_dict = copy.deepcopy(self._state_dict) if self._state_dict is not None else None
+        worker_ds._backend = self._backend.clone_for_worker(
+            worker_ds, worker_id, num_workers, shared_reader=shared_reader
+        )
         return worker_ds
 
     def _close_reader(self) -> None:
         """Release reader mmaps, fds, and shared locks held by this dataset instance."""
-        cache = getattr(self, "cache", None)
-        if cache is None:
-            return
-        reader = getattr(cache, "_reader", None)
-        if reader is None:
-            return
-        if hasattr(reader, "close"):
-            with contextlib.suppress(Exception):
-                reader.close()
-            return
-        prep = getattr(reader, "_prepare_thread", None)
-        if prep is not None:
-            reader._prepare_thread = None
-            if not getattr(prep, "_has_exited", True):
-                with contextlib.suppress(Exception):
-                    prep.force_stop()
-                if prep.is_alive() and prep is not threading.current_thread():
-                    with contextlib.suppress(Exception):
-                        prep.join(timeout=5.0)
-        closer = getattr(reader._item_loader, "_close_open_chunk", None)
-        if closer is not None:
-            with contextlib.suppress(Exception):
-                closer()
-        with contextlib.suppress(Exception):
-            reader._release_all_locks()
-        reader._remaining_chunk_visits = None
-        reader._remaining_chunk_items = None
+        self._backend.close()
 
     def __iter__(self) -> "StreamingDataset":
+        self._backend.start_epoch()
+        return self
+
+    def _v1_start_epoch(self) -> None:
         if self.window_direct_io:
             raise RuntimeError("Use read_window/aread_window when window_direct_io=True.")
         # Release any locks/threads left over from an earlier aborted epoch on this dataset
@@ -905,8 +859,6 @@ class StreamingDataset(IterableDataset):
             and not is_tracing(CAT_SAMPLE)
             and not is_tracing(CAT_READ)
         )
-
-        return self
 
     def _resume(self, workers_chunks: list[list[int]], workers_intervals: list[Any]) -> None:
         assert self._state_dict
@@ -1066,6 +1018,9 @@ class StreamingDataset(IterableDataset):
         return workers_chunks
 
     def __getitem__(self, index: ChunkedIndex | int | slice | str) -> Any:
+        return self._backend.read_item(index)
+
+    def _v1_read_item(self, index: ChunkedIndex | int | slice | str) -> Any:
         if self.window_direct_io:
             raise RuntimeError("Use read_window/aread_window when window_direct_io=True.")
         if self.cache is None:
@@ -1196,6 +1151,8 @@ class StreamingDataset(IterableDataset):
         its group's window, but returns only requested fields. See temporal.py and
         window.py for the binary layout and the corresponding byte-range calculation.
         """
+        if self._backend.format_name == "v2":
+            return self._v2_read_window(index, start, frames, fields, max_concurrent_reads)
         # A synchronous POSIX window need not make a round-trip through the
         # async cloud runner. Callers may already have their own worker threads.
         if self.posix_fast is not None:
@@ -1207,6 +1164,109 @@ class StreamingDataset(IterableDataset):
         return _get_loop_runner().run(
             self.aread_window(index, start, frames, fields, max_concurrent_reads=max_concurrent_reads)
         )
+
+    def _v2_read_window(
+        self,
+        index: int,
+        start: int,
+        frames: int,
+        fields: Sequence[str] | None,
+        max_concurrent_reads: int,
+    ) -> dict[str, Any]:
+        for name, value in (("index", index), ("start", start), ("frames", frames)):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"{name} must be an integer.")
+        if index < 0 or start < 0 or frames < 1:
+            raise IndexError("index/start must be nonnegative and frames must be positive.")
+        if (
+            not isinstance(max_concurrent_reads, int)
+            or isinstance(max_concurrent_reads, bool)
+            or max_concurrent_reads < 1
+        ):
+            raise ValueError("max_concurrent_reads must be a positive integer.")
+        if self.serializers:
+            raise ValueError("Window reads require the built-in array serializers.")
+        delegate = self._backend._delegate
+        if index >= len(delegate):
+            raise IndexError("Unknown record index.")
+        if fields is not None and len(fields) == 0:
+            return {}
+        meta = delegate._ensure_chunk_index()
+        pytree_spec = meta.get("pytree_spec_json", "{}")
+        selected_fields = list(fields) if fields is not None else None
+        known_cols = set(meta.get("col_names", ()))
+        pt_dec = None
+        can_project_flat = False
+        if selected_fields is not None and not meta.get("dynamic_tokens"):
+            if not pytree_spec or pytree_spec == "{}":
+                can_project_flat = True
+            elif all(k in known_cols for k in selected_fields):
+                from litdata.ldv2._helpers import _uuid_list_to_hex
+                from litdata.ldv2.pytree_codec import PyTreeRowDecoder
+
+                col_uuid_by_name = {
+                    cname: _uuid_list_to_hex(cmeta["column_uuid"])
+                    for cname, cmeta in meta.get("schema_by_name", {}).items()
+                    if cmeta.get("column_uuid")
+                }
+                pt_dec = PyTreeRowDecoder(
+                    pytree_spec,
+                    serializers=None,
+                    allow_pickle=bool(getattr(delegate, "_allow_pickle", False)),
+                    col_uuid_by_name=col_uuid_by_name,
+                )
+                if pt_dec.meta is not None and pt_dec.meta.get("kind") == "dict":
+                    can_project_flat = True
+        freshly_decoded_single_row = False
+        if can_project_flat:
+            assert selected_fields is not None
+            # Project only the requested columns and single row (no wasted I/O on unrequested fields).
+            from bisect import bisect_right
+
+            begins = meta["begins"]
+            chunk_idx = bisect_right(begins, index) - 1
+            local_row = index - begins[chunk_idx]
+            for k in selected_fields:
+                if k not in known_cols:
+                    raise KeyError(f"Unknown field {k!r}.")
+            p_idx, slot_idx, ent, surviving, _ = meta["entries"][chunk_idx]
+            phys_row = surviving[local_row] if surviving is not None else local_row
+            cols_dict = meta["snap"]._read_chunk_columns(
+                p_idx,
+                slot_idx,
+                ent,
+                selected_fields,
+                local_row_indices=[phys_row],
+                sidecar_page_cache=delegate._sidecar_page_cache,
+            )
+            raw_item: Any = {k: cols_dict[k][0] for k in selected_fields}
+            if pt_dec is not None and pt_dec.active:
+                raw_item = pt_dec.decode_row(raw_item, projected_columns=selected_fields)
+            freshly_decoded_single_row = True
+        else:
+            raw_item = delegate.read_global_index(
+                index,
+                serializers=None,
+                item_loader=getattr(self, "item_loader", None),
+            )
+        if not isinstance(raw_item, dict):
+            raise ValueError("Window reads require dictionary records.")
+        selected = list(raw_item.keys()) if selected_fields is None else selected_fields
+        out: dict[str, Any] = {}
+        for k in selected:
+            if k not in raw_item:
+                raise KeyError(f"Unknown field {k!r}.")
+            arr = raw_item[k]
+            if not hasattr(arr, "shape") or len(arr.shape) < 1:
+                raise ValueError(f"Field {k!r} is not a 1D+ array/tensor.")
+            if start + frames > int(arr.shape[0]):
+                raise IndexError(f"Window [{start}:{start + frames}] exceeds field {k!r} length {arr.shape[0]}.")
+            sliced = arr[start : start + frames]
+            if freshly_decoded_single_row and start == 0 and frames == int(arr.shape[0]):
+                out[k] = sliced
+            else:
+                out[k] = sliced.clone() if hasattr(sliced, "clone") else sliced.copy()
+        return out
 
     async def aread_window(
         self,
@@ -1223,6 +1283,10 @@ class StreamingDataset(IterableDataset):
         worker/event loop; callers bound simultaneous window requests. Cancellation drains
         child tasks, but an SDK/thread fallback may finish its underlying I/O afterward.
         """
+        if self._backend.format_name == "v2":
+            import asyncio
+
+            return await asyncio.to_thread(self._v2_read_window, index, start, frames, fields, max_concurrent_reads)
         window_reader, chunked_index = self._prepare_window_request(index, start, frames, max_concurrent_reads)
         return await window_reader.read(chunked_index, start, frames, fields, max_concurrent_reads)
 
@@ -1258,7 +1322,8 @@ class StreamingDataset(IterableDataset):
         """
         from litdata.utilities.keys_index import KeyIndex, has_keys_index
 
-        if self.cache is None:
+        is_v2 = self._backend.format_name == "v2"
+        if not is_v2 and self.cache is None:
             self.worker_env = _WorkerEnv.detect()
             self.cache = self._create_cache(worker_env=self.worker_env)
             self.shuffler = self._create_shuffler(self.cache)
@@ -1276,13 +1341,19 @@ class StreamingDataset(IterableDataset):
             self._key_index = KeyIndex(root, storage_options=self.storage_options)
 
         global_index, chunk_index, chunk_offset = self._key_index.resolve(key)
+        if is_v2:
+            return self[int(global_index)]
         if chunk_index >= 0:
             chunked = ChunkedIndex(index=chunk_offset, chunk_index=chunk_index)
         else:
+            assert self.cache is not None
             chunked = ChunkedIndex(*self.cache._get_chunk_index_from_index(global_index))
         return self[chunked]
 
     def __next__(self) -> Any:
+        return self._backend.next_item()
+
+    def _v1_next_item(self) -> Any:
         # check if we have reached the end of the dataset (i.e., all the chunks have been processed)
         if self.global_index >= self.stop_length:
             # global_index: total number of samples processed by the current worker across all chunks
@@ -1411,6 +1482,9 @@ class StreamingDataset(IterableDataset):
 
     def _next_batch(self, batch_size: int, drop_last: bool) -> list[Any]:
         """Fetch up to ``batch_size`` items with minimal per-sample Python overhead."""
+        return self._backend.next_batch(batch_size, drop_last)
+
+    def _v1_next_batch(self, batch_size: int, drop_last: bool) -> list[Any]:
         if not getattr(self, "_fast_local_ready", False):
             items: list[Any] = []
             for _ in range(batch_size):
@@ -1521,6 +1595,23 @@ class StreamingDataset(IterableDataset):
         item) if direct-into-slot decoding is unsupported for this dataset/item loader.
         Raises ``StopIteration`` when the epoch is exhausted.
         """
+        return self._backend.next_batch_into(slot, batch_size, drop_last)
+
+    def _can_direct_tensor(self) -> bool:
+        """Return True when this dataset can emit an already-collated tensor batch directly."""
+        return self._backend.can_direct_tensor()
+
+    def _next_batch_tensor(self, batch_size: int, drop_last: bool) -> Any:
+        """Emit an already-collated tensor batch directly (when ``_can_direct_tensor()`` is True)."""
+        return self._backend.next_batch_tensor(batch_size, drop_last)
+
+    def _supports_lane_shared_locks(self) -> bool:
+        return self._backend.supports_lane_shared_locks()
+
+    def _needs_lane_shared_locks(self) -> bool:
+        return self._backend.needs_lane_shared_locks()
+
+    def _v1_next_batch_into(self, slot: Any, batch_size: int, drop_last: bool) -> int:
         if not getattr(self, "_fast_local_ready", False) or self._has_transform:
             return -1
 
@@ -1609,7 +1700,7 @@ class StreamingDataset(IterableDataset):
 
         return written
 
-    def state_dict(self, num_samples_yielded: int, num_workers: int, batch_size: int) -> dict[str, Any]:
+    def state_dict(self, num_samples_yielded: int = 0, num_workers: int = 1, batch_size: int = 1) -> dict[str, Any]:
         if _is_in_dataloader_worker():
             raise RuntimeError("The method `state_dict` should only be called in the main process.")
 
@@ -1619,24 +1710,22 @@ class StreamingDataset(IterableDataset):
             ncn = (self._state_dict or {}).get("num_canonical_nodes") or (self._state_dict or {}).get(
                 "initial_world_size", world_size
             )
-        sample_in_epoch = (self._elastic_drop_first or 0) + num_samples_yielded * world_size
+        effective_yielded, extra_fields = self._backend.extra_state_dict(num_samples_yielded)
+        sample_in_epoch = (self._elastic_drop_first or 0) + effective_yielded * world_size
 
-        payload = {
-            "num_samples_yielded": num_samples_yielded,
+        payload: dict[str, Any] = {
+            **extra_fields,
+            "num_samples_yielded": effective_yielded,
             "num_workers": num_workers or 1,
             "batch_size": batch_size,
             "current_epoch": self.current_epoch,
             "input_dir_path": self.input_dir.path,
             "input_dir_url": self.input_dir.url,
             "cache_dir_path": self.cache_dir.path,
-            "item_loader": self.item_loader.state_dict() if self.item_loader else None,
             "drop_last": self.drop_last,
             "seed": self.seed,
-            "item_shuffle_window": self._item_shuffle_window,
             "world_size": world_size,
             "shuffle": self.shuffle,
-            "subsampled_files": self.subsampled_files,
-            "region_of_interest": self.region_of_interest,
             "state_version": 2,
             "sample_in_epoch": sample_in_epoch,
             "num_canonical_nodes": int(ncn),
@@ -1647,18 +1736,15 @@ class StreamingDataset(IterableDataset):
                 "initial_num_nodes", max(1, int(self.distributed_env.num_nodes))
             ),
         }
-        if self._elastic_item_lists is not None or (self._state_dict or {}).get("resume_mode") == "elastic":
-            payload["resume_mode"] = "elastic"
-
         if self._state_dict is not None:
-            self._state_dict.update(payload)
+            merged = dict(self._state_dict)
+            merged.update(payload)
+            self._state_dict = merged
             return self._state_dict
         return payload
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        if state_dict:
-            # the state is restored within the workers
-            self._state_dict = state_dict
+        self._backend.load_state_dict(state_dict)
 
     def reset_state_dict(self) -> None:
         self._state_dict = None
@@ -1683,9 +1769,10 @@ class StreamingDataset(IterableDataset):
                     "The provided `shuffle` state doesn't match the current one. "
                     f"Found `{self.shuffle}` instead of `{state['shuffle']}`."
                 )
+            prev_shuffle = state["shuffle"]
             state["shuffle"] = self.shuffle
             logger.warning(
-                f"Overriding state shuffle {state['shuffle']} to {self.shuffle}, "
+                f"Overriding state shuffle {prev_shuffle} to {self.shuffle}, "
                 "this may lead to repeated or skipped datapoints within an episode."
             )
 
@@ -1709,9 +1796,10 @@ class StreamingDataset(IterableDataset):
                         "The provided `input_dir` path state doesn't match the current one. "
                         f"Found `{self.input_dir.path}` instead of `{cache_path}`."
                     )
+                prev_input_path = state["input_dir_path"]
                 state["input_dir_path"] = self.input_dir.path
                 logger.warning(
-                    f"Overriding state input_dir_path {state['input_dir_path']} to {self.input_dir.path}, "
+                    f"Overriding state input_dir_path {prev_input_path} to {self.input_dir.path}, "
                     "this may lead to entirely different data loading."
                 )
 
@@ -1721,9 +1809,10 @@ class StreamingDataset(IterableDataset):
                     "The provided `input_dir` path state doesn't match the current one. "
                     f"Found `{self.input_dir.path}` instead of `{state['input_dir_path']}`."
                 )
+            prev_input_path = state["input_dir_path"]
             state["input_dir_path"] = self.input_dir.path
             logger.warning(
-                f"Overriding state input_dir_path {state['input_dir_path']} to {self.input_dir.path}, "
+                f"Overriding state input_dir_path {prev_input_path} to {self.input_dir.path}, "
                 "this may lead to entirely different data loading."
             )
 
@@ -1733,9 +1822,10 @@ class StreamingDataset(IterableDataset):
                     "The provided `input_dir` URL state doesn't match the current one. "
                     f"Found `{self.input_dir.url}` instead of `{state['input_dir_url']}`."
                 )
+            prev_input_url = state["input_dir_url"]
             state["input_dir_url"] = self.input_dir.url
             logger.warning(
-                f"Overriding state input_dir_url {state['input_dir_url']} to {self.input_dir.url}, "
+                f"Overriding state input_dir_url {prev_input_url} to {self.input_dir.url}, "
                 "this may lead to entirely different data loading."
             )
 
@@ -1745,9 +1835,10 @@ class StreamingDataset(IterableDataset):
                     "The provided `seed` state doesn't match the current one. "
                     f"Found `{self.seed}` instead of `{state['seed']}`."
                 )
+            prev_seed = state["seed"]
             state["seed"] = self.seed
             logger.warning(
-                f"Overriding state seed {state['seed']} to {self.seed}, "
+                f"Overriding state seed {prev_seed} to {self.seed}, "
                 "this may lead to repeated or skipped datapoints within an episode."
             )
 
@@ -1773,9 +1864,10 @@ class StreamingDataset(IterableDataset):
                     "The provided `item_shuffle_window` state doesn't match the current one. "
                     f"Found `{self._item_shuffle_window}` instead of `{state['item_shuffle_window']}`."
                 )
+            prev_window = state["item_shuffle_window"]
             state["item_shuffle_window"] = self._item_shuffle_window
             logger.warning(
-                f"Overriding state item_shuffle_window {state['item_shuffle_window']} to {self._item_shuffle_window}, "
+                f"Overriding state item_shuffle_window {prev_window} to {self._item_shuffle_window}, "
                 "this may lead to repeated or skipped datapoints within an episode."
             )
 
@@ -1785,8 +1877,9 @@ class StreamingDataset(IterableDataset):
                     "The provided `drop_last` state doesn't match the current one. "
                     f"Found `{self.drop_last}` instead of `{state['drop_last']}`."
                 )
+            prev_drop_last = state["drop_last"]
             state["drop_last"] = self.drop_last
-            logger.warning(f"Overriding state drop_last {state['drop_last']} to {self.drop_last}.")
+            logger.warning(f"Overriding state drop_last {prev_drop_last} to {self.drop_last}.")
 
         if state["num_samples_yielded"] > len(self):
             raise ValueError(
@@ -1802,37 +1895,7 @@ class StreamingDataset(IterableDataset):
 
     def reset(self) -> None:
         self._close_reader()
-        # undo all the properties associated with original dataset
-        default_properties: dict[str, Any] = {
-            "cache": None,
-            "worker_env": None,
-            "worker_chunks": [],
-            "worker_intervals": [],
-            "current_indexes": [],
-            "upcoming_indexes": deque(),
-            "chunk_index": 0,
-            "worker_next_chunk_index": 0,
-            "num_chunks": None,
-            "global_index": 0,
-            "index": 0,
-            "has_triggered_download": False,
-            "min_items_per_replica": None,
-            "current_epoch": 1,
-            "random_state": None,
-            "shuffler": None,
-            "_state_dict": None,
-            "_precomputed_plan": None,
-            "_thread_shared_reader": None,
-            "_forced_worker_env": None,
-            "_fast_local_ready": False,
-            "_elastic_item_lists": None,
-            "_elastic_drop_first": None,
-            "num_workers": 1,
-            "batch_size": 1,
-        }
-
-        for prop, value in default_properties.items():
-            setattr(self, prop, value)
+        self._backend.reset()
 
 
 def is_integer(value: str) -> bool:

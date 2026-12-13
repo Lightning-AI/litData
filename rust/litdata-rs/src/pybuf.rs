@@ -18,6 +18,7 @@ use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use std::ffi::CStr;
+use std::marker::PhantomData;
 use std::pin::Pin;
 
 /// Native-endian integer buffer element types recognized from PEP 3118 `Py_buffer.format`.
@@ -78,13 +79,14 @@ pub fn ranges_overlap(a_ptr: *const u8, a_len: usize, b_ptr: *const u8, b_len: u
 }
 
 /// Wraps a heap-pinned `ffi::Py_buffer` acquired with `PyBUF_C_CONTIGUOUS | PyBUF_FORMAT` (read-only).
-pub struct ReadOnlyPyBuf {
+pub struct ReadOnlyPyBuf<'py> {
     view: Pin<Box<ffi::Py_buffer>>,
     released: bool,
+    _py: PhantomData<Python<'py>>,
 }
 
-impl ReadOnlyPyBuf {
-    pub fn acquire(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+impl<'py> ReadOnlyPyBuf<'py> {
+    pub fn acquire(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
         let mut view = Box::new(unsafe { std::mem::zeroed::<ffi::Py_buffer>() });
         let rc = unsafe {
             ffi::PyObject_GetBuffer(
@@ -109,6 +111,7 @@ impl ReadOnlyPyBuf {
         Ok(Self {
             view: Pin::from(view),
             released: false,
+            _py: PhantomData,
         })
     }
 
@@ -166,7 +169,7 @@ impl ReadOnlyPyBuf {
     }
 }
 
-impl Drop for ReadOnlyPyBuf {
+impl Drop for ReadOnlyPyBuf<'_> {
     fn drop(&mut self) {
         if !self.released {
             self.released = true;
@@ -178,13 +181,14 @@ impl Drop for ReadOnlyPyBuf {
 }
 
 /// Wraps a heap-pinned `ffi::Py_buffer` acquired with `PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT`.
-pub struct WritablePyBuf {
+pub struct WritablePyBuf<'py> {
     view: Pin<Box<ffi::Py_buffer>>,
     released: bool,
+    _py: PhantomData<Python<'py>>,
 }
 
-impl WritablePyBuf {
-    pub fn acquire(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+impl<'py> WritablePyBuf<'py> {
+    pub fn acquire(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
         let mut view = Box::new(unsafe { std::mem::zeroed::<ffi::Py_buffer>() });
         let rc = unsafe {
             ffi::PyObject_GetBuffer(
@@ -215,6 +219,7 @@ impl WritablePyBuf {
         Ok(Self {
             view: Pin::from(view),
             released: false,
+            _py: PhantomData,
         })
     }
 
@@ -259,7 +264,7 @@ impl WritablePyBuf {
     }
 }
 
-impl Drop for WritablePyBuf {
+impl Drop for WritablePyBuf<'_> {
     fn drop(&mut self) {
         if !self.released {
             self.released = true;

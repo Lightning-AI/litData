@@ -1,4 +1,4 @@
-//! `_litdata_rs`: Optional GIL-free Rust acceleration layer for `Lightning-AI/litData`.
+//! `litdata._litdata_rs`: GIL-free Rust storage and acceleration engine bundled in `Lightning-AI/litdata`.
 //!
 //! Exports:
 //! - Component #1 (`chunk_reader`): `ChunkReader`, `read_tokens_batch_into`, `read_tokens_batch`,
@@ -11,9 +11,11 @@
 pub mod chunk_reader;
 pub mod ingest;
 pub mod lanes;
+pub mod ldv2;
 pub mod packer;
 #[cfg(feature = "python")]
 mod pybuf;
+pub mod serializers;
 
 #[cfg(feature = "python")]
 mod py_module {
@@ -27,7 +29,7 @@ mod py_module {
 
     #[pyfunction]
     fn rayon_num_threads() -> usize {
-        rayon::current_num_threads()
+        crate::ldv2::ldv2_rayon_pool().current_num_threads()
     }
 
     #[pymodule(name = "_litdata_rs", gil_used = false)]
@@ -90,6 +92,12 @@ mod py_module {
             ingest::py_bindings::read_tar_entries_parallel,
             m
         )?)?;
+
+        // LDV2 Storage Engine (Contracts 1, 2, 3)
+        ldv2::py_bindings::register_ldv2_module(m)?;
+
+        // High-ROI Rust Serializer Accelerations
+        serializers::py_bindings::register_serializers_module(m)?;
 
         Ok(())
     }

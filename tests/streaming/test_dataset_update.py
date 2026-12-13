@@ -199,6 +199,7 @@ def test_optimize_writes_keys_store(tmpdir):
         num_workers=2,
         reorder_files=False,
         key_fn=_key_fn,
+        format="v1",
     )
 
     keys_file = shard_path(out, 0)

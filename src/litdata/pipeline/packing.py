@@ -137,6 +137,42 @@ class _OpenBin:
         )
 
 
+def _unpack_rust_batch(
+    raw: Mapping[str, Any],
+    *,
+    include_source_ids: bool = False,
+    readonly: bool = False,
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, Any, Any, Any]:
+    """Unpack contiguous NumPy views from ``RustSequencePacker.push_batch()``."""
+    n_out = int(raw["num_emitted"])
+    sl = int(raw["seq_len"])
+    input_ids = np.frombuffer(raw["input_ids_buf"], dtype=np.int64).reshape(n_out, sl)
+    position_ids = np.frombuffer(raw["position_ids_buf"], dtype=np.int64).reshape(n_out, sl)
+    attention_mask = np.frombuffer(raw["attention_mask_buf"], dtype=np.bool_).reshape(n_out, sl)
+    out_source_ids = (
+        np.frombuffer(raw["source_ids_buf"], dtype=np.int64).reshape(n_out, sl) if include_source_ids else None
+    )
+    cu_flat = np.frombuffer(raw["cu_seqlens_buf"], dtype=np.int32)
+    if readonly:
+        input_ids.flags.writeable = False
+        position_ids.flags.writeable = False
+        attention_mask.flags.writeable = False
+        cu_flat.flags.writeable = False
+        if out_source_ids is not None:
+            out_source_ids.flags.writeable = False
+    return (
+        n_out,
+        input_ids,
+        position_ids,
+        attention_mask,
+        out_source_ids,
+        cu_flat,
+        raw["cu_seqlens_lens"],
+        raw["num_docs"],
+        raw["component_weights"],
+    )
+
+
 def _to_int64_1d(raw: Any) -> np.ndarray:
     """Convert a 1D numpy array, torch.Tensor (CPU/CUDA), or integer sequence to contiguous int64."""
     if isinstance(raw, np.ndarray):
@@ -366,16 +402,18 @@ class SequencePacker:
             lids = _to_int64_1d(lane_ids) if lane_ids is not None else None
 
             raw = self._rust.push_batch(tokens_concat, doc_offsets, source_ids=sids, lane_ids=lids)
-            n_out = int(raw["num_emitted"])
-            sl = int(raw["seq_len"])
-            input_ids = np.frombuffer(raw["input_ids_buf"], dtype=np.int64).reshape(n_out, sl)
-            position_ids = np.frombuffer(raw["position_ids_buf"], dtype=np.int64).reshape(n_out, sl)
-            attention_mask = np.frombuffer(raw["attention_mask_buf"], dtype=np.bool_).reshape(n_out, sl)
-            out_source_ids = np.frombuffer(raw["source_ids_buf"], dtype=np.int64).reshape(n_out, sl)
-            cu_flat = np.frombuffer(raw["cu_seqlens_buf"], dtype=np.int32)
-            cu_lens = raw["cu_seqlens_lens"]
-            num_docs_list = raw["num_docs"]
-            weights_list = raw["component_weights"]
+            (
+                n_out,
+                input_ids,
+                position_ids,
+                attention_mask,
+                out_source_ids,
+                cu_flat,
+                cu_lens,
+                num_docs_list,
+                weights_list,
+            ) = _unpack_rust_batch(raw, include_source_ids=True, readonly=False)
+            assert out_source_ids is not None
 
             if return_contiguous:
                 cu_list: list[np.ndarray] = []
@@ -826,6 +864,112 @@ class PackOp(Operator):
         if self.strategy == "wrap":
             return self._process_wrap(record, tokens, domain)
         return self._process_bin_fit(record, tokens, domain)
+
+    def process_batch(self, records: Sequence[PipelineRecord]) -> list[PipelineRecord]:
+        """Vectorized batch packing path via GIL-free ``RustSequencePacker.push_batch``."""
+        if not records:
+            return []
+        if self._rust_packer is None or len(records) == 1:
+            out: list[PipelineRecord] = []
+            for rec in records:
+                out.extend(self.process(rec))
+            return out
+
+        tok_arrays: list[np.ndarray] = []
+        sids: list[int] = []
+        lids: list[int] = []
+        tags: list[int] = []
+        total_tok = 0
+        for rec in records:
+            toks = _extract_token_array(rec.payload, self.field)
+            if len(toks) == 0:
+                continue
+            arr = np.ascontiguousarray(toks, dtype=np.int64)
+            tag = self._rust_tag_seq
+            self._rust_tag_seq += 1
+            self._rust_records[tag] = rec
+            tok_arrays.append(arr)
+            sids.append(int(rec.source_id))
+            lids.append(int(rec.lane_id))
+            tags.append(tag)
+            total_tok += int(arr.size)
+
+        if not tok_arrays:
+            return []
+
+        offsets = np.empty(len(tok_arrays) + 1, dtype=np.int64)
+        offsets[0] = 0
+        pos = 0
+        for i, arr in enumerate(tok_arrays):
+            pos += int(arr.size)
+            offsets[i + 1] = pos
+        tokens_concat = np.concatenate(tok_arrays) if total_tok > 0 else np.empty(0, dtype=np.int64)
+        raw = self._rust_packer.push_batch(
+            tokens_concat,
+            offsets,
+            source_ids=np.asarray(sids, dtype=np.int64),
+            lane_ids=np.asarray(lids, dtype=np.int64),
+            tags=np.asarray(tags, dtype=np.uint64),
+        )
+
+        n_out = int(raw["num_emitted"])
+        pruned_active: set[int] | None = None
+        if len(self._rust_records) > max(256, self.num_bins * 8):
+            pruned_active = set(self._rust_packer.active_tags())
+            keep = set(pruned_active)
+            if n_out > 0:
+                keep.update(int(t) for t in raw["last_tags"])
+            self._rust_records = {k: v for k, v in self._rust_records.items() if k in keep}
+        if n_out == 0:
+            return []
+        (
+            n_out,
+            input_ids,
+            position_ids,
+            attention_mask,
+            _out_source_ids,
+            cu_flat,
+            cu_lens,
+            num_docs_list,
+            weights_list,
+        ) = _unpack_rust_batch(raw, include_source_ids=False, readonly=True)
+        last_tags = raw["last_tags"]
+        out_lanes = raw["lane_ids"]
+
+        emitted: list[PipelineRecord] = []
+        cu_pos = 0
+        for i in range(n_out):
+            cl = int(cu_lens[i])
+            tag = int(last_tags[i])
+            last = self._rust_records.get(tag)
+            assert last is not None, f"Missing record metadata for packer tag {tag}"
+            payload = {
+                "input_ids": input_ids[i],
+                "position_ids": position_ids[i],
+                "cu_seqlens": cu_flat[cu_pos : cu_pos + cl],
+                "attention_mask": attention_mask[i],
+                "num_docs": int(num_docs_list[i]),
+            }
+            cu_pos += cl
+            emitted.append(
+                PipelineRecord(
+                    payload=payload,
+                    lane_id=int(out_lanes[i]),
+                    seq_id=last.seq_id,
+                    source_id=last.source_id,
+                    source_name=last.source_name,
+                    chunk_id=last.chunk_id,
+                    item_id=last.item_id,
+                    component_weights=dict(weights_list[i]),
+                    source_cursor_after=last.source_cursor_after,
+                )
+            )
+        if pruned_active is not None:
+            for t in last_tags:
+                ti = int(t)
+                if ti not in pruned_active:
+                    self._rust_records.pop(ti, None)
+        return emitted
 
     def _flush_lane(self, lane_id: int, *, is_lane_end: bool) -> list[PipelineRecord]:
         if self._rust_packer is not None:

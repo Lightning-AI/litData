@@ -11,10 +11,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from litdata.cli.parser import parse_args
+import sys
 
 
 def app() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "repo":
+        from litdata.ldv2 import cli as ldv2_cli
+
+        raw = sys.argv[2:]
+        if not raw or raw[0] in ("-h", "--help"):
+            ldv2_cli.build_parser().print_help()
+            return
+        rc = ldv2_cli.main(raw)
+        if rc != 0:
+            raise SystemExit(rc)
+        return
+
+    from litdata.cli.parser import parse_args
+
     args, parser = parse_args()
 
     if hasattr(args, "func"):

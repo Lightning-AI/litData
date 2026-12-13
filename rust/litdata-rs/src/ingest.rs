@@ -224,26 +224,29 @@ pub fn build_framed_zstd_chunk_bytes(
         logical.push(cur as u32);
     }
 
-    // Compress all frames in parallel via Rayon!
-    let compressed_frames: Result<Vec<CompressedFrame>, String> = (0..n_frames)
-        .into_par_iter()
-        .map(|fi| {
-            let first = fi * k;
-            let end = (first + k).min(n);
-            let n_items = end - first;
-            let uncomp_len = (logical[end] - logical[first]) as usize;
-            if uncomp_len == 0 {
-                return Err(format!("LDFZ01 frame {fi} has 0 uncompressed bytes"));
-            }
-            let mut raw = Vec::with_capacity(uncomp_len);
-            for it in &items[first..end] {
-                raw.extend_from_slice(it);
-            }
-            let comp = zstd::bulk::compress(&raw, zstd_level)
-                .map_err(|e| format!("zstd compress frame {fi} failed: {e}"))?;
-            Ok((first as u32, n_items as u32, uncomp_len as u32, comp))
-        })
-        .collect();
+    // Compress all frames in parallel via the fork-safe Rayon pool!
+    let compressed_frames: Result<Vec<CompressedFrame>, String> = crate::ldv2::ldv2_rayon_pool()
+        .install(|| {
+            (0..n_frames)
+                .into_par_iter()
+                .map(|fi| {
+                    let first = fi * k;
+                    let end = (first + k).min(n);
+                    let n_items = end - first;
+                    let uncomp_len = (logical[end] - logical[first]) as usize;
+                    if uncomp_len == 0 {
+                        return Err(format!("LDFZ01 frame {fi} has 0 uncompressed bytes"));
+                    }
+                    let mut raw = Vec::with_capacity(uncomp_len);
+                    for it in &items[first..end] {
+                        raw.extend_from_slice(it);
+                    }
+                    let comp = crate::ldv2::codecs::zstd_compress_tls(&raw, zstd_level)
+                        .map_err(|e| format!("zstd compress frame {fi} failed: {e}"))?;
+                    Ok((first as u32, n_items as u32, uncomp_len as u32, comp))
+                })
+                .collect()
+        });
     let compressed_frames = compressed_frames?;
 
     let offsets_bytes = n
@@ -499,7 +502,9 @@ impl StreamingChunkWriter {
         } else {
             u32::MAX as usize
         };
-        let wave_chunks = rayon::current_num_threads().clamp(4, MAX_WAVE_CHUNKS);
+        let wave_chunks = crate::ldv2::ldv2_rayon_pool()
+            .current_num_threads()
+            .clamp(4, MAX_WAVE_CHUNKS);
         Ok(Self {
             output_dir: PathBuf::from(output_dir),
             hard_max_bytes,
@@ -568,61 +573,63 @@ impl StreamingChunkWriter {
         let zstd_level = self.zstd_level;
         let compression_batch_size = self.compression_batch_size;
 
-        let wave_staged: Vec<StagedResult> = groups
-            .into_par_iter()
-            .enumerate()
-            .map(|(offset, items)| {
-                let chunk_idx = base_idx + offset;
-                let num_items = items.len();
-                let filename = format!("chunk-{rank}-{chunk_idx}.bin");
-                let final_path = out_dir.join(&filename);
-                let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-                let tmp_path = out_dir.join(format!(".{filename}.{pid}.{nonce}.tmp"));
+        let wave_staged: Vec<StagedResult> = crate::ldv2::ldv2_rayon_pool().install(|| {
+            groups
+                .into_par_iter()
+                .enumerate()
+                .map(|(offset, items)| {
+                    let chunk_idx = base_idx + offset;
+                    let num_items = items.len();
+                    let filename = format!("chunk-{rank}-{chunk_idx}.bin");
+                    let final_path = out_dir.join(&filename);
+                    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+                    let tmp_path = out_dir.join(format!(".{filename}.{pid}.{nonce}.tmp"));
 
-                let write_res = (|| -> Result<usize, String> {
-                    match zstd_level {
-                        Some(level) => {
-                            let raw_chunk = build_framed_zstd_chunk_bytes(
-                                &items,
-                                compression_batch_size,
-                                level,
-                            )?;
-                            drop(items);
-                            let mut file = File::create(&tmp_path)
-                                .map_err(|e| format!("create {tmp_path:?}: {e}"))?;
-                            file.write_all(&raw_chunk)
-                                .map_err(|e| format!("write {tmp_path:?}: {e}"))?;
-                            file.flush()
-                                .map_err(|e| format!("flush {tmp_path:?}: {e}"))?;
-                            Ok(raw_chunk.len())
+                    let write_res = (|| -> Result<usize, String> {
+                        match zstd_level {
+                            Some(level) => {
+                                let raw_chunk = build_framed_zstd_chunk_bytes(
+                                    &items,
+                                    compression_batch_size,
+                                    level,
+                                )?;
+                                drop(items);
+                                let mut file = File::create(&tmp_path)
+                                    .map_err(|e| format!("create {tmp_path:?}: {e}"))?;
+                                file.write_all(&raw_chunk)
+                                    .map_err(|e| format!("write {tmp_path:?}: {e}"))?;
+                                file.flush()
+                                    .map_err(|e| format!("flush {tmp_path:?}: {e}"))?;
+                                Ok(raw_chunk.len())
+                            }
+                            None => {
+                                let file = File::create(&tmp_path)
+                                    .map_err(|e| format!("create {tmp_path:?}: {e}"))?;
+                                let total_bytes = write_classic_chunk_to_file(&items, file)?;
+                                drop(items);
+                                Ok(total_bytes)
+                            }
                         }
-                        None => {
-                            let file = File::create(&tmp_path)
-                                .map_err(|e| format!("create {tmp_path:?}: {e}"))?;
-                            let total_bytes = write_classic_chunk_to_file(&items, file)?;
-                            drop(items);
-                            Ok(total_bytes)
+                    })();
+                    match write_res {
+                        Err(err) => {
+                            let _ = fs::remove_file(&tmp_path);
+                            Err((None, err))
                         }
+                        Ok(chunk_bytes) => Ok((
+                            tmp_path,
+                            final_path,
+                            ChunkMeta {
+                                filename,
+                                chunk_size: num_items,
+                                chunk_bytes,
+                                dim: None,
+                            },
+                        )),
                     }
-                })();
-                match write_res {
-                    Err(err) => {
-                        let _ = fs::remove_file(&tmp_path);
-                        Err((None, err))
-                    }
-                    Ok(chunk_bytes) => Ok((
-                        tmp_path,
-                        final_path,
-                        ChunkMeta {
-                            filename,
-                            chunk_size: num_items,
-                            chunk_bytes,
-                            dim: None,
-                        },
-                    )),
-                }
-            })
-            .collect();
+                })
+                .collect()
+        });
 
         let mut first_err: Option<String> = None;
         for res in wave_staged {
@@ -665,7 +672,7 @@ impl StreamingChunkWriter {
         let mut metas = Vec::with_capacity(staged.len());
         let mut iter = staged.into_iter();
         while let Some((tmp_path, final_path, meta)) = iter.next() {
-            if let Err(e) = fs::rename(&tmp_path, &final_path) {
+            if let Err(e) = crate::ldv2::cache::atomic_rename_replace(&tmp_path, &final_path) {
                 let _ = fs::remove_file(&tmp_path);
                 for (rem_tmp, _, _) in iter {
                     let _ = fs::remove_file(rem_tmp);
@@ -779,17 +786,20 @@ pub fn write_chunks_from_tar_impl(
                 writer.push_item(encoded)
             })?;
         } else {
-            // Read small/medium tar shards in parallel across Rayon threads (deterministic order preserved).
-            let per_tar: Result<Vec<Vec<Vec<u8>>>, String> = wave_slice
-                .par_iter()
-                .map(|tp| {
-                    let entries = read_tar_entries(tp)?;
-                    entries
-                        .into_iter()
-                        .map(|(k, v)| encode_item(schema, &k, &v))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .collect();
+            // Read small/medium tar shards in parallel across the fork-safe Rayon pool (deterministic order preserved).
+            let per_tar: Result<Vec<Vec<Vec<u8>>>, String> = crate::ldv2::ldv2_rayon_pool()
+                .install(|| {
+                    wave_slice
+                        .par_iter()
+                        .map(|tp| {
+                            let entries = read_tar_entries(tp)?;
+                            entries
+                                .into_iter()
+                                .map(|(k, v)| encode_item(schema, &k, &v))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .collect()
+                });
             for tar_items in per_tar? {
                 for item in tar_items {
                     writer.push_item(item)?;
@@ -859,21 +869,23 @@ pub fn write_chunks_from_files_impl(
         // Read and encode this bounded wave of files in parallel via Rayon (deterministic order preserved!).
         let wave_paths = &file_paths[pos..wave_end];
         let wave_keys = keys.map(|ks| &ks[pos..wave_end]);
-        let encoded: Result<Vec<Vec<u8>>, String> = wave_paths
-            .par_iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let payload = fs::read(p).map_err(|e| format!("read {p}: {e}"))?;
-                let key = match wave_keys {
-                    Some(ks) => ks[i].as_str(),
-                    None => Path::new(p)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(p.as_str()),
-                };
-                encode_item(schema, key, &payload)
-            })
-            .collect();
+        let encoded: Result<Vec<Vec<u8>>, String> = crate::ldv2::ldv2_rayon_pool().install(|| {
+            wave_paths
+                .par_iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let payload = fs::read(p).map_err(|e| format!("read {p}: {e}"))?;
+                    let key = match wave_keys {
+                        Some(ks) => ks[i].as_str(),
+                        None => Path::new(p)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(p.as_str()),
+                    };
+                    encode_item(schema, key, &payload)
+                })
+                .collect()
+        });
 
         let items = encoded?;
         let wave_count = items.len().max(1) as u64;
@@ -1054,10 +1066,13 @@ pub mod py_bindings {
     ) -> PyResult<Bound<'py, PyList>> {
         let entries = py
             .detach(move || -> Result<TarEntryList, String> {
-                let per_tar: Result<Vec<TarEntryList>, String> = tar_paths
-                    .par_iter()
-                    .map(|tp| read_tar_entries(tp))
-                    .collect();
+                let per_tar: Result<Vec<TarEntryList>, String> = crate::ldv2::ldv2_rayon_pool()
+                    .install(|| {
+                        tar_paths
+                            .par_iter()
+                            .map(|tp| read_tar_entries(tp))
+                            .collect()
+                    });
                 Ok(per_tar?.into_iter().flatten().collect())
             })
             .map_err(PyRuntimeError::new_err)?;

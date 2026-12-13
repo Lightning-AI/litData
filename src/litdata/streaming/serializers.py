@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from litdata._rust import get_rust_module as _get_rust_module
 from litdata.constants import (
     _AV_AVAILABLE,
     _NIBABEL_AVAILABLE,
@@ -157,7 +158,7 @@ class PILSerializer(Serializer):
         width, height, mode_size = np.frombuffer(data[:idx], np.uint32)
         idx2 = idx + mode_size
         mode = bytes(data[idx:idx2]).decode("utf-8")
-        size = width, height
+        size = int(width), int(height)
         raw = data[idx2:]
         return Image.frombytes(mode, size, raw)  # pyright: ignore
 
@@ -321,6 +322,22 @@ class JPEGArraySerializer(Serializer):
         if len(data) < 4:
             raise ValueError("Input data is too short to contain valid list of images")
 
+        rs = _get_rust_module()
+        if rs is not None and hasattr(rs, "decode_jpeg_array_chw"):
+            try:
+                decoded = rs.decode_jpeg_array_chw(data)
+                return [torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w) for buf, h, w in decoded]
+            except ValueError as exc:
+                msg = str(exc)
+                if (
+                    "Input data is too short" in msg
+                    or "Number of images" in msg
+                    or "Data is too short" in msg
+                    or "truncated" in msg
+                ):
+                    raise
+                # Fall back below if any embedded entry is a non-JPEG format (e.g. PNG/WebP).
+
         # Extract number of images from the first 4 bytes
         n_images = np.frombuffer(data[:4], dtype=np.uint32)[0]
 
@@ -412,6 +429,10 @@ class TensorSerializer(Serializer):
         dtype_indice = self._dtype_to_indices[item.dtype]
 
         numpy_item = item.numpy(force=True)
+        rs = _get_rust_module()
+        if rs is not None and hasattr(rs, "pack_tensor_header"):
+            raw_view = np.ascontiguousarray(numpy_item).view(np.uint8).reshape(-1)
+            return rs.pack_tensor_header(dtype_indice, list(numpy_item.shape), raw_view), None
         rank = len(numpy_item.shape)
         shape_format = f">{rank}I"
         header_bytes = self._header_struct.pack(dtype_indice, rank)
@@ -421,11 +442,17 @@ class TensorSerializer(Serializer):
 
     def deserialize(self, data: bytes) -> torch.Tensor:
         buffer_view = memoryview(data)
-        dtype_indice, rank = self._header_struct.unpack_from(buffer_view, 0)
-        dtype = _TORCH_DTYPES_MAPPING[dtype_indice]
-        header_size = self._header_struct.size
-        shape = struct.unpack_from(f">{rank}I", buffer_view, header_size)
-        data_start_offset = header_size + (rank * 4)
+        rs = _get_rust_module()
+        if rs is not None and hasattr(rs, "parse_tensor_header"):
+            dtype_indice, shape_list, data_start_offset = rs.parse_tensor_header(buffer_view)
+            dtype = _TORCH_DTYPES_MAPPING[dtype_indice]
+            shape = tuple(shape_list)
+        else:
+            dtype_indice, rank = self._header_struct.unpack_from(buffer_view, 0)
+            dtype = _TORCH_DTYPES_MAPPING[dtype_indice]
+            header_size = self._header_struct.size
+            shape = struct.unpack_from(f">{rank}I", buffer_view, header_size)
+            data_start_offset = header_size + (rank * 4)
         if data_start_offset < len(buffer_view):
             tensor_1d = torch.frombuffer(buffer_view[data_start_offset:], dtype=dtype)
             return tensor_1d.reshape(shape)
@@ -483,6 +510,10 @@ class NumpySerializer(Serializer):
 
     def serialize(self, item: np.ndarray) -> tuple[bytes, str | None]:
         dtype_indice = self._dtype_to_indices[item.dtype]
+        rs = _get_rust_module()
+        if rs is not None and hasattr(rs, "pack_numpy_header"):
+            raw_view = np.ascontiguousarray(item).view(np.uint8).reshape(-1)
+            return rs.pack_numpy_header(dtype_indice, list(item.shape), raw_view), None
         data = [np.uint32(dtype_indice).tobytes()]
         data.append(np.uint32(len(item.shape)).tobytes())
         for dim in item.shape:
@@ -491,17 +522,25 @@ class NumpySerializer(Serializer):
         return b"".join(data), None
 
     def deserialize(self, data: bytes) -> np.ndarray:
-        dtype_indice = np.frombuffer(data[0:4], np.uint32).item()
+        rs = _get_rust_module()
+        if rs is not None and hasattr(rs, "parse_numpy_header"):
+            dtype_indice, shape, data_start = rs.parse_numpy_header(data)
+            dtype = _NUMPY_DTYPES_MAPPING[dtype_indice]
+            tensor = np.frombuffer(memoryview(data)[data_start:], dtype=dtype).copy()
+            shape_tuple = tuple(shape)
+            return tensor if tensor.shape == shape_tuple else np.reshape(tensor, shape_tuple)
+        mv = memoryview(data)
+        dtype_indice = np.frombuffer(mv[0:4], np.uint32).item()
         dtype = _NUMPY_DTYPES_MAPPING[dtype_indice]
-        shape_size = np.frombuffer(data[4:8], np.uint32).item()
+        shape_size = np.frombuffer(mv[4:8], np.uint32).item()
         shape = []
         # deserialize the shape header
         # Note: The start position of the shape value: 8 (dtype + shape length) + 4 * shape_idx
         for shape_idx in range(shape_size):
-            shape.append(np.frombuffer(data[8 + 4 * shape_idx : 8 + 4 * (shape_idx + 1)], np.uint32).item())
+            shape.append(np.frombuffer(mv[8 + 4 * shape_idx : 8 + 4 * (shape_idx + 1)], np.uint32).item())
 
         # deserialize the numpy array bytes
-        tensor = np.frombuffer(data[8 + 4 * shape_size : len(data)], dtype=dtype).copy()
+        tensor = np.frombuffer(mv[8 + 4 * shape_size :], dtype=dtype).copy()
         if tensor.shape == shape:
             return tensor
         return np.reshape(tensor, shape)
@@ -681,17 +720,20 @@ class GraphSerializer(_PickleBackedSerializer):
             names = [f"t{index}" for index in range(len(paths))]
         meta = {"_cls": cls, "_tree": tree, "_paths": paths, "_fields": names}
 
-        parts = [_GRAPH_MAGIC, struct.pack(">B", _GRAPH_VERSION)]
-        fields: list[tuple[bytes, int, bytes]] = []
+        fields: list[tuple[str, int, bytes]] = []
         for name, path in zip(names, paths):
             tensor = _coerce_torch_tensor(tensor_map[path]).cpu().contiguous()
             payload, _ = self._tensor.serialize(tensor)
-            fields.append((name.encode("utf-8"), _GRAPH_KIND_TENSOR, payload))
-        fields.append((_GRAPH_META_KEY.encode("utf-8"), _GRAPH_KIND_PICKLE, pickle.dumps(meta)))
+            fields.append((name, _GRAPH_KIND_TENSOR, payload))
+        fields.append((_GRAPH_META_KEY, _GRAPH_KIND_PICKLE, pickle.dumps(meta)))
+        rs = _get_rust_module()
+        if rs is not None and hasattr(rs, "graph_pack_v3"):
+            return rs.graph_pack_v3(fields), "graph"
         if len(fields) > 65535:
             raise ValueError("graph pack exceeds 65535 fields")
-        parts.append(struct.pack(">H", len(fields)))
-        for name_b, kind, payload in fields:
+        parts = [_GRAPH_MAGIC, struct.pack(">B", _GRAPH_VERSION), struct.pack(">H", len(fields))]
+        for name, kind, payload in fields:
+            name_b = name.encode("utf-8")
             if len(name_b) > 65535:
                 raise ValueError("graph field name exceeds 65535 bytes")
             parts.append(struct.pack(">H", len(name_b)))
@@ -706,6 +748,15 @@ class GraphSerializer(_PickleBackedSerializer):
         if self._pickle_fallback or bytes(view[: len(_GRAPH_MAGIC)]) != _GRAPH_MAGIC:
             loaded = self._load_pickle(view)
             return loaded if isinstance(loaded, Graph) else Graph(data=loaded)
+        rs = _get_rust_module()
+        if rs is not None and hasattr(rs, "graph_unpack"):
+            rs_values: dict[str, Any] = {}
+            for name, kind, payload in rs.graph_unpack(view):
+                if kind == _GRAPH_KIND_PICKLE or name == _GRAPH_META_KEY:
+                    rs_values.update(self._load_pickle(payload))
+                else:
+                    rs_values[name] = self._tensor.deserialize(payload)
+            return _reconstruct_graph(rs_values)
         offset = len(_GRAPH_MAGIC)
         version = view[offset]
         offset += 1
@@ -803,10 +854,17 @@ try:
     import orjson as _orjson
 
     def _json_dumps(value: Any) -> bytes:
-        return _orjson.dumps(value)
+        try:
+            return _orjson.dumps(value)
+        except TypeError:
+            # orjson rejects Python ints outside 64-bit range; fall back to stdlib json.
+            return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
     def _json_loads(data: bytes | bytearray | memoryview) -> Any:
-        return _orjson.loads(data)
+        try:
+            return _orjson.loads(data)
+        except ValueError:
+            return json.loads(bytes(data) if isinstance(data, memoryview) else data)
 
 except ImportError:
 
@@ -857,6 +915,15 @@ def _enc_utf8(text: str) -> bytes:
 
 def _nested_dumps(value: Any) -> bytes:
     """Encode a list/dict. Homogeneous str/int/float lists and records avoid JSON."""
+    rs = _get_rust_module()
+    if rs is not None and hasattr(rs, "nested_dumps"):
+        with suppress(ValueError, TypeError):
+            return rs.nested_dumps(value)
+    return _nested_dumps_py(value)
+
+
+def _nested_dumps_py(value: Any) -> bytes:
+    """Pure-Python fallback for `_nested_dumps`."""
     if value is None:
         return bytes([_NEST_NONE])
     if isinstance(value, bool):
@@ -873,7 +940,7 @@ def _nested_dumps(value: Any) -> bytes:
             if not isinstance(key, str):
                 return _enc_json(value)
             parts.append(_enc_utf8(key))
-            parts.append(_nested_dumps(item))
+            parts.append(_nested_dumps_py(item))
         return b"".join(parts)
     if not isinstance(value, list):
         return _enc_json(value)
@@ -934,14 +1001,27 @@ def _read_utf8(raw: bytes | bytearray, offset: int) -> tuple[str, int]:
 
 
 def _nested_loads(data: bytes | bytearray | memoryview) -> Any:
+    rs = _get_rust_module()
+    if rs is not None and hasattr(rs, "nested_loads"):
+        with suppress(ValueError, TypeError):
+            return rs.nested_loads(data)
     raw = data if isinstance(data, (bytes, bytearray)) else _as_bytes(data)
     if not raw:
         return _json_loads(raw)
     tag = raw[0]
     if tag > 0x20:
         return _json_loads(raw)
-    value, _ = _nested_loads_at(raw, 0)
-    return value
+    # Disambiguate legacy JSON starting with `\t` (0x09 == _NEST_F64) whose body is 8-byte JSON (e.g. `{"a": 1}`)
+    if tag == _NEST_F64 and len(raw) == 9 and raw[1] in (0x7B, 0x5B, 0x22):
+        with suppress(Exception):
+            return _json_loads(raw)
+    try:
+        value, end_off = _nested_loads_at(raw, 0)
+        if end_off == len(raw):
+            return value
+    except (ValueError, IndexError, struct.error, UnicodeDecodeError):
+        pass
+    return _json_loads(raw)
 
 
 def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
@@ -982,7 +1062,10 @@ def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
     if tag == _NEST_F64:
         return _F64.unpack_from(raw, offset + 1)[0], offset + 9
     if tag == _NEST_BOOL:
-        return bool(raw[offset + 1]), offset + 2
+        b = raw[offset + 1]
+        if b > 1:
+            raise ValueError(f"Invalid bool payload byte {b}")
+        return bool(b), offset + 2
     if tag == _NEST_NONE:
         return None, offset + 1
     if tag == _NEST_DICT:
@@ -1356,6 +1439,9 @@ def _estimate_jpeg_quality(data: bytes) -> int | None:
 
     Returns ``None`` when the file is not JPEG or has no DQT (fail closed: keep bytes).
     """
+    rs = _get_rust_module()
+    if rs is not None and hasattr(rs, "estimate_jpeg_quality"):
+        return rs.estimate_jpeg_quality(data)
     table = _jpeg_luma_qtable(data)
     if table is None or len(table) != 64:
         return None
@@ -1413,6 +1499,9 @@ def _save_pil(image: Any, fmt: str, quality: int | None = None, mode: str | None
 
 def _jpeg_has_exif_app1(data: bytes) -> bool:
     """Cheap JPEG scan: EXIF lives in an APP1 marker. Avoid PIL on the ImageNet hot path."""
+    rs = _get_rust_module()
+    if rs is not None and hasattr(rs, "jpeg_has_exif_app1"):
+        return bool(rs.jpeg_has_exif_app1(data))
     if len(data) < 4 or data[:2] != b"\xff\xd8":
         return False
     idx = 2
@@ -1434,22 +1523,63 @@ def _jpeg_has_exif_app1(data: bytes) -> bool:
     return False
 
 
+_TV_IO_FUNCS: tuple[Any, Any, Any] | None = None
+_TV_IO_CHECKED: bool = False
+
+
+def _get_torchvision_io() -> tuple[Any, Any, Any] | None:
+    global _TV_IO_FUNCS, _TV_IO_CHECKED
+    if not _TV_IO_CHECKED:
+        try:
+            from torchvision.io import ImageReadMode, decode_image, decode_jpeg
+
+            _TV_IO_FUNCS = (ImageReadMode, decode_image, decode_jpeg)
+        except ImportError:
+            _TV_IO_FUNCS = None
+        _TV_IO_CHECKED = True
+    return _TV_IO_FUNCS
+
+
 def _decode_image_tensor(data: bytes) -> torch.Tensor:
     """Decode image bytes to an RGB CHW tensor. Apply EXIF orientation when a JPEG APP1 Exif marker is present."""
-    if _PIL_AVAILABLE and _jpeg_has_exif_app1(data):
-        from PIL import Image as PILImage
-        from PIL import ImageOps
+    has_exif = _jpeg_has_exif_app1(data)
+    rs = _get_rust_module()
+    if has_exif:
+        if rs is not None and hasattr(rs, "decode_jpeg_chw"):
+            with suppress(ValueError, TypeError):
+                buf, h, w = rs.decode_jpeg_chw(data)
+                return torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w)
+        if _PIL_AVAILABLE:
+            from PIL import Image as PILImage
+            from PIL import ImageOps
 
-        image = PILImage.open(io.BytesIO(data))
-        image.load()
-        image = ImageOps.exif_transpose(image)
-        return torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
+            image = PILImage.open(io.BytesIO(data))
+            image.load()
+            image = ImageOps.exif_transpose(image)
+            return torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
 
-    from torchvision.io import ImageReadMode, decode_image, decode_jpeg
+    tv_io = _get_torchvision_io()
+    if tv_io is None:
+        if rs is not None and hasattr(rs, "decode_jpeg_chw"):
+            with suppress(ValueError, TypeError):
+                buf, h, w = rs.decode_jpeg_chw(data)
+                return torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w)
+        if _PIL_AVAILABLE:
+            from PIL import Image as PILImage
 
+            image = PILImage.open(io.BytesIO(data))
+            image.load()
+            return torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
+        raise ImportError("torchvision.io is required to decode image bytes without Rust or PIL")
+
+    ImageReadMode, decode_image, decode_jpeg = tv_io
     array = torch.frombuffer(data, dtype=torch.uint8)
     with suppress(RuntimeError):
         return decode_jpeg(array, mode=ImageReadMode.RGB)
+    if rs is not None and hasattr(rs, "decode_jpeg_chw"):
+        with suppress(ValueError, TypeError):
+            buf, h, w = rs.decode_jpeg_chw(data)
+            return torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w)
     return decode_image(array, mode=ImageReadMode.RGB)
 
 
