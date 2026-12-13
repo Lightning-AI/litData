@@ -55,22 +55,33 @@ pub(crate) fn run_in_pool<R: Send>(
     max_workers: Option<usize>,
     f: impl FnOnce() -> R + Send,
 ) -> Ldv2Result<R> {
+    let default_pool = ldv2_rayon_pool();
     match max_workers {
         Some(1) => Ok(f()),
         Some(n) if n > 1 => {
-            let default_pool = ldv2_rayon_pool();
-            if n == default_pool.current_num_threads() {
-                Ok(default_pool.install(f))
+            let clamped = n.clamp(1, 64);
+            if clamped >= default_pool.current_num_threads() {
+                if rayon::current_thread_index().is_some() {
+                    Ok(f())
+                } else {
+                    Ok(default_pool.install(f))
+                }
             } else {
                 let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(n.clamp(1, 64))
+                    .num_threads(clamped)
                     .thread_name(|i| format!("ldv2-crud-{i}"))
                     .build()
                     .map_err(|e| Ldv2Error::Io(format!("crud rayon pool init failed: {e}")))?;
                 Ok(pool.install(f))
             }
         }
-        _ => Ok(ldv2_rayon_pool().install(f)),
+        _ => {
+            if rayon::current_thread_index().is_some() {
+                Ok(f())
+            } else {
+                Ok(default_pool.install(f))
+            }
+        }
     }
 }
 
@@ -168,6 +179,112 @@ impl CrudSidecarDirEntryJson {
     }
 }
 
+mod serde_bytes_or_b64 {
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn encode_b64(input: &[u8]) -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i + 3 <= input.len() {
+            let n =
+                ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+            out.push(B64_ENC[((n >> 18) & 63) as usize] as char);
+            out.push(B64_ENC[((n >> 12) & 63) as usize] as char);
+            out.push(B64_ENC[((n >> 6) & 63) as usize] as char);
+            out.push(B64_ENC[(n & 63) as usize] as char);
+            i += 3;
+        }
+        let rem = input.len() - i;
+        if rem == 1 {
+            let n = (input[i] as u32) << 16;
+            out.push(B64_ENC[((n >> 18) & 63) as usize] as char);
+            out.push(B64_ENC[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        } else if rem == 2 {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(B64_ENC[((n >> 18) & 63) as usize] as char);
+            out.push(B64_ENC[((n >> 12) & 63) as usize] as char);
+            out.push(B64_ENC[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        out
+    }
+
+    #[inline]
+    fn b64_val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    fn decode_b64(s: &str) -> Result<Vec<u8>, &'static str> {
+        let b = s.as_bytes();
+        if !b.len().is_multiple_of(4) {
+            return Err("invalid base64 length");
+        }
+        let mut out = Vec::with_capacity((b.len() / 4) * 3);
+        let mut i = 0;
+        while i < b.len() {
+            let c0 = b64_val(b[i]).ok_or("invalid base64 char")?;
+            let c1 = b64_val(b[i + 1]).ok_or("invalid base64 char")?;
+            let p2 = b[i + 2] == b'=';
+            let p3 = b[i + 3] == b'=';
+            if p2 && !p3 {
+                return Err("invalid base64 padding");
+            }
+            if (p2 || p3) && i + 4 != b.len() {
+                return Err("base64 padding before end");
+            }
+            out.push((c0 << 2) | (c1 >> 4));
+            if !p2 {
+                let c2 = b64_val(b[i + 2]).ok_or("invalid base64 char")?;
+                out.push((c1 << 4) | (c2 >> 2));
+                if !p3 {
+                    let c3 = b64_val(b[i + 3]).ok_or("invalid base64 char")?;
+                    out.push((c2 << 6) | c3);
+                }
+            }
+            i += 4;
+        }
+        Ok(out)
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&encode_b64(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesOrB64Visitor;
+        impl<'de> Visitor<'de> for BytesOrB64Visitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a base64 string or byte array")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Vec<u8>, E> {
+                decode_b64(v).map_err(E::custom)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(BytesOrB64Visitor)
+    }
+}
+
 /// Typed scalar / cell value passed from Python into Rust CRUD predicates & patches.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "val")]
@@ -178,7 +295,9 @@ pub enum ScalarValue {
     U64(u64),
     F64(f64),
     Utf8(String),
+    #[serde(with = "serde_bytes_or_b64")]
     Binary(Vec<u8>),
+    #[serde(with = "serde_bytes_or_b64")]
     RawFixed(Vec<u8>),
 }
 
@@ -296,6 +415,15 @@ pub enum ColReadSource {
         /// If present and sidecar slot is absent or sparse, fall back to base chunk column.
         #[serde(default)]
         fallback_base_flid: Option<u32>,
+        /// Expected sidecar chunk UUID hex for manifest identity enforcement.
+        #[serde(default)]
+        expected_uuid_hex: Option<String>,
+        /// Expected sidecar footer auth / BLAKE3 hex for manifest identity enforcement.
+        #[serde(default)]
+        expected_footer_auth_hex: Option<String>,
+        /// Optional sidecar file size hint in bytes to skip redundant HEAD requests.
+        #[serde(default)]
+        chunk_bytes: u64,
     },
     Default,
 }

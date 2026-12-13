@@ -518,12 +518,10 @@ def resolve_column_codecs(
     out: dict[str, dict[str, Any]] = {}
     for cn in col_names:
         codec = None
-        if by_uuid and col_uuid_by_name:
-            cu = col_uuid_by_name.get(cn)
-            if cu is not None:
-                codec = by_uuid.get(cu)
-        if codec is None:
-            codec = by_name.get(cn)
+        cu = col_uuid_by_name.get(cn) if col_uuid_by_name else None
+        # When immutable column_uuid bindings exist, treat them as authoritative so a newly
+        # added column reusing a dropped/renamed name never inherits the old column's codec.
+        codec = by_uuid.get(cu) if by_uuid and cu is not None else by_name.get(cn)
         if isinstance(codec, dict):
             out[cn] = codec
     return out
@@ -975,12 +973,8 @@ class PyTreeRowDecoder:
         col_codecs_by_uuid: dict[str, dict[str, Any]] | None = None,
     ) -> Any:
         codec = None
-        if col_codecs_by_uuid and self._col_uuid_by_name:
-            cu = self._col_uuid_by_name.get(cname)
-            if cu is not None:
-                codec = col_codecs_by_uuid.get(cu)
-        if codec is None:
-            codec = col_codecs.get(cname)
+        cu = self._col_uuid_by_name.get(cname) if self._col_uuid_by_name else None
+        codec = col_codecs_by_uuid.get(cu) if col_codecs_by_uuid and cu is not None else col_codecs.get(cname)
         if codec is None or val is None:
             return val
         ck = codec["kind"]

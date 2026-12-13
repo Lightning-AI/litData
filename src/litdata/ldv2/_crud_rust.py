@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from collections.abc import Iterable, Mapping
@@ -42,16 +43,21 @@ from litdata.ldv2.types import (
     TYPE_F32,
     TYPE_F64,
     TYPE_FIXED_TENSOR,
+    TYPE_FP8_E4M3FN,
+    TYPE_FP8_E5M2,
     TYPE_I8,
     TYPE_I16,
     TYPE_I32,
     TYPE_I64,
+    TYPE_TIMESTAMP_NS,
+    TYPE_TIMESTAMP_US,
     TYPE_U8,
     TYPE_U16,
     TYPE_U32,
     TYPE_U64,
     TYPE_UTF8,
     ColumnExpr,
+    RawTypedTensor,
     col,
     decode_default_value_bytes,
     try_compile_pred_to_rust,
@@ -66,6 +72,8 @@ _INT_BOUNDS: dict[int, tuple[int, int, str]] = {
     TYPE_I16: (-32768, 32767, "I64"),
     TYPE_I32: (-(1 << 31), (1 << 31) - 1, "I64"),
     TYPE_I64: (-(1 << 63), (1 << 63) - 1, "I64"),
+    TYPE_TIMESTAMP_US: (-(1 << 63), (1 << 63) - 1, "I64"),
+    TYPE_TIMESTAMP_NS: (-(1 << 63), (1 << 63) - 1, "I64"),
     TYPE_U8: (0, 255, "U64"),
     TYPE_U16: (0, 65535, "U64"),
     TYPE_U32: (0, (1 << 32) - 1, "U64"),
@@ -86,6 +94,34 @@ _ELEM_DTYPE_TO_NP: dict[int, np.dtype[Any]] = {
     TYPE_F32: np.dtype(np.float32),
     TYPE_F64: np.dtype(np.float64),
 }
+_TORCH_DTYPE_NAME_TO_LDV2: dict[str, int] = {
+    "bool": TYPE_BOOL,
+    "int8": TYPE_I8,
+    "int16": TYPE_I16,
+    "int32": TYPE_I32,
+    "int64": TYPE_I64,
+    "uint8": TYPE_U8,
+    "uint16": TYPE_U16,
+    "uint32": TYPE_U32,
+    "uint64": TYPE_U64,
+    "float16": TYPE_F16,
+    "bfloat16": TYPE_BF16,
+    "float32": TYPE_F32,
+    "float64": TYPE_F64,
+    "float8_e4m3fn": TYPE_FP8_E4M3FN,
+    "float8_e5m2": TYPE_FP8_E5M2,
+}
+
+
+def _base_hint_fields(ent: dict[str, Any]) -> dict[str, Any]:
+    """Extract manifest-pinned identity + byte-span hints for verified 1-RTT Rust chunk reads."""
+    return {
+        "base_footer_auth_hex": ent.get("footer_auth_or_blake3_hex") or None,
+        "chunk_bytes": int(ent.get("chunk_bytes", 0)),
+        "footer_off": int(ent.get("footer_off", 0)),
+        "footer_len": int(ent.get("footer_len", 0)),
+        "spans": ent.get("spans") or None,
+    }
 
 
 def overlay_layer_name(cmeta: dict[str, Any]) -> str:
@@ -160,11 +196,25 @@ def encode_patch_value_for_col(cmeta: dict[str, Any], val: Any) -> dict[str, Any
         return None
     if tid == TYPE_BINARY:
         if isinstance(val, (bytes, bytearray, memoryview)):
-            return {"kind": "Binary", "val": list(bytes(val))}
+            return {"kind": "Binary", "val": base64.b64encode(bytes(val)).decode("ascii")}
         return None
     if tid == TYPE_FIXED_TENSOR:
         edid = int(cmeta.get("elem_dtype_id", 0))
         expected_shape = [int(d) for d in cmeta.get("shape", [])]
+        if isinstance(val, RawTypedTensor):
+            if val.elem_dtype_id == edid and list(val.shape) == expected_shape:
+                return {"kind": "RawFixed", "val": base64.b64encode(bytes(val.raw_bytes)).decode("ascii")}
+            return None
+        # Support torch.Tensor (including bfloat16, float8_e4m3fn, float8_e5m2!) natively in Rust CRUD!
+        if type(val).__module__ == "torch" and hasattr(val, "detach") and hasattr(val, "dtype"):
+            t = val.detach().cpu().contiguous()
+            dt_name = str(t.dtype).removeprefix("torch.")
+            if _TORCH_DTYPE_NAME_TO_LDV2.get(dt_name) == edid and list(t.shape) == expected_shape:
+                import torch
+
+                raw_b = b"" if t.numel() == 0 else t.reshape(-1).view(torch.uint8).numpy().tobytes()
+                return {"kind": "RawFixed", "val": base64.b64encode(raw_b).decode("ascii")}
+            return None
         np_dt = _ELEM_DTYPE_TO_NP.get(edid)
         if (
             np_dt is not None
@@ -172,7 +222,7 @@ def encode_patch_value_for_col(cmeta: dict[str, Any], val: Any) -> dict[str, Any
             and list(val.shape) == expected_shape
             and val.dtype == np_dt
         ):
-            return {"kind": "RawFixed", "val": list(np.ascontiguousarray(val).tobytes())}
+            return {"kind": "RawFixed", "val": base64.b64encode(np.ascontiguousarray(val).tobytes()).decode("ascii")}
         return None
     return None
 
@@ -272,6 +322,9 @@ def col_read_source_for_chunk(
             "rel_path": rel,
             "file_local_column_id": flid,
             "fallback_base_flid": fb_flid if (has_fb and fb_lid == 0) else None,
+            "expected_uuid_hex": su,
+            "expected_footer_auth_hex": slot.get("footer_auth_or_blake3_hex") or None,
+            "chunk_bytes": int(slot.get("chunk_bytes", 0)),
         }
 
     # Slot is None -> follow fallback chain
@@ -293,6 +346,9 @@ def col_read_source_for_chunk(
                     "rel_path": f"sidecars/{fsu[:2]}/{fsu}.col.ld2",
                     "file_local_column_id": fb_flid,
                     "fallback_base_flid": None,
+                    "expected_uuid_hex": fsu,
+                    "expected_footer_auth_hex": fslot.get("footer_auth_or_blake3_hex") or None,
+                    "chunk_bytes": int(fslot.get("chunk_bytes", 0)),
                 }
     return {"src": "Default"}
 
@@ -366,6 +422,7 @@ def rust_find_keys(
                     "base_rel": f"chunks/{cu[:2]}/{cu}.ld2",
                     "base_uuid_hex": cu,
                     "num_rows": nrows,
+                    **_base_hint_fields(ent),
                     "del_page_rel": del_rel,
                     "key_source": ksrc,
                 }
@@ -492,6 +549,9 @@ def _apply_overlay_update_to_root(
             _, existing_lid, force_dense, fb_base_flid, target_flid = col_target_plan[cname]
             existing_ov_rel: str | None = None
             existing_ov_flid: int | None = None
+            existing_ov_uuid: str | None = None
+            existing_ov_auth: str | None = None
+            existing_ov_bytes = 0
             if existing_lid is not None:
                 ck = (existing_lid, p_idx)
                 if ck not in sidecar_cache:
@@ -502,11 +562,17 @@ def _apply_overlay_update_to_root(
                     su = slot["sidecar_uuid_hex"]
                     existing_ov_rel = f"sidecars/{su[:2]}/{su}.col.ld2"
                     existing_ov_flid = target_flid
+                    existing_ov_uuid = su
+                    existing_ov_auth = slot.get("footer_auth_or_blake3_hex") or None
+                    existing_ov_bytes = int(slot.get("chunk_bytes", 0))
             targets.append(
                 {
                     "spec": target_specs[cname],
                     "existing_overlay_rel": existing_ov_rel,
                     "existing_overlay_flid": existing_ov_flid,
+                    "existing_overlay_uuid_hex": existing_ov_uuid,
+                    "existing_overlay_footer_auth_hex": existing_ov_auth,
+                    "existing_overlay_chunk_bytes": existing_ov_bytes,
                     "fallback_base_flid": fb_base_flid,
                     "force_dense": force_dense,
                 }
@@ -520,6 +586,7 @@ def _apply_overlay_update_to_root(
                 "base_uuid_hex": cu,
                 "base_schema_fp": int(ent["schema_fingerprint"]),
                 "num_rows": nrows,
+                **_base_hint_fields(ent),
                 "del_page_rel": del_rel,
                 "col_sources": col_sources,
                 "targets": targets,
@@ -690,6 +757,7 @@ def _apply_delete_dv_to_root(
                 "base_rel": f"chunks/{cu[:2]}/{cu}.ld2",
                 "base_uuid_hex": cu,
                 "num_rows": nrows,
+                **_base_hint_fields(ent),
                 "col_sources": col_sources,
                 "explicit_local_rows": [int(r) for r in explicit_rows_by_chunk.get((p_idx, slot_idx), [])],
             }
@@ -915,11 +983,19 @@ def _plan_overlay_update_inputs(
         if not hits:
             return ([], [], [], {}, set(), set())
 
-        chunk_patches_by_col: dict[tuple[int, int], dict[str, list[tuple[int, dict[str, Any]]]]] = {}
+        # Deduplicate per (chunk_key, local_row) with last-wins semantics on target_idx so narrow-float
+        # key collisions (Wave 2A #13) apply deterministically instead of emitting duplicate row entries!
+        last_hit_by_row: dict[tuple[tuple[int, int], int], int] = {}
         for h in hits:
-            ck = (int(h["page_idx"]), int(h["slot_idx"]))
-            lr = int(h["local_row"])
-            ep = enc_patches_by_tidx[int(h["target_idx"])]
+            tidx = int(h["target_idx"])
+            rk = ((int(h["page_idx"]), int(h["slot_idx"])), int(h["local_row"]))
+            prev = last_hit_by_row.get(rk)
+            if prev is None or tidx > prev:
+                last_hit_by_row[rk] = tidx
+
+        chunk_patches_by_col: dict[tuple[int, int], dict[str, list[tuple[int, dict[str, Any]]]]] = {}
+        for (ck, lr), tidx in last_hit_by_row.items():
+            ep = enc_patches_by_tidx[tidx]
             for cname, ev in ep.items():
                 chunk_patches_by_col.setdefault(ck, {}).setdefault(cname, []).append((lr, ev))
 
@@ -1053,6 +1129,7 @@ def try_rust_overlay_update(
 ) -> Snapshot | None:
     """Fast-path native Rust sparse/dense column overlay update. Returns `None` to fall back to Python."""
     repo = branch._repo
+    enc_key_id, _ = repo._resolve_write_encryption(key_id)
     ref_doc, ref_meta = branch.head_ref()
     base_snap = repo.snapshot(ref_doc["snapshot_id"])
     sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
@@ -1071,7 +1148,6 @@ def try_rust_overlay_update(
     if not modified_cols or not candidate_chunks:
         return base_snap
 
-    enc_key_id = key_id if key_id is not None else repo._default_key_id
     tx_id = uuid.uuid4().hex
     with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
         new_root = json.loads(json.dumps(base_snap._root))
@@ -1215,6 +1291,7 @@ def try_rust_delete_dv(
 ) -> Snapshot | None:
     """Fast-path native Rust RoaringBitmap Deletion Vector delete. Returns `None` to fall back to Python."""
     repo = branch._repo
+    enc_key_id, _ = repo._resolve_write_encryption(key_id)
     ref_doc, ref_meta = branch.head_ref()
     base_snap = repo.snapshot(ref_doc["snapshot_id"])
     sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
@@ -1233,7 +1310,6 @@ def try_rust_delete_dv(
     if not candidate_chunks:
         return base_snap
 
-    enc_key_id = key_id if key_id is not None else repo._default_key_id
     tx_id = uuid.uuid4().hex
     with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
         new_root = json.loads(json.dumps(base_snap._root))
@@ -1297,6 +1373,7 @@ def try_rust_transform_rewrite(
     )
 
     repo = branch._repo
+    enc_key_id, _ = repo._resolve_write_encryption(key_id)
     ref_doc, ref_meta = branch.head_ref()
     base_snap = repo.snapshot(ref_doc["snapshot_id"])
     active_cols, res_map, layers_by_id, base_col_ids, sidecar_col_ids_by_layer, col_layer = _build_column_layout(
@@ -1412,6 +1489,7 @@ def try_rust_transform_rewrite(
                 "base_rel": f"chunks/{cu[:2]}/{cu}.ld2",
                 "base_uuid_hex": cu,
                 "num_rows": nrows,
+                **_base_hint_fields(ent),
                 "del_page_rel": _del_page_rel_for_page(base_snap, p_idx),
                 "col_sources": col_sources,
                 "present_sidecar_layers": present_sc,
@@ -1998,16 +2076,23 @@ def _apply_upsert_to_root(
         return None
 
     matched_tidx: set[int] = set()
+    # Keep last-wins target_idx per (chunk_key, local_row) while marking ALL colliding target_idx
+    # matched (e.g. two distinct Python floats quantizing to the same float32 key — Wave 2A #13).
+    last_hit_by_row: dict[tuple[tuple[int, int], int], int] = {}
+    for h in hits:
+        tidx = int(h["target_idx"])
+        matched_tidx.add(tidx)
+        rk = ((int(h["page_idx"]), int(h["slot_idx"])), int(h["local_row"]))
+        prev = last_hit_by_row.get(rk)
+        if prev is None or tidx > prev:
+            last_hit_by_row[rk] = tidx
+
     modified_cols_set: set[str] = set()
     null_written_cols: set[str] = set()
     chunk_patches_by_col: dict[tuple[int, int], dict[str, list[tuple[int, dict[str, Any]]]]] = {}
 
-    for h in hits:
-        tidx = int(h["target_idx"])
-        matched_tidx.add(tidx)
+    for (ck, lr), tidx in last_hit_by_row.items():
         rec = incoming_by_key[keys_list[tidx]]
-        ck = (int(h["page_idx"]), int(h["slot_idx"]))
-        lr = int(h["local_row"])
         for cname, val in rec.items():
             if cname == on:
                 continue
@@ -2082,6 +2167,7 @@ def try_rust_upsert(
 ) -> Snapshot | None:
     """Fast-path native Rust parallel upsert (overlay updates + zero-copy append in ONE atomic commit)."""
     repo = branch._repo
+    enc_key_id, _ = repo._resolve_write_encryption(key_id)
     ref_doc, ref_meta = branch.head_ref()
     base_snap = repo.snapshot(ref_doc["snapshot_id"])
     sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
@@ -2149,6 +2235,7 @@ def try_rust_compact(
     )
 
     repo = branch._repo
+    enc_key_id, _ = repo._resolve_write_encryption(key_id)
     ref_doc, ref_meta = branch.head_ref()
     base_snap = repo.snapshot(ref_doc["snapshot_id"])
     active_cols, res_map, layers_by_id, base_col_ids, sidecar_col_ids_by_layer, col_layer = _build_column_layout(
@@ -2226,7 +2313,7 @@ def try_rust_compact(
                     "base_rel": f"chunks/{cu[:2]}/{cu}.ld2",
                     "base_uuid_hex": cu,
                     "num_rows": nrows,
-                    "chunk_bytes": int(ent.get("chunk_bytes", 0)),
+                    **_base_hint_fields(ent),
                     "del_page_rel": del_rel,
                     "col_sources": col_sources,
                 }
@@ -2245,6 +2332,13 @@ def try_rust_compact(
     preserved_views_docs = base_snap._root.get("selection_views", []) if view is None else []
     preserved_view_specs = [_build_view_spec(v_doc) for v_doc in preserved_views_docs]
 
+    # Precompute conservative page size so Rust can encode `.lds` preserved view pages directly
+    # without round-tripping millions of row IDs through JSON (Wave 2E H2)!
+    n_base_cols = len(base_col_specs)
+    est_spans = 0 if n_base_cols > 64 else n_base_cols
+    est_entry_bytes = 104 + 112 * est_spans + 24 * n_base_cols
+    planned_per_page = max(1, int(rs.ldv2_compute_chunks_per_page(est_entry_bytes))) if preserved_view_specs else 0
+
     plan = {
         "input_chunks": input_chunks,
         "base_cols": base_col_specs,
@@ -2254,6 +2348,7 @@ def try_rust_compact(
         "target_chunk_bytes": int(target_chunk_bytes),
         "filter_view": filter_view_spec,
         "preserved_views": preserved_view_specs,
+        "chunks_per_page": planned_per_page,
         "base_snap_hash_hex": base_snap_hash_hex,
         "pytree_spec": existing_pytree if existing_pytree != "{}" else None,
         "key_id": enc_key_id,
@@ -2275,7 +2370,9 @@ def try_rust_compact(
         new_root["deletion_vector"] = None
         new_ca_keys: list[str] = []
 
-        # Update column resolution (fold overlays & optionally all sidecars)
+        # Update column resolution (fold overlays & optionally all sidecars) and prune dangling
+        # tombstoned resolution.layer_id references to removed sidecar layers (Wave 2D P0 #2)!
+        kept_layer_ids = {int(layer["layer_id"]) for layer in kept_layer_docs}
         active_res_by_lcid = {int(r["logical_column_id"]): r for r in new_root["resolution"]}
         for cname, flid in base_target_flids.items():
             lcid = int(active_cols[cname]["logical_column_id"])
@@ -2286,10 +2383,30 @@ def try_rust_compact(
                 res_doc["flags"] = 0
                 res_doc["fallback_layer_id"] = 0
                 res_doc["fallback_file_local_column_id"] = 0
+        for res_doc in new_root["resolution"]:
+            lid_r = int(res_doc.get("layer_id", 0))
+            if lid_r != 0 and lid_r not in kept_layer_ids:
+                res_doc["layer_id"] = 0
+                res_doc["flags"] = 0
+                res_doc["fallback_layer_id"] = 0
+                res_doc["fallback_file_local_column_id"] = 0
+            fb_r = int(res_doc.get("fallback_layer_id", 0))
+            if fb_r != 0 and fb_r not in kept_layer_ids:
+                res_doc["fallback_layer_id"] = 0
+                res_doc["fallback_file_local_column_id"] = 0
+                res_doc["flags"] = 0
+
+        # Propagate observed nullability from compacted output columns (Wave 2D #10).
+        nullable_names = set(res.get("nullable_col_names") or [])
+        if nullable_names:
+            for c_doc in new_root["schema"]["columns"]:
+                if (int(c_doc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c_doc["name"] in nullable_names:
+                    c_doc["flags"] = int(c_doc["flags"]) | COL_SCHEMA_FLAG_NULLABLE
 
         new_base_entries: list[dict[str, Any]] = res["base_entries"]
         sc_entries_raw: dict[str, list[dict[str, Any] | None]] = res.get("sidecar_entries_by_layer") or {}
         pv_chunks_raw: dict[str, list[dict[str, Any] | None]] = res.get("preserved_view_chunks") or {}
+        pv_pages_raw: dict[str, list[dict[str, Any]]] = res.get("preserved_view_pages") or {}
 
         all_new_entries: list[dict[str, Any]] = list(new_base_entries)
         new_base_hashes: list[list[int]] = []
@@ -2301,7 +2418,9 @@ def try_rust_compact(
         new_view_wp: dict[str, list[float]] = {str(v["view_name"]): [0.0] for v in preserved_views_docs}
 
         n_out = len(new_base_entries)
-        if n_out > 0:
+        if planned_per_page > 0:
+            per_page = planned_per_page
+        elif n_out > 0:
             sample = new_base_entries[0]
             max_spans = max((len(e.get("spans", [])) for e in new_base_entries), default=0)
             eff_spans = 0 if max_spans > 64 else len(sample.get("spans", []))
@@ -2309,6 +2428,8 @@ def try_rust_compact(
             per_page = max(1, int(rs.ldv2_compute_chunks_per_page(entry_bytes)))
         else:
             per_page = 1
+
+        use_native_vp = planned_per_page > 0 and bool(pv_pages_raw)
         for p_start in range(0, n_out, per_page):
             p_end = min(p_start + per_page, n_out)
             p_entries = new_base_entries[p_start:p_end]
@@ -2327,25 +2448,39 @@ def try_rust_compact(
                     _encode_and_put_sidecar_page(store, str(layer["layer_name"]), p_slots, new_ca_keys)
                 )
 
+            if not use_native_vp:
+                for v_doc in preserved_views_docs:
+                    vname = str(v_doc["view_name"])
+                    v_list = pv_chunks_raw.get(vname, [None] * n_out)
+                    raw_surv = [c for c in v_list[p_start:p_end] if c is not None]
+                    has_w = any(
+                        c.get("weights") is not None and len(c["weights"]) == len(c["rows"]) and len(c["rows"]) > 0
+                        for c in raw_surv
+                    )
+                    surv = [
+                        (c if has_w else {"chunk_uuid_hex": c["chunk_uuid_hex"], "rows": c["rows"], "weights": None})
+                        for c in raw_surv
+                    ]
+                    new_view_hashes[vname].append(_encode_and_put_view_page(store, vname, surv, has_w, new_ca_keys))
+                    new_view_rp[vname].append(new_view_rp[vname][-1] + sum(len(c["rows"]) for c in surv))
+                    if has_w:
+                        w_sum = sum(sum(float(w) for w in (c.get("weights") or [])) for c in surv)
+                        new_view_wp[vname].append(new_view_wp[vname][-1] + w_sum)
+                    else:
+                        new_view_wp[vname].append(new_view_wp[vname][-1] + sum(len(c["rows"]) for c in surv))
+
+        if use_native_vp:
             for v_doc in preserved_views_docs:
                 vname = str(v_doc["view_name"])
-                v_list = pv_chunks_raw.get(vname, [None] * n_out)
-                raw_surv = [c for c in v_list[p_start:p_end] if c is not None]
-                has_w = any(
-                    c.get("weights") is not None and len(c["weights"]) == len(c["rows"]) and len(c["rows"]) > 0
-                    for c in raw_surv
-                )
-                surv = [
-                    (c if has_w else {"chunk_uuid_hex": c["chunk_uuid_hex"], "rows": c["rows"], "weights": None})
-                    for c in raw_surv
-                ]
-                new_view_hashes[vname].append(_encode_and_put_view_page(store, vname, surv, has_w, new_ca_keys))
-                new_view_rp[vname].append(new_view_rp[vname][-1] + sum(len(c["rows"]) for c in surv))
-                if has_w:
-                    w_sum = sum(sum(float(w) for w in (c.get("weights") or [])) for c in surv)
-                    new_view_wp[vname].append(new_view_wp[vname][-1] + w_sum)
-                else:
-                    new_view_wp[vname].append(new_view_wp[vname][-1] + sum(len(c["rows"]) for c in surv))
+                for vp_out in pv_pages_raw.get(vname, []):
+                    h_hex = str(vp_out["page_hash_hex"])
+                    if h_hex == _ZERO_HASH_HEX:
+                        new_view_hashes[vname].append(_ZERO_HASH)
+                    else:
+                        new_view_hashes[vname].append(_hex_to_uuid_list(h_hex))
+                        new_ca_keys.append(f"selections/{vname}/{h_hex}.lds")
+                    new_view_rp[vname].append(new_view_rp[vname][-1] + int(vp_out["page_selected_rows"]))
+                    new_view_wp[vname].append(new_view_wp[vname][-1] + float(vp_out["page_weight_sum"]))
 
         new_root["base_pages"]["page_hashes"] = new_base_hashes
         new_root["base_pages"]["page_row_prefix"] = new_row_prefix
@@ -2436,9 +2571,9 @@ def execute_transaction(
 
     repo = branch._repo
     repo._ensure_cas_verified()
+    enc_key_id, _ = repo._resolve_write_encryption(key_id)
     ref_doc, ref_meta = branch.head_ref()
     initial_snap = repo.snapshot(ref_doc["snapshot_id"])
-    enc_key_id = key_id if key_id is not None else repo._default_key_id
     tx_id = uuid.uuid4().hex
 
     with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=initial_snap.id) as lease:
@@ -2455,10 +2590,24 @@ def execute_transaction(
         new_ca_keys: list[str] = []
         any_change = False
         summary_parts: list[str] = []
+        # Reuse decoded base/sidecar page caches keyed by content-addressed page hash across ops (Wave 2E H6).
+        shared_base_pages_by_hash: dict[str, list[dict[str, Any]]] = {}
+        shared_sidecar_pages_by_hash: dict[tuple[str, str], list[dict[str, Any] | None]] = {}
 
         for op_kind, payload in ops:
             cur_snap = SnapshotCls(repo, working_root)
+            for p_idx, h_bytes in enumerate(working_root["base_pages"]["page_hashes"]):
+                hx = _uuid_list_to_hex(h_bytes)
+                if hx in shared_base_pages_by_hash:
+                    cur_snap._base_page_cache[p_idx] = shared_base_pages_by_hash[hx]
             sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+            for layer in working_root.get("sidecar_layers", []):
+                lid = int(layer["layer_id"])
+                lname = str(layer["layer_name"])
+                for p_idx, h_bytes in enumerate(layer.get("sidecar_page_hashes") or []):
+                    hx = _uuid_list_to_hex(h_bytes)
+                    if (lname, hx) in shared_sidecar_pages_by_hash:
+                        sidecar_cache[(lid, p_idx)] = shared_sidecar_pages_by_hash[(lname, hx)]
 
             if op_kind == "update":
                 p_strat = payload.get("strategy") or strategy
@@ -2469,9 +2618,12 @@ def execute_transaction(
                         "Transaction update does not support strategy='rewrite'; "
                         "use strategy='overlay'/'auto' or run branch.update(..., strategy='rewrite') standalone."
                     )
+                upd_payload = payload["updates"]
+                if payload.get("indices") is not None and isinstance(upd_payload, Mapping):
+                    upd_payload = {int(i): dict(upd_payload) for i in payload["indices"]}
                 planned = _plan_overlay_update_inputs(
                     cur_snap,
-                    payload["updates"],
+                    upd_payload,
                     where=payload.get("where"),
                     on=payload.get("on"),
                     max_workers=max_workers,
@@ -2548,6 +2700,14 @@ def execute_transaction(
                         summary_parts.append(f"delete {n_d}")
 
             elif op_kind == "upsert":
+                p_strat = payload.get("strategy") or strategy
+                if p_strat not in ("auto", "overlay", "rewrite"):
+                    raise ValueError(f"Unknown upsert strategy {p_strat!r}; expected 'auto', 'overlay', or 'rewrite'")
+                if p_strat == "rewrite":
+                    raise NotImplementedError(
+                        "Transaction upsert does not support strategy='rewrite'; "
+                        "use strategy='overlay'/'auto' or run branch.upsert(..., strategy='rewrite') standalone."
+                    )
                 up_res = _apply_upsert_to_root(
                     branch,
                     cur_snap,
@@ -2587,12 +2747,25 @@ def execute_transaction(
                     any_change = True
                     summary_parts.append(f"append {n_a}")
 
-            elif op_kind in ("rename", "drop", "cast"):
+            elif op_kind in ("rename", "drop", "cast", "drop_view"):
                 if _apply_metadata_op_to_root(working_root, op_kind, payload, orig_name_by_uuid, cast_updates):
                     any_change = True
                 summary_parts.append(op_kind)
             else:
                 raise ValueError(f"Unknown transaction operation {op_kind!r}")
+
+            # Harvest newly loaded base/sidecar pages into content-addressed cache for subsequent ops.
+            cur_bp = cur_snap._root["base_pages"]["page_hashes"]
+            for p_idx, ents in cur_snap._base_page_cache.items():
+                if p_idx < len(cur_bp):
+                    shared_base_pages_by_hash[_uuid_list_to_hex(cur_bp[p_idx])] = ents
+            cur_layers_map = {int(layer["layer_id"]): layer for layer in cur_snap._root.get("sidecar_layers", [])}
+            for (lid, p_idx), slots in sidecar_cache.items():
+                layer_doc = cur_layers_map.get(lid)
+                if layer_doc is not None and p_idx < len(layer_doc.get("sidecar_page_hashes") or []):
+                    hx = _uuid_list_to_hex(layer_doc["sidecar_page_hashes"][p_idx])
+                    if hx != _ZERO_HASH_HEX:
+                        shared_sidecar_pages_by_hash[(str(layer_doc["layer_name"]), hx)] = slots
 
         if not any_change:
             return initial_snap

@@ -9,9 +9,9 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -24,6 +24,7 @@ from litdata.ldv2._helpers import (
     _uuid_list_to_hex,
     rs,
 )
+from litdata.ldv2._ingest import normalize_ingest_source, parse_byte_size, parse_compression
 from litdata.ldv2.exceptions import (
     ConcurrentCommitConflictError,
     SchemaEvolutionError,
@@ -47,6 +48,7 @@ from litdata.ldv2.types import (
     TYPE_NAME_TO_ID,
     TYPE_VAR_TENSOR,
     ColumnExpr,
+    Schema,
     default_value_to_zone_map,
     infer_and_pack_columns,
     validate_ref_name,
@@ -104,18 +106,23 @@ class Transaction:
         self._ops.append(("cast", dict(mapping)))
         return self
 
+    def drop_view(self, name: str, *, missing_ok: bool = False) -> Transaction:
+        self._ops.append(("drop_view", {"name": str(name), "missing_ok": bool(missing_ok)}))
+        return self
+
     def update(
         self,
         updates: Any,
         *,
+        indices: Iterable[int] | None = None,
         where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         on: str | None = None,
         input_columns: list[str] | None = None,
         codecs: dict[str, tuple[int, int]] | None = None,
         strategy: str | None = None,
     ) -> Transaction:
-        if on is not None and where is not None:
-            raise ValueError("Cannot specify both `on=` and `where=` in transaction.update()")
+        if sum(x is not None for x in (indices, where, on)) > 1:
+            raise ValueError("Cannot specify more than one of `indices=`, `on=`, and `where=` in transaction.update()")
         eff_strategy = strategy or self._strategy
         if eff_strategy not in ("auto", "overlay", "rewrite"):
             raise ValueError(f"Unknown update strategy {eff_strategy!r}; expected 'auto', 'overlay', or 'rewrite'")
@@ -125,6 +132,7 @@ class Transaction:
                 "update",
                 {
                     "updates": updates,
+                    "indices": list(indices) if indices is not None else None,
                     "where": where,
                     "on": on,
                     "input_columns": input_columns,
@@ -137,9 +145,9 @@ class Transaction:
 
     def delete(
         self,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         *,
         indices: Iterable[int] | None = None,
-        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         on: str | None = None,
         keys: Iterable[Any] | None = None,
         input_columns: list[str] | None = None,
@@ -148,7 +156,7 @@ class Transaction:
     ) -> Transaction:
         modes = sum(x is not None for x in (indices, where, on))
         if modes != 1:
-            raise ValueError("transaction.delete() requires exactly one of `indices=`, `where=`, or `on=`")
+            raise ValueError("transaction.delete() requires exactly one of `where`, `indices=`, or `on=`")
         if on is not None and keys is None:
             raise ValueError("transaction.delete(on=...) requires `keys=...`")
         if on is None and keys is not None:
@@ -179,7 +187,7 @@ class Transaction:
         *,
         on: str,
         chunk_size: int | None = None,
-        chunk_bytes: int = 64 * 1024 * 1024,
+        chunk_bytes: int | str = "64MB",
         codecs: dict[str, tuple[int, int]] | None = None,
         strategy: str | None = None,
     ) -> Transaction:
@@ -191,7 +199,7 @@ class Transaction:
                     "records": list(records),
                     "on": on,
                     "chunk_size": chunk_size,
-                    "chunk_bytes": chunk_bytes,
+                    "chunk_bytes": parse_byte_size(chunk_bytes),
                     "codecs": codecs,
                     "strategy": strategy or self._strategy,
                 },
@@ -204,7 +212,7 @@ class Transaction:
         records: Iterable[dict[str, Any]],
         *,
         chunk_size: int | None = None,
-        chunk_bytes: int = 64 * 1024 * 1024,
+        chunk_bytes: int | str = "64MB",
         codecs: dict[str, tuple[int, int]] | None = None,
     ) -> Transaction:
         self._has_data_ops = True
@@ -214,7 +222,7 @@ class Transaction:
                 {
                     "records": list(records),
                     "chunk_size": chunk_size,
-                    "chunk_bytes": chunk_bytes,
+                    "chunk_bytes": parse_byte_size(chunk_bytes),
                     "codecs": codecs,
                 },
             )
@@ -229,7 +237,11 @@ class Transaction:
             return
         if not self._has_data_ops:
             self.committed_snapshot = self._branch._apply_metadata_ops(
-                self._ops, message=self._message, author=self._author, metadata=self._metadata
+                self._ops,
+                message=self._message,
+                author=self._author,
+                metadata=self._metadata,
+                key_id=self._key_id,
             )
             return
         from litdata.ldv2._crud_rust import execute_transaction
@@ -323,6 +335,17 @@ def _apply_metadata_op_to_root(
                     break
             if not found:
                 raise SchemaEvolutionError(f"Cannot cast missing column {col_name!r}")
+    elif op_kind == "drop_view":
+        vname = str(arg["name"])
+        missing_ok = bool(arg.get("missing_ok", False))
+        views_list = list(new_root.get("selection_views", []))
+        kept = [v for v in views_list if v.get("view_name") != vname]
+        if len(kept) == len(views_list):
+            if not missing_ok:
+                raise KeyError(f"Selection view {vname!r} not found")
+        else:
+            new_root["selection_views"] = kept
+            changed = True
     return changed
 
 
@@ -401,14 +424,63 @@ class Branch:
         ref_doc, _ = self.head_ref()
         return self._repo.snapshot(ref_doc["snapshot_id"])
 
+    @property
+    def schema(self) -> Schema:
+        return self.snapshot().schema
+
+    @property
+    def columns(self) -> list[str]:
+        return self.snapshot().columns
+
+    @property
+    def total_rows(self) -> int:
+        return self.snapshot().total_rows
+
+    @property
+    def deleted_rows(self) -> int:
+        return self.snapshot().deleted_rows
+
+    @property
+    def physical_rows(self) -> int:
+        return self.snapshot().physical_rows
+
+    @property
+    def total_chunks(self) -> int:
+        return self.snapshot().total_chunks
+
+    @property
+    def total_bytes(self) -> int:
+        return self.snapshot().total_bytes
+
+    @property
+    def views(self) -> list[str]:
+        return self.snapshot().views
+
+    @property
+    def sidecar_layers(self) -> list[str]:
+        return self.snapshot().sidecar_layers
+
+    def view_info(self, name: str) -> dict[str, Any]:
+        return self.snapshot().view_info(name)
+
+    def view_rows(self, name: str) -> int:
+        return self.snapshot().view_rows(name)
+
+    def __len__(self) -> int:
+        return self.total_rows
+
+    def __getitem__(self, key: Any) -> Any:
+        return self.snapshot()[key]
+
     def take(
         self,
-        indices: list[int] | Iterable[int],
+        indices: int | slice | Iterable[int],
         *,
         columns: list[str] | None = None,
         view: str | None = None,
-    ) -> dict[str, list[Any]]:
-        return self.snapshot().take(indices, columns=columns, view=view)
+        orient: str = "columns",
+    ) -> Any:
+        return self.snapshot().take(indices, columns=columns, view=view, orient=orient)
 
     def head(
         self,
@@ -416,8 +488,87 @@ class Branch:
         *,
         columns: list[str] | None = None,
         view: str | None = None,
-    ) -> dict[str, list[Any]]:
-        return self.snapshot().head(n, columns=columns, view=view)
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        orient: str = "columns",
+    ) -> Any:
+        return self.snapshot().head(n, columns=columns, view=view, where=where, orient=orient)
+
+    def count(
+        self,
+        *,
+        view: str | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+    ) -> int:
+        return self.snapshot().count(view=view, where=where)
+
+    def iter_batches(
+        self,
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        batch_size: int | None = None,
+        prefetch: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        return self.snapshot().iter_batches(
+            columns=columns, view=view, where=where, batch_size=batch_size, prefetch=prefetch
+        )
+
+    def iter_rows(
+        self,
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        prefetch: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        return self.snapshot().iter_rows(columns=columns, view=view, where=where, prefetch=prefetch)
+
+    def to_list(
+        self,
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.snapshot().to_list(columns=columns, view=view, where=where, limit=limit)
+
+    def to_arrow(
+        self,
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        prefetch: int | None = None,
+    ) -> Any:
+        return self.snapshot().to_arrow(columns=columns, view=view, where=where, prefetch=prefetch)
+
+    def to_pandas(
+        self,
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        prefetch: int | None = None,
+    ) -> Any:
+        return self.snapshot().to_pandas(columns=columns, view=view, where=where, prefetch=prefetch)
+
+    def to_polars(
+        self,
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        prefetch: int | None = None,
+    ) -> Any:
+        return self.snapshot().to_polars(columns=columns, view=view, where=where, prefetch=prefetch)
+
+    def stats(self, *, columns: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        return self.snapshot().stats(columns=columns)
+
+    def info(self) -> str:
+        return f"Branch:   {self.name}\n" + self.snapshot().info()
 
     def stream(
         self,
@@ -427,8 +578,92 @@ class Branch:
         shuffle: bool = False,
         seed: int = 42,
         leases: str | bool = "auto",
+        transform: Any = None,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+        subsample: float = 1.0,
+        allow_pickle: bool = False,
+        image_size: int | tuple[int, int] | None = None,
+        image_mode: Literal["rrc", "center", "full", "explicit"] | None = None,
+        image_layout: Literal["HWC", "CHW"] | None = None,
     ) -> Ldv2StreamingDataset:
-        return self.snapshot().stream(columns=columns, view=view, shuffle=shuffle, seed=seed, leases=leases)
+        return self.snapshot().stream(
+            columns=columns,
+            view=view,
+            shuffle=shuffle,
+            seed=seed,
+            leases=leases,
+            transform=transform,
+            serializers=serializers,
+            item_loader=item_loader,
+            subsample=subsample,
+            allow_pickle=allow_pickle,
+            image_size=image_size,
+            image_mode=image_mode,
+            image_layout=image_layout,
+        )
+
+    def dataloader(
+        self,
+        *,
+        batch_size: int = 32,
+        num_workers: int = 0,
+        shuffle: bool = False,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        seed: int = 42,
+        leases: str | bool = "auto",
+        drop_last: bool = False,
+        collate_fn: Any = None,
+        transform: Any = None,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+        subsample: float = 1.0,
+        allow_pickle: bool = False,
+        image_size: int | tuple[int, int] | None = None,
+        image_mode: Literal["rrc", "center", "full", "explicit"] | None = None,
+        image_layout: Literal["HWC", "CHW"] | None = None,
+        **dataloader_kwargs: Any,
+    ) -> Any:
+        return self.snapshot().dataloader(
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=shuffle,
+            columns=columns,
+            view=view,
+            seed=seed,
+            leases=leases,
+            drop_last=drop_last,
+            collate_fn=collate_fn,
+            transform=transform,
+            serializers=serializers,
+            item_loader=item_loader,
+            subsample=subsample,
+            allow_pickle=allow_pickle,
+            image_size=image_size,
+            image_mode=image_mode,
+            image_layout=image_layout,
+            **dataloader_kwargs,
+        )
+
+    def drop_view(
+        self,
+        name: str,
+        *,
+        missing_ok: bool = False,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        """Remove a named selection view in a single zero-copy metadata commit."""
+        return self._apply_metadata_ops(
+            [("drop_view", {"name": str(name), "missing_ok": bool(missing_ok)})],
+            message=message or f"Drop view {name!r}",
+            author=author,
+            metadata=metadata,
+            key_id=key_id,
+        )
 
     def transaction(
         self,
@@ -457,12 +692,14 @@ class Branch:
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
     ) -> Snapshot:
         return self._apply_metadata_ops(
             [("rename", dict(mapping))],
             message=message or f"Rename columns {mapping}",
             author=author,
             metadata=metadata,
+            key_id=key_id,
         )
 
     def drop_columns(
@@ -472,6 +709,7 @@ class Branch:
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
     ) -> Snapshot:
         name_list = list(names)
         return self._apply_metadata_ops(
@@ -479,6 +717,7 @@ class Branch:
             message=message or f"Drop columns {name_list}",
             author=author,
             metadata=metadata,
+            key_id=key_id,
         )
 
     def cast_columns(
@@ -488,12 +727,14 @@ class Branch:
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
     ) -> Snapshot:
         return self._apply_metadata_ops(
             [("cast", dict(mapping))],
             message=message or f"Cast columns {mapping}",
             author=author,
             metadata=metadata,
+            key_id=key_id,
         )
 
     def _apply_metadata_ops(
@@ -503,8 +744,10 @@ class Branch:
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
     ) -> Snapshot:
         self._repo._ensure_cas_verified()
+        enc_key_id, _ = self._repo._resolve_write_encryption(key_id)
         ref_doc, ref_meta = self.head_ref()
         base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
         tx_id = uuid.uuid4().hex
@@ -536,6 +779,7 @@ class Branch:
                 message=message,
                 author=author,
                 metadata=metadata,
+                key_id=enc_key_id,
             )
 
     def _is_append_only_descendant(self, base_snap: Snapshot, cur_snap: Snapshot) -> bool:
@@ -619,10 +863,11 @@ class Branch:
 
     def append(
         self,
-        records: Iterable[dict[str, Any]],
+        records: Any,
         *,
         chunk_size: int | None = None,
-        chunk_bytes: int = 64 * 1024 * 1024,
+        chunk_bytes: int | str = "64MB",
+        compression: str | tuple[int, int] | None = None,
         codecs: dict[str, tuple[int, int]] | None = None,
         message: str = "",
         author: str = "",
@@ -633,13 +878,20 @@ class Branch:
     ) -> Snapshot:
         """Appends new base chunks onto this branch as fresh position-independent `LDPG` page(s).
 
+        Accepts lists/generators of dicts, columnar dicts, PyArrow Tables/RecordBatches,
+        Pandas/Polars DataFrames, HuggingFace/PyTorch Datasets, PIL images, and PyTorch tensors.
         Supports automatic zero-rewrite CAS rebase if another writer concurrently appended or added
         disjoint sidecars/views!
         """
         self._repo._ensure_cas_verified()
+        enc_key_id, _ = self._repo._resolve_write_encryption(key_id)
+        chunk_bytes_int = parse_byte_size(chunk_bytes)
+        default_codec = parse_compression(compression)
         ref_doc, ref_meta = self.head_ref()
         base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
         tx_id = uuid.uuid4().hex
+
+        from litdata.ldv2.types import decode_default_value_bytes
 
         active_cols = base_snap._active_columns_by_name()
         res_map = base_snap._resolution_by_logical_id()
@@ -647,20 +899,39 @@ class Branch:
         nullable_base_cols = {
             name for name, c in base_schema_by_name.items() if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) != 0
         }
+        default_base_vals: dict[str, Any] = {}
+        for name, c in base_schema_by_name.items():
+            if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and c.get("default_value_bytes"):
+                dv0 = decode_default_value_bytes(c, 1)[0]
+                if isinstance(dv0, np.generic):
+                    dv0 = dv0.item()
+                default_base_vals[name] = dv0
+
+        eff_records = records
+        eff_columnar = columnar_batches
+        ingest_state: Any = None
+        if not columnar_batches:
+            eff_records, eff_columnar, ingest_state = normalize_ingest_source(records)
 
         with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
             dir_entries, appended_schemas, added_rows, new_ca_keys = self._repo._write_chunks_and_pages(
-                records=records,
+                records=eff_records,
                 col_ids=col_ids,
                 chunk_size=chunk_size,
-                chunk_bytes=chunk_bytes,
+                chunk_bytes=chunk_bytes_int,
                 codecs=codecs,
-                key_id=key_id,
-                columnar_batches=columnar_batches,
+                default_codec=default_codec,
+                key_id=enc_key_id,
+                columnar_batches=eff_columnar,
                 nullable_cols=nullable_base_cols,
+                default_values=default_base_vals or None,
             )
             if not dir_entries:
                 return base_snap
+
+            eff_pytree = pytree_spec_json
+            if (not eff_pytree or eff_pytree == "{}") and ingest_state is not None:
+                eff_pytree = ingest_state.build_pytree_spec_json(base_snap._root["schema"].get("pytree_spec_json", ""))
 
             return self._commit_appended_dir_entries(
                 ref_doc=ref_doc,
@@ -678,7 +949,7 @@ class Branch:
                 author=author,
                 metadata=metadata,
                 key_id=key_id,
-                pytree_spec_json=pytree_spec_json,
+                pytree_spec_json=eff_pytree,
             )
 
     def append_prewritten_chunks(
@@ -940,9 +1211,9 @@ class Branch:
 
     def add_columns(
         self,
-        fn_or_cls: Callable[[dict[str, Any]], dict[str, Any]] | type,
+        fn_or_cls: Callable[[dict[str, Any]], dict[str, Any]] | type | Mapping[str, Any],
         *,
-        input_columns: list[str],
+        input_columns: list[str] | None = None,
         layer: str | None = None,
         batch_size: int = 256,
         replace: bool = False,
@@ -955,6 +1226,12 @@ class Branch:
         chunk_indices: Sequence[int] | None = None,
     ) -> Snapshot:
         """Zero-rewrite ``.col.ld2`` sidecar enrichment.
+
+        Accepts three ergonomic forms:
+        1. **Declarative expressions**: ``branch.add_columns({"score_norm": col("score") / 100.0})``
+        2. **Precomputed arrays/lists**: ``branch.add_columns({"embedding": emb_array})`` (zero read I/O)
+        3. **Batch callable or class**: ``branch.add_columns(fn, input_columns=["text"])``
+           (``input_columns`` is optional and defaults to all active columns).
 
         Supports parallel chunk enrichment via ``max_workers`` and subset backfills via ``chunk_indices``
         (untouched chunks retain existing slots when ``replace=True``, or empty slots otherwise).
@@ -973,15 +1250,63 @@ class Branch:
         if existing_layer_meta is not None and not replace:
             raise ConcurrentCommitConflictError(f"Sidecar layer {layer_name!r} already exists (pass replace=True)")
 
-        is_cls_enricher = isinstance(fn_or_cls, type)
+        precomputed_cols: dict[str, Any] | None = None
+        eff_input_columns: list[str]
+        if isinstance(fn_or_cls, Mapping):
+            if not fn_or_cls:
+                return base_snap
+            spec_map = dict(fn_or_cls)
+            if any(isinstance(v, ColumnExpr) for v in spec_map.values()):
+                ref_cols: set[str] = set()
+                for v in spec_map.values():
+                    if isinstance(v, ColumnExpr):
+                        ref_cols |= v.referenced_columns()
+                if input_columns is not None:
+                    ref_cols |= set(input_columns)
+                eff_input_columns = (
+                    sorted(ref_cols) if ref_cols else (base_snap.columns[:1] if base_snap.columns else [])
+                )
+
+                def _expr_enricher(sub_batch: dict[str, Any]) -> dict[str, Any]:
+                    n_b = len(next(iter(sub_batch.values()))) if sub_batch else 0
+                    out_d: dict[str, Any] = {}
+                    for out_k, expr_or_val in spec_map.items():
+                        if isinstance(expr_or_val, ColumnExpr):
+                            out_d[out_k] = expr_or_val.evaluate(sub_batch)
+                        else:
+                            out_d[out_k] = [expr_or_val] * n_b
+                    return out_d
+
+                fn_or_cls_callable: Callable[[dict[str, Any]], dict[str, Any]] | type = _expr_enricher
+            else:
+                expected_n = base_snap.total_rows
+                for col_k, col_v in spec_map.items():
+                    if not hasattr(col_v, "__len__"):
+                        raise TypeError(
+                            f"Precomputed column {col_k!r} must be a sequence/array or ColumnExpr, "
+                            f"got {type(col_v).__name__!r}"
+                        )
+                    if len(col_v) != expected_n:
+                        raise ValueError(
+                            f"Precomputed column {col_k!r} has length {len(col_v)}, expected {expected_n} live rows"
+                        )
+                precomputed_cols = spec_map
+                eff_input_columns = []
+                fn_or_cls_callable = lambda _b: {}
+        else:
+            eff_input_columns = list(input_columns) if input_columns is not None else list(base_snap.columns)
+            fn_or_cls_callable = fn_or_cls
+
+        is_cls_enricher = isinstance(fn_or_cls_callable, type)
         tls_enricher = threading.local()
 
         def _get_callable() -> Callable[[dict[str, Any]], dict[str, Any]]:
             if not is_cls_enricher:
-                return fn_or_cls
+                assert not isinstance(fn_or_cls_callable, type)
+                return fn_or_cls_callable
             inst: Any = getattr(tls_enricher, "fn", None)
             if inst is None:
-                cls_ctor: Any = fn_or_cls
+                cls_ctor: Any = fn_or_cls_callable
                 inst = cls_ctor()
                 tls_enricher.fn = inst
             return inst
@@ -989,8 +1314,7 @@ class Branch:
         store = self._repo._get_store()
         is_local = store.is_local()
         local_root = self._repo._local_root() if is_local else ""
-        enc_key_id = key_id if key_id is not None else self._repo._default_key_id
-        dek = self._repo._dek_map[enc_key_id] if (enc_key_id and self._repo._dek_map) else None
+        enc_key_id, dek = self._repo._resolve_write_encryption(key_id)
         target_chunks: set[int] | None = set(chunk_indices) if chunk_indices is not None else None
         workers = max(1, int(max_workers))
 
@@ -1058,15 +1382,18 @@ class Branch:
                     base_rows_map = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
                     del_rows_by_page[p_idx] = base_snap._load_deletion_page(p_idx, base_rows_map)
 
-            tasks: list[tuple[int, int, dict[str, Any]]] = []
+            tasks: list[tuple[int, int, dict[str, Any], int, int]] = []
             g_idx = 0
+            live_cursor = 0
             for p_idx, entries in enumerate(all_page_entries):
                 for slot_idx, ent in enumerate(entries):
                     nrows_ent = int(ent["num_rows"])
-                    if nrows_ent > 0 and (target_chunks is None or g_idx in target_chunks):
-                        del_set = del_rows_by_page.get(p_idx, {}).get(str(ent["chunk_uuid_hex"]))
-                        if not del_set or len(del_set) < nrows_ent:
-                            tasks.append((p_idx, slot_idx, ent))
+                    del_set = del_rows_by_page.get(p_idx, {}).get(str(ent["chunk_uuid_hex"]))
+                    n_live_ent = nrows_ent - len(del_set) if del_set else nrows_ent
+                    live_start = live_cursor
+                    live_cursor += max(0, n_live_ent)
+                    if nrows_ent > 0 and n_live_ent > 0 and (target_chunks is None or g_idx in target_chunks):
+                        tasks.append((p_idx, slot_idx, ent, live_start, live_cursor))
                     g_idx += 1
 
             if not tasks:
@@ -1074,45 +1401,56 @@ class Branch:
 
             results_by_page: list[list[dict[str, Any] | None]] = [list(s) for s in existing_slots_by_page]
 
-            def _enrich_one(task: tuple[int, int, dict[str, Any]]) -> tuple[int, int, dict[str, Any]]:
+            def _enrich_one(task: tuple[int, int, dict[str, Any], int, int]) -> tuple[int, int, dict[str, Any]]:
                 nonlocal new_col_schemas, sidecar_col_ids
-                p_idx, slot_idx, ent = task
+                p_idx, slot_idx, ent, live_start, live_end = task
                 nrows = int(ent["num_rows"])
                 del_set = del_rows_by_page.get(p_idx, {}).get(str(ent["chunk_uuid_hex"]))
                 surviving_rows = [r for r in range(nrows) if r not in del_set] if del_set else None
-                local_sc_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
-                in_cols = base_snap._read_chunk_columns(
-                    p_idx,
-                    slot_idx,
-                    ent,
-                    input_columns,
-                    local_row_indices=surviving_rows,
-                    sidecar_page_cache=local_sc_cache,
-                )
-                n_live = len(surviving_rows) if surviving_rows is not None else nrows
-                fn = _get_callable()
-                acc_parts: dict[str, list[Any]] = {}
-                for b_start in range(0, n_live, max(1, batch_size)):
-                    b_end = min(n_live, b_start + max(1, batch_size))
-                    sub_batch = {k: v[b_start:b_end] for k, v in in_cols.items()}
-                    res_batch = fn(sub_batch)
-                    for out_k, out_v in res_batch.items():
-                        acc_parts.setdefault(out_k, []).append(out_v)
-                acc_out = _merge_batches(acc_parts)
+                if precomputed_cols is not None:
+                    acc_out: dict[str, Any] = {k: v[live_start:live_end] for k, v in precomputed_cols.items()}
+                else:
+                    local_sc_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+                    in_cols = base_snap._read_chunk_columns(
+                        p_idx,
+                        slot_idx,
+                        ent,
+                        eff_input_columns,
+                        local_row_indices=surviving_rows,
+                        sidecar_page_cache=local_sc_cache,
+                    )
+                    n_live = len(surviving_rows) if surviving_rows is not None else nrows
+                    fn = _get_callable()
+                    acc_parts: dict[str, list[Any]] = {}
+                    for b_start in range(0, n_live, max(1, batch_size)):
+                        b_end = min(n_live, b_start + max(1, batch_size))
+                        sub_batch = {k: v[b_start:b_end] for k, v in in_cols.items()}
+                        res_batch = fn(sub_batch)
+                        for out_k, out_v in res_batch.items():
+                            acc_parts.setdefault(out_k, []).append(out_v)
+                    acc_out = _merge_batches(acc_parts)
                 # Re-expand to physical chunk length `nrows` when DV tombstones exist (deleted slots are never read).
                 if surviving_rows is not None:
+                    n_surv = len(surviving_rows)
                     expanded_out: dict[str, Any] = {}
                     for out_k, out_v in acc_out.items():
-                        if isinstance(out_v, np.ndarray):
+                        if len(out_v) != n_surv:
+                            raise ValueError(
+                                f"Enricher returned {len(out_v)} rows for column {out_k!r}, "
+                                f"expected {n_surv} surviving rows"
+                            )
+                        if isinstance(out_v, np.ndarray) and out_v.dtype != np.dtype(object):
                             full_arr = np.empty((nrows, *out_v.shape[1:]), dtype=out_v.dtype)
                             full_arr[:] = out_v[0]
                             full_arr[surviving_rows] = out_v
                             expanded_out[out_k] = full_arr
                         else:
-                            fill_v = out_v[0]
+                            # Safe for Python lists AND object-dtype ndarrays holding nested arrays/lists (Wave 2D #7)!
+                            seq = list(out_v)
+                            fill_v = seq[0]
                             full_list = [fill_v] * nrows
                             for pos, phys_r in enumerate(surviving_rows):
-                                full_list[phys_r] = out_v[pos]
+                                full_list[phys_r] = seq[pos]
                             expanded_out[out_k] = full_list
                     acc_out = expanded_out
 
@@ -1335,11 +1673,22 @@ class Branch:
                 if cur_num_pages > len(padded_hashes):
                     padded_hashes.extend([_ZERO_HASH] * (cur_num_pages - len(padded_hashes)))
 
-                # Remove old layer and tombstone ONLY columns that resolved to the replaced layer
+                # Remove old layer, tombstone ONLY columns that resolved to the replaced layer,
+                # and clear dangling resolution references to replaced_layer_ids (Wave 2D #5)!
                 if replace and replaced_layer_ids:
                     for c in new_root["schema"]["columns"]:
                         if int(c["logical_column_id"]) in replaced_lcids:
                             c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
+                    for r_doc in new_root.get("resolution", []):
+                        if int(r_doc.get("layer_id", 0)) in replaced_layer_ids:
+                            r_doc["layer_id"] = 0
+                            r_doc["flags"] = 0
+                            r_doc["fallback_layer_id"] = 0
+                            r_doc["fallback_file_local_column_id"] = 0
+                        elif int(r_doc.get("fallback_layer_id", 0)) in replaced_layer_ids:
+                            r_doc["fallback_layer_id"] = 0
+                            r_doc["fallback_file_local_column_id"] = 0
+                            r_doc["flags"] = int(r_doc.get("flags", 0)) & ~COL_RES_FLAG_FALLBACK_TO_BASE
                     new_root["sidecar_layers"] = [layer for layer in cur_layers if layer["layer_name"] != layer_name]
 
                 new_root["sidecar_layers"].append(
@@ -1427,7 +1776,7 @@ class Branch:
                     cur_snap = self._repo.snapshot(cur_ref_doc["snapshot_id"])
                     if not self._is_append_only_descendant(base_snap, cur_snap):
                         raise ConcurrentCommitConflictError("Branch rewritten; cannot rebase add_columns")
-                    if not self._referenced_columns_unchanged(base_snap, cur_snap, input_columns):
+                    if not self._referenced_columns_unchanged(base_snap, cur_snap, eff_input_columns):
                         raise ConcurrentCommitConflictError(
                             "Referenced input_columns changed concurrently; cannot rebase add_columns"
                         )
@@ -1443,12 +1792,15 @@ class Branch:
         input_columns: list[str] | None = None,
         parent_view: str = "",
         overwrite: bool = False,
+        max_workers: int | None = None,
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
     ) -> Snapshot:
         """Creates a zero-copy pre-materialized Roaring `LDSV` selection view with ZoneMap pruning."""
         self._repo._ensure_cas_verified()
+        enc_key_id, _ = self._repo._resolve_write_encryption(key_id)
         view_name = validate_ref_name(name, kind="view")
         ref_doc, ref_meta = self.head_ref()
         base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
@@ -1524,10 +1876,21 @@ class Branch:
                     base_snap._load_deletion_page(p_idx, base_rows_map) if base_snap._has_active_deletions() else {}
                 )
                 sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
-                surviving_chunks: list[dict[str, Any]] = []
-                page_selected = 0
-                page_weight_sum = 0.0
+                # Preload referenced sidecar pages once per page so parallel chunk workers don't race on sidecar_cache!
+                if isinstance(where, ColumnExpr) and referenced_sidecar_layers:
+                    for lid in referenced_sidecar_layers:
+                        layer = layers_by_id.get(lid)
+                        if layer is not None:
+                            sidecar_cache[(lid, p_idx)] = base_snap._load_sidecar_page(layer, p_idx)
+                for cname in req_col_list:
+                    r_ent = res_map[int(active[cname]["logical_column_id"])]
+                    for r_lid in (int(r_ent["layer_id"]), int(r_ent.get("fallback_layer_id", 0))):
+                        if r_lid > 0 and (r_lid, p_idx) not in sidecar_cache:
+                            layer = layers_by_id.get(r_lid)
+                            if layer is not None:
+                                sidecar_cache[(r_lid, p_idx)] = base_snap._load_sidecar_page(layer, p_idx)
 
+                eval_tasks: list[tuple[int, dict[str, Any], set[int] | None, set[int] | None]] = []
                 for slot_idx, ent in enumerate(entries):
                     nrows = int(ent["num_rows"])
                     if nrows == 0:
@@ -1550,17 +1913,9 @@ class Branch:
                             if bname is not None:
                                 zm_by_name[bname] = zm
                         for lid in referenced_sidecar_layers:
-                            layer = layers_by_id.get(lid)
-                            if layer is None:
-                                continue
-                            ck = (lid, p_idx)
-                            if ck not in sidecar_cache:
-                                sidecar_cache[ck] = base_snap._load_sidecar_page(layer, p_idx)
-                            slots = sidecar_cache[ck]
+                            slots = sidecar_cache.get((lid, p_idx), [])
                             slot = slots[slot_idx] if slot_idx < len(slots) else None
                             if slot is not None:
-                                # Sparse row patches only bound patched rows, NOT unpatched base rows!
-                                # Never populate zm_by_name from a sparse patch (avoids false pruning).
                                 if (int(slot.get("file_flags", 0)) & FLAG_SPARSE_PATCH) != 0:
                                     continue
                                 s_map = sidecar_flid_to_name.get(lid, {})
@@ -1581,7 +1936,6 @@ class Branch:
                                             )
                                             if fb_zm is not None:
                                                 zm_by_name[sname] = fb_zm
-                                        # fallback_layer_id > 0: conservatively omit from zm_by_name so pruning skips.
                                     elif (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and cmeta.get(
                                         "default_value_bytes"
                                     ):
@@ -1590,28 +1944,34 @@ class Branch:
                                             zm_by_name[sname] = def_zm
                         if zm_by_name and where.zone_map_can_prune(zm_by_name, rs.ldv2_zone_map_can_prune):
                             continue
+                    eval_tasks.append((slot_idx, ent, del_rows_set, parent_rows_set))
 
+                def _eval_view_chunk(
+                    task: tuple[int, dict[str, Any], set[int] | None, set[int] | None],
+                ) -> tuple[dict[str, Any], float] | None:
+                    t_slot, t_ent, t_del, t_par = task
+                    t_nrows = int(t_ent["num_rows"])
                     batch = base_snap._read_chunk_columns(
-                        p_idx, slot_idx, ent, req_col_list, sidecar_page_cache=sidecar_cache
+                        p_idx, t_slot, t_ent, req_col_list, sidecar_page_cache=sidecar_cache
                     )
                     mask = (
                         np.asarray(where.evaluate(batch), dtype=np.bool_)
                         if isinstance(where, ColumnExpr)
                         else np.asarray(where(batch), dtype=np.bool_)
                     )
-                    if mask.ndim != 1 or len(mask) != nrows:
+                    if mask.ndim != 1 or len(mask) != t_nrows:
                         raise ValueError(
-                            f"create_view `where` mask must be 1-D with length {nrows}, got shape {mask.shape}"
+                            f"create_view `where` mask must be 1-D with length {t_nrows}, got shape {mask.shape}"
                         )
                     surv_idx = np.flatnonzero(mask).astype(np.uint32).tolist()
-                    if del_rows_set:
-                        surv_idx = [r for r in surv_idx if r not in del_rows_set]
-                    if parent_rows_set is not None:
-                        surv_idx = [r for r in surv_idx if r in parent_rows_set]
+                    if t_del:
+                        surv_idx = [r for r in surv_idx if r not in t_del]
+                    if t_par is not None:
+                        surv_idx = [r for r in surv_idx if r in t_par]
                     if not surv_idx:
-                        continue
-
+                        return None
                     chunk_w: list[float] | None = None
+                    w_sum_local = float(len(surv_idx))
                     if weights is not None:
                         if isinstance(weights, ColumnExpr):
                             w_raw = weights.evaluate(batch)
@@ -1626,27 +1986,44 @@ class Branch:
                                     ) from exc
                                 raise
                         w_arr = np.asarray(w_raw, dtype=np.float32)
-                        if w_arr.ndim != 1 or len(w_arr) != nrows:
+                        if w_arr.ndim != 1 or len(w_arr) != t_nrows:
                             raise ValueError(
-                                f"create_view `weights` must be 1-D with length {nrows}, got shape {w_arr.shape}"
+                                f"create_view `weights` must be 1-D with length {t_nrows}, got shape {w_arr.shape}"
                             )
                         w_sel = w_arr[surv_idx]
                         if np.any(~np.isfinite(w_sel)) or np.any(w_sel < 0.0):
                             raise ValueError("LDSV weights must be finite and >= 0.0")
                         chunk_w = [float(x) for x in w_sel.tolist()]
-                        page_weight_sum += float(np.sum(w_sel, dtype=np.float64))
-                    else:
-                        page_weight_sum += float(len(surv_idx))
-
-                    total_selected += len(surv_idx)
-                    page_selected += len(surv_idx)
-                    surviving_chunks.append(
-                        {
-                            "chunk_uuid_hex": ent["chunk_uuid_hex"],
-                            "rows": surv_idx,
-                            "weights": chunk_w,
-                        }
+                        w_sum_local = float(np.sum(w_sel, dtype=np.float64))
+                    return (
+                        {"chunk_uuid_hex": t_ent["chunk_uuid_hex"], "rows": surv_idx, "weights": chunk_w},
+                        w_sum_local,
                     )
+
+                surviving_chunks: list[dict[str, Any]] = []
+                page_selected = 0
+                page_weight_sum = 0.0
+                view_workers = (
+                    max(1, int(max_workers)) if max_workers is not None else min(8, max(1, os.cpu_count() or 1))
+                )
+                if (
+                    len(eval_tasks) > 1
+                    and view_workers > 1
+                    and isinstance(where, ColumnExpr)
+                    and (weights is None or isinstance(weights, ColumnExpr))
+                ):
+                    with ThreadPoolExecutor(max_workers=min(view_workers, len(eval_tasks))) as vpool:
+                        eval_results = list(vpool.map(_eval_view_chunk, eval_tasks))
+                else:
+                    eval_results = [_eval_view_chunk(t) for t in eval_tasks]
+                for res_item in eval_results:
+                    if res_item is None:
+                        continue
+                    sc_doc, w_sum_local = res_item
+                    total_selected += len(sc_doc["rows"])
+                    page_selected += len(sc_doc["rows"])
+                    page_weight_sum += w_sum_local
+                    surviving_chunks.append(sc_doc)
 
                 view_page_row_prefix.append(view_page_row_prefix[-1] + page_selected)
                 view_page_weight_prefix.append(view_page_weight_prefix[-1] + page_weight_sum)
@@ -1723,6 +2100,7 @@ class Branch:
                         message=message or f"Create selection view {view_name!r} ({total_selected} rows)",
                         author=author,
                         metadata=metadata,
+                        key_id=enc_key_id,
                     )
                 except ConcurrentCommitConflictError:
                     cur_ref_doc, cur_ref_meta = self._repo._read_branch_ref_or_deleted(self.name)
@@ -1755,11 +2133,12 @@ class Branch:
 
     def rollback(
         self,
-        target_ref: str | Snapshot | Tag,
+        target_ref: str | Snapshot | Branch | Tag,
         *,
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
     ) -> Snapshot:
         """Auditable non-destructive forward rollback commit.
 
@@ -1767,11 +2146,12 @@ class Branch:
         for any column IDs allocated after `target` so dropped IDs are NEVER reused!
         """
         self._repo._ensure_cas_verified()
+        enc_key_id, _ = self._repo._resolve_write_encryption(key_id)
         target_snap = (
             target_ref
             if isinstance(target_ref, Snapshot)
             else target_ref.snapshot()
-            if isinstance(target_ref, Tag)
+            if isinstance(target_ref, (Tag, Branch))
             else self._repo.ref(target_ref)
         )
         ref_doc, ref_meta = self.head_ref()
@@ -1816,16 +2196,18 @@ class Branch:
                 message=message or f"Rollback {self.name!r} to {target_snap.id}",
                 author=author,
                 metadata=metadata,
+                key_id=enc_key_id,
             )
 
     def merge(
         self,
-        other: Branch | str,
+        other: Branch | Snapshot | Tag | str,
         *,
-        base: str | Snapshot | None = None,
+        base: str | Snapshot | Branch | Tag | None = None,
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
     ) -> Snapshot:
         """Zero-copy 3-way merge of ``other`` into ``self``.
 
@@ -1833,7 +2215,8 @@ class Branch:
         Always places `self`'s previous head at `parent_snapshot_ids[0]` for first-parent `~N`.
         """
         self._repo._ensure_cas_verified()
-        if isinstance(other, Branch):
+        enc_key_id, _ = self._repo._resolve_write_encryption(key_id)
+        if isinstance(other, (Branch, Tag)):
             src_label = other.name
             src_snap = other.snapshot()
         elif isinstance(other, Snapshot):
@@ -1849,7 +2232,13 @@ class Branch:
             return dst_snap
 
         lca_snap = (
-            (base if isinstance(base, Snapshot) else self._repo.ref(base))
+            (
+                base
+                if isinstance(base, Snapshot)
+                else base.snapshot()
+                if isinstance(base, (Branch, Tag))
+                else self._repo.ref(base)
+            )
             if base is not None
             else self._repo._find_unique_lca(dst_snap, src_snap)
         )
@@ -1874,12 +2263,14 @@ class Branch:
                 message=message or f"Merge {src_label!r} into {self.name!r}",
                 author=author,
                 metadata=metadata,
+                key_id=enc_key_id,
             )
 
     def update(
         self,
         updates: Mapping[Any, Any] | Iterable[Mapping[str, Any]] | Callable[[dict[str, Any]], dict[str, Any] | None],
         *,
+        indices: Iterable[int] | None = None,
         where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         on: str | None = None,
         input_columns: list[str] | None = None,
@@ -1894,10 +2285,12 @@ class Branch:
         """Modify samples on this branch via copy-on-write MVCC commit.
 
         Supports:
-        - Row index mapping: ``branch.update({0: {"label": 7}, 42: {"caption": "fixed"}})``
+        - Row index mapping or list: ``branch.update({0: {"label": 7}})`` or
+          ``branch.update({"label": 7}, indices=[0, 5])``
         - Key column lookup: ``branch.update({"img_42": {"label": 7}}, on="id")`` or
           ``branch.update([{"id": "img_42", "label": 7}], on="id")``
-        - Predicate patch or transform: ``branch.update({"label": -1}, where=ld.col("score") < 0.2)`` or
+        - Predicate patch / expressions / transform: ``branch.update({"label": -1}, where=ld.col("score") < 0.2)`` or
+          ``branch.update({"score": ld.col("score") * 1.1}, where=ld.col("split") == "train")`` or
           ``branch.update(lambda row: {"caption": row["caption"].strip()}, where=ld.col("source") == "web")``
 
         With ``strategy="auto"`` (default) or ``"overlay"``, narrow updates write lightweight sparse
@@ -1909,6 +2302,7 @@ class Branch:
         return branch_update(
             self,
             updates,
+            indices=indices,
             where=where,
             on=on,
             input_columns=input_columns,
@@ -1923,9 +2317,9 @@ class Branch:
 
     def delete(
         self,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         *,
         indices: Iterable[int] | None = None,
-        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         on: str | None = None,
         keys: Iterable[Any] | None = None,
         input_columns: list[str] | None = None,
@@ -1939,7 +2333,8 @@ class Branch:
     ) -> Snapshot:
         """Delete samples on this branch via copy-on-write MVCC commit.
 
-        Pass exactly one of ``indices=[...]``, ``where=ld.col(...)``, or ``on="id", keys=[...]``.
+        Pass a predicate positionally or via keyword (``branch.delete(col("x") < 0.2)`` / ``where=...``),
+        or ``indices=[...]``, or ``on="id", keys=[...]``.
         With ``strategy="auto"`` (default) or ``"dv"``, deletes write compact RoaringBitmap Deletion Vectors
         (``deletions/<blake3>.ldsv``) without rewriting base chunks; call ``branch.compact()`` to physically
         reclaim tombstoned rows and ``repo.gc(...)`` to reclaim unreferenced storage.
@@ -1969,7 +2364,7 @@ class Branch:
         *,
         on: str,
         chunk_size: int | None = None,
-        chunk_bytes: int = 64 * 1024 * 1024,
+        chunk_bytes: int | str = "64MB",
         codecs: dict[str, tuple[int, int]] | None = None,
         strategy: str = "auto",
         max_workers: int | None = None,
@@ -1986,7 +2381,7 @@ class Branch:
             records,
             on=on,
             chunk_size=chunk_size,
-            chunk_bytes=chunk_bytes,
+            chunk_bytes=parse_byte_size(chunk_bytes),
             codecs=codecs,
             strategy=strategy,
             max_workers=max_workers,
@@ -1999,7 +2394,8 @@ class Branch:
     def compact(
         self,
         *,
-        target_chunk_bytes: int = 64 * 1024 * 1024,
+        chunk_bytes: int | str | None = None,
+        target_chunk_bytes: int | str | None = None,
         chunk_size: int | None = None,
         fold_sidecars: bool = False,
         view: str | None = None,
@@ -2018,9 +2414,18 @@ class Branch:
         """
         from litdata.ldv2.crud import branch_compact
 
+        if chunk_bytes is not None and target_chunk_bytes is not None:
+            raise ValueError("Pass either `chunk_bytes=` or `target_chunk_bytes=`, not both.")
+        raw_bytes = (
+            chunk_bytes
+            if chunk_bytes is not None
+            else (target_chunk_bytes if target_chunk_bytes is not None else "64MB")
+        )
+        eff_bytes = parse_byte_size(raw_bytes)
+
         return branch_compact(
             self,
-            target_chunk_bytes=target_chunk_bytes,
+            target_chunk_bytes=eff_bytes,
             chunk_size=chunk_size,
             fold_sidecars=fold_sidecars,
             view=view,

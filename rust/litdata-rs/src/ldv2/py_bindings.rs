@@ -1281,6 +1281,24 @@ impl PyChunkReaderV2 {
         self.inner.sparse_row_map.is_some()
     }
 
+    pub fn sidecar_provenance_json(&self) -> Option<String> {
+        let p = self.inner.sidecar_provenance.as_ref()?;
+        #[derive(Serialize)]
+        struct SidecarProvOut {
+            base_chunk_uuid_hex: String,
+            base_snapshot_hash_hex: String,
+            base_schema_fp: u64,
+            base_num_rows: u32,
+        }
+        serde_json::to_string(&SidecarProvOut {
+            base_chunk_uuid_hex: uuid_to_hex(&p.base_chunk_uuid),
+            base_snapshot_hash_hex: uuid_to_hex(&p.base_snapshot_hash),
+            base_schema_fp: p.base_schema_fp,
+            base_num_rows: p.base_num_rows,
+        })
+        .ok()
+    }
+
     pub fn sparse_row_indices(&self, py: Python<'_>) -> Option<Vec<u32>> {
         self.inner
             .sparse_row_map
@@ -1388,17 +1406,19 @@ impl PyChunkReaderV2 {
             .collect()
     }
 
+    #[pyo3(signature = (name, row_indices, fast_py=false))]
     pub fn take_column_rows<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         row_indices: &Bound<'_, PyAny>,
+        fast_py: bool,
     ) -> PyResult<Py<PyAny>> {
         let indices = extract_row_indices_u32(row_indices)?;
         let col = py
             .detach(|| self.inner.take_column_rows(name, &indices))
             .map_err(to_py_err)?;
-        decoded_column_to_py(py, col)
+        decoded_column_to_py_ex(py, col, fast_py)
     }
 
     #[pyo3(signature = (names, row_indices, fast_py=false))]
@@ -3352,7 +3372,7 @@ impl PyLdv2Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (rel_path, cache_key, chunk_bytes, col_flids, fallback_names, row_indices=None, dek_map=None, require_encryption=false, dir_spans_json=None, footer_off=0, footer_len=0))]
+    #[pyo3(signature = (rel_path, cache_key, chunk_bytes, col_flids, fallback_names, row_indices=None, dek_map=None, require_encryption=false, dir_spans_json=None, footer_off=0, footer_len=0, expected_uuid_hex=None, expected_footer_auth_hex=None))]
     pub fn read_chunk_columns_remote(
         &self,
         py: Python<'_>,
@@ -3367,8 +3387,19 @@ impl PyLdv2Store {
         dir_spans_json: Option<&str>,
         footer_off: u64,
         footer_len: u32,
+        expected_uuid_hex: Option<&str>,
+        expected_footer_auth_hex: Option<&str>,
     ) -> PyResult<(Vec<Py<PyAny>>, u64, usize)> {
         let key_ring = parse_key_ring(dek_map)?;
+        let expected_identity: Option<([u8; 16], [u8; 32])> =
+            match (expected_uuid_hex, expected_footer_auth_hex) {
+                (Some(u), Some(a)) if !u.is_empty() && !a.is_empty() => {
+                    let uid = hex_to_uuid(u).map_err(to_py_err)?;
+                    let auth = crate::ldv2::manifest::parse_hex_hash32(a).map_err(to_py_err)?;
+                    Some((uid, auth))
+                }
+                _ => None,
+            };
         let parsed_spans: Option<Vec<DirSpanEntry>> = match dir_spans_json {
             Some(js) if !js.is_empty() => Some(
                 serde_json::from_str::<Vec<DirSpanEntry>>(js)
@@ -3378,7 +3409,7 @@ impl PyLdv2Store {
         };
         let (cols, bytes_fetched, http_reqs) = py
             .detach(|| {
-                self.inner.read_chunk_columns_remote_with_spans(
+                self.inner.read_chunk_columns_remote_with_spans_verified(
                     rel_path,
                     cache_key,
                     chunk_bytes,
@@ -3390,6 +3421,7 @@ impl PyLdv2Store {
                     footer_len,
                     key_ring.as_ref(),
                     require_encryption,
+                    expected_identity,
                 )
             })
             .map_err(to_py_err)?;
@@ -3662,6 +3694,19 @@ impl PyLdv2Store {
         serde_json::to_string(&meta).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    #[pyo3(signature = (rel_paths, concurrency=32))]
+    pub fn head_many(
+        &self,
+        py: Python<'_>,
+        rel_paths: Vec<String>,
+        concurrency: usize,
+    ) -> PyResult<String> {
+        let metas = py
+            .detach(|| self.inner.head_many(&rel_paths, concurrency))
+            .map_err(to_py_err)?;
+        serde_json::to_string(&metas).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     #[pyo3(signature = (rel_path, data, no_cache=false))]
     pub fn put(
         &self,
@@ -3760,10 +3805,14 @@ pub fn ldv2_blake3_256_hex(bytes: &[u8]) -> String {
     hex_hash32(&blake3_256(bytes))
 }
 
-fn extract_zone_value(physical_type_id: u16, value: &Bound<'_, PyAny>) -> PyResult<ZoneValue> {
+fn extract_zone_value(
+    physical_type_id: u16,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<Option<ZoneValue>> {
     if value.is_none() {
-        return Ok(ZoneValue::F64(0.0));
+        return Ok(Some(ZoneValue::F64(0.0)));
     }
+    let is_py_int = value.is_instance_of::<pyo3::types::PyInt>();
     match physical_type_id {
         crate::ldv2::format::TYPE_BOOL
         | TYPE_I8
@@ -3773,27 +3822,45 @@ fn extract_zone_value(physical_type_id: u16, value: &Bound<'_, PyAny>) -> PyResu
         | crate::ldv2::format::TYPE_TIMESTAMP_US
         | TYPE_TIMESTAMP_NS => {
             if let Ok(v) = value.extract::<i64>() {
-                return Ok(ZoneValue::I64(v));
+                return Ok(Some(ZoneValue::I64(v)));
             }
-            Ok(ZoneValue::F64(value.extract::<f64>()?))
+            if let Ok(v) = value.extract::<u64>() {
+                return Ok(Some(ZoneValue::U64(v)));
+            }
+            match value.extract::<f64>() {
+                Ok(f) => Ok(Some(ZoneValue::F64(f))),
+                Err(_) if is_py_int => Ok(None), // Huge Python int > f64::MAX -> never prune
+                Err(e) => Err(e),
+            }
         }
         TYPE_U8 | TYPE_U16 | TYPE_U32 | TYPE_U64 => {
             if let Ok(v) = value.extract::<u64>() {
-                return Ok(ZoneValue::U64(v));
+                return Ok(Some(ZoneValue::U64(v)));
             }
             if let Ok(v) = value.extract::<i64>() {
-                return Ok(ZoneValue::I64(v));
+                return Ok(Some(ZoneValue::I64(v)));
             }
-            Ok(ZoneValue::F64(value.extract::<f64>()?))
+            match value.extract::<f64>() {
+                Ok(f) => Ok(Some(ZoneValue::F64(f))),
+                Err(_) if is_py_int => Ok(None),
+                Err(e) => Err(e),
+            }
         }
         _ => {
-            if let Ok(v) = value.extract::<f64>() {
-                return Ok(ZoneValue::F64(v));
-            }
+            // Check exact integer extraction BEFORE f64 on float columns so >2^53 Python/NumPy
+            // ints hit `codecs.rs`'s `ZoneValue::I64`/`U64` precision guard instead of silently
+            // rounding via PyO3's `PyInt -> f64` coercion (Wave 2A #7)!
             if let Ok(v) = value.extract::<i64>() {
-                return Ok(ZoneValue::I64(v));
+                return Ok(Some(ZoneValue::I64(v)));
             }
-            Ok(ZoneValue::U64(value.extract::<u64>()?))
+            if let Ok(v) = value.extract::<u64>() {
+                return Ok(Some(ZoneValue::U64(v)));
+            }
+            match value.extract::<f64>() {
+                Ok(f) => Ok(Some(ZoneValue::F64(f))),
+                Err(_) if is_py_int => Ok(None),
+                Err(e) => Err(e),
+            }
         }
     }
 }
@@ -3826,7 +3893,10 @@ pub fn ldv2_zone_map_can_prune(
         min: min_bytes.try_into().unwrap(),
         max: max_bytes.try_into().unwrap(),
     };
-    let zval = extract_zone_value(physical_type_id, value)?;
+    let Some(zval) = extract_zone_value(physical_type_id, value)? else {
+        // Conservatively decline pruning for out-of-range arbitrary-precision integers.
+        return Ok(false);
+    };
     let pred = if negated {
         let inner = match op {
             "eq" | "==" => SimpleZoneOp::Eq(zval),
@@ -4281,6 +4351,293 @@ pub fn ldv2_crud_compact(
     .map_err(to_py_err)
 }
 
+fn u32_slice_to_owned_buf(vals: &[u32]) -> PyLdv2OwnedBuffer {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    PyLdv2OwnedBuffer::from_vec(bytes)
+}
+
+fn f32_slice_to_owned_buf(vals: &[f32]) -> PyLdv2OwnedBuffer {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    PyLdv2OwnedBuffer::from_vec(bytes)
+}
+
+struct LdsvChunkEntry {
+    bitmap: RoaringBitmap,
+    weights: Option<Vec<f32>>,
+    weight_sum: f64,
+}
+
+type PyViewRowsAndWeights<'py> = Option<(
+    Bound<'py, PyLdv2OwnedBuffer>,
+    Option<Bound<'py, PyLdv2OwnedBuffer>>,
+)>;
+
+/// Native Rust RoaringBitmap wrapper for a decoded LDSV deletion or selection-view page
+/// (Wave 2E H3). Avoids JSON round-trips and materializing giant Python sets of deleted rows!
+#[pyclass(frozen, name = "Ldv2LdsvPage", module = "litdata._litdata_rs")]
+pub struct PyLdv2LdsvPage {
+    has_weights: bool,
+    total_rows: u64,
+    chunks: HashMap<[u8; 16], LdsvChunkEntry>,
+}
+
+#[pymethods]
+impl PyLdv2LdsvPage {
+    #[staticmethod]
+    #[pyo3(signature = (bytes, base_chunk_rows=None))]
+    pub fn decode(
+        py: Python<'_>,
+        bytes: &[u8],
+        base_chunk_rows: Option<HashMap<String, u32>>,
+    ) -> PyResult<Self> {
+        let raw = bytes.to_vec();
+        py.detach(move || -> Ldv2Result<Self> {
+            let bmap = match base_chunk_rows {
+                Some(m) => {
+                    let mut out = HashMap::with_capacity(m.len());
+                    for (k, v) in m {
+                        out.insert(hex_to_uuid(&k)?, v);
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            let page = decode_ldsv_page(&raw, bmap.as_ref())?;
+            let has_weights =
+                (page.header.flags & crate::ldv2::manifest::LDSV_FLAG_HAS_WEIGHTS) != 0;
+            let mut total_rows = 0u64;
+            let mut chunks = HashMap::with_capacity(page.chunks.len());
+            for (c, wsum) in page.chunks.into_iter().zip(page.chunk_weight_sums) {
+                total_rows += c.bitmap.len();
+                chunks.insert(
+                    c.chunk_uuid,
+                    LdsvChunkEntry {
+                        bitmap: c.bitmap,
+                        weights: c.weights,
+                        weight_sum: wsum,
+                    },
+                );
+            }
+            Ok(Self {
+                has_weights,
+                total_rows,
+                chunks,
+            })
+        })
+        .map_err(to_py_err)
+    }
+
+    #[getter]
+    pub fn has_weights(&self) -> bool {
+        self.has_weights
+    }
+
+    #[getter]
+    pub fn total_rows(&self) -> u64 {
+        self.total_rows
+    }
+
+    pub fn chunk_uuids(&self) -> Vec<String> {
+        self.chunks.keys().map(uuid_to_hex).collect()
+    }
+
+    pub fn contains_chunk(&self, uuid_hex: &str) -> PyResult<bool> {
+        let u = hex_to_uuid(uuid_hex).map_err(to_py_err)?;
+        Ok(self.chunks.contains_key(&u))
+    }
+
+    pub fn chunk_count(&self, uuid_hex: &str) -> PyResult<u64> {
+        let u = hex_to_uuid(uuid_hex).map_err(to_py_err)?;
+        Ok(self.chunks.get(&u).map(|e| e.bitmap.len()).unwrap_or(0))
+    }
+
+    pub fn chunk_weight_sum(&self, uuid_hex: &str) -> PyResult<f64> {
+        let u = hex_to_uuid(uuid_hex).map_err(to_py_err)?;
+        Ok(self.chunks.get(&u).map(|e| e.weight_sum).unwrap_or(0.0))
+    }
+
+    /// Returns a zero-copy `Ldv2OwnedBuffer` of little-endian `uint32` rows present in the bitmap
+    /// (for selection views or deleted rows), or `None` if absent/empty.
+    pub fn chunk_bitmap_rows_u32<'py>(
+        &self,
+        py: Python<'py>,
+        uuid_hex: &str,
+    ) -> PyResult<Option<Bound<'py, PyLdv2OwnedBuffer>>> {
+        let u = hex_to_uuid(uuid_hex).map_err(to_py_err)?;
+        let Some(entry) = self.chunks.get(&u) else {
+            return Ok(None);
+        };
+        if entry.bitmap.is_empty() {
+            return Ok(None);
+        }
+        let rows: Vec<u32> = py.detach(|| entry.bitmap.iter().collect());
+        Ok(Some(Bound::new(py, u32_slice_to_owned_buf(&rows))?))
+    }
+
+    /// Returns `(rows_u32_buf, weights_f32_buf_or_None)` for a selection-view chunk, or `None`.
+    pub fn chunk_view_rows_and_weights<'py>(
+        &self,
+        py: Python<'py>,
+        uuid_hex: &str,
+    ) -> PyResult<PyViewRowsAndWeights<'py>> {
+        let u = hex_to_uuid(uuid_hex).map_err(to_py_err)?;
+        let Some(entry) = self.chunks.get(&u) else {
+            return Ok(None);
+        };
+        if entry.bitmap.is_empty() {
+            return Ok(None);
+        }
+        let rows: Vec<u32> = py.detach(|| entry.bitmap.iter().collect());
+        let rbuf = Bound::new(py, u32_slice_to_owned_buf(&rows))?;
+        let wbuf = match &entry.weights {
+            Some(ws) => Some(Bound::new(py, f32_slice_to_owned_buf(ws))?),
+            None => None,
+        };
+        Ok(Some((rbuf, wbuf)))
+    }
+
+    /// For a deletion-vector page: returns `None` if NO rows are deleted (all `0..num_rows`
+    /// survive), else a zero-copy `Ldv2OwnedBuffer` of surviving physical `uint32` row IDs.
+    pub fn chunk_surviving_rows_u32<'py>(
+        &self,
+        py: Python<'py>,
+        uuid_hex: &str,
+        num_rows: u32,
+    ) -> PyResult<Option<Bound<'py, PyLdv2OwnedBuffer>>> {
+        let u = hex_to_uuid(uuid_hex).map_err(to_py_err)?;
+        let Some(entry) = self.chunks.get(&u) else {
+            return Ok(None);
+        };
+        let bm = &entry.bitmap;
+        if bm.is_empty() {
+            return Ok(None);
+        }
+        let live_cap = (num_rows as u64).saturating_sub(bm.len()) as usize;
+        let rows: Vec<u32> = py.detach(|| {
+            let mut out = Vec::with_capacity(live_cap);
+            let mut cursor = 0u32;
+            for d in bm.iter() {
+                if d >= num_rows {
+                    break;
+                }
+                if cursor < d {
+                    out.extend(cursor..d);
+                }
+                cursor = d.saturating_add(1);
+            }
+            if cursor < num_rows {
+                out.extend(cursor..num_rows);
+            }
+            out
+        });
+        Ok(Some(Bound::new(py, u32_slice_to_owned_buf(&rows))?))
+    }
+
+    /// Maps logical live row indices (`0..live_rows`) directly to physical row IDs via
+    /// O(log N) `RoaringBitmap::rank` binary search — without materializing all surviving rows!
+    pub fn select_surviving_indices<'py>(
+        &self,
+        py: Python<'py>,
+        uuid_hex: &str,
+        num_rows: u32,
+        logical_indices: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyLdv2OwnedBuffer>> {
+        let u = hex_to_uuid(uuid_hex).map_err(to_py_err)?;
+        let idxs = extract_row_indices_u32(logical_indices)?;
+        let Some(entry) = self.chunks.get(&u) else {
+            for &li in &idxs {
+                if li >= num_rows {
+                    return Err(PyValueError::new_err(format!(
+                        "logical index {li} out of range for {num_rows} rows"
+                    )));
+                }
+            }
+            return Bound::new(py, u32_slice_to_owned_buf(&idxs));
+        };
+        let bm = &entry.bitmap;
+        if bm.is_empty() {
+            for &li in &idxs {
+                if li >= num_rows {
+                    return Err(PyValueError::new_err(format!(
+                        "logical index {li} out of range for {num_rows} rows"
+                    )));
+                }
+            }
+            return Bound::new(py, u32_slice_to_owned_buf(&idxs));
+        }
+        let deleted_in_range = if num_rows == 0 {
+            0
+        } else {
+            bm.rank(num_rows - 1)
+        };
+        let live_total = (num_rows as u64).saturating_sub(deleted_in_range);
+        let mapped: Vec<u32> = py
+            .detach(|| -> Ldv2Result<Vec<u32>> {
+                if idxs.len() * 16 >= num_rows as usize {
+                    // Dense selection: linear scan + index.
+                    let mut live = Vec::with_capacity(live_total as usize);
+                    let mut cursor = 0u32;
+                    for d in bm.iter() {
+                        if d >= num_rows {
+                            break;
+                        }
+                        if cursor < d {
+                            live.extend(cursor..d);
+                        }
+                        cursor = d.saturating_add(1);
+                    }
+                    if cursor < num_rows {
+                        live.extend(cursor..num_rows);
+                    }
+                    let mut out = Vec::with_capacity(idxs.len());
+                    for &li in &idxs {
+                        let Some(&phys) = live.get(li as usize) else {
+                            return Err(Ldv2Error::InvalidArgument(format!(
+                                "logical index {li} out of range for {live_total} live rows"
+                            )));
+                        };
+                        out.push(phys);
+                    }
+                    Ok(out)
+                } else {
+                    // Sparse selection: O(log N) binary search via RoaringBitmap::rank!
+                    // For any phys in 0..num_rows, surviving_up_to(phys) = (phys + 1) - bm.rank(phys).
+                    // We find smallest phys such that surviving_up_to(phys) >= li + 1.
+                    let mut out = Vec::with_capacity(idxs.len());
+                    for &li in &idxs {
+                        if (li as u64) >= live_total {
+                            return Err(Ldv2Error::InvalidArgument(format!(
+                                "logical index {li} out of range for {live_total} live rows"
+                            )));
+                        }
+                        let target = (li as u64) + 1;
+                        let mut lo: u32 = li;
+                        let mut hi: u32 = num_rows - 1;
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let surv = (mid as u64 + 1) - bm.rank(mid);
+                            if surv < target {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        out.push(lo);
+                    }
+                    Ok(out)
+                }
+            })
+            .map_err(to_py_err)?;
+        Bound::new(py, u32_slice_to_owned_buf(&mapped))
+    }
+}
+
 pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "Ldv2CasConflictError",
@@ -4292,6 +4649,7 @@ pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyChunkReaderV2>()?;
     m.add_class::<PyLdv2Store>()?;
     m.add_class::<PyLdv2Prefetcher>()?;
+    m.add_class::<PyLdv2LdsvPage>()?;
     m.add_function(wrap_pyfunction!(ldv2_write_chunk, m)?)?;
     m.add_function(wrap_pyfunction!(ldv2_write_chunk_file, m)?)?;
     m.add_function(wrap_pyfunction!(ldv2_find_non_jpeg_indices, m)?)?;

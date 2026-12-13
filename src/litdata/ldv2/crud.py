@@ -71,6 +71,7 @@ from litdata.ldv2.types import (
     TYPE_VAR_TENSOR,
     ColumnExpr,
     col,
+    decode_default_value_bytes,
     default_value_to_zone_map,
     infer_and_pack_columns,
 )
@@ -682,7 +683,35 @@ def _patch_column_values(
     nrows: int,
     row_patches: dict[int, Any],
 ) -> Any:
-    """Apply `{local_idx: new_value}` patches to a column while preserving narrow NumPy dtypes when compatible."""
+    """Apply `{local_idx: new_value}` patches to a column while preserving narrow NumPy & RawTypedTensor dtypes."""
+    from litdata.ldv2.types import TYPE_BF16, TYPE_FP8_E4M3FN, TYPE_FP8_E5M2, RawTypedTensor
+
+    raw_patch_sample = next((v for v in row_patches.values() if isinstance(v, RawTypedTensor)), None)
+    if raw_patch_sample is not None:
+        # Preserve RawTypedTensor homogeneity (e.g. torch.bfloat16 / float8_*) during Python CoW rewrites (Wave 2D #6)!
+        target_edid = raw_patch_sample.elem_dtype_id
+        target_shape = raw_patch_sample.shape
+        out_raw: list[Any] = []
+        for i in range(nrows):
+            if i in row_patches:
+                out_raw.append(row_patches[i])
+                continue
+            cell = col_vals[i]
+            if cell is None or isinstance(cell, RawTypedTensor):
+                out_raw.append(cell)
+            elif isinstance(cell, np.ndarray):
+                if target_edid == TYPE_BF16 and cell.dtype == np.float32:
+                    raw_b = (np.ascontiguousarray(cell, dtype=np.float32).view(np.uint32) >> 16).astype("<u2").tobytes()
+                    out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=target_shape, raw_bytes=raw_b))
+                elif target_edid in (TYPE_FP8_E4M3FN, TYPE_FP8_E5M2) and cell.dtype == np.uint8:
+                    raw_b = np.ascontiguousarray(cell, dtype=np.uint8).tobytes()
+                    out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=target_shape, raw_bytes=raw_b))
+                else:
+                    out_raw.append(cell)
+            else:
+                out_raw.append(cell)
+        return out_raw
+
     if isinstance(col_vals, np.ndarray) and col_vals.ndim == 1 and col_vals.dtype.kind in ("i", "u", "f", "b"):
         dt = col_vals.dtype
         can_keep_dtype = True
@@ -986,8 +1015,7 @@ def _apply_cow_updates_and_optionally_append(
     touched_sidecar_layers = {col_layer[c] for c in touched_col_names if col_layer[c] > 0}
     base_only_col_names = [cname for cname, lid in col_layer.items() if lid == 0]
 
-    enc_key_id = key_id if key_id is not None else repo._default_key_id
-    dek = repo._dek_map[enc_key_id] if (enc_key_id and repo._dek_map) else None
+    enc_key_id, dek = repo._resolve_write_encryption(key_id)
     store = repo._get_store()
     tx_id = uuid.uuid4().hex
     base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
@@ -1237,10 +1265,17 @@ def _apply_cow_updates_and_optionally_append(
             def _flush_new_chunk(chunk_rows: list[dict[str, Any]]) -> None:
                 if not chunk_rows:
                     return
-                # Base columns (including overlaid base columns)
+                # Base columns (including overlaid base columns) — honor HAS_DEFAULT on omitted cols (Wave 2D #8)!
                 b_batch: dict[str, Any] = {}
                 for cname in append_base_col_names:
-                    col_vals = [r.get(cname) for r in chunk_rows]
+                    cmeta = active_cols[cname]
+                    if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
+                        dval = decode_default_value_bytes(cmeta, 1)[0]
+                        if isinstance(dval, np.generic):
+                            dval = dval.item()
+                    else:
+                        dval = None
+                    col_vals = [r.get(cname, dval) for r in chunk_rows]
                     b_batch[cname] = _normalize_column_for_v2(
                         cname,
                         col_vals,
@@ -1278,7 +1313,14 @@ def _apply_cow_updates_and_optionally_append(
                         continue
                     s_batch: dict[str, Any] = {}
                     for cname in l_cids:
-                        s_vals = [r.get(cname) for r in chunk_rows]
+                        cmeta = active_cols[cname]
+                        if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
+                            dval = decode_default_value_bytes(cmeta, 1)[0]
+                            if isinstance(dval, np.generic):
+                                dval = dval.item()
+                        else:
+                            dval = None
+                        s_vals = [r.get(cname, dval) for r in chunk_rows]
                         s_batch[cname] = _normalize_column_for_v2(
                             cname,
                             s_vals,
@@ -1406,6 +1448,7 @@ def branch_update(
     branch: Branch,
     updates: Mapping[Any, Any] | Iterable[Mapping[str, Any]] | Callable[[dict[str, Any]], dict[str, Any] | None],
     *,
+    indices: Iterable[int] | None = None,
     where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
     on: str | None = None,
     input_columns: list[str] | None = None,
@@ -1419,55 +1462,65 @@ def branch_update(
 ) -> Snapshot:
     """Copy-on-write MVCC sample update on ``branch`` (by index, key column ``on=``, or predicate ``where=``)."""
     branch._repo._ensure_cas_verified()
-    if where is not None and on is not None:
-        raise ValueError("Pass either `where=` or `on=`, not both.")
+    if sum(x is not None for x in (indices, where, on)) > 1:
+        raise ValueError("Pass at most one of `indices=`, `where=`, or `on=`.")
     if strategy not in ("auto", "overlay", "rewrite"):
         raise ValueError(f"Unknown update strategy {strategy!r}; expected 'auto', 'overlay', or 'rewrite'")
 
-    if strategy in ("auto", "overlay"):
-        # Materialize non-reusable iterables when `on=` is passed so Python fallback can still read them if needed
-        updates_arg: Any = (
-            list(updates)
-            if (on is not None and not isinstance(updates, Mapping) and not callable(updates))
-            else updates
-        )
-        rust_snap = try_rust_overlay_update(
-            branch,
-            updates_arg,
-            where=where,
-            on=on,
-            codecs=codecs,
-            max_workers=max_workers,
-            message=message,
-            author=author,
-            metadata=metadata,
-            key_id=key_id,
-        )
-        if rust_snap is not None:
-            return rust_snap
-        updates = updates_arg
-    elif strategy == "rewrite":
-        updates_arg = (
-            list(updates)
-            if (on is not None and not isinstance(updates, Mapping) and not callable(updates))
-            else updates
-        )
-        rust_snap = try_rust_transform_rewrite(
-            branch,
-            mode="update",
-            updates=updates_arg,
-            where=where,
-            on=on,
-            codecs=codecs,
-            max_workers=max_workers,
-            message=message,
-            author=author,
-            metadata=metadata,
-            key_id=key_id,
-        )
-        if rust_snap is not None:
-            return rust_snap
-        updates = updates_arg
+    has_expr_rhs = isinstance(updates, Mapping) and any(isinstance(v, ColumnExpr) for v in updates.values())
+    indices_list: list[int] | None = [int(i) for i in indices] if indices is not None else None
+
+    if indices_list is not None and not has_expr_rhs and isinstance(updates, Mapping):
+        if not indices_list or not updates:
+            return branch.snapshot()
+        updates = {idx: dict(updates) for idx in indices_list}
+        indices_list = None
+
+    if not has_expr_rhs and indices_list is None:
+        if strategy in ("auto", "overlay"):
+            # Materialize non-reusable iterables when `on=` is passed so Python fallback can still read them if needed
+            updates_arg: Any = (
+                list(updates)
+                if (on is not None and not isinstance(updates, Mapping) and not callable(updates))
+                else updates
+            )
+            rust_snap = try_rust_overlay_update(
+                branch,
+                updates_arg,
+                where=where,
+                on=on,
+                codecs=codecs,
+                max_workers=max_workers,
+                message=message,
+                author=author,
+                metadata=metadata,
+                key_id=key_id,
+            )
+            if rust_snap is not None:
+                return rust_snap
+            updates = updates_arg
+        elif strategy == "rewrite":
+            updates_arg = (
+                list(updates)
+                if (on is not None and not isinstance(updates, Mapping) and not callable(updates))
+                else updates
+            )
+            rust_snap = try_rust_transform_rewrite(
+                branch,
+                mode="update",
+                updates=updates_arg,
+                where=where,
+                on=on,
+                codecs=codecs,
+                max_workers=max_workers,
+                message=message,
+                author=author,
+                metadata=metadata,
+                key_id=key_id,
+            )
+            if rust_snap is not None:
+                return rust_snap
+            updates = updates_arg
 
     ref_doc, ref_meta = branch.head_ref()
     base_snap = branch._repo.snapshot(ref_doc["snapshot_id"])
@@ -1572,8 +1625,70 @@ def branch_update(
             for local_i, g_idx in pairs:
                 chunk_patches.setdefault(ck, {})[local_i] = idx_map[g_idx]
 
+    elif indices_list is not None:
+        # `indices=` with callable transform or ColumnExpr RHS patches
+        total_rows = base_snap.total_rows
+        norm_indices: list[int] = []
+        for raw_idx in indices_list:
+            g_idx = int(raw_idx)
+            if g_idx < 0:
+                g_idx += total_rows
+            if g_idx < 0 or g_idx >= total_rows:
+                raise IndexError(f"Row index {raw_idx} out of range for dataset with {total_rows} rows")
+            norm_indices.append(g_idx)
+        if not norm_indices:
+            return base_snap
+        located = _locate_global_indices(base_snap, norm_indices)
+        if has_expr_rhs:
+            assert isinstance(updates, Mapping)
+            expr_ref_cols: set[str] = set()
+            for v in updates.values():
+                if isinstance(v, ColumnExpr):
+                    expr_ref_cols |= v.referenced_columns()
+            missing_ec = expr_ref_cols - set(active_cols.keys())
+            if missing_ec:
+                raise KeyError(f"Column(s) {sorted(missing_ec)!r} not found in snapshot {base_snap.id!r}")
+            expr_col_list = sorted(expr_ref_cols)
+            for (p_idx, slot_idx), pairs in located.items():
+                ent = base_snap._load_base_page(p_idx)[slot_idx]
+                local_idxs = [int(li) for li, _ in pairs]
+                sub_batch = base_snap._read_chunk_columns(
+                    p_idx, slot_idx, ent, expr_col_list, local_row_indices=local_idxs, sidecar_page_cache=sidecar_cache
+                )
+                eval_vals: dict[str, Any] = {
+                    str(col_k): (v.evaluate(sub_batch) if isinstance(v, ColumnExpr) else v)
+                    for col_k, v in updates.items()
+                }
+                for pos_i, li in enumerate(local_idxs):
+                    row_patch: dict[str, Any] = {}
+                    for col_k, v_src in updates.items():
+                        ck_str = str(col_k)
+                        row_patch[ck_str] = (
+                            _extract_row_val(eval_vals[ck_str], pos_i) if isinstance(v_src, ColumnExpr) else v_src
+                        )
+                    chunk_patches.setdefault((p_idx, slot_idx), {})[li] = row_patch
+        else:
+            assert callable(updates)
+            fn_cols = list(input_columns) if input_columns else list(active_cols.keys())
+            missing_fc = set(fn_cols) - set(active_cols.keys())
+            if missing_fc:
+                raise KeyError(f"Column(s) {sorted(missing_fc)!r} not found in snapshot {base_snap.id!r}")
+            for (p_idx, slot_idx), pairs in located.items():
+                ent = base_snap._load_base_page(p_idx)[slot_idx]
+                local_idxs = [int(li) for li, _ in pairs]
+                sub_batch = base_snap._read_chunk_columns(
+                    p_idx, slot_idx, ent, fn_cols, local_row_indices=local_idxs, sidecar_page_cache=sidecar_cache
+                )
+                for pos_i, li in enumerate(local_idxs):
+                    row_dict = {c: _extract_row_val(sub_batch[c], pos_i) for c in fn_cols}
+                    res_patch = updates(row_dict)
+                    if res_patch:
+                        if not isinstance(res_patch, Mapping):
+                            raise TypeError("Callable `updates(row)` must return a dict of column updates or None")
+                        chunk_patches.setdefault((p_idx, slot_idx), {})[li] = dict(res_patch)
+
     else:
-        # Predicate (`where=...`) or whole-dataset broadcast dict / callable transform
+        # Predicate (`where=...`) or whole-dataset broadcast dict / ColumnExpr dict / callable transform
         is_fn = callable(updates)
         if not is_fn and not isinstance(updates, Mapping):
             raise TypeError(
@@ -1594,6 +1709,16 @@ def branch_update(
         if missing_wc:
             raise KeyError(f"Column(s) {sorted(missing_wc)!r} not found in snapshot {base_snap.id!r}")
 
+        rhs_expr_cols: set[str] = set()
+        if has_expr_rhs:
+            assert isinstance(updates, Mapping)
+            for v in updates.values():
+                if isinstance(v, ColumnExpr):
+                    rhs_expr_cols |= v.referenced_columns()
+            missing_rc = rhs_expr_cols - set(active_cols.keys())
+            if missing_rc:
+                raise KeyError(f"Column(s) {sorted(missing_rc)!r} not found in snapshot {base_snap.id!r}")
+
         fn_cols = list(input_columns) if (is_fn and input_columns) else (list(active_cols.keys()) if is_fn else [])
         missing_fc = set(fn_cols) - set(active_cols.keys())
         if missing_fc:
@@ -1601,7 +1726,8 @@ def branch_update(
 
         flid_to_base, sc_flid_to_name, ref_sc_layers = _prepare_zonemap_maps(active_cols, res_map, where_cols)
         where_col_list = sorted(where_cols)
-        patch_dict_static = dict(updates) if isinstance(updates, Mapping) else None
+        rhs_col_list = sorted(rhs_expr_cols)
+        patch_dict_static = dict(updates) if (isinstance(updates, Mapping) and not has_expr_rhs) else None
 
         has_dels = base_snap._has_active_deletions()
         for p_idx in range(num_pages):
@@ -1658,6 +1784,30 @@ def branch_update(
 
                 if patch_dict_static is not None:
                     chunk_patches[(p_idx, slot_idx)] = {int(li): patch_dict_static for li in matched_local}
+                elif has_expr_rhs:
+                    assert isinstance(updates, Mapping)
+                    rhs_batch = base_snap._read_chunk_columns(
+                        p_idx,
+                        slot_idx,
+                        ent,
+                        rhs_col_list,
+                        local_row_indices=[int(li) for li in matched_local],
+                        sidecar_page_cache=sidecar_cache,
+                    )
+                    eval_vals = {
+                        str(col_k): (v.evaluate(rhs_batch) if isinstance(v, ColumnExpr) else v)
+                        for col_k, v in updates.items()
+                    }
+                    per_row: dict[int, dict[str, Any]] = {}
+                    for pos_i, li in enumerate(matched_local):
+                        rp: dict[str, Any] = {}
+                        for col_k, v_src in updates.items():
+                            ck_str = str(col_k)
+                            rp[ck_str] = (
+                                _extract_row_val(eval_vals[ck_str], pos_i) if isinstance(v_src, ColumnExpr) else v_src
+                            )
+                        per_row[int(li)] = rp
+                    chunk_patches[(p_idx, slot_idx)] = per_row
                 else:
                     assert callable(updates)
                     row_batch = base_snap._read_chunk_columns(
@@ -1850,8 +2000,7 @@ def branch_delete(
     if total_deleted == 0:
         return base_snap
 
-    enc_key_id = key_id if key_id is not None else repo._default_key_id
-    dek = repo._dek_map[enc_key_id] if (enc_key_id and repo._dek_map) else None
+    enc_key_id, dek = repo._resolve_write_encryption(key_id)
     store = repo._get_store()
     tx_id = uuid.uuid4().hex
     base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
@@ -2279,8 +2428,7 @@ def branch_compact(
     if view is not None:
         base_snap._view_entry(view)  # validate existence upfront
 
-    enc_key_id = key_id if key_id is not None else repo._default_key_id
-    dek = repo._dek_map[enc_key_id] if (enc_key_id and repo._dek_map) else None
+    enc_key_id, dek = repo._resolve_write_encryption(key_id)
     store = repo._get_store()
     tx_id = uuid.uuid4().hex
     base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
@@ -2308,6 +2456,13 @@ def branch_compact(
                 if res_doc is not None:
                     res_doc["layer_id"] = 0
                     res_doc["file_local_column_id"] = flid
+                    res_doc["flags"] = 0
+                    res_doc["fallback_layer_id"] = 0
+                    res_doc["fallback_file_local_column_id"] = 0
+            # Prune tombstoned columns' dangling resolution.layer_id references (Wave 2D P0 #2)!
+            for res_doc in new_root["resolution"]:
+                if int(res_doc.get("layer_id", 0)) != 0 or int(res_doc.get("fallback_layer_id", 0)) != 0:
+                    res_doc["layer_id"] = 0
                     res_doc["flags"] = 0
                     res_doc["fallback_layer_id"] = 0
                     res_doc["fallback_file_local_column_id"] = 0

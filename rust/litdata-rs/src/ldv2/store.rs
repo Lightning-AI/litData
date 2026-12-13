@@ -501,6 +501,17 @@ impl LocalPosixStore {
         self.require_safe_write_fs()?;
         let dest = self.resolve(rel)?;
         let parent = dest.parent().unwrap_or(&self.root);
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+        if sync {
+            let mut cur = parent.to_path_buf();
+            while cur != self.root && cur.starts_with(&self.root) && !cur.exists() {
+                created_dirs.push(cur.clone());
+                match cur.parent() {
+                    Some(up) if up != cur => cur = up.to_path_buf(),
+                    _ => break,
+                }
+            }
+        }
         fs::create_dir_all(parent)?;
         self.verify_containment(&dest)?;
         check_local_fs_safety(parent, self.allow_unsafe_local_fs)?;
@@ -533,6 +544,13 @@ impl LocalPosixStore {
         }
         if sync {
             Self::fsync_dir(parent)?;
+            for cd in &created_dirs {
+                if let Some(anc) = cd.parent() {
+                    if anc.starts_with(&self.root) {
+                        Self::fsync_dir(anc)?;
+                    }
+                }
+            }
         }
         let etag = if !sync {
             None
@@ -1622,6 +1640,67 @@ impl CloudObjectStore {
         })
     }
 
+    fn head_many(
+        &self,
+        rels: &[String],
+        concurrency: usize,
+    ) -> Ldv2Result<Vec<Option<ObjectSummary>>> {
+        if rels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::with_capacity(rels.len());
+        for (idx, rel) in rels.iter().enumerate() {
+            prepared.push((idx, self.full_path(rel)?));
+        }
+        let rt = fork_safe_runtime()?;
+        let store = self.store_for_pid()?;
+        let conc = concurrency.clamp(1, 256);
+        let prefix = self.base_prefix.clone();
+        rt.block_on(async move {
+            let mut results: Vec<Option<Option<ObjectSummary>>> = vec![None; prepared.len()];
+            let mut stream = futures::stream::iter(prepared.into_iter().map(|(idx, path)| {
+                let s = Arc::clone(&store);
+                let pfx = prefix.clone();
+                async move {
+                    let sem = Self::global_inflight_sem();
+                    let _permit = sem
+                        .acquire()
+                        .await
+                        .map_err(|_| Ldv2Error::Io("cloud inflight semaphore closed".into()))?;
+                    match s.head(&path).await {
+                        Ok(meta) => {
+                            let full = meta.location.to_string();
+                            let rel = if !pfx.is_empty() {
+                                full.strip_prefix(&pfx)
+                                    .unwrap_or(&full)
+                                    .trim_start_matches('/')
+                                    .to_string()
+                            } else {
+                                full
+                            };
+                            let summary = ObjectSummary {
+                                path: rel,
+                                size: meta.size as u64,
+                                last_modified_unix_ms: meta.last_modified.timestamp_millis(),
+                                e_tag: meta.e_tag,
+                                version: meta.version,
+                            };
+                            Ok::<_, Ldv2Error>((idx, Some(summary)))
+                        }
+                        Err(object_store::Error::NotFound { .. }) => Ok((idx, None)),
+                        Err(e) => Err(Self::map_err(e)),
+                    }
+                }
+            }))
+            .buffer_unordered(conc);
+            while let Some(item) = stream.next().await {
+                let (idx, summary) = item?;
+                results[idx] = Some(summary);
+            }
+            Ok(results.into_iter().map(|r| r.unwrap()).collect())
+        })
+    }
+
     fn put(&self, rel: &str, data: Vec<u8>, no_cache: bool) -> Ldv2Result<PutResultMeta> {
         let path = self.full_path(rel)?;
         let rt = fork_safe_runtime()?;
@@ -2068,6 +2147,7 @@ impl Ldv2Store {
         }
     }
 
+    #[allow(dead_code)]
     fn get_bytes(&self, rel: &str) -> Ldv2Result<(Bytes, ObjectSummary)> {
         match &self.backend {
             StoreBackend::Local(l) => {
@@ -2163,6 +2243,29 @@ impl Ldv2Store {
             }
             #[cfg(feature = "cloud")]
             StoreBackend::Cloud(c) => c.get_many(rels, concurrency),
+        }
+    }
+
+    pub fn head_many(
+        &self,
+        rels: &[String],
+        concurrency: usize,
+    ) -> Ldv2Result<Vec<Option<ObjectSummary>>> {
+        let _ = concurrency;
+        match &self.backend {
+            StoreBackend::Local(l) => {
+                let mut out = Vec::with_capacity(rels.len());
+                for rel in rels {
+                    match l.head(rel) {
+                        Ok(s) => out.push(Some(s)),
+                        Err(Ldv2Error::NotFound(_)) => out.push(None),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(out)
+            }
+            #[cfg(feature = "cloud")]
+            StoreBackend::Cloud(c) => c.head_many(rels, concurrency),
         }
     }
 
@@ -2373,6 +2476,46 @@ impl Ldv2Store {
         key_ring: Option<&KeyRing>,
         require_encryption: bool,
     ) -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
+        self.read_chunk_columns_remote_with_spans_verified(
+            rel,
+            cache_key,
+            chunk_bytes_hint,
+            col_flids,
+            fallback_names,
+            row_indices,
+            dir_spans,
+            footer_off,
+            footer_len,
+            key_ring,
+            require_encryption,
+            None,
+        )
+    }
+
+    /// Identical to `read_chunk_columns_remote_with_spans`, with optional manifest identity
+    /// (`chunk_uuid` + `footer_auth_or_blake3`) enforcement before returning or caching any bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_chunk_columns_remote_with_spans_verified(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        chunk_bytes_hint: u64,
+        col_flids: &[usize],
+        fallback_names: &[String],
+        row_indices: Option<&[u32]>,
+        dir_spans: Option<&[DirSpanEntry]>,
+        footer_off: u64,
+        footer_len: u32,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+        expected_identity: Option<([u8; 16], [u8; 32])>,
+    ) -> Ldv2Result<(Vec<DecodedColumn>, u64, usize)> {
+        let verify_identity = |reader: &ChunkReaderV2| -> Ldv2Result<()> {
+            if let Some((expected_uuid, expected_auth)) = expected_identity {
+                reader.verify_manifest_identity(&expected_uuid, &expected_auth)?;
+            }
+            Ok(())
+        };
         let resolve_col_index = |reader: &ChunkReaderV2, i: usize, flid: usize| -> Option<usize> {
             if let Ok(cid) = u32::try_from(flid) {
                 if let Some(&idx) = reader.id_to_index.get(&cid) {
@@ -2384,6 +2527,7 @@ impl Ldv2Store {
                 .and_then(|name| reader.name_to_index.get(name).copied())
         };
         let decode_from_reader = |reader: &ChunkReaderV2| -> Ldv2Result<Vec<DecodedColumn>> {
+            verify_identity(reader)?;
             let names: Vec<&str> = col_flids
                 .iter()
                 .enumerate()
@@ -2634,6 +2778,9 @@ impl Ldv2Store {
                                 }
                             }
                         }
+                        Err(e @ (Ldv2Error::Corruption(_) | Ldv2Error::Crypto(_))) => {
+                            return Err(e);
+                        }
                         Err(_) => {}
                     }
                     // If the hint was stale/incomplete (e.g. grouped column mismatch), fall through cleanly to standard discovery,
@@ -2760,13 +2907,15 @@ impl Ldv2Store {
                     }
 
                     // Validate FileHeader + FileTrailer + Footer CRC32C / HMAC-SHA256 + require_encryption
-                    // BEFORE persisting `hdr:{cache_key}` in NodeCache (prevents remote cache poisoning!).
-                    ChunkReaderV2::open_sparse_bytes_with_options(
+                    // + expected manifest identity BEFORE persisting `hdr:{cache_key}` in NodeCache!
+                    let r = ChunkReaderV2::open_sparse_bytes_with_options(
                         chunk_bytes,
                         vec![(0, hdr_bytes.clone()), (tail_off, tail_bytes.clone())],
                         key_ring,
                         require_encryption,
-                    )
+                    )?;
+                    verify_identity(&r)?;
+                    Ok(r)
                 })();
 
                 match open_res {
@@ -3313,6 +3462,26 @@ impl Ldv2Store {
         require_encryption: bool,
         expected_identity: Option<([u8; 16], [u8; 32])>,
     ) -> Ldv2Result<ChunkReaderV2> {
+        self.open_chunk_reader_remote_verified_sized(
+            rel,
+            cache_key,
+            None,
+            key_ring,
+            require_encryption,
+            expected_identity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_chunk_reader_remote_verified_sized(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        size_hint: Option<u64>,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+        expected_identity: Option<([u8; 16], [u8; 32])>,
+    ) -> Ldv2Result<ChunkReaderV2> {
         if let Some((expected_uuid, expected_auth)) = expected_identity {
             if let Some(cache) = &self.cache {
                 if let Some(reader) =
@@ -3329,8 +3498,13 @@ impl Ldv2Store {
                     cache.remove_exact(cache_key);
                 }
             }
-            let reader =
-                self.open_chunk_reader_remote(rel, cache_key, key_ring, require_encryption)?;
+            let reader = self.open_chunk_reader_remote_sized(
+                rel,
+                cache_key,
+                size_hint,
+                key_ring,
+                require_encryption,
+            )?;
             if let Err(e) = reader.verify_manifest_identity(&expected_uuid, &expected_auth) {
                 if let Some(cache) = &self.cache {
                     cache.remove_exact(cache_key);
@@ -3339,7 +3513,7 @@ impl Ldv2Store {
             }
             return Ok(reader);
         }
-        self.open_chunk_reader_remote(rel, cache_key, key_ring, require_encryption)
+        self.open_chunk_reader_remote_sized(rel, cache_key, size_hint, key_ring, require_encryption)
     }
 
     /// Opens and verifies a ready `ChunkReaderV2` from `NodeCache` or remote storage (used by
@@ -3349,6 +3523,18 @@ impl Ldv2Store {
         &self,
         rel: &str,
         cache_key: &str,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<ChunkReaderV2> {
+        self.open_chunk_reader_remote_sized(rel, cache_key, None, key_ring, require_encryption)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_chunk_reader_remote_sized(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        size_hint: Option<u64>,
         key_ring: Option<&KeyRing>,
         require_encryption: bool,
     ) -> Ldv2Result<ChunkReaderV2> {
@@ -3365,7 +3551,7 @@ impl Ldv2Store {
                 cache.record_duplicate_fetch_prevented();
                 return Ok(reader);
             }
-            let (full, _) = self.get_bytes(rel)?;
+            let (full, _) = self.get_bytes_with_size_hint(rel, size_hint)?;
             let reader = ChunkReaderV2::open_bytes_shared_with_options(
                 full.clone(),
                 key_ring,
@@ -3374,7 +3560,7 @@ impl Ldv2Store {
             let _ = cache.put_verified_exact(cache_key, &full);
             return Ok(reader);
         }
-        let (full, _) = self.get_bytes(rel)?;
+        let (full, _) = self.get_bytes_with_size_hint(rel, size_hint)?;
         ChunkReaderV2::open_bytes_shared_with_options(full, key_ring, require_encryption)
     }
 

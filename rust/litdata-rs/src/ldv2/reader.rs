@@ -540,6 +540,27 @@ impl ChunkReaderV2 {
                 "DirChunkMeta key_id inconsistent with FLAG_ENCRYPTED_AES_256_GCM".into(),
             ));
         }
+        let trailer_overhead = if is_encrypted {
+            (FILE_TRAILER_SIZE + FOOTER_AUTH_TAG_SIZE) as u64
+        } else {
+            FILE_TRAILER_SIZE as u64
+        };
+        let footer_end = meta
+            .footer_off
+            .checked_add(meta.footer_len as u64)
+            .and_then(|v| v.checked_add(trailer_overhead))
+            .ok_or_else(|| {
+                Ldv2Error::InvalidFormat("DirChunkMeta footer bounds overflow".into())
+            })?;
+        if meta.footer_off < FILE_HEADER_SIZE as u64
+            || meta.footer_len == 0
+            || footer_end > meta.chunk_bytes
+        {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "DirChunkMeta footer [{}, +{}) + trailer {trailer_overhead} out of chunk bounds ({})",
+                meta.footer_off, meta.footer_len, meta.chunk_bytes
+            )));
+        }
         if require_encryption && !is_encrypted {
             return Err(Ldv2Error::Crypto(
                 "require_encryption=true rejected unencrypted chunk via DirSpanEntry".into(),
@@ -558,6 +579,7 @@ impl ChunkReaderV2 {
         // Validate every DirSpanEntry against chunk metadata and bounds before constructing descriptors.
         let mut seen_span_keys: std::collections::HashSet<(u8, u32)> =
             std::collections::HashSet::with_capacity(spans.len());
+        let mut non_empty_regions: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
         for sp in spans {
             if !seen_span_keys.insert((sp.kind, sp.id)) {
                 return Err(Ldv2Error::InvalidFormat(format!(
@@ -581,13 +603,16 @@ impl ChunkReaderV2 {
             let region_end = sp.region_off.checked_add(sp.region_len).ok_or_else(|| {
                 Ldv2Error::InvalidFormat("DirSpanEntry region_off + region_len overflow".into())
             })?;
-            if region_end > meta.chunk_bytes
+            if region_end > meta.footer_off
                 || (sp.region_len > 0 && sp.region_off < FILE_HEADER_SIZE as u64)
             {
                 return Err(Ldv2Error::InvalidFormat(format!(
-                    "DirSpanEntry (kind={}, id={}) region [{}..{region_end}) out of chunk bounds ({})",
-                    sp.kind, sp.id, sp.region_off, meta.chunk_bytes
+                    "DirSpanEntry (kind={}, id={}) region [{}..{region_end}) out of pre-footer bounds ({})",
+                    sp.kind, sp.id, sp.region_off, meta.footer_off
                 )));
+            }
+            if sp.region_len > 0 {
+                non_empty_regions.push((sp.region_off, region_end));
             }
             let data_end = sp.data_rel_off.checked_add(sp.data_len).ok_or_else(|| {
                 Ldv2Error::InvalidFormat("DirSpanEntry data_rel_off + data_len overflow".into())
@@ -804,6 +829,7 @@ impl ChunkReaderV2 {
                     )));
                 }
             }
+            let mut ft_span: Option<(u64, u64)> = None;
             if (has_ft_flag || has_stripes) && sp.frame_count > 0 {
                 if sp.frame_count > MAX_FRAME_COUNT {
                     return Err(Ldv2Error::InvalidFormat(format!(
@@ -832,6 +858,55 @@ impl ChunkReaderV2 {
                         sp.kind, sp.id
                     )));
                 }
+                if ft_len > 0 {
+                    ft_span = Some((sp.frame_table_rel_off, ft_end));
+                }
+            }
+            // Verify internal sub-regions (validity / offsets / data / frame_table) do not overlap.
+            let mut sub_spans: Vec<(u64, u64)> = Vec::with_capacity(4);
+            if (sp.flags & DIR_SPAN_NULLABLE) != 0 && meta.num_rows > 0 {
+                let raw_val_len = (meta.num_rows as u64).div_ceil(8);
+                let val_len = raw_val_len
+                    .checked_add(if is_encrypted { GCM_TAG_SIZE as u64 } else { 0 })
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("DirSpanEntry validity_len overflow".into())
+                    })?;
+                if val_len > sp.region_len {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "DirSpanEntry (kind={}, id={}) validity span exceeds region_len",
+                        sp.kind, sp.id
+                    )));
+                }
+                if val_len > 0 {
+                    sub_spans.push((0, val_len));
+                }
+            }
+            if sp.offsets_len > 0 {
+                sub_spans.push((sp.offsets_rel_off, sp.offsets_rel_off + sp.offsets_len));
+            }
+            if sp.data_len > 0 {
+                sub_spans.push((sp.data_rel_off, sp.data_rel_off + sp.data_len));
+            }
+            if let Some(fs) = ft_span {
+                sub_spans.push(fs);
+            }
+            sub_spans.sort_unstable_by_key(|&(s, _)| s);
+            for w in sub_spans.windows(2) {
+                if w[0].1 > w[1].0 {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "DirSpanEntry (kind={}, id={}) overlapping sub-regions [{}, {}) and [{}, {})",
+                        sp.kind, sp.id, w[0].0, w[0].1, w[1].0, w[1].1
+                    )));
+                }
+            }
+        }
+        non_empty_regions.sort_unstable_by_key(|&(s, _)| s);
+        for w in non_empty_regions.windows(2) {
+            if w[0].1 > w[1].0 {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "overlapping DirSpanEntry regions [{}, {}) and [{}, {})",
+                    w[0].0, w[0].1, w[1].0, w[1].1
+                )));
             }
         }
 

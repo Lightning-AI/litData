@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use roaring::RoaringBitmap;
 
-use crate::ldv2::codecs::{f16_to_f32, f32_to_bf16_rne, f32_to_f16_rne};
+use crate::ldv2::codecs::{f16_to_f32, f64_to_bf16_rne, f64_to_f16_rne};
 use crate::ldv2::crud::{CmpOp, ColSchemaSpec, CrudPred, ScalarValue};
 use crate::ldv2::format::{
     is_integer_or_timestamp, is_sub_byte_dtype, primitive_byte_width, tensor_row_byte_width,
@@ -40,13 +40,15 @@ pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
 }
 
 #[inline]
-fn f32_to_bf16(v: f32) -> u16 {
-    f32_to_bf16_rne(v)
-}
-
-#[inline]
-fn f32_to_f16(v: f32) -> u16 {
-    f32_to_f16_rne(v)
+fn invert_cmp_op(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Eq,
+        CmpOp::Ne => CmpOp::Ne,
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+    }
 }
 
 #[inline]
@@ -183,8 +185,9 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                 TYPE_U64 => cmp_int_loop!(u64, 8),
                 TYPE_F16 => {
                     if let Some(rhs_f64) = scalar_as_f64(val) {
-                        let use_f16 = rhs_f64.is_finite() && rhs_f64.abs() <= 65504.0;
-                        let rhs_f16 = f16_to_f32(f32_to_f16(rhs_f64 as f32));
+                        let qbits = f64_to_f16_rne(rhs_f64);
+                        let use_f16 = rhs_f64.is_finite() && (qbits & 0x7FFF) < 0x7C00;
+                        let rhs_f16 = f16_to_f32(qbits);
                         for i in 0..n {
                             if validity.is_some_and(|v| v[i] == 0) {
                                 continue;
@@ -202,8 +205,9 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                 }
                 TYPE_BF16 => {
                     if let Some(rhs_f64) = scalar_as_f64(val) {
-                        let use_bf16 = rhs_f64.is_finite() && rhs_f64.abs() <= f32::MAX as f64;
-                        let rhs_bf16 = bf16_to_f32(f32_to_bf16(rhs_f64 as f32));
+                        let qbits = f64_to_bf16_rne(rhs_f64);
+                        let use_bf16 = rhs_f64.is_finite() && (qbits & 0x7FFF) < 0x7F80;
+                        let rhs_bf16 = bf16_to_f32(qbits);
                         for i in 0..n {
                             if validity.is_some_and(|v| v[i] == 0) {
                                 continue;
@@ -222,8 +226,8 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                 TYPE_F32 => {
                     if let Some(rhs_f64) = scalar_as_f64(val) {
                         // Match NumPy 2.x NEP 50: float32 array vs Python float compares at f32 precision when finite.
-                        let use_f32 = rhs_f64.is_finite() && rhs_f64.abs() <= f32::MAX as f64;
                         let rhs_f32 = rhs_f64 as f32;
+                        let use_f32 = rhs_f64.is_finite() && rhs_f32.is_finite();
                         for i in 0..n {
                             if validity.is_some_and(|v| v[i] == 0) {
                                 continue;
@@ -238,7 +242,16 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                     }
                 }
                 TYPE_F64 => {
-                    if let Some(rhs_f64) = scalar_as_f64(val) {
+                    if let Some(rhs_i) = scalar_as_i128(val) {
+                        let rev = invert_cmp_op(op);
+                        for i in 0..n {
+                            if validity.is_some_and(|v| v[i] == 0) {
+                                continue;
+                            }
+                            let x = f64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
+                            out[i] = cmp_i128_f64(rhs_i, x, rev);
+                        }
+                    } else if let Some(rhs_f64) = scalar_as_f64(val) {
                         for i in 0..n {
                             if validity.is_some_and(|v| v[i] == 0) {
                                 continue;
@@ -285,6 +298,82 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
     Ok(out)
 }
 
+fn fixed_tensor_rows_eq(elem_dtype_id: u16, a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    match elem_dtype_id {
+        TYPE_F16 => a.chunks_exact(2).zip(b.chunks_exact(2)).all(|(x, y)| {
+            let fx = f16_to_f32(u16::from_le_bytes([x[0], x[1]]));
+            let fy = f16_to_f32(u16::from_le_bytes([y[0], y[1]]));
+            fx == fy
+        }),
+        TYPE_BF16 => a.chunks_exact(2).zip(b.chunks_exact(2)).all(|(x, y)| {
+            let fx = bf16_to_f32(u16::from_le_bytes([x[0], x[1]]));
+            let fy = bf16_to_f32(u16::from_le_bytes([y[0], y[1]]));
+            fx == fy
+        }),
+        TYPE_F32 => a.chunks_exact(4).zip(b.chunks_exact(4)).all(|(x, y)| {
+            let fx = f32::from_le_bytes(x.try_into().unwrap());
+            let fy = f32::from_le_bytes(y.try_into().unwrap());
+            fx == fy
+        }),
+        TYPE_F64 => a.chunks_exact(8).zip(b.chunks_exact(8)).all(|(x, y)| {
+            let fx = f64::from_le_bytes(x.try_into().unwrap());
+            let fy = f64::from_le_bytes(y.try_into().unwrap());
+            fx == fy
+        }),
+        _ => a == b,
+    }
+}
+
+enum NumCell {
+    Int(i128),
+    Float(f64),
+}
+
+#[inline]
+fn read_num_cell(
+    logical_type_id: u16,
+    data: &[u8],
+    row_byte_width: usize,
+    row: usize,
+) -> Option<NumCell> {
+    let b = &data[row * row_byte_width..(row + 1) * row_byte_width];
+    match logical_type_id {
+        TYPE_BOOL => Some(NumCell::Int(i128::from(b[0] != 0))),
+        TYPE_I8 => Some(NumCell::Int(i128::from(b[0] as i8))),
+        TYPE_I16 => Some(NumCell::Int(i128::from(i16::from_le_bytes(
+            b.try_into().ok()?,
+        )))),
+        TYPE_I32 => Some(NumCell::Int(i128::from(i32::from_le_bytes(
+            b.try_into().ok()?,
+        )))),
+        TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => Some(NumCell::Int(i128::from(
+            i64::from_le_bytes(b.try_into().ok()?),
+        ))),
+        TYPE_U8 => Some(NumCell::Int(i128::from(b[0]))),
+        TYPE_U16 => Some(NumCell::Int(i128::from(u16::from_le_bytes(
+            b.try_into().ok()?,
+        )))),
+        TYPE_U32 => Some(NumCell::Int(i128::from(u32::from_le_bytes(
+            b.try_into().ok()?,
+        )))),
+        TYPE_U64 => Some(NumCell::Int(i128::from(u64::from_le_bytes(
+            b.try_into().ok()?,
+        )))),
+        TYPE_F16 => Some(NumCell::Float(
+            f16_to_f32(u16::from_le_bytes(b.try_into().ok()?)) as f64,
+        )),
+        TYPE_BF16 => Some(NumCell::Float(
+            bf16_to_f32(u16::from_le_bytes(b.try_into().ok()?)) as f64,
+        )),
+        TYPE_F32 => Some(NumCell::Float(f32::from_le_bytes(b.try_into().ok()?) as f64)),
+        TYPE_F64 => Some(NumCell::Float(f64::from_le_bytes(b.try_into().ok()?))),
+        _ => None,
+    }
+}
+
 fn eval_cmp_cols(left: &DecodedColumn, op: CmpOp, right: &DecodedColumn) -> Ldv2Result<Vec<bool>> {
     let n = left.num_rows;
     if right.num_rows != n {
@@ -295,6 +384,117 @@ fn eval_cmp_cols(left: &DecodedColumn, op: CmpOp, right: &DecodedColumn) -> Ldv2
     let mut out = vec![false; n];
     let lv = left.validity.as_deref();
     let rv = right.validity.as_deref();
+
+    match (&left.values, &right.values) {
+        // Zero-allocation VarLen vs VarLen comparison
+        (
+            DecodedValues::VarLen {
+                is_utf8: lu,
+                offsets: lo,
+                data: ld,
+            },
+            DecodedValues::VarLen {
+                is_utf8: ru,
+                offsets: ro,
+                data: rd,
+            },
+        ) if lu == ru => {
+            for i in 0..n {
+                if lv.is_some_and(|v| v[i] == 0) || rv.is_some_and(|v| v[i] == 0) {
+                    continue;
+                }
+                let a = &ld[lo[i] as usize..lo[i + 1] as usize];
+                let b = &rd[ro[i] as usize..ro[i + 1] as usize];
+                out[i] = cmp_ord(a, b, op);
+            }
+            return Ok(out);
+        }
+        // Zero-allocation FIXED_TENSOR vs FIXED_TENSOR comparison (IEEE-754 aware for float dtypes!)
+        (
+            DecodedValues::Fixed {
+                row_byte_width: lrw,
+                shape: lshape,
+                data: ld,
+            },
+            DecodedValues::Fixed {
+                row_byte_width: rrw,
+                shape: rshape,
+                data: rd,
+            },
+        ) if left.logical_type_id == TYPE_FIXED_TENSOR
+            || right.logical_type_id == TYPE_FIXED_TENSOR =>
+        {
+            if left.logical_type_id != right.logical_type_id
+                || left.elem_dtype_id != right.elem_dtype_id
+            {
+                return Err(Ldv2Error::UnsupportedFeature(format!(
+                    "CmpCols unsupported for mismatched fixed types {} vs {}",
+                    left.logical_type_id, right.logical_type_id
+                )));
+            }
+            if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                return Err(Ldv2Error::UnsupportedFeature(
+                    "ordering CmpCols unsupported for RawFixed/tensor columns".into(),
+                ));
+            }
+            let same_shape = lshape == rshape && lrw == rrw;
+            for i in 0..n {
+                if lv.is_some_and(|v| v[i] == 0) || rv.is_some_and(|v| v[i] == 0) {
+                    continue;
+                }
+                let eq = if same_shape {
+                    let a = &ld[i * *lrw..(i + 1) * *lrw];
+                    let b = &rd[i * *rrw..(i + 1) * *rrw];
+                    fixed_tensor_rows_eq(left.elem_dtype_id, a, b)
+                } else {
+                    false
+                };
+                out[i] = if matches!(op, CmpOp::Eq) { eq } else { !eq };
+            }
+            return Ok(out);
+        }
+        // Zero-allocation primitive Fixed vs Fixed comparison
+        (
+            DecodedValues::Fixed {
+                row_byte_width: lrw,
+                data: ld,
+                ..
+            },
+            DecodedValues::Fixed {
+                row_byte_width: rrw,
+                data: rd,
+                ..
+            },
+        ) => {
+            let rev = invert_cmp_op(op);
+            for i in 0..n {
+                if lv.is_some_and(|v| v[i] == 0) || rv.is_some_and(|v| v[i] == 0) {
+                    continue;
+                }
+                let Some(ca) = read_num_cell(left.logical_type_id, ld, *lrw, i) else {
+                    return Err(Ldv2Error::UnsupportedFeature(format!(
+                        "CmpCols unsupported for fixed type {}",
+                        left.logical_type_id
+                    )));
+                };
+                let Some(cb) = read_num_cell(right.logical_type_id, rd, *rrw, i) else {
+                    return Err(Ldv2Error::UnsupportedFeature(format!(
+                        "CmpCols unsupported for fixed type {}",
+                        right.logical_type_id
+                    )));
+                };
+                out[i] = match (ca, cb) {
+                    (NumCell::Int(ia), NumCell::Int(ib)) => cmp_ord(ia, ib, op),
+                    (NumCell::Int(ia), NumCell::Float(fb)) => cmp_i128_f64(ia, fb, op),
+                    (NumCell::Float(fa), NumCell::Int(ib)) => cmp_i128_f64(ib, fa, rev),
+                    (NumCell::Float(fa), NumCell::Float(fb)) => cmp_ord(fa, fb, op),
+                };
+            }
+            return Ok(out);
+        }
+        _ => {}
+    }
+
     for i in 0..n {
         if lv.is_some_and(|v| v[i] == 0) || rv.is_some_and(|v| v[i] == 0) {
             continue;
@@ -306,40 +506,13 @@ fn eval_cmp_cols(left: &DecodedColumn, op: CmpOp, right: &DecodedColumn) -> Ldv2
             (ScalarValue::Binary(ba), ScalarValue::Binary(bb)) => {
                 cmp_ord(ba.as_slice(), bb.as_slice(), op)
             }
-            (ScalarValue::RawFixed(ba), ScalarValue::RawFixed(bb)) => {
-                if left.logical_type_id != right.logical_type_id
-                    || left.elem_dtype_id != right.elem_dtype_id
-                {
-                    return Err(Ldv2Error::UnsupportedFeature(format!(
-                        "CmpCols unsupported for mismatched fixed types {} vs {}",
-                        left.logical_type_id, right.logical_type_id
-                    )));
-                }
-                match op {
-                    CmpOp::Eq => ba == bb,
-                    CmpOp::Ne => ba != bb,
-                    _ => {
-                        return Err(Ldv2Error::UnsupportedFeature(
-                            "ordering CmpCols unsupported for RawFixed/tensor columns".into(),
-                        ))
-                    }
-                }
-            }
             _ => {
                 if let (Some(ia), Some(ib)) = (scalar_as_i128(&a), scalar_as_i128(&b)) {
                     cmp_ord(ia, ib, op)
                 } else if let (Some(ia), Some(fb)) = (scalar_as_i128(&a), scalar_as_f64(&b)) {
                     cmp_i128_f64(ia, fb, op)
                 } else if let (Some(fa), Some(ib)) = (scalar_as_f64(&a), scalar_as_i128(&b)) {
-                    let rev = match op {
-                        CmpOp::Eq => CmpOp::Eq,
-                        CmpOp::Ne => CmpOp::Ne,
-                        CmpOp::Lt => CmpOp::Gt,
-                        CmpOp::Le => CmpOp::Ge,
-                        CmpOp::Gt => CmpOp::Lt,
-                        CmpOp::Ge => CmpOp::Le,
-                    };
-                    cmp_i128_f64(ib, fa, rev)
+                    cmp_i128_f64(ib, fa, invert_cmp_op(op))
                 } else if let (Some(fa), Some(fb)) = (scalar_as_f64(&a), scalar_as_f64(&b)) {
                     cmp_ord(fa, fb, op)
                 } else {
@@ -428,10 +601,14 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                         .iter()
                         .filter_map(|v| {
                             scalar_as_f64(v).and_then(|f| {
-                                if f.is_nan() || (f.is_finite() && f.abs() > 65504.0) {
-                                    None // NaN or out-of-range finite f64 must NOT alias to f16 Inf!
+                                if f.is_nan() {
+                                    return None;
+                                }
+                                let qbits = f64_to_f16_rne(f);
+                                if f.is_finite() && (qbits & 0x7FFF) >= 0x7C00 {
+                                    None // Finite f64 overflowing f16 must NOT alias to ±Inf!
                                 } else {
-                                    let q = f16_to_f32(f32_to_f16(f as f32));
+                                    let q = f16_to_f32(qbits);
                                     Some(if q == 0.0 {
                                         0.0f32.to_bits()
                                     } else {
@@ -463,10 +640,14 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                         .iter()
                         .filter_map(|v| {
                             scalar_as_f64(v).and_then(|f| {
-                                if f.is_nan() || (f.is_finite() && f.abs() > f32::MAX as f64) {
-                                    None
+                                if f.is_nan() {
+                                    return None;
+                                }
+                                let qbits = f64_to_bf16_rne(f);
+                                if f.is_finite() && (qbits & 0x7FFF) >= 0x7F80 {
+                                    None // Finite f64 overflowing bf16 must NOT alias to ±Inf!
                                 } else {
-                                    let q = bf16_to_f32(f32_to_bf16(f as f32));
+                                    let q = bf16_to_f32(qbits);
                                     Some(if q == 0.0 {
                                         0.0f32.to_bits()
                                     } else {
@@ -498,10 +679,13 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                         .iter()
                         .filter_map(|v| {
                             scalar_as_f64(v).and_then(|f| {
-                                if f.is_nan() || (f.is_finite() && f.abs() > f32::MAX as f64) {
-                                    None // NaN or finite f64 > f32::MAX must NOT alias to +Inf/-Inf!
+                                if f.is_nan() {
+                                    return None;
+                                }
+                                let f32v = f as f32;
+                                if f.is_finite() && !f32v.is_finite() {
+                                    None // Finite f64 > f32::MAX must NOT alias to +Inf/-Inf!
                                 } else {
-                                    let f32v = f as f32;
                                     Some(if f32v == 0.0 {
                                         0.0f32.to_bits()
                                     } else {
@@ -530,17 +714,32 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                     let set: HashSet<u64> = vals
                         .iter()
                         .filter_map(|v| {
-                            scalar_as_f64(v).and_then(|f| {
-                                if f.is_nan() {
-                                    None
-                                } else {
-                                    Some(if f == 0.0 {
+                            if let Some(iv) = scalar_as_i128(v) {
+                                let fv = iv as f64;
+                                // Exact membership: an integer > 2^53 that is not exactly representable
+                                // as f64 can never equal any f64 column value.
+                                if cmp_i128_f64(iv, fv, CmpOp::Eq) {
+                                    Some(if fv == 0.0 {
                                         0.0f64.to_bits()
                                     } else {
-                                        f.to_bits()
+                                        fv.to_bits()
                                     })
+                                } else {
+                                    None
                                 }
-                            })
+                            } else {
+                                scalar_as_f64(v).and_then(|f| {
+                                    if f.is_nan() {
+                                        None
+                                    } else {
+                                        Some(if f == 0.0 {
+                                            0.0f64.to_bits()
+                                        } else {
+                                            f.to_bits()
+                                        })
+                                    }
+                                })
+                            }
                         })
                         .collect();
                     for i in 0..n {
@@ -787,14 +986,14 @@ pub fn encode_fixed_scalar_into(
             let f = scalar_as_f64(val).ok_or_else(|| {
                 Ldv2Error::InvalidArgument(format!("cannot encode {val:?} as F16"))
             })?;
-            dst.copy_from_slice(&f32_to_f16(f as f32).to_le_bytes());
+            dst.copy_from_slice(&f64_to_f16_rne(f).to_le_bytes());
             Ok(())
         }
         TYPE_BF16 => {
             let f = scalar_as_f64(val).ok_or_else(|| {
                 Ldv2Error::InvalidArgument(format!("cannot encode {val:?} as BF16"))
             })?;
-            dst.copy_from_slice(&f32_to_bf16(f as f32).to_le_bytes());
+            dst.copy_from_slice(&f64_to_bf16_rne(f).to_le_bytes());
             Ok(())
         }
         TYPE_F32 => {
@@ -1136,6 +1335,47 @@ pub fn patch_decoded_column_sparse(
 }
 
 /// Widens a single primitive scalar value from `src_tid` bytes to `dst_tid` bytes (lossless `SAFE_WIDENINGS`).
+fn is_safe_primitive_widening(src_tid: u16, dst_tid: u16) -> bool {
+    matches!(
+        (src_tid, dst_tid),
+        (
+            TYPE_BOOL,
+            TYPE_I8
+                | TYPE_I16
+                | TYPE_I32
+                | TYPE_I64
+                | TYPE_U8
+                | TYPE_U16
+                | TYPE_U32
+                | TYPE_U64
+                | TYPE_F32
+                | TYPE_F64
+        ) | (
+            TYPE_I8,
+            TYPE_I16 | TYPE_I32 | TYPE_I64 | TYPE_F32 | TYPE_F64
+        ) | (TYPE_I16, TYPE_I32 | TYPE_I64 | TYPE_F32 | TYPE_F64)
+            | (TYPE_I32, TYPE_I64 | TYPE_F64)
+            | (
+                TYPE_U8,
+                TYPE_U16
+                    | TYPE_U32
+                    | TYPE_U64
+                    | TYPE_I16
+                    | TYPE_I32
+                    | TYPE_I64
+                    | TYPE_F32
+                    | TYPE_F64
+            )
+            | (
+                TYPE_U16,
+                TYPE_U32 | TYPE_U64 | TYPE_I32 | TYPE_I64 | TYPE_F32 | TYPE_F64
+            )
+            | (TYPE_U32, TYPE_U64 | TYPE_I64 | TYPE_F64)
+            | (TYPE_F16 | TYPE_BF16, TYPE_F32 | TYPE_F64)
+            | (TYPE_F32, TYPE_F64)
+    )
+}
+
 fn widen_primitive_slice(
     src_tid: u16,
     dst_tid: u16,
@@ -1144,6 +1384,11 @@ fn widen_primitive_slice(
 ) -> Ldv2Result<Vec<u8>> {
     if src_tid == dst_tid {
         return Ok(src_data.to_vec());
+    }
+    if !is_safe_primitive_widening(src_tid, dst_tid) {
+        return Err(Ldv2Error::UnsupportedFeature(format!(
+            "unsupported widening {src_tid} -> {dst_tid}"
+        )));
     }
     let sw = primitive_byte_width(src_tid).ok_or_else(|| {
         Ldv2Error::UnsupportedFeature(format!("cannot widen source type {src_tid}"))
@@ -1312,9 +1557,10 @@ pub fn synthesize_all_null_column(
         }
         TYPE_LIST => {
             let depth = spec.list_depth.max(1) as usize;
-            let mut offset_levels = Vec::with_capacity(depth);
+            let k = depth + usize::from(matches!(spec.elem_dtype_id, TYPE_UTF8 | TYPE_BINARY));
+            let mut offset_levels = Vec::with_capacity(k);
             offset_levels.push(vec![0u64; num_rows + 1]);
-            for _ in 1..depth {
+            for _ in 1..k {
                 offset_levels.push(vec![0u64]);
             }
             DecodedValues::ListVarLen {
@@ -1342,7 +1588,15 @@ pub fn synthesize_all_null_column(
             frame_offsets: vec![0u64],
             data: Vec::new(),
         },
-        TYPE_ARROW_PASSTHROUGH => DecodedValues::ArrowPassthrough(Vec::new()),
+        TYPE_ARROW_PASSTHROUGH => {
+            if num_rows == 0 {
+                DecodedValues::ArrowPassthrough(Vec::new())
+            } else {
+                return Err(Ldv2Error::UnsupportedFeature(
+                    "all-null synthesis unsupported for TYPE_ARROW_PASSTHROUGH".into(),
+                ));
+            }
+        }
         tid => {
             let row_w = primitive_byte_width(tid).ok_or_else(|| {
                 Ldv2Error::UnsupportedFeature(format!(
@@ -1503,6 +1757,7 @@ pub fn widen_decoded_column(
             let mut row_offsets = Vec::with_capacity(n + 1);
             let mut row_shapes = Vec::with_capacity(n * shape.len());
             let mut out_data = Vec::with_capacity(widened.len());
+            let mut elem_cursor = 0u64;
             row_offsets.push(0u64);
             for i in 0..n {
                 if col.validity.as_deref().is_some_and(|v| v[i] == 0) {
@@ -1510,8 +1765,9 @@ pub fn widen_decoded_column(
                 } else {
                     row_shapes.extend_from_slice(&shape);
                     out_data.extend_from_slice(&widened[i * row_bytes..(i + 1) * row_bytes]);
+                    elem_cursor += per_row_elems as u64;
                 }
-                row_offsets.push(out_data.len() as u64);
+                row_offsets.push(elem_cursor);
             }
             let shape_dims: Vec<u32> = vec![0u32; shape.len()];
             Ok(DecodedColumn {
@@ -1530,7 +1786,7 @@ pub fn widen_decoded_column(
                 },
             })
         }
-        // VAR_TENSOR -> VAR_TENSOR elem_dtype widening
+        // VAR_TENSOR -> VAR_TENSOR elem_dtype widening (row_offsets are element offsets — invariant!)
         (TYPE_VAR_TENSOR, TYPE_VAR_TENSOR) if col.elem_dtype_id != target_spec.elem_dtype_id => {
             let DecodedValues::VarTensor {
                 elem_dtype_id: src_elem,
@@ -1545,19 +1801,9 @@ pub fn widen_decoded_column(
             let sw = primitive_byte_width(src_elem).ok_or_else(|| {
                 Ldv2Error::UnsupportedFeature(format!("cannot widen VAR_TENSOR elem {src_elem}"))
             })?;
-            let dw = primitive_byte_width(target_spec.elem_dtype_id).ok_or_else(|| {
-                Ldv2Error::UnsupportedFeature(format!(
-                    "cannot widen VAR_TENSOR target elem {}",
-                    target_spec.elem_dtype_id
-                ))
-            })?;
             let total_elems = data.len() / sw;
             let widened =
                 widen_primitive_slice(src_elem, target_spec.elem_dtype_id, &data, total_elems)?;
-            let new_offs: Vec<u64> = row_offsets
-                .iter()
-                .map(|&o| (o / sw as u64) * dw as u64)
-                .collect();
             Ok(DecodedColumn {
                 column_id: col.column_id,
                 name: col.name,
@@ -1568,8 +1814,80 @@ pub fn widen_decoded_column(
                 values: DecodedValues::VarTensor {
                     elem_dtype_id: target_spec.elem_dtype_id,
                     shape_dims,
-                    row_offsets: new_offs,
+                    row_offsets,
                     row_shapes,
+                    data: widened,
+                },
+            })
+        }
+        // TYPE_LIST -> TYPE_LIST (empty-list placeholder retagging + primitive element widening)
+        (TYPE_LIST, TYPE_LIST)
+            if col.elem_dtype_id != target_spec.elem_dtype_id && target_spec.elem_dtype_id != 0 =>
+        {
+            let DecodedValues::ListVarLen {
+                elem_dtype_id: src_elem,
+                list_depth,
+                mut offset_levels,
+                data,
+            } = col.values
+            else {
+                return Err(Ldv2Error::InvalidFormat(
+                    "expected ListVarLen values for TYPE_LIST".into(),
+                ));
+            };
+            let all_empty = data.is_empty()
+                && offset_levels
+                    .iter()
+                    .all(|lvl| lvl.last().copied() == Some(0));
+            if all_empty {
+                let target_depth = target_spec.list_depth.max(list_depth).max(1) as usize;
+                let expected_k = target_depth
+                    + usize::from(matches!(target_spec.elem_dtype_id, TYPE_UTF8 | TYPE_BINARY));
+                while offset_levels.len() < expected_k {
+                    offset_levels.push(vec![0u64]);
+                }
+                offset_levels.truncate(expected_k);
+                return Ok(DecodedColumn {
+                    column_id: col.column_id,
+                    name: col.name,
+                    logical_type_id: TYPE_LIST,
+                    elem_dtype_id: target_spec.elem_dtype_id,
+                    num_rows: n,
+                    validity: col.validity,
+                    values: DecodedValues::ListVarLen {
+                        elem_dtype_id: target_spec.elem_dtype_id,
+                        list_depth: target_depth as u8,
+                        offset_levels,
+                        data: Vec::new(),
+                    },
+                });
+            }
+            let sw = primitive_byte_width(src_elem).ok_or_else(|| {
+                Ldv2Error::UnsupportedFeature(format!(
+                    "cannot widen TYPE_LIST elem {src_elem} -> {}",
+                    target_spec.elem_dtype_id
+                ))
+            })?;
+            if !data.len().is_multiple_of(sw) {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "TYPE_LIST data len {} not divisible by elem width {sw}",
+                    data.len()
+                )));
+            }
+            let total_elems = data.len() / sw;
+            let widened =
+                widen_primitive_slice(src_elem, target_spec.elem_dtype_id, &data, total_elems)?;
+            Ok(DecodedColumn {
+                column_id: col.column_id,
+                name: col.name,
+                logical_type_id: TYPE_LIST,
+                elem_dtype_id: target_spec.elem_dtype_id,
+                num_rows: n,
+                validity: col.validity,
+                values: DecodedValues::ListVarLen {
+                    elem_dtype_id: target_spec.elem_dtype_id,
+                    list_depth,
+                    offset_levels,
                     data: widened,
                 },
             })
@@ -1798,7 +2116,10 @@ pub fn take_merged_sparse_overlay(
     };
 
     if rows.is_empty() {
-        return base_reader.take_column_rows(base_name, &[]);
+        let mut empty_sp = sparse_reader.take_column_rows(sparse_name, &[])?;
+        empty_sp.column_id = base_reader.columns[base_idx].column_id;
+        empty_sp.name = base_name.to_string();
+        return Ok(empty_sp);
     }
 
     // Partition requested rows into unpatched (base) vs patched (sparse, via rank-1).
@@ -1820,25 +2141,16 @@ pub fn take_merged_sparse_overlay(
         let base_sub = base_reader.take_column_rows(base_name, &base_req)?;
         let sp_desc = &sparse_reader.columns[sparse_idx];
         if base_sub.logical_type_id != sp_desc.logical_type_id
-            || (base_sub.logical_type_id == TYPE_FIXED_TENSOR
-                && base_sub.elem_dtype_id != sp_desc.elem_dtype_id)
+            || (matches!(
+                base_sub.logical_type_id,
+                TYPE_FIXED_TENSOR | TYPE_VAR_TENSOR | TYPE_LIST
+            ) && base_sub.elem_dtype_id != sp_desc.elem_dtype_id)
         {
-            let base_shape = match &base_sub.values {
-                DecodedValues::Fixed { shape, .. } => shape.clone(),
-                _ => Vec::new(),
-            };
-            let target_spec = ColSchemaSpec {
-                name: base_sub.name.clone(),
-                file_local_column_id: base_sub.column_id,
-                logical_type_id: sp_desc.logical_type_id,
-                elem_dtype_id: sp_desc.elem_dtype_id,
-                shape: base_shape,
-                list_depth: 0,
-                nullable: base_sub.validity.is_some(),
-                default_val: None,
-                codec_id: None,
-                codec_param: None,
-            };
+            let sp_empty = sparse_reader.take_column_rows(sparse_name, &[])?;
+            let mut target_spec = spec_from_decoded(&sp_empty);
+            target_spec.name = base_sub.name.clone();
+            target_spec.file_local_column_id = base_sub.column_id;
+            target_spec.nullable = base_sub.validity.is_some();
             return widen_decoded_column(base_sub, &target_spec);
         }
         return Ok(base_sub);
@@ -2161,6 +2473,7 @@ pub fn concat_decoded_columns(mut cols: Vec<DecodedColumn>) -> Ldv2Result<Decode
             shape_dims,
             ..
         } => {
+            let mut merged_dims = shape_dims.clone();
             let mut out_offs = Vec::with_capacity(total_rows + 1);
             out_offs.push(0u64);
             let mut out_shapes = Vec::with_capacity(total_rows * shape_dims.len());
@@ -2179,6 +2492,11 @@ pub fn concat_decoded_columns(mut cols: Vec<DecodedColumn>) -> Ldv2Result<Decode
                             "mismatched VarTensor rank/elem in concat".into(),
                         ));
                     }
+                    for (md, &d) in merged_dims.iter_mut().zip(sd.iter()) {
+                        if *md != d {
+                            *md = 0;
+                        }
+                    }
                     let base = *out_offs.last().unwrap();
                     for &o in &row_offsets[1..] {
                         out_offs.push(base + o);
@@ -2193,7 +2511,7 @@ pub fn concat_decoded_columns(mut cols: Vec<DecodedColumn>) -> Ldv2Result<Decode
             }
             DecodedValues::VarTensor {
                 elem_dtype_id: *elem_dtype_id,
-                shape_dims: shape_dims.clone(),
+                shape_dims: merged_dims,
                 row_offsets: out_offs,
                 row_shapes: out_shapes,
                 data: out_data,

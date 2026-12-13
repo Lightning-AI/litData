@@ -880,6 +880,146 @@ pub fn decode_ldsm(
         )));
     }
 
+    // Structural integrity invariants (Wave 2B):
+    // 1. Unique logical_column_id, column_uuid, and active (non-tombstoned) column name.
+    let mut seen_lcids = HashSet::with_capacity(schema.columns.len());
+    let mut seen_col_uuids = HashSet::with_capacity(schema.columns.len());
+    let mut seen_active_names = HashSet::with_capacity(schema.columns.len());
+    for col in &schema.columns {
+        if !seen_lcids.insert(col.logical_column_id) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "duplicate logical_column_id {} in LOGICAL_SCHEMA",
+                col.logical_column_id
+            )));
+        }
+        if !seen_col_uuids.insert(col.column_uuid) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "duplicate column_uuid {} in LOGICAL_SCHEMA",
+                uuid_to_hex(&col.column_uuid)
+            )));
+        }
+        if (col.flags & 2) == 0 && !seen_active_names.insert(col.name.as_str()) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "duplicate active column name {:?} in LOGICAL_SCHEMA",
+                col.name
+            )));
+        }
+    }
+
+    // 2. Sidecar layers: layer_id != 0, unique layer_id & layer_name, safe single-segment names.
+    let is_safe_segment = |s: &str| -> bool {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains('/')
+            && !s.contains('\\')
+            && !s.contains('\0')
+    };
+    let mut valid_layer_ids = HashSet::with_capacity(sidecar_layers.len() + 1);
+    valid_layer_ids.insert(0u32);
+    let mut seen_layer_names = HashSet::with_capacity(sidecar_layers.len());
+    for layer in &sidecar_layers {
+        if layer.layer_id == 0 {
+            return Err(Ldv2Error::InvalidFormat(
+                "SIDECAR_LAYERS layer_id must be != 0".into(),
+            ));
+        }
+        if !valid_layer_ids.insert(layer.layer_id) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "duplicate sidecar layer_id {}",
+                layer.layer_id
+            )));
+        }
+        if !is_safe_segment(&layer.layer_name) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "unsafe sidecar layer_name {:?}",
+                layer.layer_name
+            )));
+        }
+        if !seen_layer_names.insert(layer.layer_name.as_str()) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "duplicate sidecar layer_name {:?}",
+                layer.layer_name
+            )));
+        }
+    }
+
+    // 3. Column resolution: unique logical_column_id referencing valid schema column & layer_ids.
+    let mut seen_res_lcids = HashSet::with_capacity(resolution.len());
+    for res in &resolution {
+        if !seen_res_lcids.insert(res.logical_column_id) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "duplicate resolution entry for logical_column_id {}",
+                res.logical_column_id
+            )));
+        }
+        if !seen_lcids.contains(&res.logical_column_id) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "resolution references unknown logical_column_id {}",
+                res.logical_column_id
+            )));
+        }
+        if !valid_layer_ids.contains(&res.layer_id) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "resolution for logical_column_id {} references unknown layer_id {}",
+                res.logical_column_id, res.layer_id
+            )));
+        }
+        if (res.flags & 1) != 0 && !valid_layer_ids.contains(&res.fallback_layer_id) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "resolution for logical_column_id {} references unknown fallback_layer_id {}",
+                res.logical_column_id, res.fallback_layer_id
+            )));
+        }
+    }
+
+    // 4. Selection views: unique safe view_name, total_selected_rows <= meta.total_rows,
+    //    per-page selected <= live rows, zero-hash sentinel matches page_sel == 0.
+    let mut seen_view_names = HashSet::with_capacity(selection_views.len());
+    let num_pages = base_pages.page_hashes.len();
+    for view in &selection_views {
+        if !is_safe_segment(&view.view_name) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "unsafe selection view_name {:?}",
+                view.view_name
+            )));
+        }
+        if !seen_view_names.insert(view.view_name.as_str()) {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "duplicate selection view_name {:?}",
+                view.view_name
+            )));
+        }
+        if view.total_selected_rows > meta.total_rows {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "selection view {:?} total_selected_rows {} > snapshot total_rows {}",
+                view.view_name, view.total_selected_rows, meta.total_rows
+            )));
+        }
+        for i in 0..num_pages {
+            let page_sel = view.view_page_row_prefix[i + 1] - view.view_page_row_prefix[i];
+            let page_phys = base_pages.page_row_prefix[i + 1] - base_pages.page_row_prefix[i];
+            let page_del = deletion_vector
+                .as_ref()
+                .map(|dv| dv.del_page_row_prefix[i + 1] - dv.del_page_row_prefix[i])
+                .unwrap_or(0);
+            let page_live = page_phys.saturating_sub(page_del);
+            if page_sel > page_live {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "selection view {:?} page {i} selected rows {page_sel} > live rows {page_live}",
+                    view.view_name
+                )));
+            }
+            let is_zero_hash = view.view_page_hashes[i] == [0u8; 32];
+            if (page_sel == 0) != is_zero_hash {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "selection view {:?} page {i} hash sentinel mismatch (page_sel={page_sel}, zero_hash={is_zero_hash})",
+                    view.view_name
+                )));
+            }
+        }
+    }
+
     Ok((
         header,
         SnapshotRoot {
@@ -2062,6 +2202,8 @@ pub fn decode_ldsv_page(
     let mut row_sum = 0u64;
     let mut total_weight_acc = 0.0f64;
     let mut decoded_weight_bytes: usize = 0;
+    const MAX_LDSV_DECODED_ROWS: usize = MAX_LDSV_PAGE_BYTES / 4;
+    let mut total_decoded_rows: usize = 0;
 
     for i in 0..cc {
         let base = LDSV_HEADER_SIZE + i * CHUNK_SEL_ENTRY_SIZE;
@@ -2102,6 +2244,14 @@ pub fn decode_ldsv_page(
                 "LDSV Roaring cardinality {} != chunk_surviving_rows {}",
                 bm.len(),
                 e.chunk_surviving_rows
+            )));
+        }
+        total_decoded_rows = total_decoded_rows
+            .checked_add(e.chunk_surviving_rows as usize)
+            .ok_or_else(|| Ldv2Error::InvalidFormat("LDSV total decoded rows overflow".into()))?;
+        if !has_weights && total_decoded_rows > MAX_LDSV_DECODED_ROWS {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "LDSV cumulative decoded rows ({total_decoded_rows}) exceed MAX_LDSV_DECODED_ROWS ({MAX_LDSV_DECODED_ROWS})"
             )));
         }
         if let Some(map) = base_chunk_rows {

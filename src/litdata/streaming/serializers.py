@@ -225,6 +225,14 @@ class JPEGSerializer(Serializer):
         raise TypeError(f"The provided item should be of type `JpegImageFile`. Found {item}.")
 
     def deserialize(self, data: bytes) -> torch.Tensor:
+        from litdata.streaming.decoders import _get_default_jpeg_decoder
+
+        dec = _get_default_jpeg_decoder()
+        if dec.is_native_available and len(data) >= 2 and data[0] == 0xFF and data[1] == 0xD8:
+            try:
+                return dec(data)
+            except Exception:  # noqa: S110
+                pass
         return _decode_image_tensor(data)
 
     def can_serialize(self, item: Any) -> bool:
@@ -257,6 +265,14 @@ class ImageSerializer(Serializer):
         return data, f"image:{ext or 'jpg'}"
 
     def deserialize(self, data: bytes) -> torch.Tensor:
+        from litdata.streaming.decoders import _get_default_jpeg_decoder
+
+        dec = _get_default_jpeg_decoder()
+        if dec.is_native_available and len(data) >= 2 and data[0] == 0xFF and data[1] == 0xD8:
+            try:
+                return dec(data)
+            except Exception:  # noqa: S110
+                pass
         return _decode_image_tensor(data)
 
     def can_serialize(self, item: Any) -> bool:

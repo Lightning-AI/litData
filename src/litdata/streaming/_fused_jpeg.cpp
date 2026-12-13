@@ -844,6 +844,36 @@ int decode_jpeg_impl(
         }
     }
 
+    // Zero-resize fast path when decoding the full image at exact native resolution:
+    // copy/deinterleave RGBX directly into `out_buf` with bit-exact pixels and zero bilinear math.
+    if (crop_mode == 0 && out_h == orig_h && out_w == orig_w &&
+        scaled_h == orig_h && scaled_w == orig_w &&
+        read_so_far == orig_h && decoded_w == orig_w &&
+        actual_y0 == 0 && crop_x_aligned == 0) {
+        const size_t npix = static_cast<size_t>(orig_h) * static_cast<size_t>(orig_w);
+        if (layout == 0) {
+            uint8_t* __restrict dst = out_buf;
+            const uint8_t* __restrict src = roi_ptr;
+            for (size_t i = 0; i < npix; ++i) {
+                dst[i * 3 + 0] = src[i * 4 + 0];
+                dst[i * 3 + 1] = src[i * 4 + 1];
+                dst[i * 3 + 2] = src[i * 4 + 2];
+            }
+        } else {
+            uint8_t* __restrict d0 = out_buf;
+            uint8_t* __restrict d1 = out_buf + npix;
+            uint8_t* __restrict d2 = out_buf + npix * 2;
+            const uint8_t* __restrict src = roi_ptr;
+            for (size_t i = 0; i < npix; ++i) {
+                d0[i] = src[i * 4 + 0];
+                d1[i] = src[i * 4 + 1];
+                d2[i] = src[i * 4 + 2];
+            }
+        }
+        shrink_scratch(sc);
+        return 0;
+    }
+
     const size_t out_w_sz = static_cast<size_t>(out_w);
     const size_t out_w3 = out_w_sz * 3;
     if (!safe_resize(sc.x0, out_w_sz) ||
@@ -1103,6 +1133,57 @@ static int jpeg_exif_orientation_fast(const uint8_t* data, size_t n) {
         pos += seg_len;
     }
     return 1;
+}
+
+// Parse JPEG header only (no Huffman/IDCT decode) to obtain native (height, width)
+// for zero-resize native-resolution decoding. Returns:
+//   0   on success (writes *out_h, *out_w)
+//  -99  if EXIF Orientation != 1 (caller should fall back to EXIF-aware decoder)
+//  < 0  on invalid/corrupt/non-JPEG buffer or dimensions exceeding kMaxImagePixels.
+int decode_jpeg_header(
+    const uint8_t* jpeg_data,
+    size_t jpeg_len,
+    int* out_h,
+    int* out_w
+) {
+    if (!g_api_ready.load(std::memory_order_acquire) || !jpeg_data || jpeg_len < 4 || !out_h || !out_w) {
+        return -1;
+    }
+    if (jpeg_data[0] != 0xFF || jpeg_data[1] != 0xD8) {
+        return -10;
+    }
+    if (jpeg_exif_orientation_fast(jpeg_data, jpeg_len) != 1) {
+        return -99;
+    }
+    const JpegApi& api = g_api;
+    LjDecompressAny any{};
+    LjDecompressV62& cinfo = any.v62;
+    JpegErrorMgr jerr{};
+    cinfo.err = api.std_error(&jerr.pub);
+    jerr.pub.error_exit = jpeg_error_exit_cb;
+    jerr.pub.emit_message = jpeg_emit_message_cb;
+    jerr.pub.output_message = jpeg_output_message_cb;
+    jerr.corrupt_warnings = 0;
+
+    if (setjmp(jerr.setjmp_buf)) {
+        api.destroy_decompress(&any);
+        return -2;
+    }
+    api.create_decompress(&any, api.lib_version, api.struct_size);
+    api.mem_src(&any, jpeg_data, static_cast<unsigned long>(jpeg_len));
+    if (api.read_header(&any, LJ_TRUE) != LJ_HEADER_OK) {
+        api.destroy_decompress(&any);
+        return -3;
+    }
+    const uint64_t w = static_cast<uint64_t>(cinfo.image_width);
+    const uint64_t h = static_cast<uint64_t>(cinfo.image_height);
+    api.destroy_decompress(&any);
+    if (w == 0 || h == 0 || w > 65535ULL || h > 65535ULL || w * h > kMaxImagePixels) {
+        return -4;
+    }
+    *out_h = static_cast<int>(h);
+    *out_w = static_cast<int>(w);
+    return 0;
 }
 
 int decode_jpeg_one(

@@ -1862,7 +1862,16 @@ pub fn write_chunk_to_file(
 ) -> Ldv2Result<WrittenChunk> {
     let written = write_chunk_to_vec(num_rows, columns, opts)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut created_dirs: Vec<std::path::PathBuf> = Vec::new();
     if let Some(p) = parent {
+        let mut cur = p.to_path_buf();
+        while !cur.as_os_str().is_empty() && !cur.exists() {
+            created_dirs.push(cur.clone());
+            match cur.parent() {
+                Some(up) if up != cur => cur = up.to_path_buf(),
+                _ => break,
+            }
+        }
         std::fs::create_dir_all(p)?;
     }
     let nonce = crate::ldv2::format::uuid_to_hex(&generate_uuid_v4()?);
@@ -1892,9 +1901,37 @@ pub fn write_chunk_to_file(
         return Err(e.into());
     }
     if opts.sync_file {
+        let fsync_dir_strict = |dir: &Path| -> Ldv2Result<()> {
+            #[cfg(unix)]
+            {
+                let d = std::fs::File::open(dir).map_err(|e| {
+                    Ldv2Error::Io(format!(
+                        "open dir '{}' for fsync failed: {e}",
+                        dir.display()
+                    ))
+                })?;
+                if let Err(e) = d.sync_all() {
+                    let raw = e.raw_os_error();
+                    if raw != Some(libc::EINVAL) && raw != Some(libc::EROFS) {
+                        return Err(Ldv2Error::Io(format!(
+                            "fsync dir '{}' failed: {e}",
+                            dir.display()
+                        )));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = dir;
+            }
+            Ok(())
+        };
         if let Some(p) = parent {
-            if let Ok(d) = std::fs::File::open(p) {
-                let _ = d.sync_all();
+            fsync_dir_strict(p)?;
+        }
+        for cd in &created_dirs {
+            if let Some(anc) = cd.parent().filter(|a| !a.as_os_str().is_empty()) {
+                fsync_dir_strict(anc)?;
             }
         }
     }

@@ -74,6 +74,8 @@ _NATIVE_LOCK = threading.Lock()
 _NATIVE_INITIALIZED = False
 _NATIVE_LIB: ctypes.CDLL | None = None
 _NATIVE_INFO: dict[str, Any] = dict(_EMPTY_BACKEND_INFO)
+_DEFAULT_JPEG_DECODER: FusedJPEGDecoder | None = None
+_DEFAULT_JPEG_DECODER_LOCK = threading.Lock()
 
 _FORK_GEN = 0
 _FORK_RESET_LOCK = threading.Lock()
@@ -82,11 +84,12 @@ _LIVE_DECODERS: weakref.WeakSet[FusedJPEGDecoder] = weakref.WeakSet()
 
 
 def _on_fork_child() -> None:
-    global _FORK_GEN, _NATIVE_LOCK, _FORK_RESET_LOCK, _LIVE_DECODERS_LOCK
+    global _FORK_GEN, _NATIVE_LOCK, _FORK_RESET_LOCK, _LIVE_DECODERS_LOCK, _DEFAULT_JPEG_DECODER_LOCK
     _FORK_GEN += 1
     _NATIVE_LOCK = threading.Lock()
     _FORK_RESET_LOCK = threading.Lock()
     _LIVE_DECODERS_LOCK = threading.Lock()
+    _DEFAULT_JPEG_DECODER_LOCK = threading.Lock()
     if "FusedJPEGDecoder" in globals():
         FusedJPEGDecoder._CLONE_LOCK = threading.Lock()
     cur_pid = os.getpid()
@@ -444,6 +447,14 @@ def _load_native_lib() -> ctypes.CDLL | None:
             lib.fused_jpeg_abi_version.restype = ctypes.c_int
             lib.fused_jpeg_has_roi_accel.argtypes = []
             lib.fused_jpeg_has_roi_accel.restype = ctypes.c_int
+            if hasattr(lib, "decode_jpeg_header"):
+                lib.decode_jpeg_header.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
+                lib.decode_jpeg_header.restype = ctypes.c_int
             lib.decode_jpeg_one.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_size_t,
@@ -538,12 +549,26 @@ def _load_native_lib() -> ctypes.CDLL | None:
 
 def _reset_native_cache_for_testing() -> None:
     """Reset the cached native handle (internal test helper)."""
-    global _NATIVE_INITIALIZED, _NATIVE_LIB, _NATIVE_INFO, _FALLBACK_WARNED
+    global _NATIVE_INITIALIZED, _NATIVE_LIB, _NATIVE_INFO, _FALLBACK_WARNED, _DEFAULT_JPEG_DECODER
     with _NATIVE_LOCK:
         _NATIVE_INITIALIZED = False
         _NATIVE_LIB = None
         _NATIVE_INFO = dict(_EMPTY_BACKEND_INFO)
         _FALLBACK_WARNED = False
+    with _DEFAULT_JPEG_DECODER_LOCK:
+        _DEFAULT_JPEG_DECODER = None
+
+
+def _get_default_jpeg_decoder() -> FusedJPEGDecoder:
+    """Return the process-shared default native-resolution ``FusedJPEGDecoder()`` (CHW RGB)."""
+    global _DEFAULT_JPEG_DECODER
+    dec = _DEFAULT_JPEG_DECODER
+    if dec is not None:
+        return dec
+    with _DEFAULT_JPEG_DECODER_LOCK:
+        if _DEFAULT_JPEG_DECODER is None:
+            _DEFAULT_JPEG_DECODER = FusedJPEGDecoder()
+        return _DEFAULT_JPEG_DECODER
 
 
 class _FastRng:
@@ -760,12 +785,46 @@ def _decode_fallback(
     return t
 
 
-class FusedJPEGDecoder(Serializer):
-    """GIL-free fused ``libjpeg-turbo`` ROI + power-of-two IDCT + bilinear resize decoder.
+def _decode_native_fallback(
+    data: bytes | bytearray | memoryview,
+    *,
+    layout: str,
+) -> torch.Tensor:
+    """Decode full-resolution image bytes via PIL (handling EXIF orientation and non-JPEG images)."""
+    raw = data if isinstance(data, bytes) else bytes(data)
+    if not raw:
+        raise ValueError("Failed to decode JPEG: empty buffer.")
 
-    Decodes JPEG bytes directly into a fixed-size ``uint8`` tensor (``[H, W, 3]`` or
-    ``[3, H, W]``) in a single C++ pass without creating intermediate PIL objects or
-    full-resolution RGB buffers:
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            w0, h0 = img.size
+            if w0 <= 0 or h0 <= 0 or w0 > _MAX_DIM or h0 > _MAX_DIM or w0 * h0 > _MAX_IMAGE_PIXELS:
+                raise ValueError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
+            img.load()
+            transposed = ImageOps.exif_transpose(img)
+            rgb = transposed.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.uint8)
+    except Exception as exc:
+        raise ValueError(f"Failed to decode JPEG via PIL: {exc}") from exc
+
+    t = torch.from_numpy(arr.copy())
+    if layout == "CHW":
+        return t.permute(2, 0, 1).contiguous()
+    return t
+
+
+class FusedJPEGDecoder(Serializer):
+    """GIL-free fused ``libjpeg-turbo`` decoder (native full-res default, or fused ROI + IDCT + resize).
+
+    By default (``output_size=None``), decodes JPEG bytes directly at their native resolution
+    into a ``[3, H, W]`` ``uint8`` RGB tensor via GIL-free ``libjpeg-turbo`` SIMD with zero
+    resampling or intermediate PIL objects.
+
+    When ``output_size`` is specified (e.g. ``FusedJPEGDecoder(224)``), performs a single-pass
+    fused ROI + power-of-two IDCT + separable bilinear resize straight into a fixed-size
+    ``uint8`` tensor (``[H, W, 3]`` or ``[3, H, W]``):
 
     1. Parses only the JPEG header to sample the crop box (``rrc``, ``center``, ``full``,
        or ``explicit``).
@@ -777,19 +836,21 @@ class FusedJPEGDecoder(Serializer):
     4. Runs a 2-row-cached Q8 fixed-point separable bilinear resize straight into the
        caller's destination buffer (e.g. a :class:`PinnedBatchRing` slice).
 
-    Can be used standalone (``decoder(jpeg_bytes)`` / ``decoder.decode_into(jpeg_bytes, dst)``),
-    inside a dataset ``transform``, or directly as a LitData ``StreamingDataset`` serializer
-    override (``StreamingDataset(input_dir, serializers={"jpeg": FusedJPEGDecoder(...)})``).
+    ``FusedJPEGDecoder`` is used automatically by default for JPEG images in LitData.
+    Pass an explicit instance (or ``image_size=224`` on ``repo.stream()``/``dataloader()``)
+    when you want fused resize/crop acceleration.
 
     Args:
-        output_size: Target ``(height, width)`` or integer ``size`` for square output.
-        mode: Crop mode — ``"rrc"`` (``RandomResizedCrop``), ``"center"``, ``"full"``,
-            or ``"explicit"``.
+        output_size: Optional target ``(height, width)`` or integer ``size`` for fixed-size
+            fused ROI+resize output. ``None`` (default) decodes at native full resolution.
+        mode: Crop mode — ``"full"`` (default when ``output_size=None``), ``"rrc"`` (default
+            when ``output_size`` is set), ``"center"``, or ``"explicit"``.
         scale: Area scale range ``(min_scale, max_scale)`` for ``mode="rrc"``.
         ratio: Aspect ratio range ``(min_ratio, max_ratio)`` for ``mode="rrc"``.
         crop_ratio: Side fraction for ``mode="center"`` (default ``0.875``, i.e. 224/256).
-        layout: Output channel layout: ``"HWC"`` (default; fastest and gives free
-            ``channels_last`` on GPU after ``.permute(0, 3, 1, 2)``) or ``"CHW"``.
+        layout: Output channel layout: ``"CHW"`` (default when ``output_size=None``) or
+            ``"HWC"`` (default when ``output_size`` is set; fastest and gives free
+            ``channels_last`` on GPU after ``.permute(0, 3, 1, 2)``).
         use_roi_accel: Enable power-of-two IDCT scaling + ``jpeg_crop_scanline`` +
             ``jpeg_skip_scanlines`` (default ``True``).
         fast_mode: Use ``JDCT_IFAST`` and disable fancy chroma upsampling for extra speed
@@ -804,35 +865,50 @@ class FusedJPEGDecoder(Serializer):
 
     def __init__(
         self,
-        output_size: int | tuple[int, int],
+        output_size: int | tuple[int, int] | None = None,
         *,
-        mode: Literal["rrc", "center", "full", "explicit"] = "rrc",
+        mode: Literal["rrc", "center", "full", "explicit"] | None = None,
         scale: tuple[float, float] = (0.08, 1.0),
         ratio: tuple[float, float] = (3.0 / 4.0, 4.0 / 3.0),
         crop_ratio: float = 0.875,
-        layout: Literal["HWC", "CHW"] = "HWC",
+        layout: Literal["HWC", "CHW"] | None = None,
         use_roi_accel: bool = True,
         fast_mode: bool = False,
         seed: int | None = None,
         crop_box: tuple[int, int, int, int] | None = None,
     ) -> None:
-        if isinstance(output_size, bool):
-            raise ValueError(f"`output_size` must be an int or (height, width) tuple, got {output_size!r}.")
-        if isinstance(output_size, (int, np.integer)):
-            out_h = out_w = int(output_size)
-        elif isinstance(output_size, (tuple, list)) and len(output_size) == 2:
-            out_h = _require_int(output_size[0], "output_size[0]")
-            out_w = _require_int(output_size[1], "output_size[1]")
+        out_h: int | None
+        out_w: int | None
+        if output_size is None:
+            out_h = None
+            out_w = None
+            eff_mode: Literal["rrc", "center", "full", "explicit"] = "full" if mode is None else mode
+            eff_layout: Literal["HWC", "CHW"] = "CHW" if layout is None else layout
+            if eff_mode != "full":
+                raise ValueError("`output_size` is required when `mode` is not 'full'.")
         else:
-            raise ValueError(f"`output_size` must be an int or (height, width) tuple, got {output_size!r}.")
-        if not (0 < out_h <= _MAX_DIM and 0 < out_w <= _MAX_DIM):
-            raise ValueError(f"`output_size` dimensions must be in [1, {_MAX_DIM}], got {(out_h, out_w)!r}.")
-        if out_h * out_w > _MAX_IMAGE_PIXELS:
-            raise ValueError(f"`output_size` exceeds maximum pixel count {_MAX_IMAGE_PIXELS}, got {(out_h, out_w)!r}.")
-        if mode not in _CROP_MODE_MAP:
-            raise ValueError(f"`mode` must be one of {tuple(_CROP_MODE_MAP)}, got {mode!r}.")
-        if layout not in _LAYOUT_MAP:
-            raise ValueError(f"`layout` must be 'HWC' or 'CHW', got {layout!r}.")
+            if isinstance(output_size, bool):
+                raise ValueError(f"`output_size` must be an int or (height, width) tuple, got {output_size!r}.")
+            if isinstance(output_size, (int, np.integer)):
+                out_h = out_w = int(output_size)
+            elif isinstance(output_size, (tuple, list)) and len(output_size) == 2:
+                out_h = _require_int(output_size[0], "output_size[0]")
+                out_w = _require_int(output_size[1], "output_size[1]")
+            else:
+                raise ValueError(f"`output_size` must be an int or (height, width) tuple, got {output_size!r}.")
+            if not (0 < out_h <= _MAX_DIM and 0 < out_w <= _MAX_DIM):
+                raise ValueError(f"`output_size` dimensions must be in [1, {_MAX_DIM}], got {(out_h, out_w)!r}.")
+            if out_h * out_w > _MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    f"`output_size` exceeds maximum pixel count {_MAX_IMAGE_PIXELS}, got {(out_h, out_w)!r}."
+                )
+            eff_mode = "rrc" if mode is None else mode
+            eff_layout = "HWC" if layout is None else layout
+
+        if eff_mode not in _CROP_MODE_MAP:
+            raise ValueError(f"`mode` must be one of {tuple(_CROP_MODE_MAP)}, got {eff_mode!r}.")
+        if eff_layout not in _LAYOUT_MAP:
+            raise ValueError(f"`layout` must be 'HWC' or 'CHW', got {eff_layout!r}.")
 
         if not isinstance(scale, (tuple, list)) or len(scale) != 2:
             raise ValueError(f"`scale` must be a (min, max) tuple, got {scale!r}.")
@@ -853,7 +929,7 @@ class FusedJPEGDecoder(Serializer):
             raise ValueError(f"`crop_ratio` must be in (0, 1], got {crop_ratio!r}.")
 
         validated_box: tuple[int, int, int, int] | None = None
-        if mode == "explicit" or crop_box is not None:
+        if eff_mode == "explicit" or crop_box is not None:
             if not isinstance(crop_box, (tuple, list)) or len(crop_box) != 4:
                 raise ValueError("`crop_box=(x, y, w, h)` is required when `mode='explicit'`.")
             ex = _require_int(crop_box[0], "crop_box[0]")
@@ -872,13 +948,13 @@ class FusedJPEGDecoder(Serializer):
 
         self.out_h = out_h
         self.out_w = out_w
-        self.mode = mode
-        self._mode_id = _CROP_MODE_MAP[mode]
+        self.mode = eff_mode
+        self._mode_id = _CROP_MODE_MAP[eff_mode]
         self.scale = (s_min, s_max)
         self.ratio = (r_min, r_max)
         self.crop_ratio = cr
-        self.layout = layout
-        self._layout_id = _LAYOUT_MAP[layout]
+        self.layout = eff_layout
+        self._layout_id = _LAYOUT_MAP[eff_layout]
         self.use_roi_accel = bool(use_roi_accel)
         self.fast_mode = bool(fast_mode)
         self.crop_box = validated_box
@@ -916,8 +992,10 @@ class FusedJPEGDecoder(Serializer):
         )
 
     @property
-    def output_shape(self) -> tuple[int, int, int]:
-        """Shape of each decoded uint8 image tensor."""
+    def output_shape(self) -> tuple[int, int, int] | None:
+        """Shape of each decoded uint8 image tensor, or ``None`` for native-resolution mode."""
+        if self.out_h is None or self.out_w is None:
+            return None
         if self.layout == "HWC":
             return (self.out_h, self.out_w, 3)
         return (3, self.out_h, self.out_w)
@@ -1062,7 +1140,10 @@ class FusedJPEGDecoder(Serializer):
             return (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
 
     def _validate_batch_dst(self, dst: torch.Tensor, count: int) -> None:
-        expected = (count, *self.output_shape)
+        out_shape = self.output_shape
+        if out_shape is None:
+            raise ValueError("`output_size` must be set on FusedJPEGDecoder to decode into a fixed batch tensor.")
+        expected = (count, *out_shape)
         if dst.dtype != torch.uint8 or dst.device.type != "cpu" or tuple(dst.shape) != expected:
             raise ValueError(
                 f"`dst` must be a CPU uint8 tensor with shape {expected}, "
@@ -1088,6 +1169,8 @@ class FusedJPEGDecoder(Serializer):
     ) -> int:
         ex, ey, ew, eh = self.crop_box if self.crop_box is not None else (0, 0, 0, 0)
         scale_min = self.crop_ratio if self._mode_id == 1 else self.scale[0]
+        assert self.out_h is not None
+        assert self.out_w is not None
         stride = int(self.out_h) * int(self.out_w) * 3
         eff_threads = int(num_threads) if num_threads > 1 else 1
         args = (
@@ -1134,6 +1217,8 @@ class FusedJPEGDecoder(Serializer):
         if count <= 0:
             return dst
         self._validate_batch_dst(dst, count)
+        assert self.out_h is not None
+        assert self.out_w is not None
         if not isinstance(ptrs, np.ndarray) or not isinstance(lens, np.ndarray):
             raise ValueError("`ptrs` and `lens` must be 1-D C-contiguous uintp NumPy arrays.")
         if ptrs.ndim != 1 or lens.ndim != 1:
@@ -1208,6 +1293,8 @@ class FusedJPEGDecoder(Serializer):
         if count == 0:
             return dst
         self._validate_batch_dst(dst, count)
+        assert self.out_h is not None
+        assert self.out_w is not None
 
         lib = self._lib
         if lib is None or not hasattr(lib, "decode_jpeg_batch"):
@@ -1271,6 +1358,10 @@ class FusedJPEGDecoder(Serializer):
     ) -> torch.Tensor:
         """Decode JPEG bytes directly into a preallocated contiguous ``uint8`` CPU tensor ``dst``."""
         expected = self.output_shape
+        if expected is None:
+            raise ValueError("`output_size` must be set on FusedJPEGDecoder to use `decode_into`.")
+        assert self.out_h is not None
+        assert self.out_w is not None
         if dst.dtype != torch.uint8 or dst.device.type != "cpu" or tuple(dst.shape) != expected:
             raise ValueError(
                 f"`dst` must be a CPU uint8 tensor with shape {expected}, "
@@ -1337,9 +1428,69 @@ class FusedJPEGDecoder(Serializer):
         dst.copy_(decoded)
         return dst
 
+    def _decode_native(self, data: bytes | bytearray | memoryview) -> torch.Tensor:
+        """Decode JPEG bytes at native resolution via GIL-free libjpeg-turbo SIMD (zero resize)."""
+        if isinstance(data, memoryview):
+            if not data.c_contiguous:
+                data = data.tobytes()
+            elif data.ndim != 1 or data.format != "B":
+                data = data.cast("B")
+        lib = self._lib
+        if lib is not None and hasattr(lib, "decode_jpeg_header"):
+            arr = np.frombuffer(data, dtype=np.uint8)
+            nbytes = int(arr.size)
+            if nbytes == 0:
+                raise ValueError("Failed to decode JPEG: empty buffer.")
+            h_c = ctypes.c_int(0)
+            w_c = ctypes.c_int(0)
+            hdr_rc = int(
+                lib.decode_jpeg_header(
+                    int(arr.ctypes.data),
+                    nbytes,
+                    ctypes.byref(h_c),
+                    ctypes.byref(w_c),
+                )
+            )
+            if hdr_rc == 0:
+                h = int(h_c.value)
+                w = int(w_c.value)
+                out_shape = (h, w, 3) if self.layout == "HWC" else (3, h, w)
+                out = torch.empty(out_shape, dtype=torch.uint8)
+                rc = int(
+                    lib.decode_jpeg_one(
+                        int(arr.ctypes.data),
+                        nbytes,
+                        int(out.data_ptr()),
+                        h,
+                        w,
+                        self._layout_id,
+                        0,  # full
+                        0,
+                        0,
+                        0,
+                        0,
+                        1.0,
+                        1.0,
+                        1.0,
+                        1.0,
+                        0,
+                        0,  # full-res 1:1 IDCT
+                        1 if self.fast_mode else 0,
+                    )
+                )
+                if rc == 0:
+                    return out
+                raise ValueError(f"Failed to decode JPEG image (native error code {rc}).")
+            if hdr_rc not in (-99, -10):
+                raise ValueError(f"Failed to decode JPEG header (native error code {hdr_rc}).")
+        return _decode_native_fallback(data, layout=self.layout)
+
     def __call__(self, data: bytes | bytearray | memoryview, *, seed: int | None = None) -> torch.Tensor:
         """Decode JPEG bytes into a newly allocated ``uint8`` tensor."""
-        out = torch.empty(self.output_shape, dtype=torch.uint8)
+        out_shape = self.output_shape
+        if out_shape is None:
+            return self._decode_native(data)
+        out = torch.empty(out_shape, dtype=torch.uint8)
         return self.decode_into(data, out, seed=seed)
 
     # ------------------------------------------------------------------
@@ -1356,10 +1507,12 @@ class FusedJPEGDecoder(Serializer):
 
     def deserialize_into(self, data: bytes | bytearray | memoryview, dst: torch.Tensor) -> bool:
         """Write decoded JPEG pixels directly into a preallocated slot slice ``dst``."""
+        out_shape = self.output_shape
         if (
-            dst.dtype != torch.uint8
+            out_shape is None
+            or dst.dtype != torch.uint8
             or dst.device.type != "cpu"
-            or tuple(dst.shape) != self.output_shape
+            or tuple(dst.shape) != out_shape
             or dst.layout != torch.strided
             or not dst.is_contiguous()
         ):

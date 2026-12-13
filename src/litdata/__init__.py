@@ -19,7 +19,18 @@ from litdata.__about__ import *  # noqa: F403
 from litdata.exceptions import ChunkWaitTimeoutError
 
 if TYPE_CHECKING:
-    from litdata.ldv2 import DatasetRepo, col
+    from litdata.ldv2 import (
+        Branch,
+        ColumnSchema,
+        DatasetRepo,
+        Schema,
+        Snapshot,
+        Tag,
+        Transaction,
+        col,
+        create_dataset,
+        open_dataset,
+    )
     from litdata.pipeline import Pipeline
     from litdata.processing.complete import complete_dataset, is_complete_dataset
     from litdata.processing.functions import map, merge_datasets, optimize, walk
@@ -79,6 +90,14 @@ warnings.filterwarnings(
 # (`import litdata.ldv2`, `litdata repo ...`) do not eagerly import `torch` / CUDA (~630 MiB RSS).
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "DatasetRepo": ("litdata.ldv2", "DatasetRepo"),
+    "create_dataset": ("litdata.ldv2", "create_dataset"),
+    "open_dataset": ("litdata.ldv2", "open_dataset"),
+    "Branch": ("litdata.ldv2", "Branch"),
+    "Snapshot": ("litdata.ldv2", "Snapshot"),
+    "Tag": ("litdata.ldv2", "Tag"),
+    "Transaction": ("litdata.ldv2", "Transaction"),
+    "Schema": ("litdata.ldv2", "Schema"),
+    "ColumnSchema": ("litdata.ldv2", "ColumnSchema"),
     "col": ("litdata.ldv2", "col"),
     "Pipeline": ("litdata.pipeline", "Pipeline"),
     "complete_dataset": ("litdata.processing.complete", "complete_dataset"),
@@ -143,6 +162,14 @@ __all__ = [
     "get_numa_affinity",
     "StreamingDataset",
     "DatasetRepo",
+    "create_dataset",
+    "open_dataset",
+    "Branch",
+    "Snapshot",
+    "Tag",
+    "Transaction",
+    "Schema",
+    "ColumnSchema",
     "col",
     "StreamingRawDataset",
     "CombinedStreamingDataset",

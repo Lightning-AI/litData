@@ -277,7 +277,6 @@ def _compute_three_way_merge(
             for mv in merged.get("selection_views", []):
                 vname = str(mv["view_name"])
                 mvh = mv.get("view_page_hashes") or []
-                lvh = lca_views[vname]["view_page_hashes"] if vname in lca_views else []
                 dvh = dst_views_orig.get(vname, [])
                 svh = _align_src_page_hashes(src_views[vname]["view_page_hashes"]) if vname in src_views else []
                 for p in range(total_pages):
@@ -295,12 +294,11 @@ def _compute_three_way_merge(
                     # - if src changed DV on `p`, view must not come from dst/unchanged-dst!
                     dst_h = dvh[p] if p < len(dvh) else _ZERO_HASH
                     src_h = svh[p] if p < len(svh) else _ZERO_HASH
-                    lca_h = lvh[p] if p < len(lvh) else _ZERO_HASH
-                    if dv_changed_dst and (mvh[p] != dst_h or dst_h == lca_h and src_h != _ZERO_HASH):
+                    if dv_changed_dst and mvh[p] != dst_h:
                         raise MergeConflictError(
                             f"Selection view {vname!r} conflicts with concurrent deletion vector on base page {p}"
                         )
-                    if dv_changed_src and (mvh[p] != src_h or (src_h == lca_h and dst_h != _ZERO_HASH)):
+                    if dv_changed_src and mvh[p] != src_h:
                         raise MergeConflictError(
                             f"Selection view {vname!r} conflicts with concurrent deletion vector on base page {p}"
                         )
@@ -431,8 +429,9 @@ def _compute_three_way_merge(
                                 d_ln
                                 and d_ln in dst_layers_orig
                                 and d_ln in lca_layers
-                                and dst_layers_orig[d_ln]["sidecar_page_hashes"]
-                                != lca_layers[d_ln]["sidecar_page_hashes"]
+                                and not _hashes_match_lca(
+                                    dst_layers_orig[d_ln], lca_layers[d_ln]["sidecar_page_hashes"]
+                                )
                             ):
                                 dst_layer_changed = True
                         if dc["name"] != lc["name"] or dst_type != lca_type or dst_layer_changed:
@@ -448,7 +447,9 @@ def _compute_three_way_merge(
                                 s_ln
                                 and s_ln in src_layers
                                 and s_ln in lca_layers
-                                and src_layers[s_ln]["sidecar_page_hashes"] != lca_layers[s_ln]["sidecar_page_hashes"]
+                                and not _hashes_match_lca(
+                                    src_layers[s_ln]["sidecar_page_hashes"], lca_layers[s_ln]["sidecar_page_hashes"]
+                                )
                             ):
                                 src_layer_changed = True
                         if sc["name"] != lc["name"] or src_type != lca_type or src_layer_changed:
@@ -541,7 +542,7 @@ def _compute_three_way_merge(
             seen_active_names.add(c["name"])
 
     # Reconcile schema-level JSON specs:
-    # - pytree_spec_json: standard 3-way check
+    # - pytree_spec_json: structural 3-way merge of per-column codec maps when non-codec fields agree
     # - group_layouts_json: union disjoint schema_fingerprint entries so parallel appends merge cleanly!
     lca_pt = lca["schema"].get("pytree_spec_json", "")
     dst_pt = merged["schema"].get("pytree_spec_json", "")
@@ -550,7 +551,46 @@ def _compute_three_way_merge(
         if dst_pt == lca_pt:
             merged["schema"]["pytree_spec_json"] = src_pt
         elif dst_pt != src_pt:
-            raise MergeConflictError("Both branches modified schema.pytree_spec_json incompatibly")
+            merged_pt_str: str | None = None
+            try:
+                lca_d = json.loads(lca_pt) if lca_pt else {}
+                dst_d = json.loads(dst_pt) if dst_pt else {}
+                src_d = json.loads(src_pt) if src_pt else {}
+                if isinstance(lca_d, dict) and isinstance(dst_d, dict) and isinstance(src_d, dict):
+                    codec_keys = {"col_codecs", "col_codecs_by_uuid"}
+                    dst_base = {k: v for k, v in dst_d.items() if k not in codec_keys}
+                    src_base = {k: v for k, v in src_d.items() if k not in codec_keys}
+                    lca_base = {k: v for k, v in lca_d.items() if k not in codec_keys}
+                    if dst_base in (src_base, lca_base) or src_base == lca_base:
+                        out_pt = dict(src_base if dst_base == lca_base else dst_base)
+                        for ck in ("col_codecs", "col_codecs_by_uuid"):
+                            lm = lca_d.get(ck) or {}
+                            dm = dict(dst_d.get(ck) or {})
+                            sm = src_d.get(ck) or {}
+                            if not isinstance(lm, dict) or not isinstance(dm, dict) or not isinstance(sm, dict):
+                                raise MergeConflictError("Both branches modified schema.pytree_spec_json incompatibly")
+                            for key in set(lm) | set(dm) | set(sm):
+                                lv = lm.get(key)
+                                dv = dm.get(key)
+                                sv = sm.get(key)
+                                if sv != lv:
+                                    if dv == lv:
+                                        if sv is None:
+                                            dm.pop(key, None)
+                                        else:
+                                            dm[key] = sv
+                                    elif dv != sv:
+                                        raise MergeConflictError(f"Conflicting pytree_spec_json {ck} entry for {key!r}")
+                            if dm:
+                                out_pt[ck] = dm
+                        merged_pt_str = json.dumps(out_pt, separators=(",", ":"), sort_keys=True) if out_pt else "{}"
+            except MergeConflictError:
+                raise
+            except Exception:
+                merged_pt_str = None
+            if merged_pt_str is None:
+                raise MergeConflictError("Both branches modified schema.pytree_spec_json incompatibly")
+            merged["schema"]["pytree_spec_json"] = merged_pt_str
 
     lca_gl_raw = lca["schema"].get("group_layouts_json", "{}") or "{}"
     dst_gl_raw = merged["schema"].get("group_layouts_json", "{}") or "{}"

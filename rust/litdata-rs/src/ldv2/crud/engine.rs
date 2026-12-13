@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::ldv2::codecs::{f16_to_f32, f32_to_bf16_rne, f32_to_f16_rne};
+use crate::ldv2::codecs::{f16_to_f32, f64_to_bf16_rne, f64_to_f16_rne};
 use crate::ldv2::crud::ops::{
     bf16_to_f32, build_sparse_patch_column, concat_decoded_columns, decoded_column_to_input,
     evaluate_pred, merge_sparse_overlay_column, patch_decoded_column_broadcast,
@@ -32,10 +32,11 @@ use crate::ldv2::format::{
     TYPE_F64, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_US,
     TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8, TYPE_UTF8,
 };
+use crate::ldv2::ldv2_rayon_pool;
 use crate::ldv2::manifest::{
     build_base_chunk_dir_entry, build_sidecar_chunk_dir_entry, decode_ldsv_page,
-    encode_ldsv_page_with_codec, hex_hash32, ChunkSelectionInput, LDSV_FLAG_HAS_WEIGHTS,
-    LDSV_WEIGHTS_F32, LDSV_WEIGHTS_UNIFORM_F32,
+    encode_ldsv_page_with_codec, hex_hash32, parse_hex_hash32, ChunkSelectionInput, DirSpanEntry,
+    LDSV_FLAG_HAS_WEIGHTS, LDSV_WEIGHTS_F32, LDSV_WEIGHTS_UNIFORM_F32,
 };
 use crate::ldv2::reader::{slice_decoded_column, ChunkReaderV2, DecodedColumn, DecodedValues};
 use crate::ldv2::resources::ResourceBudget;
@@ -56,15 +57,103 @@ fn sidecar_cache_key(rel_path: &str) -> String {
     format!("sidecar:{rel_path}")
 }
 
-/// Computes RAM-safe worker cap for memory-heavy full-chunk rewrite / compaction ops.
+/// Validates and resolves write encryption parameters BEFORE any I/O is performed.
+/// Rejects `key_id == Some(0)` unconditionally and forbids plaintext writes when
+/// `require_encryption == true`.
+fn resolve_write_encryption(
+    key_id: Option<u32>,
+    key_ring: Option<&KeyRing>,
+    require_encryption: bool,
+) -> Ldv2Result<Option<(u32, [u8; 32])>> {
+    match key_id {
+        Some(0) => Err(Ldv2Error::InvalidArgument(
+            "key_id=0 is reserved for unencrypted chunks; omit key_id or pass >= 1".into(),
+        )),
+        Some(kid) => {
+            let kr = key_ring.ok_or_else(|| {
+                Ldv2Error::Crypto(format!(
+                    "key_id={kid} requested for CRUD write without a KeyRing"
+                ))
+            })?;
+            Ok(Some((kid, *kr.get(kid)?)))
+        }
+        None => {
+            if require_encryption {
+                Err(Ldv2Error::Crypto(
+                    "require_encryption=true forbids unencrypted CRUD writes (missing key_id)"
+                        .into(),
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Computes RAM-safe worker cap for memory-heavy full-chunk rewrite / compaction ops,
+/// clamped to `ldv2_rayon_pool()` so common calls reuse the global Rayon pool.
 fn ram_capped_workers(requested: Option<usize>, target_chunk_bytes: u64) -> Option<usize> {
     let budget = ResourceBudget::detect();
     let ram = budget.node_ram_bytes.unwrap_or(4 * 1024 * 1024 * 1024);
     let per_worker = target_chunk_bytes.max(32 * 1024 * 1024).saturating_mul(3);
+    let pool_cap = ldv2_rayon_pool().current_num_threads().max(1);
     let safe_max = ((ram / 2) / per_worker).clamp(1, budget.node_cpus as u64) as usize;
+    let capped = safe_max.min(pool_cap).max(1);
     match requested {
-        Some(n) => Some(n.clamp(1, safe_max.max(1))),
-        None => Some(safe_max.max(1)),
+        Some(n) => Some(n.clamp(1, capped)),
+        None => Some(capped),
+    }
+}
+
+/// Optional `LDPG` directory metadata for a base chunk (enables 1-RTT range projection +
+/// manifest identity enforcement against chunk-swap/replay attacks).
+struct BaseChunkHint<'a> {
+    rel: &'a str,
+    uuid_hex: &'a str,
+    footer_auth_hex: Option<&'a str>,
+    chunk_bytes: u64,
+    footer_off: u64,
+    footer_len: u32,
+    spans: Option<&'a [DirSpanEntry]>,
+}
+
+fn parse_expected_identity(
+    uuid_hex: Option<&str>,
+    auth_hex: Option<&str>,
+) -> Ldv2Result<Option<([u8; 16], [u8; 32])>> {
+    match (uuid_hex, auth_hex) {
+        (Some(uh), Some(ah)) if !uh.is_empty() && !ah.is_empty() => {
+            Ok(Some((hex_to_uuid(uh)?, parse_hex_hash32(ah)?)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn open_verified_reader(
+    store: &Ldv2Store,
+    rel: &str,
+    cache_key: &str,
+    size_hint: Option<u64>,
+    key_ring: Option<&KeyRing>,
+    require_encryption: bool,
+    expected_identity: Option<([u8; 16], [u8; 32])>,
+) -> Ldv2Result<ChunkReaderV2> {
+    if store.is_local() {
+        let r = store.open_chunk_reader(rel, cache_key, key_ring, require_encryption)?;
+        if let Some((eu, ea)) = expected_identity {
+            r.verify_manifest_identity(&eu, &ea)?;
+        }
+        Ok(r)
+    } else {
+        let hint = size_hint.filter(|&sz| sz > 0);
+        store.open_chunk_reader_remote_verified_sized(
+            rel,
+            cache_key,
+            hint,
+            key_ring,
+            require_encryption,
+            expected_identity,
+        )
     }
 }
 
@@ -72,6 +161,7 @@ fn ram_capped_workers(requested: Option<usize>, target_chunk_bytes: u64) -> Opti
 fn load_deletion_pages_batch(
     store: &Ldv2Store,
     rels: &HashSet<String>,
+    base_chunk_rows: Option<&HashMap<[u8; 16], u32>>,
 ) -> Ldv2Result<HashMap<String, HashMap<[u8; 16], RoaringBitmap>>> {
     if rels.is_empty() {
         return Ok(HashMap::new());
@@ -80,7 +170,7 @@ fn load_deletion_pages_batch(
     let bufs = store.get_many(&rel_vec, 32)?;
     let mut out = HashMap::with_capacity(rel_vec.len());
     for (rel, bytes) in rel_vec.into_iter().zip(bufs) {
-        let decoded = decode_ldsv_page(&bytes, None)?;
+        let decoded = decode_ldsv_page(&bytes, base_chunk_rows)?;
         let mut map = HashMap::with_capacity(decoded.chunks.len());
         for ch in decoded.chunks {
             map.insert(ch.chunk_uuid, ch.bitmap);
@@ -90,7 +180,21 @@ fn load_deletion_pages_batch(
     Ok(out)
 }
 
-type InitSegKey = (u32, u32, u64, u64, u32, u64, u32);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InitSegKey {
+    uri_id: u32,
+    version_id_idx: u32,
+    etag_hint64: u64,
+    ftyp_off: u64,
+    ftyp_len: u32,
+    moov_off: u64,
+    moov_len: u32,
+    width: u16,
+    height: u16,
+    timescale: u32,
+    track_id: u32,
+    extradata: Vec<u8>,
+}
 
 /// Deduplicating merger for `BlobRefTables` across compacted chunks (remaps `uri_id`,
 /// `version_id_idx`, and `init_segment_id` cleanly on `BlobRefRow` / `VideoSegmentRow`).
@@ -167,15 +271,20 @@ impl BlobRefTableMerger {
                     .copied()
                     .unwrap_or(e.version_id_idx)
             };
-            let key = (
-                new_uri,
-                new_ver,
-                e.etag_hint64,
-                e.ftyp_off,
-                e.ftyp_len,
-                e.moov_off,
-                e.moov_len,
-            );
+            let key = InitSegKey {
+                uri_id: new_uri,
+                version_id_idx: new_ver,
+                etag_hint64: e.etag_hint64,
+                ftyp_off: e.ftyp_off,
+                ftyp_len: e.ftyp_len,
+                moov_off: e.moov_off,
+                moov_len: e.moov_len,
+                width: e.width,
+                height: e.height,
+                timescale: e.timescale,
+                track_id: e.track_id,
+                extradata: e.extradata.clone(),
+            };
             let new_id = if let Some(&id) = self.init_map.get(&key) {
                 id
             } else {
@@ -256,31 +365,83 @@ fn reader_codec_for_col(reader: &ChunkReaderV2, col_idx: usize) -> (u8, u8, bool
 fn ensure_base_reader<'a>(
     store: &Ldv2Store,
     slot: &'a mut Option<ChunkReaderV2>,
-    base_rel: &str,
-    base_uuid_hex: &str,
+    hint: &BaseChunkHint<'_>,
     key_ring: Option<&KeyRing>,
     require_encryption: bool,
 ) -> Ldv2Result<&'a ChunkReaderV2> {
     if slot.is_none() {
-        let r = store.open_chunk_reader(
-            base_rel,
-            &format!("chunk:{base_uuid_hex}"),
+        let expected_id = parse_expected_identity(Some(hint.uuid_hex), hint.footer_auth_hex)?;
+        let r = open_verified_reader(
+            store,
+            hint.rel,
+            &format!("chunk:{}", hint.uuid_hex),
+            Some(hint.chunk_bytes),
             key_ring,
             require_encryption,
+            expected_id,
         )?;
         *slot = Some(r);
     }
     Ok(slot.as_ref().unwrap())
 }
 
-/// Reads a single column from a base chunk, using remote HTTP range projection when on a cloud
-/// store and no full-chunk `ChunkReaderV2` is already open (avoids 64 MB full-chunk download!).
+/// Batch-preloads multiple base columns from a remote chunk in a single coalesced Range GET
+/// using `LDPG` `chunk_bytes`/footer/span hints + manifest identity enforcement (Wave 2E H1 + 2B #2).
+fn preload_base_cols_remote_batch(
+    store: &Ldv2Store,
+    base_reader_slot: &Option<ChunkReaderV2>,
+    hint: &BaseChunkHint<'_>,
+    requests: &[(String, u32, Option<&ColSchemaSpec>)],
+    key_ring: Option<&KeyRing>,
+    require_encryption: bool,
+) -> Ldv2Result<HashMap<String, DecodedColumn>> {
+    if store.is_local() || base_reader_slot.is_some() || requests.len() <= 1 {
+        return Ok(HashMap::new());
+    }
+    let expected_id = parse_expected_identity(Some(hint.uuid_hex), hint.footer_auth_hex)?;
+    let flids: Vec<usize> = requests.iter().map(|(_, f, _)| *f as usize).collect();
+    let fallback_names: Vec<String> = requests
+        .iter()
+        .map(|(cname, _, sp)| sp.map(|s| s.name.clone()).unwrap_or_else(|| cname.clone()))
+        .collect();
+    match store.read_chunk_columns_remote_with_spans_verified(
+        hint.rel,
+        &format!("chunk:{}", hint.uuid_hex),
+        hint.chunk_bytes,
+        &flids,
+        &fallback_names,
+        None,
+        hint.spans,
+        hint.footer_off,
+        hint.footer_len,
+        key_ring,
+        require_encryption,
+        expected_id,
+    ) {
+        Ok((cols, _, _)) if cols.len() == requests.len() => {
+            let mut out = HashMap::with_capacity(cols.len());
+            for ((cname, _, sp), col) in requests.iter().zip(cols) {
+                let final_col = match sp {
+                    Some(s) => widen_decoded_column(col, s)?,
+                    None => col,
+                };
+                out.insert(cname.clone(), final_col);
+            }
+            Ok(out)
+        }
+        Err(e @ (Ldv2Error::Crypto(_) | Ldv2Error::Corruption(_))) => Err(e),
+        _ => Ok(HashMap::new()),
+    }
+}
+
+/// Reads a single column from a base chunk, using remote HTTP range projection with `LDPG`
+/// directory hints + manifest identity verification when on a cloud store and no full-chunk
+/// `ChunkReaderV2` is already open.
 #[allow(clippy::too_many_arguments)]
 fn read_base_col_projected(
     store: &Ldv2Store,
     base_reader_slot: &mut Option<ChunkReaderV2>,
-    base_rel: &str,
-    base_uuid_hex: &str,
+    hint: &BaseChunkHint<'_>,
     flid: u32,
     spec: Option<&ColSchemaSpec>,
     num_rows: usize,
@@ -294,26 +455,29 @@ fn read_base_col_projected(
             return synthesize_default_column(sp, num_rows);
         } else {
             return Err(Ldv2Error::InvalidArgument(format!(
-                "base column_id {flid} missing from {base_rel}"
+                "base column_id {flid} missing from {}",
+                hint.rel
             )));
         }
     }
     if !store.is_local() {
+        let expected_id = parse_expected_identity(Some(hint.uuid_hex), hint.footer_auth_hex)?;
         let fallback_names = spec
             .map(|s| vec![s.name.clone()])
             .unwrap_or_else(|| vec![String::new()]);
-        match store.read_chunk_columns_remote_with_spans(
-            base_rel,
-            &format!("chunk:{base_uuid_hex}"),
-            0,
+        match store.read_chunk_columns_remote_with_spans_verified(
+            hint.rel,
+            &format!("chunk:{}", hint.uuid_hex),
+            hint.chunk_bytes,
             &[flid as usize],
             &fallback_names,
             None,
-            None,
-            0,
-            0,
+            hint.spans,
+            hint.footer_off,
+            hint.footer_len,
             key_ring,
             require_encryption,
+            expected_id,
         ) {
             Ok((mut cols, _, _)) if !cols.is_empty() => return Ok(cols.remove(0)),
             Err(Ldv2Error::InvalidArgument(_)) if spec.is_some() => {
@@ -323,21 +487,15 @@ fn read_base_col_projected(
             _ => {}
         }
     }
-    let br = ensure_base_reader(
-        store,
-        base_reader_slot,
-        base_rel,
-        base_uuid_hex,
-        key_ring,
-        require_encryption,
-    )?;
+    let br = ensure_base_reader(store, base_reader_slot, hint, key_ring, require_encryption)?;
     if let Some(&idx) = br.id_to_index.get(&flid) {
         br.read_column_by_index(idx)
     } else if let Some(sp) = spec {
         synthesize_default_column(sp, num_rows)
     } else {
         Err(Ldv2Error::InvalidArgument(format!(
-            "base column_id {flid} missing from {base_rel}"
+            "base column_id {flid} missing from {}",
+            hint.rel
         )))
     }
 }
@@ -348,8 +506,7 @@ fn read_base_col_projected(
 fn read_resolved_col(
     store: &Ldv2Store,
     base_reader_slot: &mut Option<ChunkReaderV2>,
-    base_rel: &str,
-    base_uuid_hex: &str,
+    hint: &BaseChunkHint<'_>,
     sidecar_readers: &mut HashMap<String, ChunkReaderV2>,
     src: &ColReadSource,
     spec: Option<&ColSchemaSpec>,
@@ -363,8 +520,7 @@ fn read_resolved_col(
         } => read_base_col_projected(
             store,
             base_reader_slot,
-            base_rel,
-            base_uuid_hex,
+            hint,
             *file_local_column_id,
             spec,
             num_rows,
@@ -375,14 +531,24 @@ fn read_resolved_col(
             rel_path,
             file_local_column_id,
             fallback_base_flid,
+            expected_uuid_hex,
+            expected_footer_auth_hex,
+            chunk_bytes,
             ..
         } => {
             if !sidecar_readers.contains_key(rel_path) {
-                let r = store.open_chunk_reader(
+                let sc_expected_id = parse_expected_identity(
+                    expected_uuid_hex.as_deref(),
+                    expected_footer_auth_hex.as_deref(),
+                )?;
+                let r = open_verified_reader(
+                    store,
                     rel_path,
                     &sidecar_cache_key(rel_path),
+                    Some(*chunk_bytes),
                     key_ring,
                     require_encryption,
+                    sc_expected_id,
                 )?;
                 sidecar_readers.insert(rel_path.clone(), r);
             }
@@ -392,8 +558,7 @@ fn read_resolved_col(
                     let c = read_base_col_projected(
                         store,
                         base_reader_slot,
-                        base_rel,
-                        base_uuid_hex,
+                        hint,
                         *fb,
                         spec,
                         num_rows,
@@ -412,24 +577,29 @@ fn read_resolved_col(
                     "sidecar column_id {file_local_column_id} missing from {rel_path}"
                 )));
             };
-            let patch_col = sr.read_column_by_index(s_idx)?;
+            let mut patch_col = sr.read_column_by_index(s_idx)?;
             if let Some(ref smap) = sr.sparse_row_map {
                 let fb = fallback_base_flid.ok_or_else(|| {
                     Ldv2Error::InvalidFormat(format!(
                         "sparse sidecar {rel_path} requires fallback_base_flid"
                     ))
                 })?;
-                let base_col = read_base_col_projected(
+                let mut base_col = read_base_col_projected(
                     store,
                     base_reader_slot,
-                    base_rel,
-                    base_uuid_hex,
+                    hint,
                     fb,
                     spec,
                     num_rows,
                     key_ring,
                     require_encryption,
                 )?;
+                // Widen BOTH base_col and patch_col to target `spec` BEFORE sparse merge so a
+                // narrower older sparse patch never narrows a wider synthesized default (Wave 2A #11)!
+                if let Some(sp) = spec {
+                    base_col = widen_decoded_column(base_col, sp)?;
+                    patch_col = widen_decoded_column(patch_col, sp)?;
+                }
                 merge_sparse_overlay_column(&base_col, &patch_col, smap)?
             } else {
                 patch_col
@@ -506,6 +676,15 @@ pub struct OverlayTargetCol {
     /// File-local column ID inside the existing overlay (if any).
     #[serde(default)]
     pub existing_overlay_flid: Option<u32>,
+    /// Expected sidecar UUID hex for manifest identity enforcement.
+    #[serde(default)]
+    pub existing_overlay_uuid_hex: Option<String>,
+    /// Expected sidecar footer auth / BLAKE3 hex for manifest identity enforcement.
+    #[serde(default)]
+    pub existing_overlay_footer_auth_hex: Option<String>,
+    /// Optional size hint for existing overlay sidecar.
+    #[serde(default)]
+    pub existing_overlay_chunk_bytes: u64,
     /// Base chunk file-local column ID (for fallback or dense promotion).
     #[serde(default)]
     pub fallback_base_flid: Option<u32>,
@@ -523,6 +702,16 @@ pub struct OverlayChunkTask {
     pub base_uuid_hex: String,
     pub base_schema_fp: u64,
     pub num_rows: u32,
+    #[serde(default)]
+    pub base_footer_auth_hex: Option<String>,
+    #[serde(default)]
+    pub chunk_bytes: u64,
+    #[serde(default)]
+    pub footer_off: u64,
+    #[serde(default)]
+    pub footer_len: u32,
+    #[serde(default)]
+    pub spans: Option<Vec<DirSpanEntry>>,
     #[serde(default)]
     pub del_page_rel: Option<String>,
     /// Read sources for predicate / target columns in this chunk.
@@ -579,6 +768,7 @@ pub fn execute_overlay_update(
     key_ring: Option<&KeyRing>,
     require_encryption: bool,
 ) -> Ldv2Result<OverlayUpdateResult> {
+    let enc_opt = resolve_write_encryption(plan.key_id, key_ring, require_encryption)?;
     if plan.chunks.is_empty() {
         return Ok(OverlayUpdateResult {
             chunk_outcomes: Vec::new(),
@@ -586,10 +776,6 @@ pub fn execute_overlay_update(
             total_bytes_written: 0,
         });
     }
-    let enc_opt: Option<(u32, [u8; 32])> = match (plan.key_id, key_ring) {
-        (Some(kid), Some(kr)) if kid != 0 => Some((kid, *kr.get(kid)?)),
-        _ => None,
-    };
     let snap_hash16 = parse_snap_hash16(&plan.base_snap_hash_hex)?;
 
     // Pre-load unique deletion pages concurrently once to avoid re-reading per chunk.
@@ -598,7 +784,7 @@ pub fn execute_overlay_update(
         .iter()
         .filter_map(|c| c.del_page_rel.clone())
         .collect();
-    let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels)?;
+    let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels, None)?;
 
     let written_rels = Mutex::new(Vec::<String>::new());
 
@@ -608,17 +794,39 @@ pub fn execute_overlay_update(
             .map(|task| -> Ldv2Result<Option<OverlayChunkOutcome>> {
                 let n = task.num_rows as usize;
                 let base_uuid = hex_to_uuid(&task.base_uuid_hex)?;
+                let base_hint = BaseChunkHint {
+                    rel: &task.base_rel,
+                    uuid_hex: &task.base_uuid_hex,
+                    footer_auth_hex: task.base_footer_auth_hex.as_deref(),
+                    chunk_bytes: task.chunk_bytes,
+                    footer_off: task.footer_off,
+                    footer_len: task.footer_len,
+                    spans: task.spans.as_deref(),
+                };
                 let del_bm = task
                     .del_page_rel
                     .as_ref()
                     .and_then(|rel| del_pages_cache.get(rel))
                     .and_then(|m| m.get(&base_uuid));
+                if let Some(mx) = del_bm.and_then(|bm| bm.max()) {
+                    if mx >= task.num_rows {
+                        return Err(Ldv2Error::InvalidFormat(format!(
+                            "LDSV deletion bitmap row {mx} >= base chunk num_rows {}",
+                            task.num_rows
+                        )));
+                    }
+                }
 
                 let mut base_reader: Option<ChunkReaderV2> = None;
                 let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
                 let mut loaded_cols: HashMap<String, DecodedColumn> = HashMap::new();
                 let target_names: HashSet<&str> =
                     task.targets.iter().map(|t| t.spec.name.as_str()).collect();
+                let target_specs_by_name: HashMap<&str, &ColSchemaSpec> = task
+                    .targets
+                    .iter()
+                    .map(|t| (t.spec.name.as_str(), &t.spec))
+                    .collect();
 
                 // Map: col_name -> BTreeMap<local_row, ScalarValue> (ordered for sparse RoaringBitmap!)
                 let mut pending_patches: HashMap<String, BTreeMap<u32, ScalarValue>> =
@@ -631,6 +839,40 @@ pub fn execute_overlay_update(
                         OverlayOp::UpdateBroadcast { pred, patches } => {
                             let mut pcols = Vec::new();
                             pred.referenced_columns(&mut pcols);
+                            // Batch-preload all uncached Base predicate columns in 1 Range GET on cloud!
+                            let mut batch_reqs: Vec<(String, u32, Option<&ColSchemaSpec>)> =
+                                Vec::new();
+                            for pc in &pcols {
+                                if !loaded_cols.contains_key(pc) {
+                                    if let Some(ColReadSource::Base {
+                                        file_local_column_id,
+                                    }) = task.col_sources.get(pc)
+                                    {
+                                        let sp = plan.col_specs.get(pc).or_else(|| {
+                                            target_specs_by_name.get(pc.as_str()).copied()
+                                        });
+                                        batch_reqs.push((pc.clone(), *file_local_column_id, sp));
+                                    }
+                                }
+                            }
+                            if batch_reqs.len() > 1 {
+                                let preloaded = preload_base_cols_remote_batch(
+                                    store,
+                                    &base_reader,
+                                    &base_hint,
+                                    &batch_reqs,
+                                    key_ring,
+                                    require_encryption,
+                                )?;
+                                for (pc, mut col) in preloaded {
+                                    if let Some(prior) = pending_patches.get(&pc) {
+                                        let pairs: Vec<(u32, ScalarValue)> =
+                                            prior.iter().map(|(&r, v)| (r, v.clone())).collect();
+                                        patch_decoded_column_sparse(&mut col, &pairs)?;
+                                    }
+                                    loaded_cols.insert(pc, col);
+                                }
+                            }
                             for pc in &pcols {
                                 if !loaded_cols.contains_key(pc) {
                                     let src = task.col_sources.get(pc).ok_or_else(|| {
@@ -638,14 +880,17 @@ pub fn execute_overlay_update(
                                             "missing col_source for predicate col '{pc}'"
                                         ))
                                     })?;
+                                    let sp = plan
+                                        .col_specs
+                                        .get(pc)
+                                        .or_else(|| target_specs_by_name.get(pc.as_str()).copied());
                                     let mut col = read_resolved_col(
                                         store,
                                         &mut base_reader,
-                                        &task.base_rel,
-                                        &task.base_uuid_hex,
+                                        &base_hint,
                                         &mut sidecar_readers,
                                         src,
-                                        plan.col_specs.get(pc),
+                                        sp,
                                         n,
                                         key_ring,
                                         require_encryption,
@@ -749,30 +994,39 @@ pub fn execute_overlay_update(
                         continue;
                     }
 
-                    // Check existing overlay slot (anti-fragmentation merge!).
+                    // 100%-overwrite short-circuit (Wave 2E M3): skip opening old sidecar or base!
                     let mut existing_sparse_reader: Option<&ChunkReaderV2> = None;
                     let mut existing_is_dense = false;
-                    if let Some(ref ov_rel) = tgt.existing_overlay_rel {
-                        if !sidecar_readers.contains_key(ov_rel) {
-                            let r = store.open_chunk_reader(
-                                ov_rel,
-                                &sidecar_cache_key(ov_rel),
-                                key_ring,
-                                require_encryption,
-                            )?;
-                            sidecar_readers.insert(ov_rel.clone(), r);
-                        }
-                        let sr = &sidecar_readers[ov_rel];
-                        if sr.sparse_row_map.is_some() {
-                            existing_sparse_reader = Some(sr);
-                        } else {
-                            existing_is_dense = true;
+                    if new_map.len() < n {
+                        if let Some(ref ov_rel) = tgt.existing_overlay_rel {
+                            if !sidecar_readers.contains_key(ov_rel) {
+                                let ov_expected_id = parse_expected_identity(
+                                    tgt.existing_overlay_uuid_hex.as_deref(),
+                                    tgt.existing_overlay_footer_auth_hex.as_deref(),
+                                )?;
+                                let r = open_verified_reader(
+                                    store,
+                                    ov_rel,
+                                    &sidecar_cache_key(ov_rel),
+                                    Some(tgt.existing_overlay_chunk_bytes),
+                                    key_ring,
+                                    require_encryption,
+                                    ov_expected_id,
+                                )?;
+                                sidecar_readers.insert(ov_rel.clone(), r);
+                            }
+                            let sr = &sidecar_readers[ov_rel];
+                            if sr.sparse_row_map.is_some() {
+                                existing_sparse_reader = Some(sr);
+                            } else {
+                                existing_is_dense = true;
+                            }
                         }
                     }
 
                     // Decide sparse vs dense!
                     let mut merged_sparse: Option<(Vec<u32>, Vec<ScalarValue>)> = None;
-                    if !tgt.force_dense && !existing_is_dense {
+                    if new_map.len() < n && !tgt.force_dense && !existing_is_dense {
                         if let Some(sr) = existing_sparse_reader {
                             let old_map = sr.sparse_row_map.as_ref().unwrap();
                             let combined_card = {
@@ -785,6 +1039,7 @@ pub fn execute_overlay_update(
                             if should_use_sparse_overlay(combined_card, n, tgt.spec.logical_type_id)
                             {
                                 // Merge old sparse patch rows + new patch rows WITHOUT reading base!
+                                // Widen old_col to tgt.spec first so post-cast FIXED_TENSOR widths match (Wave 2A #10)!
                                 let ov_flid = tgt
                                     .existing_overlay_flid
                                     .unwrap_or(tgt.spec.file_local_column_id);
@@ -793,7 +1048,10 @@ pub fn execute_overlay_update(
                                         "existing sparse overlay missing col_id {ov_flid}"
                                     ))
                                 })?;
-                                let old_col = sr.read_column_by_index(s_idx)?;
+                                let old_col = widen_decoded_column(
+                                    sr.read_column_by_index(s_idx)?,
+                                    &tgt.spec,
+                                )?;
                                 let mut combined: BTreeMap<u32, ScalarValue> = BTreeMap::new();
                                 for (pos, r) in old_map.iter().enumerate() {
                                     combined.insert(r, read_cell_as_scalar(&old_col, pos)?);
@@ -838,7 +1096,7 @@ pub fn execute_overlay_update(
                             )?;
                             (ci, k as u32, Some(srows), true, k)
                         } else if new_map.len() == n {
-                            // 100% dense overwrite fast path: ZERO base read needed!
+                            // 100% dense overwrite fast path: ZERO base/sidecar read needed!
                             let vals: Vec<ScalarValue> = new_map.into_values().collect();
                             let full_col = build_sparse_patch_column(&tgt.spec, &vals)?;
                             let codec_id = tgt.spec.codec_id.unwrap_or(CODEC_NONE);
@@ -857,7 +1115,7 @@ pub fn execute_overlay_update(
                             // already applied in-place (no redundant re-patch!).
                             let pc = new_map.len();
                             let full_col = if let Some(c) = loaded_cols.remove(&tgt.spec.name) {
-                                c
+                                widen_decoded_column(c, &tgt.spec)?
                             } else {
                                 let src =
                                     task.col_sources.get(&tgt.spec.name).ok_or_else(|| {
@@ -869,8 +1127,7 @@ pub fn execute_overlay_update(
                                 let mut c = read_resolved_col(
                                     store,
                                     &mut base_reader,
-                                    &task.base_rel,
-                                    &task.base_uuid_hex,
+                                    &base_hint,
                                     &mut sidecar_readers,
                                     src,
                                     Some(&tgt.spec),
@@ -970,6 +1227,16 @@ pub struct DeleteDvChunkTask {
     pub base_rel: String,
     pub base_uuid_hex: String,
     pub num_rows: u32,
+    #[serde(default)]
+    pub base_footer_auth_hex: Option<String>,
+    #[serde(default)]
+    pub chunk_bytes: u64,
+    #[serde(default)]
+    pub footer_off: u64,
+    #[serde(default)]
+    pub footer_len: u32,
+    #[serde(default)]
+    pub spans: Option<Vec<DirSpanEntry>>,
     pub col_sources: HashMap<String, ColReadSource>,
     #[serde(default)]
     pub explicit_local_rows: Vec<u32>,
@@ -1042,7 +1309,7 @@ pub fn execute_delete_dv(
 
     // Batch-load existing deletion bitmaps for all candidate pages.
     let del_rel_set: HashSet<String> = plan.existing_del_pages.values().cloned().collect();
-    let del_by_rel = load_deletion_pages_batch(store, &del_rel_set)?;
+    let del_by_rel = load_deletion_pages_batch(store, &del_rel_set, None)?;
     let mut existing_del_by_page: HashMap<usize, HashMap<[u8; 16], RoaringBitmap>> =
         HashMap::with_capacity(plan.existing_del_pages.len());
     for (&p_idx, rel) in &plan.existing_del_pages {
@@ -1064,9 +1331,26 @@ pub fn execute_delete_dv(
                 .map(|task| -> Ldv2Result<(usize, [u8; 16], RoaringBitmap)> {
                     let n = task.num_rows as usize;
                     let base_uuid = hex_to_uuid(&task.base_uuid_hex)?;
+                    let base_hint = BaseChunkHint {
+                        rel: &task.base_rel,
+                        uuid_hex: &task.base_uuid_hex,
+                        footer_auth_hex: task.base_footer_auth_hex.as_deref(),
+                        chunk_bytes: task.chunk_bytes,
+                        footer_off: task.footer_off,
+                        footer_len: task.footer_len,
+                        spans: task.spans.as_deref(),
+                    };
                     let existing_bm = existing_del_by_page
                         .get(&task.page_idx)
                         .and_then(|m| m.get(&base_uuid));
+                    if let Some(mx) = existing_bm.and_then(|bm| bm.max()) {
+                        if mx >= task.num_rows {
+                            return Err(Ldv2Error::InvalidFormat(format!(
+                                "LDSV deletion bitmap row {mx} >= base chunk num_rows {}",
+                                task.num_rows
+                            )));
+                        }
+                    }
 
                     let mut newly_del = RoaringBitmap::new();
                     for &r in &task.explicit_local_rows {
@@ -1080,7 +1364,34 @@ pub fn execute_delete_dv(
                         let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
                         let mut cols: HashMap<String, DecodedColumn> =
                             HashMap::with_capacity(pred_cols.len());
+                        let mut batch_reqs: Vec<(String, u32, Option<&ColSchemaSpec>)> = Vec::new();
                         for pc in &pred_cols {
+                            if let Some(ColReadSource::Base {
+                                file_local_column_id,
+                            }) = task.col_sources.get(pc)
+                            {
+                                batch_reqs.push((
+                                    pc.clone(),
+                                    *file_local_column_id,
+                                    plan.col_specs.get(pc),
+                                ));
+                            }
+                        }
+                        if batch_reqs.len() > 1 {
+                            let preloaded = preload_base_cols_remote_batch(
+                                store,
+                                &base_reader,
+                                &base_hint,
+                                &batch_reqs,
+                                key_ring,
+                                require_encryption,
+                            )?;
+                            cols.extend(preloaded);
+                        }
+                        for pc in &pred_cols {
+                            if cols.contains_key(pc) {
+                                continue;
+                            }
                             let src = task.col_sources.get(pc).ok_or_else(|| {
                                 Ldv2Error::InvalidArgument(format!(
                                     "missing col_source for delete pred col '{pc}'"
@@ -1089,8 +1400,7 @@ pub fn execute_delete_dv(
                             let col = read_resolved_col(
                                 store,
                                 &mut base_reader,
-                                &task.base_rel,
-                                &task.base_uuid_hex,
+                                &base_hint,
                                 &mut sidecar_readers,
                                 src,
                                 plan.col_specs.get(pc),
@@ -1200,13 +1510,27 @@ pub fn execute_delete_dv(
         .iter()
         .filter(|vp| newly_by_page.contains_key(&vp.page_idx))
         .collect();
+    let vp_raw_map: HashMap<String, bytes::Bytes> = if affected_view_pages.is_empty() {
+        HashMap::new()
+    } else {
+        let unique_vp_rels: Vec<String> = affected_view_pages
+            .iter()
+            .map(|vp| vp.old_view_page_rel.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let bufs = store.get_many(&unique_vp_rels, 32)?;
+        unique_vp_rels.into_iter().zip(bufs).collect()
+    };
 
     let view_updates: Vec<DeleteDvViewPageUpdate> = run_in_pool(plan.max_workers, || {
         affected_view_pages
             .par_iter()
             .map(|vp| -> Ldv2Result<DeleteDvViewPageUpdate> {
-                let raw = store.get(&vp.old_view_page_rel)?.data;
-                let decoded = decode_ldsv_page(&raw, None)?;
+                let raw = vp_raw_map.get(&vp.old_view_page_rel).ok_or_else(|| {
+                    Ldv2Error::NotFound(format!("missing view page {}", vp.old_view_page_rel))
+                })?;
+                let decoded = decode_ldsv_page(raw, None)?;
                 let has_weights = (decoded.header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0;
                 let newly_map = &newly_by_page[&vp.page_idx];
 
@@ -1341,6 +1665,16 @@ pub struct TransformChunkTask {
     pub base_uuid_hex: String,
     pub num_rows: u32,
     #[serde(default)]
+    pub base_footer_auth_hex: Option<String>,
+    #[serde(default)]
+    pub chunk_bytes: u64,
+    #[serde(default)]
+    pub footer_off: u64,
+    #[serde(default)]
+    pub footer_len: u32,
+    #[serde(default)]
+    pub spans: Option<Vec<DirSpanEntry>>,
+    #[serde(default)]
     pub del_page_rel: Option<String>,
     pub col_sources: HashMap<String, ColReadSource>,
     /// Which non-overlay sidecar layers currently have a non-None slot for this chunk.
@@ -1400,6 +1734,7 @@ pub fn execute_transform_chunks(
     key_ring: Option<&KeyRing>,
     require_encryption: bool,
 ) -> Ldv2Result<TransformResult> {
+    let enc_opt = resolve_write_encryption(plan.key_id, key_ring, require_encryption)?;
     if plan.chunks.is_empty() {
         return Ok(TransformResult {
             chunk_outcomes: Vec::new(),
@@ -1409,11 +1744,6 @@ pub fn execute_transform_chunks(
             total_bytes_written: 0,
         });
     }
-
-    let enc_opt: Option<(u32, [u8; 32])> = match (plan.key_id, key_ring) {
-        (Some(kid), Some(kr)) if kid != 0 => Some((kid, *kr.get(kid)?)),
-        _ => None,
-    };
     let snap_hash16 = parse_snap_hash16(&plan.base_snap_hash_hex)?;
 
     let mut all_specs: HashMap<String, &ColSchemaSpec> = HashMap::new();
@@ -1431,7 +1761,7 @@ pub fn execute_transform_chunks(
         .iter()
         .filter_map(|c| c.del_page_rel.clone())
         .collect();
-    let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels)?;
+    let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels, None)?;
     let effective_workers = ram_capped_workers(plan.max_workers, 64 * 1024 * 1024);
 
     let written_rels = Mutex::new(Vec::<String>::new());
@@ -1443,11 +1773,28 @@ pub fn execute_transform_chunks(
             .map(|task| -> Ldv2Result<TransformChunkResult> {
                 let n = task.num_rows as usize;
                 let old_uuid = hex_to_uuid(&task.base_uuid_hex)?;
+                let base_hint = BaseChunkHint {
+                    rel: &task.base_rel,
+                    uuid_hex: &task.base_uuid_hex,
+                    footer_auth_hex: task.base_footer_auth_hex.as_deref(),
+                    chunk_bytes: task.chunk_bytes,
+                    footer_off: task.footer_off,
+                    footer_len: task.footer_len,
+                    spans: task.spans.as_deref(),
+                };
                 let existing_del = task
                     .del_page_rel
                     .as_ref()
                     .and_then(|rel| del_pages_cache.get(rel))
                     .and_then(|m| m.get(&old_uuid));
+                if let Some(mx) = existing_del.and_then(|bm| bm.max()) {
+                    if mx >= task.num_rows {
+                        return Err(Ldv2Error::InvalidFormat(format!(
+                            "LDSV deletion bitmap row {mx} >= base chunk num_rows {}",
+                            task.num_rows
+                        )));
+                    }
+                }
 
                 let mut live_mask = vec![true; n];
                 if let Some(dbm) = existing_del {
@@ -1480,8 +1827,7 @@ pub fn execute_transform_chunks(
                     let col = read_resolved_col(
                         store,
                         br,
-                        &task.base_rel,
-                        &task.base_uuid_hex,
+                        &base_hint,
                         sr,
                         src,
                         all_specs.get(cname).copied(),
@@ -1497,8 +1843,37 @@ pub fn execute_transform_chunks(
                 for op in all_ops {
                     match op {
                         TransformOp::UpdateBroadcast { pred, patches } => {
+                            if patches.is_empty() {
+                                continue;
+                            }
                             let mut pcols = Vec::new();
                             pred.referenced_columns(&mut pcols);
+                            let mut batch_reqs: Vec<(String, u32, Option<&ColSchemaSpec>)> =
+                                Vec::new();
+                            for pc in &pcols {
+                                if !loaded_cols.contains_key(pc) {
+                                    if let Some(ColReadSource::Base {
+                                        file_local_column_id,
+                                    }) = task.col_sources.get(pc)
+                                    {
+                                        batch_reqs.push((
+                                            pc.clone(),
+                                            *file_local_column_id,
+                                            all_specs.get(pc).copied(),
+                                        ));
+                                    }
+                                }
+                            }
+                            if batch_reqs.len() > 1 {
+                                loaded_cols.extend(preload_base_cols_remote_batch(
+                                    store,
+                                    &base_reader,
+                                    &base_hint,
+                                    &batch_reqs,
+                                    key_ring,
+                                    require_encryption,
+                                )?);
+                            }
                             for pc in &pcols {
                                 load_col(
                                     pc,
@@ -1536,9 +1911,17 @@ pub fn execute_transform_chunks(
                         }
                         TransformOp::UpdateSparse { patches_by_col } => {
                             for (cname, pairs) in patches_by_col {
+                                for (r, _) in pairs {
+                                    if *r >= task.num_rows {
+                                        return Err(Ldv2Error::InvalidArgument(format!(
+                                            "UpdateSparse row {} >= num_rows {}",
+                                            *r, task.num_rows
+                                        )));
+                                    }
+                                }
                                 let filtered: Vec<(u32, ScalarValue)> = pairs
                                     .iter()
-                                    .filter(|(r, _)| (*r as usize) < n && live_mask[*r as usize])
+                                    .filter(|(r, _)| live_mask[*r as usize])
                                     .cloned()
                                     .collect();
                                 if filtered.is_empty() {
@@ -1563,6 +1946,32 @@ pub fn execute_transform_chunks(
                         TransformOp::DeletePred { pred } => {
                             let mut pcols = Vec::new();
                             pred.referenced_columns(&mut pcols);
+                            let mut batch_reqs: Vec<(String, u32, Option<&ColSchemaSpec>)> =
+                                Vec::new();
+                            for pc in &pcols {
+                                if !loaded_cols.contains_key(pc) {
+                                    if let Some(ColReadSource::Base {
+                                        file_local_column_id,
+                                    }) = task.col_sources.get(pc)
+                                    {
+                                        batch_reqs.push((
+                                            pc.clone(),
+                                            *file_local_column_id,
+                                            all_specs.get(pc).copied(),
+                                        ));
+                                    }
+                                }
+                            }
+                            if batch_reqs.len() > 1 {
+                                loaded_cols.extend(preload_base_cols_remote_batch(
+                                    store,
+                                    &base_reader,
+                                    &base_hint,
+                                    &batch_reqs,
+                                    key_ring,
+                                    require_encryption,
+                                )?);
+                            }
                             for pc in &pcols {
                                 load_col(
                                     pc,
@@ -1633,19 +2042,19 @@ pub fn execute_transform_chunks(
                     ));
                 }
 
-                // Ensure base_reader is open so we can preserve codecs/user_metadata/blob_ref_tables.
-                if base_reader.is_none() {
-                    let r = store.open_chunk_reader(
-                        &task.base_rel,
-                        &format!("chunk:{}", task.base_uuid_hex),
-                        key_ring,
-                        require_encryption,
-                    )?;
-                    base_reader = Some(r);
-                }
+                // Ensure verified base_reader is open so we can preserve codecs/user_metadata/blob_ref_tables.
+                let _ = ensure_base_reader(
+                    store,
+                    &mut base_reader,
+                    &base_hint,
+                    key_ring,
+                    require_encryption,
+                )?;
 
-                // Load remaining base columns & build ColumnInputs for new base chunk!
+                // Load remaining base columns & build ColumnInputs for new base chunk,
+                // merging & remapping BlobRefTables across base + folded overlay sidecars (Wave 2A #9)!
                 let mut base_inputs: Vec<ColumnInput> = Vec::with_capacity(plan.base_cols.len());
+                let mut base_blob_merger = BlobRefTableMerger::default();
                 for spec in &plan.base_cols {
                     load_col(
                         &spec.name,
@@ -1653,12 +2062,32 @@ pub fn execute_transform_chunks(
                         &mut base_reader,
                         &mut sidecar_readers,
                     )?;
-                    let sliced = if keep_indices.len() == n && !had_prior_dels {
+                    let mut sliced = if keep_indices.len() == n && !had_prior_dels {
                         loaded_cols.remove(&spec.name).unwrap()
                     } else {
                         let col = loaded_cols.remove(&spec.name).unwrap();
                         slice_decoded_column(&col, &keep_indices)?
                     };
+                    if matches!(
+                        sliced.values,
+                        DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
+                    ) {
+                        let src_tables: Option<&BlobRefTables> =
+                            match task.col_sources.get(&spec.name) {
+                                Some(ColReadSource::Sidecar { rel_path, .. }) => sidecar_readers
+                                    .get(rel_path)
+                                    .and_then(|sr| sr.blob_ref_tables.as_ref())
+                                    .or_else(|| {
+                                        base_reader
+                                            .as_ref()
+                                            .and_then(|br| br.blob_ref_tables.as_ref())
+                                    }),
+                                _ => base_reader
+                                    .as_ref()
+                                    .and_then(|br| br.blob_ref_tables.as_ref()),
+                            };
+                        base_blob_merger.remap_column(&mut sliced, src_tables);
+                    }
                     let (cid, cparam, align_4k) = match (spec.codec_id, spec.codec_param) {
                         (Some(c), p) => (c, p.unwrap_or(0), false),
                         _ => base_reader
@@ -1695,7 +2124,9 @@ pub fn execute_transform_chunks(
                     .or_else(|| base_reader.as_ref().and_then(|br| br.pytree_spec.clone()));
                 if let Some(ref br) = base_reader {
                     bopts.user_metadata = br.user_metadata.clone();
-                    bopts.blob_ref_tables = br.blob_ref_tables.clone();
+                }
+                if !base_blob_merger.is_empty() {
+                    bopts.blob_ref_tables = Some(base_blob_merger.tables);
                 }
 
                 let b_written = write_chunk_to_vec(keep_indices.len() as u32, base_inputs, &bopts)?;
@@ -1723,7 +2154,7 @@ pub fn execute_transform_chunks(
                         continue;
                     }
                     let mut s_inputs: Vec<ColumnInput> = Vec::with_capacity(sl.cols.len());
-                    let mut sc_blob_tables: Option<BlobRefTables> = None;
+                    let mut sc_blob_merger = BlobRefTableMerger::default();
                     for spec in &sl.cols {
                         load_col(
                             &spec.name,
@@ -1731,23 +2162,29 @@ pub fn execute_transform_chunks(
                             &mut base_reader,
                             &mut sidecar_readers,
                         )?;
-                        if sc_blob_tables.is_none() {
-                            if let Some(ColReadSource::Sidecar { rel_path, .. }) =
-                                task.col_sources.get(&spec.name)
-                            {
-                                if let Some(sr) = sidecar_readers.get(rel_path) {
-                                    if let Some(ref bt) = sr.blob_ref_tables {
-                                        sc_blob_tables = Some(bt.clone());
-                                    }
-                                }
-                            }
-                        }
-                        let sliced = if keep_indices.len() == n && !had_prior_dels {
+                        let mut sliced = if keep_indices.len() == n && !had_prior_dels {
                             loaded_cols.remove(&spec.name).unwrap()
                         } else {
                             let col = loaded_cols.remove(&spec.name).unwrap();
                             slice_decoded_column(&col, &keep_indices)?
                         };
+                        if matches!(
+                            sliced.values,
+                            DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
+                        ) {
+                            let src_tables: Option<&BlobRefTables> = match task
+                                .col_sources
+                                .get(&spec.name)
+                            {
+                                Some(ColReadSource::Sidecar { rel_path, .. }) => sidecar_readers
+                                    .get(rel_path)
+                                    .and_then(|sr| sr.blob_ref_tables.as_ref()),
+                                _ => base_reader
+                                    .as_ref()
+                                    .and_then(|br| br.blob_ref_tables.as_ref()),
+                            };
+                            sc_blob_merger.remap_column(&mut sliced, src_tables);
+                        }
                         let cid = spec.codec_id.unwrap_or(CODEC_NONE);
                         let cparam = spec.codec_param.unwrap_or(0);
                         s_inputs.push(decoded_column_to_input(
@@ -1767,7 +2204,9 @@ pub fn execute_transform_chunks(
                     sopts.file_kind = FILE_KIND_SIDECAR_CHUNK;
                     sopts.encryption = enc_opt;
                     sopts.sync_file = false;
-                    sopts.blob_ref_tables = sc_blob_tables;
+                    if !sc_blob_merger.is_empty() {
+                        sopts.blob_ref_tables = Some(sc_blob_merger.tables);
+                    }
                     sopts.sidecar_provenance = Some(SidecarProvenance {
                         base_chunk_uuid: new_base_uuid,
                         base_snapshot_hash: snap_hash16,
@@ -1835,13 +2274,27 @@ pub fn execute_transform_chunks(
         .iter()
         .filter(|vp| remap_by_page.contains_key(&vp.page_idx))
         .collect();
+    let tx_vp_raw_map: HashMap<String, bytes::Bytes> = if affected_views.is_empty() {
+        HashMap::new()
+    } else {
+        let unique_rels: Vec<String> = affected_views
+            .iter()
+            .map(|vp| vp.old_view_page_rel.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let bufs = store.get_many(&unique_rels, 32)?;
+        unique_rels.into_iter().zip(bufs).collect()
+    };
 
     let view_updates: Vec<DeleteDvViewPageUpdate> = run_in_pool(plan.max_workers, || {
         affected_views
             .par_iter()
             .map(|vp| -> Ldv2Result<DeleteDvViewPageUpdate> {
-                let raw = store.get(&vp.old_view_page_rel)?.data;
-                let decoded = decode_ldsv_page(&raw, None)?;
+                let raw = tx_vp_raw_map.get(&vp.old_view_page_rel).ok_or_else(|| {
+                    Ldv2Error::NotFound(format!("missing view page {}", vp.old_view_page_rel))
+                })?;
+                let decoded = decode_ldsv_page(raw, None)?;
                 let has_weights = (decoded.header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0;
                 let pmap = &remap_by_page[&vp.page_idx];
 
@@ -1960,22 +2413,25 @@ fn canonical_float_bits(f: f64, logical_type_id: u16) -> Option<u64> {
     }
     let quantized = match logical_type_id {
         TYPE_F32 => {
-            if f.is_finite() && f.abs() > f32::MAX as f64 {
+            let q32 = f as f32;
+            if f.is_finite() && !q32.is_finite() {
                 return None;
             }
-            (f as f32) as f64
+            q32 as f64
         }
         TYPE_F16 => {
-            if f.is_finite() && f.abs() > 65504.0 {
+            let q16 = f64_to_f16_rne(f);
+            if f.is_finite() && (q16 & 0x7FFF) >= 0x7C00 {
                 return None;
             }
-            f16_to_f32(f32_to_f16_rne(f as f32)) as f64
+            f16_to_f32(q16) as f64
         }
         TYPE_BF16 => {
-            if f.is_finite() && f.abs() > f32::MAX as f64 {
+            let qbf = f64_to_bf16_rne(f);
+            if f.is_finite() && (qbf & 0x7FFF) >= 0x7F80 {
                 return None;
             }
-            bf16_to_f32(f32_to_bf16_rne(f as f32)) as f64
+            bf16_to_f32(qbf) as f64
         }
         _ => f,
     };
@@ -2039,6 +2495,16 @@ pub struct FindKeysChunkTask {
     pub base_uuid_hex: String,
     pub num_rows: u32,
     #[serde(default)]
+    pub base_footer_auth_hex: Option<String>,
+    #[serde(default)]
+    pub chunk_bytes: u64,
+    #[serde(default)]
+    pub footer_off: u64,
+    #[serde(default)]
+    pub footer_len: u32,
+    #[serde(default)]
+    pub spans: Option<Vec<DirSpanEntry>>,
+    #[serde(default)]
     pub del_page_rel: Option<String>,
     pub key_source: ColReadSource,
 }
@@ -2072,23 +2538,26 @@ pub fn execute_find_keys(
     }
 
     let key_tid = plan.key_spec.logical_type_id;
-    let mut target_map: HashMap<HashableKey, usize> =
+    // Store all colliding target indices per canonical key so narrow-float quantization
+    // collisions (e.g. two Python floats mapping to the same float32) report every target_idx
+    // (Wave 2A #13) and the caller does not treat shadowed indices as unmatched inserts!
+    let mut target_map: HashMap<HashableKey, Vec<usize>> =
         HashMap::with_capacity(plan.target_keys.len());
-    let mut int_targets: HashMap<i128, usize> = HashMap::new();
-    let mut bytes_targets: HashMap<&[u8], usize> = HashMap::new();
+    let mut int_targets: HashMap<i128, Vec<usize>> = HashMap::new();
+    let mut bytes_targets: HashMap<&[u8], Vec<usize>> = HashMap::new();
     for (idx, k) in plan.target_keys.iter().enumerate() {
         if let Some(hk) = scalar_to_hashable_for_type(k, key_tid) {
             if let HashableKey::Int(iv) = hk {
-                int_targets.insert(iv, idx);
+                int_targets.entry(iv).or_default().push(idx);
             }
-            target_map.insert(hk, idx); // last-wins matching Python upsert semantics
+            target_map.entry(hk).or_default().push(idx);
         }
         match k {
             ScalarValue::Utf8(s) if key_tid == TYPE_UTF8 => {
-                bytes_targets.insert(s.as_bytes(), idx);
+                bytes_targets.entry(s.as_bytes()).or_default().push(idx);
             }
             ScalarValue::Binary(b) if key_tid == TYPE_BINARY => {
-                bytes_targets.insert(b.as_slice(), idx);
+                bytes_targets.entry(b.as_slice()).or_default().push(idx);
             }
             _ => {}
         }
@@ -2102,7 +2571,7 @@ pub fn execute_find_keys(
         .iter()
         .filter_map(|c| c.del_page_rel.clone())
         .collect();
-    let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels)?;
+    let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels, None)?;
 
     let nested: Vec<Vec<KeyMatch>> = run_in_pool(plan.max_workers, || {
         plan.chunks
@@ -2110,19 +2579,35 @@ pub fn execute_find_keys(
             .map(|task| -> Ldv2Result<Vec<KeyMatch>> {
                 let n = task.num_rows as usize;
                 let base_uuid = hex_to_uuid(&task.base_uuid_hex)?;
+                let base_hint = BaseChunkHint {
+                    rel: &task.base_rel,
+                    uuid_hex: &task.base_uuid_hex,
+                    footer_auth_hex: task.base_footer_auth_hex.as_deref(),
+                    chunk_bytes: task.chunk_bytes,
+                    footer_off: task.footer_off,
+                    footer_len: task.footer_len,
+                    spans: task.spans.as_deref(),
+                };
                 let del_bm = task
                     .del_page_rel
                     .as_ref()
                     .and_then(|rel| del_pages_cache.get(rel))
                     .and_then(|m| m.get(&base_uuid));
+                if let Some(mx) = del_bm.and_then(|bm| bm.max()) {
+                    if mx >= task.num_rows {
+                        return Err(Ldv2Error::InvalidFormat(format!(
+                            "LDSV deletion bitmap row {mx} >= base chunk num_rows {}",
+                            task.num_rows
+                        )));
+                    }
+                }
 
                 let mut base_reader: Option<ChunkReaderV2> = None;
                 let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
                 let col = read_resolved_col(
                     store,
                     &mut base_reader,
-                    &task.base_rel,
-                    &task.base_uuid_hex,
+                    &base_hint,
                     &mut sidecar_readers,
                     &task.key_source,
                     Some(&plan.key_spec),
@@ -2151,13 +2636,15 @@ pub fn execute_find_keys(
                                 continue;
                             }
                             let slice = &data[offsets[i] as usize..offsets[i + 1] as usize];
-                            if let Some(&t_idx) = bytes_targets.get(slice) {
-                                hits.push(KeyMatch {
-                                    page_idx: task.page_idx,
-                                    slot_idx: task.slot_idx,
-                                    local_row: r,
-                                    target_idx: t_idx,
-                                });
+                            if let Some(t_idxs) = bytes_targets.get(slice) {
+                                for &t_idx in t_idxs {
+                                    hits.push(KeyMatch {
+                                        page_idx: task.page_idx,
+                                        slot_idx: task.slot_idx,
+                                        local_row: r,
+                                        target_idx: t_idx,
+                                    });
+                                }
                             }
                         }
                         return Ok(hits);
@@ -2189,13 +2676,15 @@ pub fn execute_find_keys(
                                     let iv = <$ty>::from_le_bytes(
                                         data[i * $w..(i + 1) * $w].try_into().unwrap(),
                                     ) as i128;
-                                    if let Some(&t_idx) = int_targets.get(&iv) {
-                                        hits.push(KeyMatch {
-                                            page_idx: task.page_idx,
-                                            slot_idx: task.slot_idx,
-                                            local_row: r,
-                                            target_idx: t_idx,
-                                        });
+                                    if let Some(t_idxs) = int_targets.get(&iv) {
+                                        for &t_idx in t_idxs {
+                                            hits.push(KeyMatch {
+                                                page_idx: task.page_idx,
+                                                slot_idx: task.slot_idx,
+                                                local_row: r,
+                                                target_idx: t_idx,
+                                            });
+                                        }
                                     }
                                 }
                             }};
@@ -2225,13 +2714,15 @@ pub fn execute_find_keys(
                     }
                     let sv = read_cell_as_scalar(&col, i)?;
                     if let Some(hk) = scalar_to_hashable_for_type(&sv, key_tid) {
-                        if let Some(&t_idx) = target_map.get(&hk) {
-                            hits.push(KeyMatch {
-                                page_idx: task.page_idx,
-                                slot_idx: task.slot_idx,
-                                local_row: r,
-                                target_idx: t_idx,
-                            });
+                        if let Some(t_idxs) = target_map.get(&hk) {
+                            for &t_idx in t_idxs {
+                                hits.push(KeyMatch {
+                                    page_idx: task.page_idx,
+                                    slot_idx: task.slot_idx,
+                                    local_row: r,
+                                    target_idx: t_idx,
+                                });
+                            }
                         }
                     }
                 }
@@ -2254,6 +2745,14 @@ pub struct CompactInputChunk {
     pub base_uuid_hex: String,
     pub num_rows: u32,
     pub chunk_bytes: u64,
+    #[serde(default)]
+    pub base_footer_auth_hex: Option<String>,
+    #[serde(default)]
+    pub footer_off: u64,
+    #[serde(default)]
+    pub footer_len: u32,
+    #[serde(default)]
+    pub spans: Option<Vec<DirSpanEntry>>,
     #[serde(default)]
     pub del_page_rel: Option<String>,
     pub col_sources: HashMap<String, ColReadSource>,
@@ -2284,6 +2783,10 @@ pub struct CompactPlan {
     /// Preserved selection views (when `filter_view` is None) remapped onto output chunks!
     #[serde(default)]
     pub preserved_views: Vec<CompactViewSpec>,
+    /// When > 0, encode preserved views directly into `.lds` pages in Rust (avoiding massive
+    /// JSON round-trips of millions of row IDs through Python — Wave 2E H2).
+    #[serde(default)]
+    pub chunks_per_page: usize,
     pub base_snap_hash_hex: String,
     #[serde(default)]
     pub pytree_spec: Option<String>,
@@ -2302,11 +2805,26 @@ pub struct CompactViewChunkOut {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactViewPageOut {
+    pub page_idx: usize,
+    pub page_hash_hex: String,
+    pub page_selected_rows: u64,
+    pub page_weight_sum: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactResult {
     pub base_entries: Vec<CrudBaseDirEntryJson>,
     pub sidecar_entries_by_layer: HashMap<u32, Vec<Option<CrudSidecarDirEntryJson>>>,
-    /// Per preserved view -> list of chunk selections (aligned 1:1 with `base_entries`).
+    /// Per preserved view -> list of chunk selections (aligned 1:1 with `base_entries`),
+    /// populated when `chunks_per_page == 0`.
     pub preserved_view_chunks: HashMap<String, Vec<Option<CompactViewChunkOut>>>,
+    /// Per preserved view -> encoded `.lds` page summaries, populated when `chunks_per_page > 0`.
+    #[serde(default)]
+    pub preserved_view_pages: HashMap<String, Vec<CompactViewPageOut>>,
+    /// Column names where at least one compacted output chunk contained null values (Wave 2D #10).
+    #[serde(default)]
+    pub nullable_col_names: Vec<String>,
     pub total_rows: u64,
     pub total_bytes_written: u64,
 }
@@ -2334,21 +2852,26 @@ pub fn execute_compact(
             "compact target_chunk_bytes must be >= 1".into(),
         ));
     }
+    let enc_opt = resolve_write_encryption(plan.key_id, key_ring, require_encryption)?;
     if plan.input_chunks.is_empty() {
         return Ok(CompactResult {
             base_entries: Vec::new(),
             sidecar_entries_by_layer: HashMap::new(),
             preserved_view_chunks: HashMap::new(),
+            preserved_view_pages: HashMap::new(),
+            nullable_col_names: Vec::new(),
             total_rows: 0,
             total_bytes_written: 0,
         });
     }
-
-    let enc_opt: Option<(u32, [u8; 32])> = match (plan.key_id, key_ring) {
-        (Some(kid), Some(kr)) if kid != 0 => Some((kid, *kr.get(kid)?)),
-        _ => None,
-    };
     let snap_hash16 = parse_snap_hash16(&plan.base_snap_hash_hex)?;
+
+    // Build chunk_uuid -> num_rows map to bound every LDSV page against OOB row IDs (Wave 2B #5).
+    let mut all_base_chunk_rows: HashMap<[u8; 16], u32> =
+        HashMap::with_capacity(plan.input_chunks.len());
+    for ic in &plan.input_chunks {
+        all_base_chunk_rows.insert(hex_to_uuid(&ic.base_uuid_hex)?, ic.num_rows);
+    }
 
     // Batch-load all unique deletion pages & filter/preserved view pages up front.
     let unique_del_rels: HashSet<String> = plan
@@ -2356,7 +2879,7 @@ pub fn execute_compact(
         .iter()
         .filter_map(|c| c.del_page_rel.clone())
         .collect();
-    let del_cache = load_deletion_pages_batch(store, &unique_del_rels)?;
+    let del_cache = load_deletion_pages_batch(store, &unique_del_rels, Some(&all_base_chunk_rows))?;
 
     let load_view_pages = |vspec: &CompactViewSpec| -> Ldv2Result<ViewChunkSelectionMap> {
         let rels: Vec<String> = vspec.page_rels.iter().flatten().cloned().collect();
@@ -2366,7 +2889,7 @@ pub fn execute_compact(
         let bufs = store.get_many(&rels, 32)?;
         let mut out = HashMap::new();
         for raw in bufs {
-            let dec = decode_ldsv_page(&raw, None)?;
+            let dec = decode_ldsv_page(&raw, Some(&all_base_chunk_rows))?;
             for ch in dec.chunks {
                 out.insert(ch.chunk_uuid, (ch.bitmap, ch.weights));
             }
@@ -2513,6 +3036,8 @@ pub fn execute_compact(
             base_entries: Vec::new(),
             sidecar_entries_by_layer: HashMap::new(),
             preserved_view_chunks: HashMap::new(),
+            preserved_view_pages: HashMap::new(),
+            nullable_col_names: Vec::new(),
             total_rows: 0,
             total_bytes_written: 0,
         });
@@ -2526,6 +3051,7 @@ pub fn execute_compact(
         base_entry: CrudBaseDirEntryJson,
         sidecars: HashMap<u32, Option<CrudSidecarDirEntryJson>>,
         view_outs: HashMap<String, Option<CompactViewChunkOut>>,
+        nullable_cols: HashSet<String>,
         num_rows: u64,
         bytes_written: u64,
     }
@@ -2546,7 +3072,6 @@ pub fn execute_compact(
                 let mut per_col_parts: HashMap<String, Vec<DecodedColumn>> = HashMap::new();
                 let mut out_view_rows: HashMap<String, Vec<u32>> = HashMap::new();
                 let mut out_view_weights: HashMap<String, Vec<f32>> = HashMap::new();
-                let mut out_view_saw_weights: HashMap<String, bool> = HashMap::new();
                 let mut base_blob_merger = BlobRefTableMerger::default();
                 let mut sc_blob_mergers: HashMap<u32, BlobRefTableMerger> = HashMap::new();
                 let mut out_row_offset = 0u32;
@@ -2577,14 +3102,23 @@ pub fn execute_compact(
                         Some((sl.live_start as u32..sl.live_end as u32).collect())
                     };
 
-                    // Pre-open full base reader once per input slice (compact reads all base cols!).
+                    let base_hint = BaseChunkHint {
+                        rel: &ic.base_rel,
+                        uuid_hex: &ic.base_uuid_hex,
+                        footer_auth_hex: ic.base_footer_auth_hex.as_deref(),
+                        chunk_bytes: ic.chunk_bytes,
+                        footer_off: ic.footer_off,
+                        footer_len: ic.footer_len,
+                        spans: ic.spans.as_deref(),
+                    };
+
+                    // Pre-open verified base reader once per input slice (compact reads all base cols!).
                     let mut base_reader: Option<ChunkReaderV2> = None;
                     if !plan.base_cols.is_empty() {
                         let _ = ensure_base_reader(
                             store,
                             &mut base_reader,
-                            &ic.base_rel,
-                            &ic.base_uuid_hex,
+                            &base_hint,
                             key_ring,
                             require_encryption,
                         )?;
@@ -2596,21 +3130,54 @@ pub fn execute_compact(
                             .col_sources
                             .get(&spec.name)
                             .unwrap_or(&ColReadSource::Default);
-                        let col = read_resolved_col(
-                            store,
-                            &mut base_reader,
-                            &ic.base_rel,
-                            &ic.base_uuid_hex,
-                            &mut sidecar_readers,
-                            src,
-                            Some(spec),
-                            n_in,
-                            key_ring,
-                            require_encryption,
-                        )?;
-                        let mut part = match &phys_indices {
-                            None => col,
-                            Some(idxs) => slice_decoded_column(&col, idxs)?,
+                        // Fast selective take path (Wave 2E M1): when reading <25% of rows directly
+                        // from an open base chunk, take only those rows instead of decoding all rows.
+                        let mut part = if let (
+                            Some(idxs),
+                            ColReadSource::Base {
+                                file_local_column_id,
+                            },
+                            Some(br),
+                        ) = (&phys_indices, src, base_reader.as_ref())
+                        {
+                            if idxs.len() * 4 < n_in {
+                                if let Some(&c_idx) = br.id_to_index.get(file_local_column_id) {
+                                    let cname = br.column_names[c_idx].clone();
+                                    let sub = br.take_column_rows(&cname, idxs)?;
+                                    widen_decoded_column(sub, spec)?
+                                } else {
+                                    synthesize_default_column(spec, idxs.len())?
+                                }
+                            } else {
+                                let col = read_resolved_col(
+                                    store,
+                                    &mut base_reader,
+                                    &base_hint,
+                                    &mut sidecar_readers,
+                                    src,
+                                    Some(spec),
+                                    n_in,
+                                    key_ring,
+                                    require_encryption,
+                                )?;
+                                slice_decoded_column(&col, idxs)?
+                            }
+                        } else {
+                            let col = read_resolved_col(
+                                store,
+                                &mut base_reader,
+                                &base_hint,
+                                &mut sidecar_readers,
+                                src,
+                                Some(spec),
+                                n_in,
+                                key_ring,
+                                require_encryption,
+                            )?;
+                            match &phys_indices {
+                                None => col,
+                                Some(idxs) => slice_decoded_column(&col, idxs)?,
+                            }
                         };
                         // Remap BlobRef / VideoSegment table indices into this output bin's merged BlobRefTables!
                         if matches!(
@@ -2646,6 +3213,9 @@ pub fn execute_compact(
                     }
 
                     // Merge preserved views for this slice!
+                    // Whenever `pv.has_weights` is true, always populate `out_view_weights` (defaulting
+                    // missing weights to 1.0) so mixed weighted/unweighted view pages never drop weights
+                    // on a bin and crash `encode_ldsv_page` (Wave 2A #12).
                     if !plan.preserved_views.is_empty() {
                         let in_uuid = hex_to_uuid(&ic.base_uuid_hex)?;
                         for pv in &plan.preserved_views {
@@ -2665,38 +3235,24 @@ pub fn execute_compact(
                                 if pv.has_weights && added > 0 {
                                     let ow =
                                         out_view_weights.entry(pv.view_name.clone()).or_default();
+                                    if ow.len() < prev_len {
+                                        ow.resize(prev_len, 1.0f32);
+                                    }
                                     if let Some(vw) = vweights {
-                                        *out_view_saw_weights
-                                            .entry(pv.view_name.clone())
-                                            .or_insert(false) = true;
-                                        if ow.len() < prev_len {
-                                            ow.resize(prev_len, 1.0f32);
-                                        }
                                         ow.extend_from_slice(vw);
-                                    } else if *out_view_saw_weights
-                                        .get(&pv.view_name)
-                                        .unwrap_or(&false)
-                                    {
+                                    } else {
                                         ow.resize(prev_len + added, 1.0f32);
                                     }
                                 }
                             } else if let Some(ref idxs) = phys_indices {
                                 if let Some(ref vw) = vweights {
-                                    let ow = if pv.has_weights {
-                                        *out_view_saw_weights
-                                            .entry(pv.view_name.clone())
-                                            .or_insert(false) = true;
-                                        let wv = out_view_weights
+                                    if pv.has_weights {
+                                        let ow = out_view_weights
                                             .entry(pv.view_name.clone())
                                             .or_default();
-                                        if wv.len() < prev_len {
-                                            wv.resize(prev_len, 1.0f32);
+                                        if ow.len() < prev_len {
+                                            ow.resize(prev_len, 1.0f32);
                                         }
-                                        Some(wv)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(ow) = ow {
                                         for (local_out, &phys_r) in idxs.iter().enumerate() {
                                             if vbm.contains(phys_r) {
                                                 let rank = (vbm.rank(phys_r) - 1) as usize;
@@ -2718,12 +3274,7 @@ pub fn execute_compact(
                                         }
                                     }
                                     let added = out_r.len() - prev_len;
-                                    if pv.has_weights
-                                        && added > 0
-                                        && *out_view_saw_weights
-                                            .get(&pv.view_name)
-                                            .unwrap_or(&false)
-                                    {
+                                    if pv.has_weights && added > 0 {
                                         out_view_weights
                                             .entry(pv.view_name.clone())
                                             .or_default()
@@ -2738,6 +3289,7 @@ pub fn execute_compact(
                 }
 
                 let out_n = out_row_offset;
+                let mut nullable_cols: HashSet<String> = HashSet::new();
 
                 // Build base ColumnInputs
                 let mut base_inputs: Vec<ColumnInput> = Vec::with_capacity(plan.base_cols.len());
@@ -2746,6 +3298,9 @@ pub fn execute_compact(
                         Ldv2Error::InvalidFormat(format!("missing parts for '{}'", spec.name))
                     })?;
                     let merged = concat_decoded_columns(parts)?;
+                    if merged.validity.as_ref().is_some_and(|v| v.contains(&0)) {
+                        nullable_cols.insert(spec.name.clone());
+                    }
                     base_inputs.push(decoded_column_to_input(
                         merged,
                         spec.file_local_column_id,
@@ -2793,6 +3348,9 @@ pub fn execute_compact(
                                 ))
                             })?;
                             let merged = concat_decoded_columns(parts)?;
+                            if merged.validity.as_ref().is_some_and(|v| v.contains(&0)) {
+                                nullable_cols.insert(spec.name.clone());
+                            }
                             s_inputs.push(decoded_column_to_input(
                                 merged,
                                 spec.file_local_column_id,
@@ -2838,9 +3396,7 @@ pub fn execute_compact(
                     if rows.is_empty() {
                         view_outs.insert(pv.view_name.clone(), None);
                     } else {
-                        let weights = if pv.has_weights
-                            && *out_view_saw_weights.get(&pv.view_name).unwrap_or(&false)
-                        {
+                        let weights = if pv.has_weights {
                             let mut wv = out_view_weights.remove(&pv.view_name).unwrap_or_default();
                             if wv.len() < rows.len() {
                                 wv.resize(rows.len(), 1.0f32);
@@ -2864,6 +3420,7 @@ pub fn execute_compact(
                     base_entry: b_json,
                     sidecars,
                     view_outs,
+                    nullable_cols,
                     num_rows: out_n as u64,
                     bytes_written,
                 })
@@ -2871,27 +3428,24 @@ pub fn execute_compact(
             .collect::<Ldv2Result<Vec<_>>>()
     })??;
 
-    // Phase 3: Single batched durability barrier!
-    let rels = written_rels.into_inner().unwrap();
-    store.sync_local_paths(&rels)?;
-
     let mut base_entries = Vec::with_capacity(bin_outputs.len());
     let mut sidecar_entries_by_layer: HashMap<u32, Vec<Option<CrudSidecarDirEntryJson>>> =
         HashMap::new();
     for sl in &plan.sidecar_layers {
         sidecar_entries_by_layer.insert(sl.layer_id, Vec::with_capacity(bin_outputs.len()));
     }
-    let mut preserved_view_chunks: HashMap<String, Vec<Option<CompactViewChunkOut>>> =
-        HashMap::new();
+    let mut raw_view_chunks: HashMap<String, Vec<Option<CompactViewChunkOut>>> = HashMap::new();
     for pv in &plan.preserved_views {
-        preserved_view_chunks.insert(pv.view_name.clone(), Vec::with_capacity(bin_outputs.len()));
+        raw_view_chunks.insert(pv.view_name.clone(), Vec::with_capacity(bin_outputs.len()));
     }
 
     let mut total_rows = 0u64;
     let mut total_bytes_written = 0u64;
+    let mut all_nullable_cols: HashSet<String> = HashSet::new();
     for mut bo in bin_outputs {
         total_rows += bo.num_rows;
         total_bytes_written += bo.bytes_written;
+        all_nullable_cols.extend(bo.nullable_cols);
         base_entries.push(bo.base_entry);
         for sl in &plan.sidecar_layers {
             sidecar_entries_by_layer
@@ -2900,17 +3454,97 @@ pub fn execute_compact(
                 .push(bo.sidecars.remove(&sl.layer_id).unwrap_or(None));
         }
         for pv in &plan.preserved_views {
-            preserved_view_chunks
+            raw_view_chunks
                 .get_mut(&pv.view_name)
                 .unwrap()
                 .push(bo.view_outs.remove(&pv.view_name).unwrap_or(None));
         }
     }
 
+    // Optional native `.lds` page encoding in Rust (Wave 2E H2): avoids serializing millions
+    // of preserved-view row IDs & weights to JSON across the PyO3 boundary!
+    let mut preserved_view_pages: HashMap<String, Vec<CompactViewPageOut>> = HashMap::new();
+    let preserved_view_chunks = if plan.chunks_per_page > 0 && !plan.preserved_views.is_empty() {
+        let cpp = plan.chunks_per_page;
+        let num_pages = base_entries.len().div_ceil(cpp);
+        for pv in &plan.preserved_views {
+            let chunk_list = raw_view_chunks.remove(&pv.view_name).unwrap_or_default();
+            let mut page_outs: Vec<CompactViewPageOut> = Vec::with_capacity(num_pages);
+            for p_idx in 0..num_pages {
+                let start = p_idx * cpp;
+                let end = (start + cpp).min(chunk_list.len());
+                let mut page_inputs: Vec<ChunkSelectionInput> = Vec::new();
+                let mut page_sel = 0u64;
+                let mut page_wsum = 0.0f64;
+                for vc_opt in &chunk_list[start..end] {
+                    let Some(vc) = vc_opt else { continue };
+                    if vc.rows.is_empty() {
+                        continue;
+                    }
+                    let cuuid = hex_to_uuid(&vc.chunk_uuid_hex)?;
+                    let bm: RoaringBitmap = vc.rows.iter().copied().collect();
+                    page_sel += bm.len();
+                    let w_opt = if pv.has_weights {
+                        let wv = vc
+                            .weights
+                            .clone()
+                            .unwrap_or_else(|| vec![1.0f32; vc.rows.len()]);
+                        page_wsum += wv.iter().map(|&w| w as f64).sum::<f64>();
+                        Some(wv)
+                    } else {
+                        page_wsum += bm.len() as f64;
+                        None
+                    };
+                    page_inputs.push(ChunkSelectionInput {
+                        chunk_uuid: cuuid,
+                        bitmap: bm,
+                        weights: w_opt,
+                    });
+                }
+                if page_inputs.is_empty() {
+                    page_outs.push(CompactViewPageOut {
+                        page_idx: p_idx,
+                        page_hash_hex: "0".repeat(64),
+                        page_selected_rows: 0,
+                        page_weight_sum: 0.0,
+                    });
+                } else {
+                    let wcodec = choose_ldsv_weight_codec(&page_inputs, pv.has_weights);
+                    let (vbytes, vhash) =
+                        encode_ldsv_page_with_codec(&page_inputs, pv.has_weights, wcodec)?;
+                    let vhash_hex = hex_hash32(&vhash);
+                    let vrel = format!("selections/{}/{vhash_hex}.lds", pv.view_name);
+                    total_bytes_written += vbytes.len() as u64;
+                    store.put_nosync(&vrel, vbytes, false)?;
+                    written_rels.lock().unwrap().push(vrel);
+                    page_outs.push(CompactViewPageOut {
+                        page_idx: p_idx,
+                        page_hash_hex: vhash_hex,
+                        page_selected_rows: page_sel,
+                        page_weight_sum: page_wsum,
+                    });
+                }
+            }
+            preserved_view_pages.insert(pv.view_name.clone(), page_outs);
+        }
+        HashMap::new()
+    } else {
+        raw_view_chunks
+    };
+
+    // Phase 3: Single batched durability barrier!
+    let rels = written_rels.into_inner().unwrap();
+    store.sync_local_paths(&rels)?;
+
+    let mut nullable_col_names: Vec<String> = all_nullable_cols.into_iter().collect();
+    nullable_col_names.sort();
+
     Ok(CompactResult {
         base_entries,
         sidecar_entries_by_layer,
         preserved_view_chunks,
+        preserved_view_pages,
+        nullable_col_names,
         total_rows,
         total_bytes_written,
     })
@@ -3021,12 +3655,20 @@ mod tests {
                     base_uuid_hex: base_hex.clone(),
                     base_schema_fp: base_fp,
                     num_rows: n,
+                    base_footer_auth_hex: None,
+                    chunk_bytes: base_bytes,
+                    footer_off: 0,
+                    footer_len: 0,
+                    spans: None,
                     del_page_rel: None,
                     col_sources: col_sources.clone(),
                     targets: vec![OverlayTargetCol {
                         spec: label_spec.clone(),
                         existing_overlay_rel: None,
                         existing_overlay_flid: None,
+                        existing_overlay_uuid_hex: None,
+                        existing_overlay_footer_auth_hex: None,
+                        existing_overlay_chunk_bytes: 0,
                         fallback_base_flid: Some(1),
                         force_dense: false,
                     }],
@@ -3081,6 +3723,9 @@ mod tests {
                 rel_path: ov_rel.clone(),
                 file_local_column_id: 0,
                 fallback_base_flid: Some(1),
+                expected_uuid_hex: None,
+                expected_footer_auth_hex: None,
+                chunk_bytes: 0,
             },
         );
         let dv_res = execute_delete_dv(
@@ -3092,6 +3737,11 @@ mod tests {
                     base_rel: base_rel.clone(),
                     base_uuid_hex: base_hex.clone(),
                     num_rows: n,
+                    base_footer_auth_hex: None,
+                    chunk_bytes: base_bytes,
+                    footer_off: 0,
+                    footer_len: 0,
+                    spans: None,
                     col_sources: col_sources.clone(),
                     explicit_local_rows: vec![],
                 }],
@@ -3126,6 +3776,10 @@ mod tests {
                     base_uuid_hex: base_hex,
                     num_rows: n,
                     chunk_bytes: base_bytes,
+                    base_footer_auth_hex: None,
+                    footer_off: 0,
+                    footer_len: 0,
+                    spans: None,
                     del_page_rel: Some(del_rel),
                     col_sources,
                 }],
@@ -3173,6 +3827,7 @@ mod tests {
                 target_chunk_bytes: 64 * 1024 * 1024,
                 filter_view: None,
                 preserved_views: vec![],
+                chunks_per_page: 0,
                 base_snap_hash_hex: "0".repeat(32),
                 pytree_spec: None,
                 key_id: None,
