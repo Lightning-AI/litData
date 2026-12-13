@@ -9,7 +9,8 @@ import json
 import math
 import os
 import threading
-from collections import deque
+import time
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal
@@ -91,15 +92,19 @@ class Snapshot:
         self._view_page_cache: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
         self._deletion_page_cache: dict[int, dict[str, set[int]]] = {}
         self._deletion_native_cache: dict[int, Any] = {}
+        self._local_reader_cache: OrderedDict[tuple[str, str, str], Any] = OrderedDict()
         self._group_layouts_cache: dict[int, dict[int, tuple[int, int, int, int]]] | None = None
         self._total_bytes_cache: int | None = None
         self._schema_cache: Schema | None = None
+
+    _MAX_LOCAL_READER_CACHE = 128
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_cache_lock"] = None
         state["_cache_pid"] = None
         state["_deletion_native_cache"] = {}
+        state["_local_reader_cache"] = OrderedDict()
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -108,13 +113,28 @@ class Snapshot:
         self._cache_pid = os.getpid()
         if not hasattr(self, "_deletion_native_cache") or self._deletion_native_cache is None:
             self._deletion_native_cache = {}
+        if not hasattr(self, "_local_reader_cache") or self._local_reader_cache is None:
+            self._local_reader_cache = OrderedDict()
 
     def _lock(self) -> threading.Lock:
         pid = os.getpid()
         if getattr(self, "_cache_pid", None) != pid or self._cache_lock is None:
             self._cache_lock = threading.Lock()
             self._cache_pid = pid
+            # Drop inherited mmap readers after fork so child workers open fresh mappings.
+            self._local_reader_cache = OrderedDict()
         return self._cache_lock
+
+    def close(self) -> None:
+        """Release cached local mmap chunk readers held by this snapshot."""
+        with self._lock():
+            self._local_reader_cache.clear()
+
+    def __enter__(self) -> Snapshot:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @property
     def id(self) -> str:
@@ -612,15 +632,31 @@ class Snapshot:
     ) -> Any:
         store = self._repo._get_store()
         if store.is_local():
-            local_root = self._repo._local_root()
+            full_path = os.path.join(self._repo._local_root(), rel_path)
+            lru_key = (full_path, expected_uuid_hex or "", expected_footer_auth_hex or "")
+            with self._lock():
+                cached = self._local_reader_cache.get(lru_key)
+                if cached is not None:
+                    self._local_reader_cache.move_to_end(lru_key)
+                    return cached
             reader = rs.ChunkReaderV2.open_file(
-                os.path.join(local_root, rel_path),
+                full_path,
                 self._repo._dek_map,
                 self._repo._require_encryption,
             )
-        else:
-            raw = self._repo._get_immutable(rel_path, cache_key)
-            reader = rs.ChunkReaderV2.from_bytes(raw, self._repo._dek_map, self._repo._require_encryption)
+            if expected_uuid_hex and expected_footer_auth_hex:
+                reader.verify_manifest_identity(expected_uuid_hex, expected_footer_auth_hex)
+            with self._lock():
+                existing = self._local_reader_cache.get(lru_key)
+                if existing is not None:
+                    self._local_reader_cache.move_to_end(lru_key)
+                    return existing
+                self._local_reader_cache[lru_key] = reader
+                while len(self._local_reader_cache) > self._MAX_LOCAL_READER_CACHE:
+                    self._local_reader_cache.popitem(last=False)
+            return reader
+        raw = self._repo._get_immutable(rel_path, cache_key)
+        reader = rs.ChunkReaderV2.from_bytes(raw, self._repo._dek_map, self._repo._require_encryption)
         if expected_uuid_hex and expected_footer_auth_hex:
             reader.verify_manifest_identity(expected_uuid_hex, expected_footer_auth_hex)
         return reader
@@ -1405,17 +1441,73 @@ class Snapshot:
             for g in idx_list:
                 if g < 0 or g >= total:
                     raise IndexError(f"Row index {g} out of range [0, {total})")
-            # O(log P) page lookup + O(log C) chunk lookup via cached cumulative chunk row offsets.
+            # O(log P) page lookup + O(log C) chunk lookup via locally memoized cumulative offsets.
             grouped = {}
+            page_offsets_local: dict[int, tuple[list[dict[str, Any]], list[int]]] = {}
             for out_pos, g in enumerate(idx_list):
                 p_idx = bisect.bisect_right(prefix, g) - 1
-                entries, chunk_offsets = self._base_page_chunk_offsets(p_idx)
+                cached_po = page_offsets_local.get(p_idx)
+                if cached_po is None:
+                    cached_po = self._base_page_chunk_offsets(p_idx)
+                    page_offsets_local[p_idx] = cached_po
+                entries, chunk_offsets = cached_po
                 rel = g - prefix[p_idx]
                 slot_idx = bisect.bisect_right(chunk_offsets, rel) - 1
                 ent = entries[slot_idx]
                 grouped.setdefault((p_idx, slot_idx), []).append((out_pos, rel - chunk_offsets[slot_idx], ent))
 
-        result: dict[str, list[Any]] = {c: [None] * len(idx_list) for c in col_names}
+        n_total = len(idx_list)
+        result: dict[str, list[Any]] = {c: [None] * n_total for c in col_names}
+        # Fast C-level scatter buffers for 1-D fixed-width NumPy columns; spilled to `result`
+        # lazily if a later chunk produces a nullable list or mismatched dtype.
+        np_accum: dict[str, np.ndarray] = {}
+        np_disabled: set[str] = set()
+
+        def _scatter_chunk(reqs: list[tuple[int, int, dict[str, Any]]], cols_chunk: dict[str, Any]) -> None:
+            out_positions = [r[0] for r in reqs]
+            out_pos_arr: np.ndarray | None = None
+            for cname in col_names:
+                vals = cols_chunk[cname]
+                if isinstance(vals, np.ndarray):
+                    if vals.ndim == 1 and vals.dtype != object and cname not in np_disabled:
+                        acc = np_accum.get(cname)
+                        if acc is None:
+                            acc = np.empty(n_total, dtype=vals.dtype)
+                            np_accum[cname] = acc
+                        if acc.dtype == vals.dtype:
+                            if out_pos_arr is None:
+                                out_pos_arr = np.asarray(out_positions, dtype=np.intp)
+                            acc[out_pos_arr] = vals
+                            continue
+                        # Rare dtype mismatch across chunks: spill existing values into result list.
+                        result[cname] = acc.tolist()
+                        del np_accum[cname]
+                        np_disabled.add(cname)
+                    out_col = result[cname]
+                    if vals.ndim == 1:
+                        for out_pos, v in zip(out_positions, vals.tolist()):
+                            out_col[out_pos] = v
+                    else:
+                        for out_pos, v in zip(out_positions, vals):
+                            out_col[out_pos] = v
+                else:
+                    if cname in np_accum:
+                        # Spill previously accumulated 1-D values before mixing with nullable list.
+                        result[cname] = np_accum.pop(cname).tolist()
+                        np_disabled.add(cname)
+                    out_col = result[cname]
+                    for out_pos, v in zip(out_positions, vals):
+                        out_col[out_pos] = v.item() if isinstance(v, np.generic) else v
+
+        def _finalize_result() -> dict[str, Any] | list[dict[str, Any]]:
+            for cname, acc in np_accum.items():
+                result[cname] = acc.tolist()
+            if single_scalar:
+                return {c: result[c][0] for c in col_names}
+            if orient == "rows":
+                return [{c: result[c][i] for c in col_names} for i in range(n_total)]
+            return result
+
         sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
         if len(grouped) <= 1:
             for (p_idx, slot_idx), reqs in grouped.items():
@@ -1424,23 +1516,15 @@ class Snapshot:
                 cols_chunk = self._read_chunk_columns(
                     p_idx, slot_idx, ent, col_names, local_row_indices=local_rows, sidecar_page_cache=sidecar_cache
                 )
-                for cname in col_names:
-                    vals = cols_chunk[cname]
-                    for i, (out_pos, _, _) in enumerate(reqs):
-                        v = vals[i]
-                        result[cname][out_pos] = v.item() if isinstance(v, np.generic) else v
-            if single_scalar:
-                return {c: result[c][0] for c in col_names}
-            if orient == "rows":
-                return [{c: result[c][i] for c in col_names} for i in range(len(idx_list))]
-            return result
+                _scatter_chunk(reqs, cols_chunk)
+            return _finalize_result()
 
         # Multi-chunk take(): pre-warm sidecar pages and fan out chunk reads concurrently
         # (releases GIL in Rust for parallel NVMe pread / HTTP/2 S3/R2 range GETs).
         touched_pages = {p_idx for (p_idx, _) in grouped}
         self._prewarm_sidecar_pages(col_names, touched_pages, sidecar_cache)
         store = self._repo._get_store()
-        max_w = 16 if not store.is_local() else min(8, max(2, os.cpu_count() or 4))
+        max_w = 16 if not store.is_local() else min(16, max(4, os.cpu_count() or 4))
         workers = min(len(grouped), max_w)
         grouped_items = list(grouped.items())
 
@@ -1457,16 +1541,8 @@ class Snapshot:
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for reqs, cols_chunk in pool.map(_fetch_one, grouped_items):
-                for cname in col_names:
-                    vals = cols_chunk[cname]
-                    for i, (out_pos, _, _) in enumerate(reqs):
-                        v = vals[i]
-                        result[cname][out_pos] = v.item() if isinstance(v, np.generic) else v
-        if single_scalar:
-            return {c: result[c][0] for c in col_names}
-        if orient == "rows":
-            return [{c: result[c][i] for c in col_names} for i in range(len(idx_list))]
-        return result
+                _scatter_chunk(reqs, cols_chunk)
+        return _finalize_result()
 
     def _prewarm_sidecar_pages(
         self,
@@ -1830,6 +1906,29 @@ class Snapshot:
                         yield fb
                 return
 
+            task_iter = iter(_iter_chunk_tasks())
+            if store.is_local():
+                try:
+                    first_task = next(task_iter)
+                except StopIteration:
+                    return
+                t0 = time.perf_counter()
+                b0 = _read_and_slice_chunk(*first_task)
+                dt0 = time.perf_counter() - t0
+                fb0 = _filter_chunk(b0)
+                if fb0 is not None:
+                    yield fb0
+                # Hot tiny local projections (e.g. single scalar column < 150 us/chunk) run much
+                # faster inline without spawning and joining an OS ThreadPoolExecutor; cold NVMe
+                # faults or wide multi-MiB chunks (> 150 us) immediately fan out across workers.
+                if dt0 < 0.00015 and self.total_chunks <= 256:
+                    for p_idx, slot_idx, ent, local_rows, post_slice, sidecar_cache in task_iter:
+                        b = _read_and_slice_chunk(p_idx, slot_idx, ent, local_rows, post_slice, sidecar_cache)
+                        fb = _filter_chunk(b)
+                        if fb is not None:
+                            yield fb
+                    return
+
             workers = min(prefetch_workers, max(1, self.total_chunks))
             pool = ThreadPoolExecutor(max_workers=workers)
             inflight: deque[Any] = deque()
@@ -1838,7 +1937,7 @@ class Snapshot:
             # full concurrency (1 -> 4 -> 16 -> workers) to saturate cloud bandwidth on full scans.
             window = 1 if not store.is_local() else min(4, workers)
             try:
-                for p_idx, slot_idx, ent, local_rows, post_slice, sidecar_cache in _iter_chunk_tasks():
+                for p_idx, slot_idx, ent, local_rows, post_slice, sidecar_cache in task_iter:
                     inflight.append(
                         pool.submit(
                             _read_and_slice_chunk,

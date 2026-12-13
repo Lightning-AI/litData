@@ -2148,7 +2148,16 @@ fn compute_fixed_rows_per_frame(max_rows: u32, max_bytes: usize, row_stride: usi
     let by_bytes = max_bytes
         .checked_div(row_stride)
         .map_or(max_rows, |q| q.max(1).min(u32::MAX as usize) as u32);
-    max_rows.max(1).min(by_bytes)
+    // Avoid fragmenting narrow fixed-width scalar columns (e.g. 4-byte f32/i32) into tiny
+    // 4 KiB compressed frames under the default 1024-row cap, while honoring explicit small
+    // `max_frame_rows < 1024` overrides verbatim.
+    let target_rows = if max_rows >= 1024 && row_stride > 0 && row_stride < 64 {
+        let min_rows_for_64k = ((64 * 1024) / row_stride).min(u32::MAX as usize) as u32;
+        max_rows.max(min_rows_for_64k)
+    } else {
+        max_rows.max(1)
+    };
+    target_rows.min(by_bytes)
 }
 
 struct EncodedFrame {

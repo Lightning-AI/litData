@@ -588,7 +588,7 @@ class _Ldv2StreamingDatasetBase:
         if expected_uuid_hex and expected_footer_auth_hex:
             reader.verify_manifest_identity(expected_uuid_hex, expected_footer_auth_hex)
         lru[chunk_index] = reader
-        if len(lru) > 8:
+        if len(lru) > 64:
             lru.popitem(last=False)
         return reader
 
@@ -763,12 +763,27 @@ class _Ldv2StreamingDatasetBase:
             flid = int(res_map[int(lc["logical_column_id"])]["file_local_column_id"])
             phys_names.append(id_to_name.get(flid, cn))
 
+        if effective_rows is None and hasattr(reader, "read_columns_dlpack"):
+            expected_ltypes = [int(schema_by_name[cn]["logical_type_id"]) for cn in req_cols]
+            views = reader.read_columns_dlpack(phys_names, readonly=readonly, expected_ltypes=expected_ltypes)
+            out: dict[str, Any] = {}
+            for cn, view in zip(req_cols, views):
+                lc = schema_by_name[cn]
+                expected_ltype = int(lc["logical_type_id"])
+                if expected_ltype == TYPE_FIXED_TENSOR and int(view.dtype_id) != int(lc.get("elem_dtype_id", 0)):
+                    raise ValueError(
+                        f"Tensor column {cn!r} requires elem_dtype conversion "
+                        f"({view.dtype_id} -> {lc.get('elem_dtype_id', 0)}) and cannot be zero-copy DLPack"
+                    )
+                out[cn] = view
+            return out
+
         raw_cols = (
             reader.read_columns(phys_names, fast_py=False)
             if effective_rows is None
             else reader.take_columns_rows(phys_names, effective_rows, fast_py=False)
         )
-        out: dict[str, Any] = {}
+        out = {}
         for cn, raw_col in zip(req_cols, raw_cols):
             lc = schema_by_name[cn]
             expected_ltype = int(lc["logical_type_id"])

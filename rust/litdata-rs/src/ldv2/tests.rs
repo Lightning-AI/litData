@@ -4474,3 +4474,87 @@ fn test_store_path_guards_and_zone_map_complex64_and_missing_flid() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn test_zero_copy_dlpack_slice_and_mmap_take_advise() {
+    let dir = tempfile::tempdir().unwrap();
+    let chunk_path = dir.path().join("zc_dlpack.ld2");
+
+    // 4096 rows x 64 f32 = 1 MiB unframed uncompressed standalone tensor + LZ4 scalar + bool
+    let num_rows: u32 = 4096;
+    let dim: usize = 64;
+    let mut tensor_bytes = Vec::with_capacity(num_rows as usize * dim * 4);
+    for r in 0..num_rows {
+        for c in 0..dim {
+            let val = (r as f32) + (c as f32) * 0.01;
+            tensor_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    let ids: Vec<u8> = (0..num_rows as i64).flat_map(|v| v.to_le_bytes()).collect();
+    let mut bool_col =
+        ColumnInput::scalar(2, "flag", TYPE_BOOL, vec![1u8; num_rows as usize]).standalone();
+    bool_col.codec_id = CODEC_NONE;
+    let lz4_col = ColumnInput::scalar(1, "id_lz4", TYPE_I64, ids.clone())
+        .standalone()
+        .with_codec(CODEC_LZ4, 0);
+    let tensor_col = ColumnInput {
+        column_id: 0,
+        name: "x".to_string(),
+        payload: ColumnPayload::FixedTensor {
+            elem_dtype_id: TYPE_F32,
+            shape: vec![dim as u32],
+            data: tensor_bytes.clone(),
+        },
+        validity: None,
+        codec_id: CODEC_NONE,
+        codec_param: 0,
+        force_standalone: true,
+        explicit_group_id: None,
+        align_4k: false,
+    };
+
+    let mut opts = ChunkWriteOptions::default();
+    opts.stripe_shift = Some(16); // 64 KiB stripes
+    let written = write_chunk_to_vec(num_rows, vec![tensor_col, lz4_col, bool_col], &opts).unwrap();
+    std::fs::write(&chunk_path, &written.bytes).unwrap();
+
+    let reader = ChunkReaderV2::open_file(&chunk_path, None).unwrap();
+
+    // 1. Standalone uncompressed f32 tensor returns a true zero-copy mmap slice.
+    let zc = reader
+        .read_column_dlpack_slice("x")
+        .unwrap()
+        .expect("expected zero-copy mmap DLPack slice for uncompressed fixed tensor");
+    assert_eq!(zc.logical_type_id, TYPE_FIXED_TENSOR);
+    assert_eq!(zc.dlpack_dtype_id, TYPE_F32);
+    assert_eq!(zc.shape, vec![i64::from(num_rows), dim as i64]);
+    assert_eq!(zc.len, tensor_bytes.len());
+    assert_eq!(
+        &zc.backing.as_slice()[zc.offset..zc.offset + zc.len],
+        &tensor_bytes[..]
+    );
+
+    // 2. Compressed and BOOL columns return Ok(None) so caller falls back to Owned decode.
+    assert!(reader.read_column_dlpack_slice("id_lz4").unwrap().is_none());
+    assert!(reader.read_column_dlpack_slice("flag").unwrap().is_none());
+
+    // 3. Multi-column mmap take_columns_rows exercises advise_take_rows across striped & framed cols.
+    let take_idx = [3u32, 1024, 2048, 4095];
+    let cols = reader
+        .take_columns_rows(&["x", "id_lz4", "flag"], &take_idx)
+        .unwrap();
+    assert_eq!(cols.len(), 3);
+    assert_eq!(cols[0].num_rows, 4);
+    assert_eq!(cols[1].num_rows, 4);
+    assert_eq!(cols[2].num_rows, 4);
+    match &cols[1].values {
+        DecodedValues::Fixed { data, .. } => {
+            let got: Vec<i64> = data
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(got, vec![3, 1024, 2048, 4095]);
+        }
+        other => panic!("unexpected decoded values: {other:?}"),
+    }
+}

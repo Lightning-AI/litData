@@ -27,9 +27,9 @@ use crate::ldv2::format::{
     generate_uuid_v4, hex_to_uuid, uuid_to_hex, BlobRefRow, BlobRefTables, InitSegmentEntry,
     Ldv2Error, Ldv2Result, SidecarProvenance, VideoSegmentRow, CODEC_NONE, COL_FLAG_HAS_ZONE_MAP,
     COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN, COL_FLAG_ZONE_HAS_NULLS,
-    ENC_PACKED_GROUP_MEMBER, FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_FIXED_TENSOR,
-    TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_U16, TYPE_U32, TYPE_U64,
-    TYPE_U8,
+    ENC_PACKED_GROUP_MEMBER, FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_BOOL,
+    TYPE_FIXED_TENSOR, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_U16,
+    TYPE_U32, TYPE_U64, TYPE_U8,
 };
 use crate::ldv2::manifest::{
     blake3_256, build_base_chunk_dir_entry, compute_chunks_per_page, decode_dir_page, decode_ldsm,
@@ -1385,6 +1385,149 @@ impl PyChunkReaderV2 {
         cols.into_iter()
             .map(|c| decoded_column_to_py_ex(py, c, fast_py))
             .collect()
+    }
+
+    /// Zero-copy DLPack export for fixed-width columns.
+    /// When `readonly` is `None` or `Some(true)`, unframed uncompressed unencrypted standalone
+    /// columns are exported directly from `Backing::Mmap` / `Backing::SharedBytes` with zero
+    /// heap copy (`DlpackSource::ReadOnlySlice`, DLPack v1.0 `DLPACK_FLAG_BITMASK_READ_ONLY`).
+    /// Compressed, encrypted, packed-group, unaligned, or `readonly=Some(false)` columns fall
+    /// back transparently to an aligned `Owned` DLPack buffer.
+    #[pyo3(signature = (names, readonly=None, expected_ltypes=None))]
+    pub fn read_columns_dlpack<'py>(
+        &self,
+        py: Python<'py>,
+        names: Vec<String>,
+        readonly: Option<bool>,
+        expected_ltypes: Option<Vec<u16>>,
+    ) -> PyResult<Vec<Py<PyLdv2DlpackView>>> {
+        if let Some(ref exp) = expected_ltypes {
+            if exp.len() != names.len() {
+                return Err(PyValueError::new_err(format!(
+                    "expected_ltypes length {} != names length {}",
+                    exp.len(),
+                    names.len()
+                )));
+            }
+        }
+        let allow_ro_slice = readonly != Some(false);
+        let fallback_readonly = readonly.unwrap_or(false);
+
+        enum PreparedDlpack {
+            ZeroCopy {
+                source: DlpackSource,
+                dtype_id: u16,
+                shape: Vec<i64>,
+            },
+            Owned {
+                source: DlpackSource,
+                dtype_id: u16,
+                shape: Vec<i64>,
+            },
+        }
+
+        let prepared: Vec<PreparedDlpack> = py
+            .detach(|| -> Ldv2Result<Vec<PreparedDlpack>> {
+                let mut out = Vec::with_capacity(names.len());
+                for (i, name) in names.iter().enumerate() {
+                    if allow_ro_slice {
+                        if let Some(zc) = self.inner.read_column_dlpack_slice(name)? {
+                            if let Some(ref exp) = expected_ltypes {
+                                if zc.logical_type_id != exp[i] {
+                                    return Err(Ldv2Error::InvalidArgument(format!(
+                                        "column '{name}' logical_type_id {} != expected {}",
+                                        zc.logical_type_id, exp[i]
+                                    )));
+                                }
+                            }
+                            out.push(PreparedDlpack::ZeroCopy {
+                                source: DlpackSource::ReadOnlySlice {
+                                    backing: zc.backing,
+                                    offset: zc.offset,
+                                    len: zc.len,
+                                },
+                                dtype_id: zc.dlpack_dtype_id,
+                                shape: zc.shape,
+                            });
+                            continue;
+                        }
+                    }
+                    let col = self.inner.read_column(name)?;
+                    if let Some(ref exp) = expected_ltypes {
+                        if col.logical_type_id != exp[i] {
+                            return Err(Ldv2Error::InvalidArgument(format!(
+                                "column '{name}' logical_type_id {} != expected {}",
+                                col.logical_type_id, exp[i]
+                            )));
+                        }
+                    }
+                    if col.validity.is_some() {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "column '{name}' has null validity bitmap and cannot be exported via DLPack"
+                        )));
+                    }
+                    let dlpack_dtype_id = if col.logical_type_id == TYPE_FIXED_TENSOR {
+                        if col.elem_dtype_id == TYPE_BOOL {
+                            return Err(Ldv2Error::InvalidArgument(format!(
+                                "column '{name}' has BOOL element dtype unsupported by DLPack"
+                            )));
+                        }
+                        col.elem_dtype_id
+                    } else {
+                        if col.logical_type_id == TYPE_BOOL {
+                            return Err(Ldv2Error::InvalidArgument(format!(
+                                "column '{name}' has BOOL logical dtype unsupported by DLPack"
+                            )));
+                        }
+                        col.logical_type_id
+                    };
+                    match col.values {
+                        DecodedValues::Fixed { shape, data, .. } => {
+                            let mut full_shape = Vec::with_capacity(1 + shape.len());
+                            full_shape.push(i64::try_from(col.num_rows).map_err(|_| {
+                                Ldv2Error::InvalidFormat("num_rows exceeds i64::MAX".into())
+                            })?);
+                            if col.logical_type_id == TYPE_FIXED_TENSOR {
+                                for d in shape {
+                                    full_shape.push(i64::from(d));
+                                }
+                            }
+                            let buf = Arc::new(AlignedBuffer::from_vec(data));
+                            out.push(PreparedDlpack::Owned {
+                                source: DlpackSource::Owned(buf),
+                                dtype_id: dlpack_dtype_id,
+                                shape: full_shape,
+                            });
+                        }
+                        _ => {
+                            return Err(Ldv2Error::InvalidArgument(format!(
+                                "column '{name}' is not a fixed-width column and cannot be exported via DLPack"
+                            )));
+                        }
+                    }
+                }
+                Ok(out)
+            })
+            .map_err(to_py_err)?;
+
+        let mut views = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            let (source, dtype_id, shape, ro) = match item {
+                PreparedDlpack::ZeroCopy {
+                    source,
+                    dtype_id,
+                    shape,
+                } => (source, dtype_id, shape, true),
+                PreparedDlpack::Owned {
+                    source,
+                    dtype_id,
+                    shape,
+                } => (source, dtype_id, shape, fallback_readonly),
+            };
+            let view = PyLdv2DlpackView::new(source, dtype_id, &shape, 0, ro)?;
+            views.push(Py::new(py, view)?);
+        }
+        Ok(views)
     }
 
     /// Zero-copy Arrow buffer export: returns `VarLen` columns as `(offsets_buf, data_buf)`

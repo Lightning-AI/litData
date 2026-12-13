@@ -345,6 +345,18 @@ impl StripeVerifyState {
     }
 }
 
+/// Zero-copy validated slice descriptor for direct read-only DLPack v1.0 export
+/// from an `Mmap` or `SharedBytes` backing without heap copying.
+#[cfg(any(feature = "python", test))]
+pub(crate) struct ZeroCopyDlpackSlice {
+    pub backing: Backing,
+    pub offset: usize,
+    pub len: usize,
+    pub logical_type_id: u16,
+    pub dlpack_dtype_id: u16,
+    pub shape: Vec<i64>,
+}
+
 /// Zero-copy validated `.ld2` / `.col.ld2` chunk reader.
 pub struct ChunkReaderV2 {
     backing: Backing,
@@ -2540,11 +2552,55 @@ impl ChunkReaderV2 {
             }
         }
 
+        let mut indices = Vec::with_capacity(names.len());
+        let mut heavy_standalone = 0usize;
+        let mut touched_groups: Vec<usize> = Vec::new();
         for &name in names {
             let &idx = self
                 .name_to_index
                 .get(name)
                 .ok_or_else(|| Ldv2Error::InvalidArgument(format!("column '{name}' not found")))?;
+            let desc = &self.columns[idx];
+            if num_rows > 0 {
+                if desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
+                    let gi = self.group_index_for_id(desc.group_id)?;
+                    if !touched_groups.contains(&gi) {
+                        touched_groups.push(gi);
+                    }
+                } else if desc.is_framed() || desc.is_encrypted() {
+                    heavy_standalone += 1;
+                }
+            }
+            indices.push(idx);
+        }
+
+        // Parallelize across standalone framed/encrypted columns using the shared work-stealing
+        // Rayon pool when >= 3 framed/encrypted columns are requested (e.g. many single-frame
+        // Zstd/AES scalar columns alongside multi-frame tensor columns), avoiding extra Rayon
+        // dispatch overhead when only 1-2 fast columns (like LZ4) are framed.
+        if heavy_standalone >= 3 {
+            for gi in touched_groups {
+                let decoded = self.decode_group_cow(gi)?;
+                group_cache.insert(gi, decoded);
+            }
+            return ldv2_rayon_pool().install(|| {
+                indices
+                    .par_iter()
+                    .map(|&idx| {
+                        let desc = &self.columns[idx];
+                        if num_rows > 0 && desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
+                            let gi = self.group_index_for_id(desc.group_id)?;
+                            let group_bytes = group_cache[&gi].as_ref();
+                            self.extract_packed_member_full(idx, group_bytes)
+                        } else {
+                            self.read_column_by_index(idx)
+                        }
+                    })
+                    .collect()
+            });
+        }
+
+        for idx in indices {
             let desc = &self.columns[idx];
             if num_rows > 0 && desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
                 let gi = self.group_index_for_id(desc.group_id)?;
@@ -2564,6 +2620,324 @@ impl ChunkReaderV2 {
         Ok(out)
     }
 
+    /// Attempts a true zero-copy read-only DLPack slice straight into `Backing::Mmap` or
+    /// `Backing::SharedBytes` for non-nullable, unframed, uncompressed, unencrypted standalone
+    /// `ENC_FIXED_WIDTH` columns (including `f32`, `u16`, `bf16`, `fp8_*`).
+    /// Verifies stripe CRCs at most once per open reader via `verified_col_stripes`.
+    /// Returns `Ok(None)` when a copy/decode fallback is required (compressed, encrypted,
+    /// packed-group, nullable, `TYPE_BOOL`, or `Backing::Sparse`).
+    #[cfg(any(feature = "python", test))]
+    pub(crate) fn read_column_dlpack_slice(
+        &self,
+        name: &str,
+    ) -> Ldv2Result<Option<ZeroCopyDlpackSlice>> {
+        let &idx = self
+            .name_to_index
+            .get(name)
+            .ok_or_else(|| Ldv2Error::InvalidArgument(format!("column '{name}' not found")))?;
+        let desc = &self.columns[idx];
+        if desc.is_nullable()
+            || desc.is_framed()
+            || desc.is_encrypted()
+            || self.header.is_encrypted()
+            || desc.encoding_id != ENC_FIXED_WIDTH
+            || desc.codec_id != CODEC_NONE
+            || matches!(self.backing, Backing::Sparse(_))
+        {
+            return Ok(None);
+        }
+        let dlpack_dtype_id = if desc.logical_type_id == TYPE_FIXED_TENSOR {
+            if desc.elem_dtype_id == TYPE_BOOL {
+                return Ok(None);
+            }
+            desc.elem_dtype_id
+        } else {
+            if desc.logical_type_id == TYPE_BOOL {
+                return Ok(None);
+            }
+            desc.logical_type_id
+        };
+        let num_rows = self.header.num_rows as usize;
+        let col_shape = self.column_shape(desc);
+        let width = standalone_fixed_row_bytes(desc, &col_shape)?;
+        let expected_len = num_rows
+            .checked_mul(width)
+            .ok_or_else(|| Ldv2Error::InvalidFormat("DLPack column byte length overflow".into()))?;
+        if desc.data_len as usize != expected_len {
+            return Ok(None);
+        }
+        let offset = usize::try_from(desc.data_off)
+            .map_err(|_| Ldv2Error::InvalidFormat("column data_off exceeds usize".into()))?;
+        let raw_bytes = self.backing.as_slice();
+        if offset
+            .checked_add(expected_len)
+            .is_none_or(|e| e > raw_bytes.len())
+        {
+            return Ok(None);
+        }
+        let elem_align = primitive_byte_width(dlpack_dtype_id).unwrap_or(1);
+        if expected_len > 0 {
+            let effective_addr = (raw_bytes.as_ptr() as usize)
+                .checked_add(offset)
+                .ok_or_else(|| Ldv2Error::InvalidFormat("DLPack address overflow".into()))?;
+            if !effective_addr.is_multiple_of(elem_align) {
+                return Ok(None);
+            }
+        }
+        #[cfg(unix)]
+        if expected_len >= 16 * 1024
+            && !self.verified_col_stripes[idx]
+                .all_verified
+                .load(Ordering::Acquire)
+        {
+            if let Backing::Mmap(ref mmap) = self.backing {
+                let _ = mmap.advise_range(memmap2::Advice::WillNeed, offset, expected_len);
+            }
+        }
+        let raw = &raw_bytes[offset..offset + expected_len];
+        self.verify_col_stripes_once(idx, desc, raw)?;
+
+        let mut shape = Vec::with_capacity(1 + col_shape.len());
+        shape.push(
+            i64::try_from(num_rows)
+                .map_err(|_| Ldv2Error::InvalidFormat("num_rows exceeds i64::MAX".into()))?,
+        );
+        if desc.logical_type_id == TYPE_FIXED_TENSOR {
+            for &d in &col_shape {
+                shape.push(i64::from(d));
+            }
+        }
+        Ok(Some(ZeroCopyDlpackSlice {
+            backing: self.backing.clone(),
+            offset,
+            len: expected_len,
+            logical_type_id: desc.logical_type_id,
+            dlpack_dtype_id,
+            shape,
+        }))
+    }
+
+    #[cfg(unix)]
+    fn advise_take_rows(&self, names: &[&str], row_indices: &[u32]) {
+        if row_indices.is_empty() {
+            return;
+        }
+        let Backing::Mmap(ref mmap) = self.backing else {
+            return;
+        };
+        let mmap_len = mmap.len();
+        if mmap_len == 0 {
+            return;
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut advised_groups = 0u64;
+
+        let push_clamped = |ranges: &mut Vec<(usize, usize)>, off: u64, len: u64| {
+            if len == 0 {
+                return;
+            }
+            let Ok(s) = usize::try_from(off) else { return };
+            let Ok(l) = usize::try_from(len) else { return };
+            let e = s.saturating_add(l).min(mmap_len);
+            if s < e {
+                ranges.push((s, e));
+            }
+        };
+
+        for &name in names {
+            let Some(&idx) = self.name_to_index.get(name) else {
+                continue;
+            };
+            let desc = &self.columns[idx];
+            if desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
+                let Ok(gi) = self.group_index_for_id(desc.group_id) else {
+                    continue;
+                };
+                if gi < 64 {
+                    if (advised_groups & (1u64 << gi)) != 0 {
+                        continue;
+                    }
+                    advised_groups |= 1u64 << gi;
+                }
+                let Some(g) = self.groups.get(gi) else {
+                    continue;
+                };
+                if !g.is_framed() && g.data_len > 0 {
+                    let stride = g.row_stride as usize;
+                    if g.has_stripe_crcs() && g.stripe_shift == STRIPE_SHIFT_INLINE {
+                        push_clamped(&mut ranges, g.data_off, g.data_len);
+                    } else if g.has_stripe_crcs() {
+                        if let Some(ss) = stripe_size_for_shift(g.stripe_shift) {
+                            push_clamped(
+                                &mut ranges,
+                                g.frame_table_off,
+                                u64::from(g.frame_count) * 4,
+                            );
+                            let total_stripes = (g.data_len as usize).div_ceil(ss);
+                            if row_indices.len() * 2 >= total_stripes {
+                                push_clamped(&mut ranges, g.data_off, g.data_len);
+                            } else {
+                                for &r in row_indices {
+                                    let b0 = (r as usize).saturating_mul(stride);
+                                    let b1 = b0.saturating_add(stride).min(g.data_len as usize);
+                                    if b0 < b1 {
+                                        let st0 = b0 / ss;
+                                        let st1 = (b1 - 1) / ss;
+                                        let s_off = st0.saturating_mul(ss);
+                                        let s_end =
+                                            (st1 + 1).saturating_mul(ss).min(g.data_len as usize);
+                                        push_clamped(
+                                            &mut ranges,
+                                            g.data_off + s_off as u64,
+                                            (s_end - s_off) as u64,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for &r in row_indices {
+                            let b0 = (r as usize).saturating_mul(stride);
+                            push_clamped(&mut ranges, g.data_off + b0 as u64, stride as u64);
+                        }
+                    }
+                } else if g.is_framed() && g.frame_count > 0 {
+                    if let Ok(frames) = self.read_group_frame_table(g) {
+                        for &r in row_indices {
+                            if let Ok(fi) = find_frame_for_row(&frames, r) {
+                                let f = &frames[fi];
+                                push_clamped(
+                                    &mut ranges,
+                                    f.comp_off,
+                                    u64::from(f.comp_len).saturating_add(GCM_TAG_SIZE as u64),
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Standalone column
+            if desc.is_nullable() && desc.validity_len > 0 {
+                push_clamped(&mut ranges, desc.validity_off, desc.validity_len);
+            }
+            if !desc.is_framed()
+                && desc.encoding_id == ENC_FIXED_WIDTH
+                && desc.codec_id == CODEC_NONE
+            {
+                if desc.data_len == 0 {
+                    continue;
+                }
+                let shape = self.column_shape(desc);
+                let is_scalar_bool = desc.logical_type_id == TYPE_BOOL;
+                let width = if is_scalar_bool {
+                    1usize
+                } else {
+                    match standalone_fixed_row_bytes(desc, &shape) {
+                        Ok(w) => w,
+                        Err(_) => continue,
+                    }
+                };
+                if desc.has_stripe_crcs() && desc.stripe_shift == STRIPE_SHIFT_INLINE {
+                    push_clamped(&mut ranges, desc.data_off, desc.data_len);
+                } else if desc.has_stripe_crcs() {
+                    if let Some(ss) = stripe_size_for_shift(desc.stripe_shift) {
+                        push_clamped(
+                            &mut ranges,
+                            desc.frame_table_off,
+                            u64::from(desc.frame_count) * 4,
+                        );
+                        let total_stripes = (desc.data_len as usize).div_ceil(ss);
+                        if row_indices.len() * 2 >= total_stripes {
+                            push_clamped(&mut ranges, desc.data_off, desc.data_len);
+                        } else {
+                            for &r in row_indices {
+                                let (b0, b1) = if is_scalar_bool {
+                                    let bi = (r as usize) >> 3;
+                                    (bi, (bi + 1).min(desc.data_len as usize))
+                                } else {
+                                    let s = (r as usize).saturating_mul(width);
+                                    (s, s.saturating_add(width).min(desc.data_len as usize))
+                                };
+                                if b0 < b1 {
+                                    let st0 = b0 / ss;
+                                    let st1 = (b1 - 1) / ss;
+                                    let s_off = st0.saturating_mul(ss);
+                                    let s_end =
+                                        (st1 + 1).saturating_mul(ss).min(desc.data_len as usize);
+                                    push_clamped(
+                                        &mut ranges,
+                                        desc.data_off + s_off as u64,
+                                        (s_end - s_off) as u64,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for &r in row_indices {
+                        let (b0, blen) = if is_scalar_bool {
+                            ((r as usize) >> 3, 1usize)
+                        } else {
+                            ((r as usize).saturating_mul(width), width)
+                        };
+                        push_clamped(&mut ranges, desc.data_off + b0 as u64, blen as u64);
+                    }
+                }
+            } else if desc.is_framed() && desc.frame_count > 0 {
+                if let Ok(frames) = self.read_column_frame_table(desc) {
+                    for &r in row_indices {
+                        if let Ok(fi) = find_frame_for_row(&frames, r) {
+                            let f = &frames[fi];
+                            push_clamped(
+                                &mut ranges,
+                                f.comp_off,
+                                u64::from(f.comp_len).saturating_add(GCM_TAG_SIZE as u64),
+                            );
+                        }
+                    }
+                }
+            } else if !desc.is_framed() && desc.offsets_len > 0 {
+                push_clamped(&mut ranges, desc.offsets_off, desc.offsets_len);
+                if desc.has_stripe_crcs() && desc.stripe_shift == STRIPE_SHIFT_INLINE {
+                    push_clamped(&mut ranges, desc.data_off, desc.data_len);
+                } else if desc.data_len > 0 {
+                    // For varlen unframed columns, if many rows are requested across a small column,
+                    // advise the column payload so NVMe streams sequentially instead of QD=1 4 KiB faults.
+                    if row_indices.len() >= 16 && desc.data_len <= 8 * 1024 * 1024 {
+                        push_clamped(&mut ranges, desc.data_off, desc.data_len);
+                    }
+                }
+            }
+        }
+
+        if ranges.is_empty() {
+            return;
+        }
+        ranges.sort_unstable_by_key(|&(s, _)| s);
+        const COALESCE_GAP: usize = 64 * 1024;
+        let mut cur_s = ranges[0].0;
+        let mut cur_e = ranges[0].1;
+        for &(s, e) in &ranges[1..] {
+            if s <= cur_e.saturating_add(COALESCE_GAP) {
+                cur_e = cur_e.max(e);
+            } else {
+                if cur_e > cur_s {
+                    let _ = mmap.advise_range(memmap2::Advice::WillNeed, cur_s, cur_e - cur_s);
+                }
+                cur_s = s;
+                cur_e = e;
+            }
+        }
+        if cur_e > cur_s {
+            let _ = mmap.advise_range(memmap2::Advice::WillNeed, cur_s, cur_e - cur_s);
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn advise_take_rows(&self, _names: &[&str], _row_indices: &[u32]) {}
+
     /// Reads specific row indices across multiple columns in a single pass, decoding each
     /// touched framed packed `ColumnGroup` frame at most once across all requested columns.
     pub fn take_columns_rows(
@@ -2579,6 +2953,7 @@ impl ChunkReaderV2 {
                 )));
             }
         }
+        self.advise_take_rows(names, row_indices);
         let mut group_frame_tables: HashMap<usize, Vec<FrameDescriptor>> = HashMap::new();
         let mut group_frame_cache: HashMap<(usize, usize), Vec<u8>> = HashMap::new();
         let mut out = Vec::with_capacity(names.len());
@@ -2986,6 +3361,7 @@ impl ChunkReaderV2 {
                 )));
             }
         }
+        self.advise_take_rows(&[name], row_indices);
         let shape = self.column_shape(desc);
         if row_indices.is_empty() {
             return Ok(DecodedColumn {
