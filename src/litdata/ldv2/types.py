@@ -359,6 +359,15 @@ class ColumnExpr:
     def __neg__(self) -> ColumnExpr:
         return UnaryExpr("-", self)
 
+    def isin(self, values: Sequence[Any] | set[Any] | frozenset[Any]) -> ColumnExpr:
+        return IsInExpr(self, tuple(values))
+
+    def is_null(self) -> ColumnExpr:
+        return NullCheckExpr(self, check_null=True)
+
+    def is_not_null(self) -> ColumnExpr:
+        return NullCheckExpr(self, check_null=False)
+
     def referenced_columns(self) -> set[str]:
         raise NotImplementedError
 
@@ -589,6 +598,96 @@ class BinaryExpr(ColumnExpr):
                 )
             )
         return False
+
+
+@dataclass(frozen=True, eq=False)
+class IsInExpr(ColumnExpr):
+    inner: ColumnExpr
+    values: tuple[Any, ...]
+
+    def referenced_columns(self) -> set[str]:
+        return self.inner.referenced_columns()
+
+    def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
+        vals = self.inner.evaluate(batch)
+        non_null = [v for v in self.values if v is not None]
+        if not non_null:
+            return np.zeros(vals.shape, dtype=np.bool_)
+        if (
+            vals.dtype != object
+            and vals.dtype.kind in ("b", "i", "u", "f")
+            and all(isinstance(v, (bool, int, float, np.number, np.bool_)) for v in non_null)
+        ):
+            return np.isin(vals, np.asarray(non_null))
+        allowed = set(non_null)
+        return np.asarray([False if v is None else (v in allowed) for v in vals.ravel()], dtype=np.bool_).reshape(
+            vals.shape
+        )
+
+    def describe(self) -> str:
+        return f"({self.inner.describe()}.isin({len(self.values)} values))"
+
+    def zone_map_can_prune(
+        self,
+        zone_maps_by_col_name: dict[str, dict[str, Any]],
+        rust_prune_fn: Any,
+        negated: bool = False,
+    ) -> bool:
+        if negated:
+            return False
+        non_null = [v for v in self.values if v is not None]
+        if not non_null:
+            return True
+        if not isinstance(self.inner, ColRef) or len(non_null) > 4096:
+            return False
+        zm = zone_maps_by_col_name.get(self.inner.name)
+        if zm is None:
+            return False
+        return all(
+            BinaryExpr("==", self.inner, LiteralExpr(v)).zone_map_can_prune(zone_maps_by_col_name, rust_prune_fn, False)
+            for v in non_null
+        )
+
+
+@dataclass(frozen=True, eq=False)
+class NullCheckExpr(ColumnExpr):
+    inner: ColumnExpr
+    check_null: bool = True
+
+    def referenced_columns(self) -> set[str]:
+        return self.inner.referenced_columns()
+
+    def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
+        vals = self.inner.evaluate(batch)
+        if vals.dtype == object:
+            return np.asarray(
+                [(v is None) if self.check_null else (v is not None) for v in vals.ravel()], dtype=np.bool_
+            ).reshape(vals.shape)
+        return (
+            np.zeros(vals.shape, dtype=np.bool_)
+            if self.check_null
+            else np.ones(vals.shape, dtype=np.bool_)
+        )
+
+    def describe(self) -> str:
+        return f"({self.inner.describe()}.{'is_null' if self.check_null else 'is_not_null'}())"
+
+    def zone_map_can_prune(
+        self,
+        zone_maps_by_col_name: dict[str, dict[str, Any]],
+        rust_prune_fn: Any,
+        negated: bool = False,
+    ) -> bool:
+        if not isinstance(self.inner, ColRef):
+            return False
+        zm = zone_maps_by_col_name.get(self.inner.name)
+        if zm is None:
+            return False
+        flags = int(zm.get("flags", 0))
+        want_null = self.check_null ^ negated
+        if want_null:
+            return (flags & 1) == 0  # HAS_NULLS == 0 -> guaranteed no nulls
+        return (flags & 2) != 0  # ALL_NULL != 0 -> guaranteed no non-nulls
 
 
 def _wrap_expr(v: Any) -> ColumnExpr:

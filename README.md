@@ -108,9 +108,9 @@ for batch in dataloader:
 
 `StreamingDataLoader` automatically shards across distributed ranks, prefetches chunks in the background, manages local cache eviction, and supports exact mid-epoch resume via `state_dict()` / `load_state_dict()`.
 
-## 3. Version, add columns, and filter datasets <a id="dataset-repo"></a>
+## 3. Version, curate, and filter datasets <a id="dataset-repo"></a>
 
-Any optimized dataset can be opened as a versioned `DatasetRepo`. You can branch experiments, attach new columns (such as embeddings or quality scores) as zero-rewrite sidecars, save filtered views with ZoneMap chunk pruning, and stream only the columns your training job needs:
+Any optimized dataset can be opened as a versioned `DatasetRepo`. Branch experiments without copying data, attach new columns as zero-rewrite sidecars, run MVCC copy-on-write curation (`append`, `update`, `delete`, `upsert`, `compact`), save filtered views with ZoneMap chunk pruning, and stream only the columns your training job needs:
 
 ```python
 import numpy as np
@@ -127,6 +127,11 @@ def score_batch(batch):
 
 exp.add_columns(score_batch, input_columns=["index"], max_workers=16)
 
+# Copy-on-write curation: only touched chunks are rewritten
+exp.update({"label": 0}, where=ld.col("quality_score") < 0.2)
+exp.delete(where=ld.col("index").isin(corrupt_ids) | ld.col("quality_score").is_null())
+exp.upsert(corrected_and_new_rows, on="index")  # atomic update + append in one commit
+
 # Save a zero-copy filtered view (ZoneMaps skip non-matching chunks)
 exp.create_view("hq", where=ld.col("quality_score") >= 0.85)
 
@@ -141,8 +146,9 @@ dataset = ld.StreamingDataset(
 for batch in ld.StreamingDataLoader(dataset, batch_size=64, num_workers=4):
     ...
 
-# Merge back to main, tag a release, or roll back non-destructively
+# Merge back to main, tag a release, compact shards, or roll back non-destructively
 repo.branch("main").merge("exp-quality-filter")
+repo.branch("main").compact(fold_sidecars=True)
 repo.create_tag("v1.0", ref="main")
 ```
 
@@ -152,6 +158,7 @@ You can also inspect and manage repositories from the terminal:
 litdata repo info s3://my-bucket/my-dataset
 litdata repo log s3://my-bucket/my-dataset --limit 10
 litdata repo diff s3://my-bucket/my-dataset main exp-quality-filter
+litdata repo compact s3://my-bucket/my-dataset --branch main --fold-sidecars
 ```
 
 ## 4. Mix datasets and run elastic pipelines <a id="pipelines"></a>

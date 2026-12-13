@@ -24,6 +24,13 @@ exp.add_columns(
     max_workers=16,
 )
 exp.create_view("high_quality", where=ld.col("score") > 0.8)  # Roaring view + ZoneMap pruning
+
+# Full MVCC copy-on-write data curation (untouched chunks remain zero-copy)
+exp.update({"label": 0}, where=ld.col("score") < 0.2)         # predicate, index map, key col, or callable
+exp.delete(where=ld.col("id").isin(bad_ids) | ld.col("score").is_null())
+exp.upsert(corrected_and_new_rows, on="id")                   # atomic update + append in one commit
+exp.compact(target_chunk_bytes=64 * 1024 * 1024, fold_sidecars=True)
+
 repo.branch("main").merge("exp-features")
 repo.create_tag("v1.0", ref="main")
 ```
@@ -43,6 +50,7 @@ litdata repo tags s3://my-bucket/ds
 litdata repo branch s3://my-bucket/ds exp-features --from main
 litdata repo tag s3://my-bucket/ds v1.0 --ref main --message "release"
 litdata repo rollback s3://my-bucket/ds v1.0 --branch main
+litdata repo compact s3://my-bucket/ds --branch main --fold-sidecars
 litdata repo verify s3://my-bucket/ds --ref main --deep
 litdata repo gc s3://my-bucket/ds --dry-run
 litdata repo inspect s3://my-bucket/ds --ref main --view high_quality --limit 5
@@ -67,7 +75,7 @@ litdata repo inspect s3://my-bucket/ds --ref main --view high_quality --limit 5
 | Layer                           | Location                                               | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | ------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Rust engine (`_litdata_rs`)** | `rust/litdata-rs/src/ldv2/`                            | `.ld2`/`.col.ld2` writer & zero-copy `MADV_RANDOM` mmap / sparse reader (`take_bytes_ptrs_and_i32_into`, `raw_mmap_memoryview`, `fast_py=True`, per-stripe CRC32C), `BITPACK`/`LZ4`/`ZSTD`/`ADAPTIVE` codecs, IEEE-754/FP8/bool ZoneMaps, AES-256-GCM + HKDF-SHA256, `LDSM`/`LDPG`/`LDSV` manifests, HTTP Range planner, fork-safe Arrow `object_store` (`s3://`, `r2://`, `gs://`, `az://`, `https://`, `memory://`, local POSIX/Windows), `NodeCache`, unconditional `check_not_fuse` |
-| **Python control plane**        | `src/litdata/ldv2/`                                    | `DatasetRepo` (`repo.py`), `Branch` (`branch.py`), `Snapshot` (`snapshot.py`), 3-way DAG merge (`merge.py`), two-phase GC (`gc.py`), weakref-safe heartbeat leases (`leases.py`), schema/filter expressions (`types.py`), PyTree codec (`pytree_codec.py`), fast worker streaming & direct pinned-ring/C++ JPEG pointer decode (`stream.py`), `litdata repo` CLI (`cli.py`), lazy Rust proxy (`_helpers.py`)                                                                            |
+| **Python control plane**        | `src/litdata/ldv2/`                                    | `DatasetRepo` (`repo.py`), `Branch` (`branch.py`), MVCC CoW curation `update`/`delete`/`upsert`/`compact` (`crud.py`), `Snapshot` (`snapshot.py`), 3-way DAG merge (`merge.py`), two-phase GC (`gc.py`), weakref-safe heartbeat leases (`leases.py`), schema/filter expressions (`types.py`), PyTree codec (`pytree_codec.py`), fast worker streaming & direct pinned-ring/C++ JPEG pointer decode (`stream.py`), `litdata repo` CLI (`cli.py`), lazy Rust proxy (`_helpers.py`) |
 | **Streaming backends**          | `src/litdata/streaming/v2_backend.py`, `v1_backend.py` | Clean backend split inside `StreamingDataset`; `release_open_handles()` for Windows-safe handle cleanup                                                                                                                                                                                                                                                                                                                                                                                 |
 | **URI & FUSE guard**            | `src/litdata/utilities/uri.py`                         | Shared `_resolve_dir` routing `/teamspace/...` connections directly to `r2://`/`s3://`/`gs://` with automatic STS refresh before `expiresAt`                                                                                                                                                                                                                                                                                                                                            |
 | **Type stubs**                  | `src/litdata/_litdata_rs.pyi`                          | PEP 561 typed stubs for `_litdata_rs`                                                                                                                                                                                                                                                                                                                                                                                                                                                   |

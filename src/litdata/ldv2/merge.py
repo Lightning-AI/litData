@@ -17,6 +17,12 @@ def _compute_three_way_merge(
     dst: dict[str, Any],
     src: dict[str, Any],
 ) -> dict[str, Any]:
+    if dst["meta"]["snapshot_id"] == lca["meta"]["snapshot_id"]:
+        # Destination has not diverged from LCA: adopt source state directly (covers CoW
+        # update/delete/upsert/compact on feature branches) while Branch.merge() still
+        # writes a 2-parent merge commit so first-parent rollback (~1) stays intact.
+        return json.loads(json.dumps(src))
+
     merged = json.loads(json.dumps(dst))
 
     # 1. Base page appends: check whether both sides only appended pages after LCA

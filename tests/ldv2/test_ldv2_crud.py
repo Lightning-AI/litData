@@ -1,0 +1,555 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""End-to-end tests for LDV2 data-curation CRUD (`update`, `delete`, `upsert`, `compact`) and `ColumnExpr` helpers."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+import litdata as ld
+from litdata.ldv2 import DatasetRepo, col
+from litdata.ldv2.cli import main as cli_main
+from litdata.ldv2.exceptions import MergeConflictError, SchemaEvolutionError
+
+
+def _make_sample_records(n: int = 30) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": i,
+            "key": f"sample_{i:03d}",
+            "caption": f"caption {i}",
+            "label": i % 5,
+            "score": float(i) / max(1, n),
+        }
+        for i in range(n)
+    ]
+
+
+def _chunk_uuids(snap: Any) -> list[str]:
+    return [ent["chunk_uuid_hex"] for _, _, ent in snap.iter_base_entries()]
+
+
+def _read_all_rows(snap: Any, *, columns: list[str] | None = None, view: str | None = None) -> list[dict[str, Any]]:
+    if view is not None:
+        v_ent = snap._view_entry(view)
+        n = int(v_ent["total_selected_rows"])
+    else:
+        n = snap.total_rows
+    if n == 0:
+        return []
+    cols = snap.take(list(range(n)), columns=columns, view=view)
+    col_names = list(cols.keys())
+    return [{c: cols[c][i] for c in col_names} for i in range(n)]
+
+
+def test_column_expr_isin_and_null_checks(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    records = [
+        {"id": i, "tag": None if i % 4 == 0 else f"t{i}", "val": float(i)}
+        for i in range(20)
+    ]
+    repo.optimize(None, records, chunk_size=5)
+    b = repo.branch("main")
+
+    b.create_view("selected_ids", where=col("id").isin([2, 7, 15, 19]))
+    rows = _read_all_rows(b.snapshot(), view="selected_ids")
+    assert [r["id"] for r in rows] == [2, 7, 15, 19]
+
+    b.create_view("null_tags", where=col("tag").is_null())
+    assert [r["id"] for r in _read_all_rows(b.snapshot(), view="null_tags")] == [0, 4, 8, 12, 16]
+
+    b.create_view("non_null_tags", where=col("tag").is_not_null())
+    assert len(_read_all_rows(b.snapshot(), view="non_null_tags")) == 15
+
+    # Negated null checks (~col.is_null() == is_not_null)
+    b.create_view("not_null_via_invert", where=~col("tag").is_null())
+    assert len(_read_all_rows(b.snapshot(), view="not_null_via_invert")) == 15
+
+    repo.verify("main", deep=True)
+
+
+def test_update_by_index_cow_preserves_untouched_chunks(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    repo.optimize(None, _make_sample_records(30), chunk_size=10)
+    b = repo.branch("main")
+    orig_uuids = _chunk_uuids(b.snapshot())
+    assert len(orig_uuids) == 3
+
+    # Update row 0 (chunk 0) and row -1 == 29 (chunk 2); chunk 1 must stay untouched!
+    s2 = b.update({0: {"label": 99, "caption": "patched first"}, -1: {"label": 88}})
+    new_uuids = _chunk_uuids(s2)
+    assert new_uuids[0] != orig_uuids[0]
+    assert new_uuids[1] == orig_uuids[1]  # Untouched chunk shared zero-copy!
+    assert new_uuids[2] != orig_uuids[2]
+
+    rows = _read_all_rows(s2)
+    assert len(rows) == 30
+    assert rows[0]["label"] == 99
+    assert rows[0]["caption"] == "patched first"
+    assert rows[0]["key"] == "sample_000"
+    assert rows[15]["label"] == 0
+    assert rows[15]["caption"] == "caption 15"
+    assert rows[29]["label"] == 88
+    assert rows[29]["caption"] == "caption 29"
+
+    with pytest.raises(IndexError):
+        b.update({999: {"label": 1}})
+
+    repo.verify("main", deep=True)
+
+
+def test_update_by_where_dict_and_callable(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    repo.optimize(None, _make_sample_records(24), chunk_size=6)
+    b = repo.branch("main")
+    orig_uuids = _chunk_uuids(b.snapshot())
+
+    # Predicate dict patch (only touches chunks with id >= 18 -> chunk 3 only!)
+    s1 = b.update({"label": -1}, where=col("id") >= 18)
+    u1 = _chunk_uuids(s1)
+    assert u1[:3] == orig_uuids[:3]  # Chunks 0..2 pruned by ZoneMap!
+    assert u1[3] != orig_uuids[3]
+
+    rows1 = _read_all_rows(s1)
+    assert all(r["label"] == -1 for r in rows1 if r["id"] >= 18)
+    assert all(r["label"] == r["id"] % 5 for r in rows1 if r["id"] < 18)
+
+    # Predicate callable transform (returning None leaves row unchanged)
+    s2 = b.update(
+        lambda row: {"caption": row["caption"].upper()} if row["id"] % 2 == 0 else None,
+        where=col("id") < 6,
+    )
+    rows2 = _read_all_rows(s2)
+    assert rows2[0]["caption"] == "CAPTION 0"
+    assert rows2[1]["caption"] == "caption 1"
+    assert rows2[4]["caption"] == "CAPTION 4"
+    assert rows2[6]["caption"] == "caption 6"
+
+    # Whole-dataset broadcast patch
+    s3 = b.update({"label": 42})
+    assert all(r["label"] == 42 for r in _read_all_rows(s3))
+
+    repo.verify("main", deep=True)
+
+
+def test_update_by_key_column_dict_and_records(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    repo.optimize(None, _make_sample_records(20), chunk_size=5)
+    b = repo.branch("main")
+
+    # Mapping form
+    s1 = b.update({"sample_003": {"label": 77}, "sample_017": {"caption": "edited 17"}}, on="key")
+    rows1 = {r["key"]: r for r in _read_all_rows(s1)}
+    assert rows1["sample_003"]["label"] == 77
+    assert rows1["sample_017"]["caption"] == "edited 17"
+    assert rows1["sample_000"]["label"] == 0
+
+    # Records list form with int key column
+    s2 = b.update([{"id": 1, "label": 55}, {"id": 18, "caption": "via list"}], on="id")
+    rows2 = {r["id"]: r for r in _read_all_rows(s2)}
+    assert rows2[1]["label"] == 55
+    assert rows2[18]["caption"] == "via list"
+
+    # Missing key is a clean no-op (returns same snapshot)
+    s_noop = b.update({"does_not_exist": {"label": 0}}, on="key")
+    assert s_noop.id == s2.id
+
+    repo.verify("main", deep=True)
+
+
+def test_update_sidecar_only_fast_path_never_rewrites_base_chunks(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    repo.optimize(None, _make_sample_records(20), chunk_size=10)
+    b = repo.branch("main")
+    b.add_columns(
+        lambda batch: {"quality": np.asarray([0.5] * len(batch["id"]), dtype=np.float32)},
+        input_columns=["id"],
+        layer="scores",
+    )
+    b.create_view("even", where=(col("id") % 2) == 0)
+
+    snap_before = b.snapshot()
+    base_uuids_before = _chunk_uuids(snap_before)
+
+    # Modify ONLY the sidecar column `quality` -> base chunks MUST stay 100% identical!
+    s_sc = b.update({"quality": np.float32(0.95)}, where=col("id") < 5)
+    assert _chunk_uuids(s_sc) == base_uuids_before
+
+    rows = _read_all_rows(s_sc)
+    assert all(abs(r["quality"] - 0.95) < 1e-5 for r in rows[:5])
+    assert all(abs(r["quality"] - 0.5) < 1e-5 for r in rows[5:])
+    assert len(_read_all_rows(s_sc, view="even")) == 10
+
+    # Now modify BOTH a base column AND a sidecar column -> sidecar rebinds to new base chunk UUID cleanly!
+    s_both = b.update({0: {"caption": "new base", "quality": np.float32(0.11)}})
+    assert _chunk_uuids(s_both)[0] != base_uuids_before[0]
+    assert _chunk_uuids(s_both)[1] == base_uuids_before[1]
+    r0 = _read_all_rows(s_both)[0]
+    assert r0["caption"] == "new base"
+    assert abs(r0["quality"] - 0.11) < 1e-5
+    assert _read_all_rows(s_both, view="even")[0]["caption"] == "new base"
+
+    repo.verify("main", deep=True)
+
+
+def test_update_nullability_schema_widening_and_all_null_chunk(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    records = [{"id": i, "caption": f"c{i}", "vec": np.ones((2, 3), dtype=np.float32) * i} for i in range(6)]
+    repo.optimize(None, records, chunk_size=3)
+    b = repo.branch("main")
+
+    # Patch every row in chunk 0's `caption` to None (all-null chunk!) + widen vec shape (2, 3) -> (4, 3)
+    s1 = b.update(
+        {0: {"caption": None}, 1: {"caption": None}, 2: {"caption": None, "vec": np.zeros((4, 3), dtype=np.float32)}}
+    )
+    rows = _read_all_rows(s1)
+    assert [r["caption"] for r in rows] == [None, None, None, "c3", "c4", "c5"]
+    assert rows[2]["vec"].shape == (4, 3)
+    assert rows[3]["vec"].shape == (2, 3)
+
+    # Incompatible type change must raise SchemaEvolutionError
+    with pytest.raises(SchemaEvolutionError):
+        b.update({0: {"id": "not-an-int"}})
+
+    repo.verify("main", deep=True)
+
+
+def test_delete_indices_where_keys_sidecars_views_and_empty_dataset(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    repo.optimize(None, _make_sample_records(24), chunk_size=6)  # 4 chunks
+    b = repo.branch("main")
+    b.add_columns(
+        lambda batch: {"q": np.asarray([float(x) * 0.1 for x in batch["id"]], dtype=np.float32)},
+        input_columns=["id"],
+        layer="scores",
+    )
+    # Create BOTH an unweighted view AND a weighted view
+    b.create_view("evens", where=(col("id") % 2) == 0)
+    b.create_view("weighted_hi", where=col("id") >= 4, weights=col("q") + 1.0)
+
+    u0 = _chunk_uuids(b.snapshot())
+    assert len(u0) == 4
+
+    # 1. Delete partial rows in chunk 0 + entire chunk 1 (ids 6..11) by `where=`
+    s1 = b.delete(where=(col("id") == 2) | ((col("id") >= 6) & (col("id") < 12)))
+    assert s1.total_rows == 24 - 7
+    assert s1.total_chunks == 3  # chunk 1 dropped completely!
+    u1 = _chunk_uuids(s1)
+    assert u1[1:] == u0[2:]  # chunks 2 and 3 untouched!
+
+    rows1 = _read_all_rows(s1)
+    surv_ids = [r["id"] for r in rows1]
+    assert 2 not in surv_ids
+    assert all(not (6 <= i < 12) for i in surv_ids)
+    # Sidecar values stayed 1:1 aligned with surviving base rows!
+    for r in rows1:
+        assert abs(r["q"] - r["id"] * 0.1) < 1e-5
+
+    # Selection views accurately dropped deleted rows & remapped surviving local indices + weights!
+    even_rows = _read_all_rows(s1, view="evens")
+    assert [r["id"] for r in even_rows] == [i for i in surv_ids if i % 2 == 0]
+    w_rows = _read_all_rows(s1, view="weighted_hi")
+    assert [r["id"] for r in w_rows] == [i for i in surv_ids if i >= 4]
+    repo.verify("main", deep=True)
+
+    # 2. Delete by `on="key", keys=[...]`
+    s2 = b.delete(on="key", keys=["sample_000", "sample_023"])
+    ids2 = [r["id"] for r in _read_all_rows(s2)]
+    assert 0 not in ids2
+    assert 23 not in ids2
+    assert len(ids2) == len(surv_ids) - 2
+    repo.verify("main", deep=True)
+
+    # 3. Delete by global `indices` (including negative index)
+    s3 = b.delete(indices=[0, -1])
+    assert s3.total_rows == s2.total_rows - 2
+    repo.verify("main", deep=True)
+
+    # 4. Delete ALL remaining rows -> valid 0-row snapshot, then append back!
+    s_empty = b.delete(where=col("id") >= 0)
+    assert s_empty.total_rows == 0
+    assert s_empty.total_chunks == 0
+    assert _read_all_rows(s_empty) == []
+    assert _read_all_rows(s_empty, view="evens") == []
+    repo.verify("main", deep=True)
+
+    # Append fresh rows onto the emptied dataset
+    b.append([{"id": 100, "key": "fresh", "caption": "new", "label": 1, "score": 0.9}])
+    assert b.snapshot().total_rows == 1
+    assert _read_all_rows(b.snapshot(), columns=["id", "key"]) == [{"id": 100, "key": "fresh"}]
+    repo.verify("main", deep=True)
+
+
+def test_upsert_atomic_update_and_insert_with_sidecars(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    repo.optimize(None, _make_sample_records(12), chunk_size=4)
+    b = repo.branch("main")
+    b.add_columns(
+        lambda batch: {"quality": np.asarray([0.5] * len(batch["id"]), dtype=np.float32)},
+        input_columns=["id"],
+        layer="scores",
+    )
+    seq_before = b.snapshot().seq
+
+    # Mix existing updates (id=1, id=10, including duplicate key last-write-wins!) + new rows (id=100, id=101)
+    s = b.upsert(
+        [
+            {"id": 1, "key": "sample_001", "caption": "old_dup", "label": 1, "score": 0.1, "quality": np.float32(0.2)},
+            {
+                "id": 1,
+                "key": "sample_001",
+                "caption": "updated_1",
+                "label": 9,
+                "score": 0.9,
+                "quality": np.float32(0.99),
+            },
+            {"id": 10, "caption": "partial_update_10"},
+            {
+                "id": 100,
+                "key": "sample_100",
+                "caption": "inserted_100",
+                "label": 3,
+                "score": 0.8,
+                "quality": np.float32(0.88),
+            },
+            {
+                "id": 101,
+                "key": "sample_101",
+                "caption": "inserted_101",
+                "label": 4,
+                "score": 0.7,
+                "quality": np.float32(0.77),
+            },
+        ],
+        on="id",
+        chunk_size=4,
+    )
+    # Must be ONE single atomic commit!
+    assert s.seq == seq_before + 1
+    assert s.total_rows == 14
+
+    by_id = {r["id"]: r for r in _read_all_rows(s)}
+    assert by_id[1]["caption"] == "updated_1"
+    assert by_id[1]["label"] == 9
+    assert abs(by_id[1]["quality"] - 0.99) < 1e-5
+    assert by_id[10]["caption"] == "partial_update_10"
+    assert by_id[10]["key"] == "sample_010"
+    assert by_id[100]["caption"] == "inserted_100"
+    assert abs(by_id[100]["quality"] - 0.88) < 1e-5
+    assert by_id[101]["caption"] == "inserted_101"
+    assert abs(by_id[101]["quality"] - 0.77) < 1e-5
+
+    repo.verify("main", deep=True)
+
+
+def test_compact_coalesce_fold_sidecars_materialize_view_and_gc(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    # Create many tiny chunks via small appends
+    repo.optimize(None, _make_sample_records(10), chunk_size=2)  # 5 chunks
+    b = repo.branch("main")
+    b.append(_make_sample_records(10)[0:4], chunk_size=2)  # +2 chunks = 7 chunks, 14 rows
+    # Give unique ids for clear verification
+    b.update(lambda row: {"caption": f"row_{row['id']}"})
+    b.add_columns(
+        lambda batch: {"q": np.asarray([float(i) for i in range(len(batch["id"]))], dtype=np.float32)},
+        input_columns=["id"],
+        layer="scores",
+    )
+    b.create_view("hi_score", where=col("score") >= 0.5)
+    assert b.snapshot().total_chunks == 7
+
+    # 1. Coalesce chunks while preserving sidecars AND views
+    s_comp = b.compact(chunk_size=10)
+    assert s_comp.total_chunks == 2
+    assert s_comp.total_rows == 14
+    assert s_comp.sidecar_layers == ["scores"]
+    assert s_comp.views == ["hi_score"]
+    assert len(_read_all_rows(s_comp, view="hi_score")) == sum(1 for r in _read_all_rows(s_comp) if r["score"] >= 0.5)
+    repo.verify("main", deep=True)
+
+    # 2. Fold sidecars directly into base chunks
+    s_fold = b.compact(chunk_size=20, fold_sidecars=True)
+    assert s_fold.total_chunks == 1
+    assert s_fold.sidecar_layers == []
+    assert "q" in s_fold.columns
+    assert s_fold.views == ["hi_score"]
+    repo.verify("main", deep=True)
+
+    # 3. Physically materialize view `hi_score` into base dataset
+    expected_hi = _read_all_rows(s_fold, view="hi_score")
+    s_mat = b.compact(view="hi_score", chunk_size=20)
+    assert s_mat.total_rows == len(expected_hi)
+    assert s_mat.views == []
+    assert _read_all_rows(s_mat) == expected_hi
+    repo.verify("main", deep=True)
+
+    # 4. Run GC to verify old unreferenced chunks/snapshots can be reclaimed cleanly
+    gc_rep = repo.gc(retention_hours=0.0, min_retained_snapshots=1, orphan_grace_hours=0.0, cooldown_secs=0.0)
+    assert len(gc_rep.deleted_snapshots) >= 1
+    assert len(gc_rep.deleted_chunks) >= 1
+    repo.verify("main", deep=True)
+
+
+def test_full_curation_branch_merge_rollback_streaming_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uri = str(tmp_path / "curated_repo")
+    repo = DatasetRepo(uri)
+    repo.optimize(None, _make_sample_records(20), chunk_size=5)
+    repo.create_tag("v1.0", ref="main")
+
+    # Full curation lifecycle on an isolated branch
+    exp = repo.create_branch("curate-v2", source="main")
+    exp.append([{"id": 20, "key": "sample_020", "caption": "appended", "label": 2, "score": 0.95}])
+    exp.add_columns(
+        lambda batch: {"quality": np.asarray([0.9 if x >= 5 else 0.1 for x in batch["id"]], dtype=np.float32)},
+        input_columns=["id"],
+        layer="qc",
+    )
+    exp.update({0: {"caption": "fixed 0"}})
+    exp.delete(where=col("quality") < 0.5)  # removes ids 0..4 (5 rows) -> 16 rows left
+    exp.upsert(
+        [
+            {"id": 10, "caption": "upserted 10"},
+            {
+                "id": 21,
+                "key": "sample_021",
+                "caption": "upserted new 21",
+                "label": 4,
+                "score": 0.99,
+                "quality": np.float32(0.95),
+            },
+        ],
+        on="id",
+    )
+    exp.create_view("hq", where=col("quality") >= 0.85)
+
+    # Merge curated branch back into `main` (fast-forward CoW merge with 2-parent merge commit!)
+    merged = repo.branch("main").merge("curate-v2")
+    assert len(merged.parent_ids) == 2
+    assert merged.total_rows == 17
+    repo.create_tag("v2.0", ref="main")
+
+    # Stream the curated dataset directly through StreamingDataLoader!
+    ds = repo.branch("main").stream(columns=["id", "caption", "quality"], view="hq", shuffle=False)
+    streamed = list(ds)
+    assert len(streamed) == 17
+    by_id = {r["id"]: r for r in streamed}
+    assert by_id[10]["caption"] == "upserted 10"
+    assert by_id[21]["caption"] == "upserted new 21"
+    assert 0 not in by_id
+
+    # Rollback to v1.0 restores original 20 rows non-destructively
+    rb = repo.branch("main").rollback("tag:v1.0")
+    assert rb.total_rows == 20
+    assert rb.rollback_of == repo.tag("v1.0").snapshot_id
+
+    # Roll forward to v2.0 and test `litdata repo compact` CLI
+    repo.branch("main").rollback("tag:v2.0")
+    rc = cli_main(["compact", uri, "--branch", "main", "--fold-sidecars", "--chunk-size", "32"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["total_rows"] == 17
+    assert out["total_chunks"] == 1
+    assert out["sidecar_layers"] == []
+    repo.verify("main", deep=True)
+
+
+def test_crud_on_encrypted_and_memory_cloud_store(tmp_path: Path) -> None:
+    dek = os.urandom(32)
+
+    # 1. Encrypted local repo
+    enc_repo = DatasetRepo(str(tmp_path / "enc"), dek_map={1: dek}, default_key_id=1, require_encryption=True)
+    enc_repo.optimize(None, _make_sample_records(12), chunk_size=4)
+    eb = enc_repo.branch("main")
+    eb.update({0: {"caption": "secret_edit"}})
+    eb.delete(where=col("id") >= 10)
+    eb.upsert(
+        [
+            {"id": 1, "caption": "secret_upsert"},
+            {"id": 99, "key": "k99", "caption": "new", "label": 1, "score": 0.5},
+        ],
+        on="id",
+    )
+    eb.compact(chunk_size=16)
+    rows = {r["id"]: r for r in _read_all_rows(eb.snapshot())}
+    assert rows[0]["caption"] == "secret_edit"
+    assert rows[1]["caption"] == "secret_upsert"
+    assert 99 in rows
+    assert 10 not in rows
+    assert 11 not in rows
+    enc_repo.verify("main", deep=True)
+
+    # 2. Remote non-local object store (`memory://`)
+    mem_repo = DatasetRepo("memory://crud_cloud_test")
+    mem_repo.optimize(None, _make_sample_records(10), chunk_size=5)
+    mb = mem_repo.branch("main")
+    mb.update({"label": 7}, where=col("id") < 3)
+    mb.delete(on="key", keys=["sample_009"])
+    mb.upsert(
+        [
+            {"id": 0, "caption": "cloud_upd"},
+            {"id": 50, "key": "sample_050", "caption": "cloud_new", "label": 2, "score": 0.4},
+        ],
+        on="id",
+    )
+    mb.compact(chunk_size=20)
+    m_rows = {r["id"]: r for r in _read_all_rows(mb.snapshot())}
+    assert m_rows[0]["caption"] == "cloud_upd"
+    assert m_rows[0]["label"] == 7
+    assert 50 in m_rows
+    assert 9 not in m_rows
+    mem_repo.verify("main", deep=True)
+
+
+def test_divergent_cow_merge_conflict_still_detected(tmp_path: Path) -> None:
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    repo.optimize(None, _make_sample_records(10), chunk_size=5)
+    b_a = repo.create_branch("branch-a", source="main")
+    b_b = repo.create_branch("branch-b", source="main")
+
+    b_a.update({0: {"label": 11}})
+    b_b.update({0: {"label": 22}})
+
+    with pytest.raises(MergeConflictError):
+        b_a.merge(b_b)
+
+
+def _make_typed_image_sample(idx: int) -> dict[str, Any]:
+    arr1 = np.full((32, 32, 3), 50, dtype=np.uint8)
+    return {"id": idx, "image": ld.Image(array=arr1, quality=95, format="jpeg"), "label": idx % 2}
+
+
+def test_update_with_typed_media_image(tmp_path: Path) -> None:
+    out_dir = str(tmp_path / "img_ds")
+    arr2 = np.full((32, 32, 3), 200, dtype=np.uint8)
+
+    ld.optimize(fn=_make_typed_image_sample, inputs=list(range(6)), output_dir=out_dir, chunk_size=3, num_workers=1)
+
+    repo = DatasetRepo(out_dir)
+    b = repo.branch("main")
+    b.update({0: {"image": ld.Image(array=arr2, quality=95, format="jpeg"), "label": 9}})
+
+    ds = ld.StreamingDataset(out_dir, shuffle=False)
+    samples = [ds[i] for i in range(len(ds))]
+    assert samples[0]["label"] == 9
+    # Updated JPEG should decode brighter (~200) than untouched sample (~50)
+    assert float(samples[0]["image"].float().mean()) > 150.0
+    assert float(samples[1]["image"].float().mean()) < 100.0
+    repo.verify("main", deep=True)

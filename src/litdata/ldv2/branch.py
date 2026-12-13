@@ -9,7 +9,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -1633,6 +1633,143 @@ class Branch:
                 author=author,
                 metadata=metadata,
             )
+
+    def update(
+        self,
+        updates: Mapping[Any, Any] | Iterable[Mapping[str, Any]] | Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        on: str | None = None,
+        input_columns: list[str] | None = None,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        """Modify samples on this branch via copy-on-write MVCC commit (only touched chunks are rewritten).
+
+        Supports:
+        - Row index mapping: ``branch.update({0: {"label": 7}, 42: {"caption": "fixed"}})``
+        - Key column lookup: ``branch.update({"img_42": {"label": 7}}, on="id")`` or
+          ``branch.update([{"id": "img_42", "label": 7}], on="id")``
+        - Predicate patch or transform: ``branch.update({"label": -1}, where=ld.col("score") < 0.2)`` or
+          ``branch.update(lambda row: {"caption": row["caption"].strip()}, where=ld.col("source") == "web")``
+
+        When all modified columns live in sidecar layers, base chunks are untouched.
+        """
+        from litdata.ldv2.crud import branch_update
+
+        return branch_update(
+            self,
+            updates,
+            where=where,
+            on=on,
+            input_columns=input_columns,
+            codecs=codecs,
+            message=message,
+            author=author,
+            metadata=metadata,
+            key_id=key_id,
+        )
+
+    def delete(
+        self,
+        *,
+        indices: Iterable[int] | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        on: str | None = None,
+        keys: Iterable[Any] | None = None,
+        input_columns: list[str] | None = None,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        """Delete samples on this branch via copy-on-write MVCC commit.
+
+        Pass exactly one of ``indices=[...]``, ``where=ld.col(...)``, or ``on="id", keys=[...]``.
+        Untouched chunks and pages are shared zero-copy; fully emptied chunks and pages are dropped.
+        Follow with ``repo.gc(...)`` to physically reclaim storage of deleted samples.
+        """
+        from litdata.ldv2.crud import branch_delete
+
+        return branch_delete(
+            self,
+            indices=indices,
+            where=where,
+            on=on,
+            keys=keys,
+            input_columns=input_columns,
+            codecs=codecs,
+            message=message,
+            author=author,
+            metadata=metadata,
+            key_id=key_id,
+        )
+
+    def upsert(
+        self,
+        records: Iterable[dict[str, Any]],
+        *,
+        on: str,
+        chunk_size: int | None = None,
+        chunk_bytes: int = 64 * 1024 * 1024,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        """Atomically update rows matching key column ``on=`` and append new rows in one MVCC snapshot."""
+        from litdata.ldv2.crud import branch_upsert
+
+        return branch_upsert(
+            self,
+            records,
+            on=on,
+            chunk_size=chunk_size,
+            chunk_bytes=chunk_bytes,
+            codecs=codecs,
+            message=message,
+            author=author,
+            metadata=metadata,
+            key_id=key_id,
+        )
+
+    def compact(
+        self,
+        *,
+        target_chunk_bytes: int = 64 * 1024 * 1024,
+        chunk_size: int | None = None,
+        fold_sidecars: bool = False,
+        view: str | None = None,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        """Re-pack fragmented chunks into evenly sized ``.ld2`` shards in one atomic MVCC commit.
+
+        Pass ``fold_sidecars=True`` to merge sidecar columns into base chunks, or ``view="name"``
+        to physically materialize a filtered selection view as the new base dataset.
+        """
+        from litdata.ldv2.crud import branch_compact
+
+        return branch_compact(
+            self,
+            target_chunk_bytes=target_chunk_bytes,
+            chunk_size=chunk_size,
+            fold_sidecars=fold_sidecars,
+            view=view,
+            codecs=codecs,
+            message=message,
+            author=author,
+            metadata=metadata,
+            key_id=key_id,
+        )
 
     def __repr__(self) -> str:
         return f"Branch(name={self.name!r})"
