@@ -1184,6 +1184,31 @@ class DatasetRepo:
                     raise VerificationError(f"Corrupt view page selections/{vname}/{h_hex}.lds: {exc}") from exc
                 rep.view_pages_checked += 1
 
+        dv = snap._root.get("deletion_vector")
+        if dv:
+            dv_hashes = dv.get("del_page_hashes", [])
+            if len(dv_hashes) != num_pages:
+                raise VerificationError(f"Deletion vector has {len(dv_hashes)} page hashes, expected {num_pages}")
+            for p_idx, h_bytes in enumerate(dv_hashes):
+                store = self._get_store()
+                h_hex = _uuid_list_to_hex(h_bytes)
+                if h_hex == _ZERO_HASH_HEX:
+                    continue
+                try:
+                    raw, _ = store.get(f"deletions/{h_hex}.ldsv")
+                except FileNotFoundError as exc:
+                    raise VerificationError(f"Missing deletion vector page deletions/{h_hex}.ldsv") from exc
+                if rs.ldv2_blake3_256_hex(raw) != h_hex:
+                    raise VerificationError(f"BLAKE3-256 mismatch on deletions/{h_hex}.ldsv")
+                base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in base_entries_by_page[p_idx]}
+                try:
+                    rs.ldv2_decode_ldsv_page(raw, base_rows)
+                except VerificationError:
+                    raise
+                except Exception as exc:
+                    raise VerificationError(f"Corrupt deletion vector page deletions/{h_hex}.ldsv: {exc}") from exc
+                rep.view_pages_checked += 1
+
         return rep
 
     def gc(

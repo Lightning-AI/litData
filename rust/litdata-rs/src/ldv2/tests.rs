@@ -751,6 +751,7 @@ fn test_contract2_ldsm_ldpg_299_chunks_and_ldsv() {
             author: "tester".into(),
             metadata: vec![("env".into(), "ci".into())],
         }),
+        deletion_vector: None,
     };
 
     let ldsm_auth = encode_ldsm(&snap, Some((1, &dek))).expect("encode auth LDSM");

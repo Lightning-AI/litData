@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 use memmap2::Mmap;
 use rayon::prelude::*;
+use roaring::RoaringBitmap;
 use subtle::ConstantTimeEq;
 
 use crate::ldv2::codecs::{
@@ -36,13 +37,13 @@ use crate::ldv2::format::{
     ENC_TEMPORAL_ARRAY, ENC_VARLEN, ENC_VAR_TENSOR, ENC_VIDEO_SEGMENT, FILE_HEADER_INCOMPAT_MASK,
     FILE_HEADER_KNOWN_FLAGS, FILE_HEADER_MAGIC, FILE_HEADER_SIZE, FILE_KIND_BASE_CHUNK,
     FILE_KIND_SIDECAR_CHUNK, FILE_TRAILER_MAGIC, FILE_TRAILER_SIZE, FLAG_ENCRYPTED_AES_256_GCM,
-    FLAG_HAS_STRIPE_CRCS, FOOTER_AUTH_TAG_SIZE, FOOTER_HEADER_SIZE, FORMAT_MAJOR, FORMAT_MINOR,
-    FORMAT_VERSION_U16, FRAME_DESC_SIZE, GROUP_FLAG_ALIGN_4K, GROUP_FLAG_ENCRYPTED,
-    GROUP_FLAG_HAS_STRIPE_CRCS, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT, STRIPE_SHIFT_INLINE,
-    TLV_BLOB_REF_TABLES, TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED, TLV_GROUP_DESCRIPTORS,
-    TLV_PYTREE_SPEC, TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE, TLV_STRING_TABLE, TLV_USER_METADATA,
-    TYPE_BINARY, TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_UTF8, TYPE_VAR_TENSOR,
-    VIDEO_SEGMENT_ROW_SIZE,
+    FLAG_HAS_STRIPE_CRCS, FLAG_SPARSE_PATCH, FOOTER_AUTH_TAG_SIZE, FOOTER_HEADER_SIZE,
+    FORMAT_MAJOR, FORMAT_MINOR, FORMAT_VERSION_U16, FRAME_DESC_SIZE, GROUP_FLAG_ALIGN_4K,
+    GROUP_FLAG_ENCRYPTED, GROUP_FLAG_HAS_STRIPE_CRCS, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT,
+    STRIPE_SHIFT_INLINE, TLV_BLOB_REF_TABLES, TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED,
+    TLV_GROUP_DESCRIPTORS, TLV_PYTREE_SPEC, TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE,
+    TLV_SPARSE_ROW_MAP, TLV_STRING_TABLE, TLV_USER_METADATA, TYPE_BINARY, TYPE_BOOL,
+    TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_UTF8, TYPE_VAR_TENSOR, VIDEO_SEGMENT_ROW_SIZE,
 };
 use crate::ldv2::ldv2_rayon_pool;
 use crate::ldv2::manifest::{
@@ -360,6 +361,7 @@ pub struct ChunkReaderV2 {
     pub shape_table: Vec<u32>,
     pub pytree_spec: Option<String>,
     pub sidecar_provenance: Option<SidecarProvenance>,
+    pub sparse_row_map: Option<RoaringBitmap>,
     pub user_metadata: Vec<(String, String)>,
     pub blob_ref_tables: Option<BlobRefTables>,
     chunk_keys: Option<ChunkKeys>,
@@ -1283,6 +1285,7 @@ impl ChunkReaderV2 {
             shape_table,
             pytree_spec: None,
             sidecar_provenance: None,
+            sparse_row_map: None,
             user_metadata: Vec::new(),
             blob_ref_tables: None,
             chunk_keys,
@@ -1825,6 +1828,7 @@ impl ChunkReaderV2 {
         let mut columns = Vec::<ColumnDescriptor>::new();
         let mut pytree_spec = None;
         let mut sidecar_provenance = None;
+        let mut sparse_row_map: Option<RoaringBitmap> = None;
         let mut user_metadata = Vec::new();
         let mut blob_ref_tables = None;
 
@@ -1926,6 +1930,14 @@ impl ChunkReaderV2 {
                 TLV_BLOB_REF_TABLES => {
                     blob_ref_tables = Some(BlobRefTables::decode(payload)?);
                 }
+                TLV_SPARSE_ROW_MAP => {
+                    let bm = RoaringBitmap::deserialize_from(payload).map_err(|e| {
+                        Ldv2Error::InvalidFormat(format!(
+                            "invalid SPARSE_ROW_MAP RoaringBitmap: {e}"
+                        ))
+                    })?;
+                    sparse_row_map = Some(bm);
+                }
                 unknown => {
                     if (hdr.flags & TLV_FLAG_REQUIRED) != 0 {
                         return Err(Ldv2Error::UnsupportedFeature(format!(
@@ -1954,6 +1966,38 @@ impl ChunkReaderV2 {
         if header.file_kind == FILE_KIND_SIDECAR_CHUNK && sidecar_provenance.is_none() {
             return Err(Ldv2Error::InvalidFormat(
                 "SIDECAR_CHUNK missing required TLV 0x0006 SIDECAR_PROVENANCE".into(),
+            ));
+        }
+        let has_sparse_flag = (header.flags & FLAG_SPARSE_PATCH) != 0;
+        if has_sparse_flag {
+            if header.file_kind != FILE_KIND_SIDECAR_CHUNK {
+                return Err(Ldv2Error::InvalidFormat(
+                    "FLAG_SPARSE_PATCH requires FILE_KIND_SIDECAR_CHUNK".into(),
+                ));
+            }
+            let Some(ref bm) = sparse_row_map else {
+                return Err(Ldv2Error::InvalidFormat(
+                    "FLAG_SPARSE_PATCH set but TLV 0x0009 SPARSE_ROW_MAP is missing".into(),
+                ));
+            };
+            if bm.len() != header.num_rows as u64 {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "SPARSE_ROW_MAP cardinality {} != FileHeader.num_rows {}",
+                    bm.len(),
+                    header.num_rows
+                )));
+            }
+            if let (Some(max_row), Some(ref prov)) = (bm.max(), &sidecar_provenance) {
+                if max_row >= prov.base_num_rows {
+                    return Err(Ldv2Error::InvalidFormat(format!(
+                        "SPARSE_ROW_MAP max row {max_row} >= base_num_rows {}",
+                        prov.base_num_rows
+                    )));
+                }
+            }
+        } else if sparse_row_map.is_some() {
+            return Err(Ldv2Error::InvalidFormat(
+                "TLV 0x0009 SPARSE_ROW_MAP present without FLAG_SPARSE_PATCH".into(),
             ));
         }
 
@@ -2259,6 +2303,7 @@ impl ChunkReaderV2 {
             shape_table,
             pytree_spec,
             sidecar_provenance,
+            sparse_row_map,
             user_metadata,
             blob_ref_tables,
             chunk_keys,
@@ -7087,12 +7132,33 @@ fn empty_decoded_values(desc: &ColumnDescriptor, shape: Vec<u32>) -> DecodedValu
     }
 }
 
-fn slice_decoded_column(full: &DecodedColumn, row_indices: &[u32]) -> Ldv2Result<DecodedColumn> {
-    let validity = full.validity.as_ref().map(|v| {
-        row_indices
+pub(crate) fn slice_decoded_column(
+    full: &DecodedColumn,
+    row_indices: &[u32],
+) -> Ldv2Result<DecodedColumn> {
+    if row_indices.len() == full.num_rows
+        && row_indices
             .iter()
-            .map(|&r| v[r as usize])
-            .collect::<Vec<u8>>()
+            .enumerate()
+            .all(|(i, &r)| (r as usize) == i)
+    {
+        return Ok(full.clone());
+    }
+    let is_contiguous = !row_indices.is_empty()
+        && row_indices
+            .windows(2)
+            .all(|w| w[1] == w[0].saturating_add(1));
+
+    let validity = full.validity.as_ref().map(|v| {
+        if is_contiguous {
+            let s = row_indices[0] as usize;
+            v[s..s + row_indices.len()].to_vec()
+        } else {
+            row_indices
+                .iter()
+                .map(|&r| v[r as usize])
+                .collect::<Vec<u8>>()
+        }
     });
     let values = match &full.values {
         DecodedValues::Fixed {
@@ -7100,17 +7166,24 @@ fn slice_decoded_column(full: &DecodedColumn, row_indices: &[u32]) -> Ldv2Result
             shape,
             data,
         } => {
-            let out_cap = row_indices
-                .len()
-                .checked_mul(*row_byte_width)
-                .ok_or_else(|| {
-                    Ldv2Error::InvalidFormat("sliced column buffer size overflow".into())
-                })?;
-            let mut out = Vec::with_capacity(out_cap);
-            for &r in row_indices {
-                let s = (r as usize) * row_byte_width;
-                out.extend_from_slice(&data[s..s + row_byte_width]);
-            }
+            let out = if is_contiguous {
+                let s = (row_indices[0] as usize) * row_byte_width;
+                let len = row_indices.len() * row_byte_width;
+                data[s..s + len].to_vec()
+            } else {
+                let out_cap = row_indices
+                    .len()
+                    .checked_mul(*row_byte_width)
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("sliced column buffer size overflow".into())
+                    })?;
+                let mut out = Vec::with_capacity(out_cap);
+                for &r in row_indices {
+                    let s = (r as usize) * row_byte_width;
+                    out.extend_from_slice(&data[s..s + row_byte_width]);
+                }
+                out
+            };
             DecodedValues::Fixed {
                 row_byte_width: *row_byte_width,
                 shape: shape.clone(),
@@ -7122,18 +7195,43 @@ fn slice_decoded_column(full: &DecodedColumn, row_indices: &[u32]) -> Ldv2Result
             offsets,
             data,
         } => {
-            let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
-            out_offs.push(0u64);
-            let mut out_data = Vec::new();
-            for &r in row_indices {
-                let ri = r as usize;
-                out_data.extend_from_slice(&data[offsets[ri] as usize..offsets[ri + 1] as usize]);
-                out_offs.push(out_data.len() as u64);
-            }
-            DecodedValues::VarLen {
-                is_utf8: *is_utf8,
-                offsets: out_offs,
-                data: out_data,
+            if is_contiguous {
+                let s = row_indices[0] as usize;
+                let e = s + row_indices.len();
+                let base_off = offsets[s];
+                let end_off = offsets[e];
+                let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
+                for &o in &offsets[s..=e] {
+                    out_offs.push(o - base_off);
+                }
+                let out_data = data[base_off as usize..end_off as usize].to_vec();
+                DecodedValues::VarLen {
+                    is_utf8: *is_utf8,
+                    offsets: out_offs,
+                    data: out_data,
+                }
+            } else {
+                let total_bytes: usize = row_indices
+                    .iter()
+                    .map(|&r| {
+                        let ri = r as usize;
+                        (offsets[ri + 1] - offsets[ri]) as usize
+                    })
+                    .sum();
+                let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
+                out_offs.push(0u64);
+                let mut out_data = Vec::with_capacity(total_bytes);
+                for &r in row_indices {
+                    let ri = r as usize;
+                    out_data
+                        .extend_from_slice(&data[offsets[ri] as usize..offsets[ri + 1] as usize]);
+                    out_offs.push(out_data.len() as u64);
+                }
+                DecodedValues::VarLen {
+                    is_utf8: *is_utf8,
+                    offsets: out_offs,
+                    data: out_data,
+                }
             }
         }
         DecodedValues::BlobRef(rows) => {

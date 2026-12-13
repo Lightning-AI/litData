@@ -34,14 +34,14 @@ use crate::ldv2::format::{
     ENC_LIST_VARLEN, ENC_PACKED_GROUP_MEMBER, ENC_TEMPORAL_ARRAY, ENC_VARLEN, ENC_VAR_TENSOR,
     ENC_VIDEO_SEGMENT, FILE_HEADER_MAGIC, FILE_HEADER_SIZE, FILE_KIND_BASE_CHUNK,
     FILE_KIND_SIDECAR_CHUNK, FILE_TRAILER_MAGIC, FILE_TRAILER_SIZE, FLAG_ALIGN_4K,
-    FLAG_ENCRYPTED_AES_256_GCM, FLAG_HAS_STRIPE_CRCS, FOOTER_VERSION, FORMAT_MAJOR, FORMAT_MINOR,
-    FORMAT_VERSION_U16, GROUP_FLAG_ALIGN_4K, GROUP_FLAG_ENCRYPTED, GROUP_FLAG_HAS_STRIPE_CRCS,
-    MAX_FOOTER_BYTES, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT, STRIPE_SHIFT_INLINE,
-    TLV_BLOB_REF_TABLES, TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED, TLV_GROUP_DESCRIPTORS,
-    TLV_PYTREE_SPEC, TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE, TLV_STRING_TABLE, TLV_USER_METADATA,
-    TRAILER_FLAG_HAS_FOOTER_AUTH_TAG, TYPE_ARROW_PASSTHROUGH, TYPE_BINARY, TYPE_BLOB_REF,
-    TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_TEMPORAL_ARRAY, TYPE_UTF8, TYPE_VAR_TENSOR,
-    TYPE_VIDEO_SEGMENT, VIDEO_SEGMENT_ROW_SIZE,
+    FLAG_ENCRYPTED_AES_256_GCM, FLAG_HAS_STRIPE_CRCS, FLAG_SPARSE_PATCH, FOOTER_VERSION,
+    FORMAT_MAJOR, FORMAT_MINOR, FORMAT_VERSION_U16, GROUP_FLAG_ALIGN_4K, GROUP_FLAG_ENCRYPTED,
+    GROUP_FLAG_HAS_STRIPE_CRCS, MAX_FOOTER_BYTES, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT,
+    STRIPE_SHIFT_INLINE, TLV_BLOB_REF_TABLES, TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED,
+    TLV_GROUP_DESCRIPTORS, TLV_PYTREE_SPEC, TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE,
+    TLV_SPARSE_ROW_MAP, TLV_STRING_TABLE, TLV_USER_METADATA, TRAILER_FLAG_HAS_FOOTER_AUTH_TAG,
+    TYPE_ARROW_PASSTHROUGH, TYPE_BINARY, TYPE_BLOB_REF, TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST,
+    TYPE_TEMPORAL_ARRAY, TYPE_UTF8, TYPE_VAR_TENSOR, TYPE_VIDEO_SEGMENT, VIDEO_SEGMENT_ROW_SIZE,
 };
 use crate::ldv2::ldv2_rayon_pool;
 
@@ -183,6 +183,10 @@ pub struct ChunkWriteOptions {
     pub blob_ref_tables: Option<BlobRefTables>,
     /// Optional extra TLVs (e.g., for testing forward-compatibility with unknown tags).
     pub extra_tlvs: Vec<(u16, u16, Vec<u8>)>,
+    /// Optional sorted unique base-chunk row indices for sparse `.col.ld2` row-patch overlays
+    /// (`FLAG_SPARSE_PATCH` + `TLV_SPARSE_ROW_MAP`). Must have `len == num_rows` and all entries
+    /// `< sidecar_provenance.base_num_rows`.
+    pub sparse_row_indices: Option<Vec<u32>>,
     /// Whether `write_chunk_to_file` calls `fsync()` per shard before rename (default `true`;
     /// set `false` during bulk parallel ingest where durability is committed at manifest publish).
     pub sync_file: bool,
@@ -206,6 +210,7 @@ impl Default for ChunkWriteOptions {
             user_metadata: Vec::new(),
             blob_ref_tables: None,
             extra_tlvs: Vec::new(),
+            sparse_row_indices: None,
             sync_file: true,
         }
     }
@@ -236,6 +241,7 @@ impl fmt::Debug for ChunkWriteOptions {
             .field("user_metadata", &self.user_metadata)
             .field("blob_ref_tables", &self.blob_ref_tables)
             .field("extra_tlvs", &self.extra_tlvs)
+            .field("sparse_row_indices", &self.sparse_row_indices)
             .field("sync_file", &self.sync_file)
             .finish()
     }
@@ -277,6 +283,8 @@ pub struct WrittenChunk {
     pub groups: Vec<ColumnGroupDescriptor>,
     pub columns: Vec<ColumnDescriptor>,
     pub shape_table: Vec<u32>,
+    /// Present for `.col.ld2` sidecar chunks (`SidecarProvenance.base_num_rows`).
+    pub sidecar_base_num_rows: Option<u32>,
 }
 
 /// Writes an `.ld2` or `.col.ld2` chunk to an in-memory `WrittenChunk`.
@@ -303,6 +311,47 @@ pub fn write_chunk_to_vec(
             "SIDECAR_CHUNK requires sidecar_provenance".into(),
         ));
     }
+    let sparse_row_map_bytes: Option<Vec<u8>> = if let Some(ref srows) = opts.sparse_row_indices {
+        if opts.file_kind != FILE_KIND_SIDECAR_CHUNK {
+            return Err(Ldv2Error::InvalidArgument(
+                "sparse_row_indices requires FILE_KIND_SIDECAR_CHUNK".into(),
+            ));
+        }
+        let prov = opts.sidecar_provenance.as_ref().ok_or_else(|| {
+            Ldv2Error::InvalidArgument("sparse_row_indices requires sidecar_provenance".into())
+        })?;
+        if srows.len() != num_rows as usize {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "sparse_row_indices len {} != num_rows {num_rows}",
+                srows.len()
+            )));
+        }
+        let mut bm = roaring::RoaringBitmap::new();
+        let mut prev: Option<u32> = None;
+        for &r in srows {
+            if r >= prov.base_num_rows {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "sparse_row_indices entry {r} >= base_num_rows {}",
+                    prov.base_num_rows
+                )));
+            }
+            if let Some(p) = prev {
+                if r <= p {
+                    return Err(Ldv2Error::InvalidArgument(
+                        "sparse_row_indices must be strictly ascending and unique".into(),
+                    ));
+                }
+            }
+            prev = Some(r);
+            bm.insert(r);
+        }
+        let mut buf = Vec::with_capacity(bm.serialized_size());
+        bm.serialize_into(&mut buf)
+            .map_err(|e| Ldv2Error::Io(format!("RoaringBitmap serialize failed: {e}")))?;
+        Some(buf)
+    } else {
+        None
+    };
     if opts.user_metadata.len() > MAX_USER_METADATA_COUNT as usize {
         return Err(Ldv2Error::InvalidArgument(
             "user_metadata exceeds 4096 entries".into(),
@@ -1589,6 +1638,9 @@ pub fn write_chunk_to_vec(
     if any_stripe_crcs {
         header_flags |= FLAG_HAS_STRIPE_CRCS;
     }
+    if sparse_row_map_bytes.is_some() {
+        header_flags |= FLAG_SPARSE_PATCH;
+    }
 
     let mut header = FileHeader {
         magic: FILE_HEADER_MAGIC,
@@ -1689,6 +1741,9 @@ pub fn write_chunk_to_vec(
     if let Some(bt) = &opts.blob_ref_tables {
         tlvs.push((TLV_BLOB_REF_TABLES, TLV_FLAG_REQUIRED, bt.encode()?));
     }
+    if let Some(smap) = sparse_row_map_bytes {
+        tlvs.push((TLV_SPARSE_ROW_MAP, TLV_FLAG_REQUIRED, smap));
+    }
     for extra in &opts.extra_tlvs {
         tlvs.push(extra.clone());
     }
@@ -1785,6 +1840,7 @@ pub fn write_chunk_to_vec(
         groups: group_descs,
         columns: col_descs,
         shape_table,
+        sidecar_base_num_rows: opts.sidecar_provenance.as_ref().map(|p| p.base_num_rows),
     })
 }
 

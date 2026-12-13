@@ -1,0 +1,2511 @@
+# Copyright The Lightning AI team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Native Rust CRUD fast-path orchestration (Sparse/Dense Overlays, Deletion Vectors, Compaction, Transactions)."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from litdata import _litdata_rs as rs
+from litdata.ldv2._helpers import (
+    _ZERO_HASH,
+    _ZERO_HASH_HEX,
+    _hex_to_uuid_list,
+    _merge_group_layouts_json,
+    _uuid_list_to_hex,
+)
+from litdata.ldv2.leases import WriterLease
+from litdata.ldv2.types import (
+    COL_RES_FLAG_FALLBACK_TO_BASE,
+    COL_SCHEMA_FLAG_HAS_DEFAULT,
+    COL_SCHEMA_FLAG_NULLABLE,
+    COL_SCHEMA_FLAG_TOMBSTONED,
+    TYPE_BF16,
+    TYPE_BINARY,
+    TYPE_BOOL,
+    TYPE_F16,
+    TYPE_F32,
+    TYPE_F64,
+    TYPE_FIXED_TENSOR,
+    TYPE_I8,
+    TYPE_I16,
+    TYPE_I32,
+    TYPE_I64,
+    TYPE_U8,
+    TYPE_U16,
+    TYPE_U32,
+    TYPE_U64,
+    TYPE_UTF8,
+    ColumnExpr,
+    col,
+    decode_default_value_bytes,
+    try_compile_pred_to_rust,
+)
+
+if TYPE_CHECKING:
+    from litdata.ldv2.branch import Branch
+    from litdata.ldv2.snapshot import Snapshot
+
+_INT_BOUNDS: dict[int, tuple[int, int, str]] = {
+    TYPE_I8: (-128, 127, "I64"),
+    TYPE_I16: (-32768, 32767, "I64"),
+    TYPE_I32: (-(1 << 31), (1 << 31) - 1, "I64"),
+    TYPE_I64: (-(1 << 63), (1 << 63) - 1, "I64"),
+    TYPE_U8: (0, 255, "U64"),
+    TYPE_U16: (0, 65535, "U64"),
+    TYPE_U32: (0, (1 << 32) - 1, "U64"),
+    TYPE_U64: (0, (1 << 64) - 1, "U64"),
+}
+_FLOAT_TYPES = frozenset({TYPE_F16, TYPE_BF16, TYPE_F32, TYPE_F64})
+_ELEM_DTYPE_TO_NP: dict[int, np.dtype[Any]] = {
+    TYPE_BOOL: np.dtype(np.bool_),
+    TYPE_I8: np.dtype(np.int8),
+    TYPE_I16: np.dtype(np.int16),
+    TYPE_I32: np.dtype(np.int32),
+    TYPE_I64: np.dtype(np.int64),
+    TYPE_U8: np.dtype(np.uint8),
+    TYPE_U16: np.dtype(np.uint16),
+    TYPE_U32: np.dtype(np.uint32),
+    TYPE_U64: np.dtype(np.uint64),
+    TYPE_F16: np.dtype(np.float16),
+    TYPE_F32: np.dtype(np.float32),
+    TYPE_F64: np.dtype(np.float64),
+}
+
+
+def overlay_layer_name(cmeta: dict[str, Any]) -> str:
+    """Deterministic per-column overlay layer name (valid under `validate_ref_name`)."""
+    return f"overlay-{_uuid_list_to_hex(cmeta['column_uuid'])[:12]}"
+
+
+def is_base_overlay_layer(
+    layer: dict[str, Any],
+    active_cols: dict[str, dict[str, Any]],
+    res_map: dict[int, dict[str, Any]],
+) -> bool:
+    """True if `layer` is an internal per-column overlay layer falling back to base layer 0."""
+    lid = int(layer["layer_id"])
+    lname = str(layer.get("layer_name", ""))
+    if not lname.startswith("overlay-"):
+        return False
+    layer_cols = [
+        res_map[int(c["logical_column_id"])]
+        for c in active_cols.values()
+        if int(res_map[int(c["logical_column_id"])]["layer_id"]) == lid
+    ]
+    if not layer_cols:
+        return True
+    return all(
+        (int(r.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0 and int(r.get("fallback_layer_id", 0)) == 0
+        for r in layer_cols
+    )
+
+
+def encode_patch_value_for_col(cmeta: dict[str, Any], val: Any) -> dict[str, Any] | None:
+    """Encodes a patch value strictly matching `cmeta`'s existing dtype (returns `None` if widening/Python needed)."""
+    if val is None:
+        return {"kind": "Null"}
+    tid = int(cmeta["logical_type_id"])
+    if tid == TYPE_BOOL:
+        if isinstance(val, (bool, np.bool_)):
+            return {"kind": "Bool", "val": bool(val)}
+        return None
+    if tid in _INT_BOUNDS:
+        if isinstance(val, (bool, np.bool_)):
+            return None
+        if isinstance(val, (int, np.integer)):
+            iv = int(val)
+            lo, hi, kind = _INT_BOUNDS[tid]
+            if lo <= iv <= hi:
+                return {"kind": kind, "val": iv}
+        return None
+    if tid in _FLOAT_TYPES:
+        if isinstance(val, (bool, np.bool_)):
+            return None
+        if isinstance(val, (int, float, np.integer, np.floating)):
+            fv = float(val)
+            if np.isfinite(fv):
+                return {"kind": "F64", "val": fv}
+        return None
+    if tid == TYPE_UTF8:
+        if isinstance(val, str):
+            return {"kind": "Utf8", "val": val}
+        return None
+    if tid == TYPE_BINARY:
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            return {"kind": "Binary", "val": list(bytes(val))}
+        return None
+    if tid == TYPE_FIXED_TENSOR:
+        edid = int(cmeta.get("elem_dtype_id", 0))
+        expected_shape = [int(d) for d in cmeta.get("shape", [])]
+        np_dt = _ELEM_DTYPE_TO_NP.get(edid)
+        if (
+            np_dt is not None
+            and isinstance(val, np.ndarray)
+            and list(val.shape) == expected_shape
+            and val.dtype == np_dt
+        ):
+            return {"kind": "RawFixed", "val": list(np.ascontiguousarray(val).tobytes())}
+        return None
+    return None
+
+
+def col_schema_spec_for_rust(
+    cmeta: dict[str, Any],
+    flid: int,
+    *,
+    user_codecs: dict[str, tuple[int, int]] | None = None,
+) -> dict[str, Any] | None:
+    """Builds a Rust `ColSchemaSpec` dict from a manifest column schema entry."""
+    flags = int(cmeta.get("flags", 0))
+    default_val: dict[str, Any] | None = None
+    if (flags & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
+        try:
+            dv_arr = decode_default_value_bytes(cmeta, 1)
+            dv0 = dv_arr[0]
+            if isinstance(dv0, np.generic):
+                dv0 = dv0.item()
+            default_val = encode_patch_value_for_col(cmeta, dv0)
+            if default_val is None:
+                return None
+        except Exception:
+            return None
+
+    spec: dict[str, Any] = {
+        "name": str(cmeta["name"]),
+        "file_local_column_id": int(flid),
+        "logical_type_id": int(cmeta["logical_type_id"]),
+        "elem_dtype_id": int(cmeta.get("elem_dtype_id", 0)),
+        "list_depth": int(cmeta.get("list_depth", 0)),
+        "shape": [int(d) for d in cmeta.get("shape", [])],
+        "nullable": bool(flags & COL_SCHEMA_FLAG_NULLABLE),
+    }
+    if default_val is not None:
+        spec["default_val"] = default_val
+    if user_codecs and cmeta["name"] in user_codecs:
+        cid, cparam = user_codecs[cmeta["name"]]
+        spec["codec_id"] = int(cid)
+        spec["codec_param"] = int(cparam)
+    return spec
+
+
+def _del_page_rel_for_page(base_snap: Snapshot, p_idx: int) -> str | None:
+    dv = base_snap._root.get("deletion_vector")
+    if dv is None or int(dv.get("total_deleted_rows", 0)) == 0:
+        return None
+    hashes = dv.get("del_page_hashes") or []
+    if p_idx >= len(hashes):
+        return None
+    h_hex = _uuid_list_to_hex(hashes[p_idx])
+    if h_hex == _ZERO_HASH_HEX:
+        return None
+    return f"deletions/{h_hex}.ldsv"
+
+
+def col_read_source_for_chunk(
+    cname: str,
+    p_idx: int,
+    slot_idx: int,
+    base_snap: Snapshot,
+    active_cols: dict[str, dict[str, Any]],
+    res_map: dict[int, dict[str, Any]],
+    layers_by_id: dict[int, dict[str, Any]],
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+) -> dict[str, Any] | None:
+    """Resolves a Rust `ColReadSource` dict for `(cname, p_idx, slot_idx)`. Returns `None` if unsupported."""
+    cmeta = active_cols[cname]
+    res = res_map[int(cmeta["logical_column_id"])]
+    lid = int(res["layer_id"])
+    flid = int(res["file_local_column_id"])
+    if lid == 0:
+        return {"src": "Base", "file_local_column_id": flid}
+
+    layer = layers_by_id.get(lid)
+    if layer is None:
+        return {"src": "Default"}
+    ck = (lid, p_idx)
+    if ck not in sidecar_cache:
+        sidecar_cache[ck] = base_snap._load_sidecar_page(layer, p_idx)
+    slots = sidecar_cache[ck]
+    slot = slots[slot_idx] if slot_idx < len(slots) else None
+
+    has_fb = (int(res.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0
+    fb_lid = int(res.get("fallback_layer_id", 0)) if has_fb else 0
+    fb_flid = int(res.get("fallback_file_local_column_id", 0)) if has_fb else 0
+
+    if slot is not None:
+        su = slot["sidecar_uuid_hex"]
+        rel = f"sidecars/{su[:2]}/{su}.col.ld2"
+        if has_fb and fb_lid > 0 and (int(slot.get("file_flags", 0)) & 8) != 0:
+            # Sparse sidecar over another sidecar is not supported directly in Rust ColReadSource
+            return None
+        return {
+            "src": "Sidecar",
+            "layer_id": lid,
+            "rel_path": rel,
+            "file_local_column_id": flid,
+            "fallback_base_flid": fb_flid if (has_fb and fb_lid == 0) else None,
+        }
+
+    # Slot is None -> follow fallback chain
+    if has_fb:
+        if fb_lid == 0:
+            return {"src": "Base", "file_local_column_id": fb_flid}
+        fb_layer = layers_by_id.get(fb_lid)
+        if fb_layer is not None:
+            fck = (fb_lid, p_idx)
+            if fck not in sidecar_cache:
+                sidecar_cache[fck] = base_snap._load_sidecar_page(fb_layer, p_idx)
+            fslots = sidecar_cache[fck]
+            fslot = fslots[slot_idx] if slot_idx < len(fslots) else None
+            if fslot is not None:
+                fsu = fslot["sidecar_uuid_hex"]
+                return {
+                    "src": "Sidecar",
+                    "layer_id": fb_lid,
+                    "rel_path": f"sidecars/{fsu[:2]}/{fsu}.col.ld2",
+                    "file_local_column_id": fb_flid,
+                    "fallback_base_flid": None,
+                }
+    return {"src": "Default"}
+
+
+def rust_find_keys(
+    base_snap: Snapshot,
+    on: str,
+    target_keys: list[Any],
+    *,
+    active_cols: dict[str, dict[str, Any]],
+    res_map: dict[int, dict[str, Any]],
+    layers_by_id: dict[int, dict[str, Any]],
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+    max_workers: int | None = None,
+) -> list[dict[str, Any]] | None:
+    """Runs parallel Rust `ldv2_crud_find_keys` across ZoneMap-surviving chunks. Returns `None` if unsupported."""
+    from litdata.ldv2.crud import _can_prune_chunk_for_expr, _prepare_zonemap_maps
+
+    if not target_keys:
+        return []
+    key_meta = active_cols[on]
+    enc_keys: list[dict[str, Any]] = []
+    for k in target_keys:
+        ek = encode_patch_value_for_col(key_meta, k)
+        if ek is None:
+            return None
+        enc_keys.append(ek)
+
+    key_flid = int(res_map[int(key_meta["logical_column_id"])]["file_local_column_id"])
+    key_spec = col_schema_spec_for_rust(key_meta, key_flid)
+    if key_spec is None:
+        return None
+
+    expr = col(on).isin(target_keys)
+    flid_to_base, sc_flid_to_name, ref_sc_layers = _prepare_zonemap_maps(active_cols, res_map, {on})
+    num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+
+    tasks: list[dict[str, Any]] = []
+    for p_idx in range(num_pages):
+        del_rel = _del_page_rel_for_page(base_snap, p_idx)
+        for slot_idx, ent in enumerate(base_snap._load_base_page(p_idx)):
+            nrows = int(ent["num_rows"])
+            if nrows == 0:
+                continue
+            if _can_prune_chunk_for_expr(
+                expr,
+                p_idx,
+                slot_idx,
+                ent,
+                base_snap,
+                active_cols,
+                res_map,
+                layers_by_id,
+                flid_to_base,
+                sc_flid_to_name,
+                ref_sc_layers,
+                {on},
+                sidecar_cache,
+            ):
+                continue
+            ksrc = col_read_source_for_chunk(
+                on, p_idx, slot_idx, base_snap, active_cols, res_map, layers_by_id, sidecar_cache
+            )
+            if ksrc is None:
+                return None
+            cu = ent["chunk_uuid_hex"]
+            tasks.append(
+                {
+                    "page_idx": p_idx,
+                    "slot_idx": slot_idx,
+                    "base_rel": f"chunks/{cu[:2]}/{cu}.ld2",
+                    "base_uuid_hex": cu,
+                    "num_rows": nrows,
+                    "del_page_rel": del_rel,
+                    "key_source": ksrc,
+                }
+            )
+
+    if not tasks:
+        return []
+
+    plan = {
+        "chunks": tasks,
+        "key_spec": key_spec,
+        "target_keys": enc_keys,
+        "max_workers": max_workers,
+    }
+    repo = base_snap._repo
+    res_json = rs.ldv2_crud_find_keys(
+        repo._get_store(),
+        json.dumps(plan),
+        repo._dek_map,
+        repo._require_encryption,
+    )
+    return json.loads(res_json)
+
+
+def _apply_overlay_update_to_root(
+    base_snap: Snapshot,
+    new_root: dict[str, Any],
+    *,
+    modified_cols: list[str],
+    candidate_chunks: list[tuple[int, int, dict[str, Any]]],
+    global_ops: list[dict[str, Any]],
+    chunk_sparse_ops: dict[tuple[int, int], list[dict[str, Any]]],
+    pred_cols: set[str],
+    null_written_cols: set[str],
+    user_codecs: dict[str, tuple[int, int]] | None,
+    enc_key_id: int | None,
+    max_workers: int | None,
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+    new_ca_keys: list[str],
+) -> int | None:
+    """Executes `rs.ldv2_crud_overlay_update` and mutates `new_root` in-place.
+
+    Returns:
+      - `None` if any modified column cannot use Rust overlay (caller should fall back).
+      - `int` total rows updated (0 means no changes were made to `new_root`).
+    """
+    from litdata.ldv2.crud import _build_column_layout, _encode_and_put_sidecar_page
+
+    active_cols, res_map, layers_by_id, base_col_ids, sidecar_col_ids_by_layer, col_layer = _build_column_layout(
+        base_snap
+    )
+    num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+
+    # Validate every modified column is eligible for per-column overlay or single-col sidecar update
+    col_target_plan: dict[str, tuple[str, int | None, bool, int | None, int]] = {}
+    # col -> (target_layer_name, existing_layer_id_or_None, force_dense, fallback_base_flid, target_flid)
+    for cname in modified_cols:
+        if cname not in active_cols:
+            raise KeyError(f"Column {cname!r} not found in snapshot {base_snap.id!r}")
+        cmeta = active_cols[cname]
+        res = res_map[int(cmeta["logical_column_id"])]
+        lid = int(res["layer_id"])
+        flid = int(res["file_local_column_id"])
+        if lid == 0:
+            col_target_plan[cname] = (overlay_layer_name(cmeta), None, False, flid, 0)
+        else:
+            layer_cols = sidecar_col_ids_by_layer.get(lid, {})
+            if len(layer_cols) > 1:
+                return None  # Multi-column sidecar layer -> Python CoW sidecar rewrite
+            has_fb = (int(res.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0
+            fb_lid = int(res.get("fallback_layer_id", 0)) if has_fb else 0
+            fb_flid = int(res.get("fallback_file_local_column_id", 0)) if has_fb else 0
+            if has_fb and fb_lid > 0:
+                return None
+            force_dense = not (has_fb and fb_lid == 0)
+            col_target_plan[cname] = (
+                str(layers_by_id[lid]["layer_name"]),
+                lid,
+                force_dense,
+                fb_flid if (has_fb and fb_lid == 0) else None,
+                flid,
+            )
+
+    # Build ColSchemaSpecs for predicate cols and modified cols
+    col_specs: dict[str, dict[str, Any]] = {}
+    for pc in pred_cols:
+        cmeta = active_cols[pc]
+        r = res_map[int(cmeta["logical_column_id"])]
+        sp = col_schema_spec_for_rust(cmeta, int(r["file_local_column_id"]), user_codecs=user_codecs)
+        if sp is None:
+            return None
+        col_specs[pc] = sp
+
+    target_specs: dict[str, dict[str, Any]] = {}
+    for cname in modified_cols:
+        _, _, _, _, target_flid = col_target_plan[cname]
+        sp = col_schema_spec_for_rust(active_cols[cname], target_flid, user_codecs=user_codecs)
+        if sp is None:
+            return None
+        if cname in null_written_cols:
+            sp["nullable"] = True
+        target_specs[cname] = sp
+
+    needed_read_cols = set(pred_cols) | set(modified_cols)
+    # Build per-chunk Rust tasks
+    chunk_tasks: list[dict[str, Any]] = []
+    for p_idx, slot_idx, ent in candidate_chunks:
+        nrows = int(ent["num_rows"])
+        if nrows == 0:
+            continue
+        cu = ent["chunk_uuid_hex"]
+        del_rel = _del_page_rel_for_page(base_snap, p_idx)
+        col_sources: dict[str, dict[str, Any]] = {}
+        for rc in needed_read_cols:
+            src = col_read_source_for_chunk(
+                rc, p_idx, slot_idx, base_snap, active_cols, res_map, layers_by_id, sidecar_cache
+            )
+            if src is None:
+                return None
+            col_sources[rc] = src
+
+        targets: list[dict[str, Any]] = []
+        for cname in modified_cols:
+            _, existing_lid, force_dense, fb_base_flid, target_flid = col_target_plan[cname]
+            existing_ov_rel: str | None = None
+            existing_ov_flid: int | None = None
+            if existing_lid is not None:
+                ck = (existing_lid, p_idx)
+                if ck not in sidecar_cache:
+                    sidecar_cache[ck] = base_snap._load_sidecar_page(layers_by_id[existing_lid], p_idx)
+                slots = sidecar_cache[ck]
+                slot = slots[slot_idx] if slot_idx < len(slots) else None
+                if slot is not None:
+                    su = slot["sidecar_uuid_hex"]
+                    existing_ov_rel = f"sidecars/{su[:2]}/{su}.col.ld2"
+                    existing_ov_flid = target_flid
+            targets.append(
+                {
+                    "spec": target_specs[cname],
+                    "existing_overlay_rel": existing_ov_rel,
+                    "existing_overlay_flid": existing_ov_flid,
+                    "fallback_base_flid": fb_base_flid,
+                    "force_dense": force_dense,
+                }
+            )
+
+        chunk_tasks.append(
+            {
+                "page_idx": p_idx,
+                "slot_idx": slot_idx,
+                "base_rel": f"chunks/{cu[:2]}/{cu}.ld2",
+                "base_uuid_hex": cu,
+                "base_schema_fp": int(ent["schema_fingerprint"]),
+                "num_rows": nrows,
+                "del_page_rel": del_rel,
+                "col_sources": col_sources,
+                "targets": targets,
+                "chunk_sparse_ops": chunk_sparse_ops.get((p_idx, slot_idx), []),
+            }
+        )
+
+    if not chunk_tasks:
+        return 0
+
+    repo = base_snap._repo
+    base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
+    plan = {
+        "chunks": chunk_tasks,
+        "ops": global_ops,
+        "col_specs": col_specs,
+        "base_snap_hash_hex": base_snap_hash_hex,
+        "key_id": enc_key_id,
+        "max_workers": max_workers,
+    }
+    res = json.loads(
+        rs.ldv2_crud_overlay_update(
+            repo._get_store(),
+            json.dumps(plan),
+            repo._dek_map,
+            repo._require_encryption,
+        )
+    )
+    total_updated = int(res["total_rows_updated"])
+    if total_updated == 0:
+        return 0
+
+    # Group written sidecar slots by (col_name, page_idx) -> {slot_idx: sidecar_entry}
+    outcomes_by_col_page: dict[str, dict[int, dict[int, dict[str, Any]]]] = {}
+    all_new_entries: list[dict[str, Any]] = []
+    for co in res["chunk_outcomes"]:
+        p_idx = int(co["page_idx"])
+        slot_idx = int(co["slot_idx"])
+        for col_out in co["col_outcomes"]:
+            cn = str(col_out["col_name"])
+            se = col_out["sidecar_entry"]
+            outcomes_by_col_page.setdefault(cn, {}).setdefault(p_idx, {})[slot_idx] = se
+            all_new_entries.append(se)
+
+    store = repo._get_store()
+    root_layers = new_root.setdefault("sidecar_layers", [])
+    existing_layer_by_id = {int(layer["layer_id"]): layer for layer in root_layers}
+    max_lid = max((int(layer["layer_id"]) for layer in root_layers), default=0)
+    res_by_lcid = {int(r["logical_column_id"]): r for r in new_root["resolution"]}
+    cols_by_name = {
+        c["name"]: c for c in new_root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+    }
+
+    sidecar_bytes_delta = 0
+    for cname, page_map in outcomes_by_col_page.items():
+        layer_name, existing_lid, _force_dense, fb_base_flid, target_flid = col_target_plan[cname]
+        if existing_lid is None:
+            max_lid += 1
+            target_lid = max_lid
+            target_layer_doc: dict[str, Any] = {
+                "layer_id": target_lid,
+                "layer_name": layer_name,
+                "base_snapshot_id": base_snap.id,
+                "sidecar_page_hashes": [_ZERO_HASH] * num_pages,
+                "total_bytes": 0,
+            }
+            root_layers.append(target_layer_doc)
+            existing_layer_by_id[target_lid] = target_layer_doc
+            lcid = int(active_cols[cname]["logical_column_id"])
+            res_doc = res_by_lcid[lcid]
+            res_doc["layer_id"] = target_lid
+            res_doc["file_local_column_id"] = target_flid
+            res_doc["flags"] = int(res_doc.get("flags", 0)) | COL_RES_FLAG_FALLBACK_TO_BASE
+            res_doc["fallback_layer_id"] = 0
+            res_doc["fallback_file_local_column_id"] = int(fb_base_flid or 0)
+        else:
+            target_lid = existing_lid
+            target_layer_doc = existing_layer_by_id[target_lid]
+
+        if cname in null_written_cols and cname in cols_by_name:
+            cols_by_name[cname]["flags"] = int(cols_by_name[cname]["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+
+        for p_idx, slot_updates in page_map.items():
+            page_entries = base_snap._load_base_page(p_idx)
+            new_slots: list[dict[str, Any] | None]
+            if existing_lid is not None:
+                ck = (existing_lid, p_idx)
+                if ck not in sidecar_cache:
+                    sidecar_cache[ck] = base_snap._load_sidecar_page(layers_by_id[existing_lid], p_idx)
+                old_slots = sidecar_cache[ck]
+                new_slots = [dict(s) if s is not None else None for s in old_slots]
+                if len(new_slots) < len(page_entries):
+                    new_slots.extend([None] * (len(page_entries) - len(new_slots)))
+            else:
+                new_slots = [None] * len(page_entries)
+
+            layer_delta = 0
+            for s_idx, new_se in slot_updates.items():
+                old_se = new_slots[s_idx]
+                old_b = int(old_se.get("chunk_bytes", 0)) if old_se is not None else 0
+                new_b = int(new_se.get("chunk_bytes", 0))
+                layer_delta += new_b - old_b
+                new_slots[s_idx] = new_se
+
+            sidecar_bytes_delta += layer_delta
+            target_layer_doc["total_bytes"] = max(0, int(target_layer_doc.get("total_bytes", 0)) + layer_delta)
+            target_layer_doc["sidecar_page_hashes"][p_idx] = _encode_and_put_sidecar_page(
+                store, layer_name, new_slots, new_ca_keys
+            )
+
+    new_root["meta"]["total_sidecar_bytes"] = max(
+        0, int(new_root["meta"].get("total_sidecar_bytes", 0)) + sidecar_bytes_delta
+    )
+    if all_new_entries:
+        new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
+            new_root["schema"].get("group_layouts_json", "{}"), all_new_entries
+        )
+    return total_updated
+
+
+def _apply_delete_dv_to_root(
+    base_snap: Snapshot,
+    new_root: dict[str, Any],
+    *,
+    candidate_chunks: list[tuple[int, int, dict[str, Any]]],
+    explicit_rows_by_chunk: dict[tuple[int, int], list[int]],
+    rust_pred: dict[str, Any] | None,
+    pred_cols: set[str],
+    max_workers: int | None,
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+    new_ca_keys: list[str],
+) -> int | None:
+    """Executes `rs.ldv2_crud_delete_dv` and updates `new_root["deletion_vector"]` & selection views in-place."""
+    from litdata.ldv2.crud import _build_column_layout
+
+    active_cols, res_map, layers_by_id, _, _, _ = _build_column_layout(base_snap)
+    num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+
+    col_specs: dict[str, dict[str, Any]] = {}
+    for pc in pred_cols:
+        cmeta = active_cols[pc]
+        r = res_map[int(cmeta["logical_column_id"])]
+        sp = col_schema_spec_for_rust(cmeta, int(r["file_local_column_id"]))
+        if sp is None:
+            return None
+        col_specs[pc] = sp
+
+    chunk_tasks: list[dict[str, Any]] = []
+    candidate_pages: set[int] = set()
+    for p_idx, slot_idx, ent in candidate_chunks:
+        nrows = int(ent["num_rows"])
+        if nrows == 0:
+            continue
+        col_sources: dict[str, dict[str, Any]] = {}
+        for pc in pred_cols:
+            src = col_read_source_for_chunk(
+                pc, p_idx, slot_idx, base_snap, active_cols, res_map, layers_by_id, sidecar_cache
+            )
+            if src is None:
+                return None
+            col_sources[pc] = src
+        cu = ent["chunk_uuid_hex"]
+        candidate_pages.add(p_idx)
+        chunk_tasks.append(
+            {
+                "page_idx": p_idx,
+                "slot_idx": slot_idx,
+                "base_rel": f"chunks/{cu[:2]}/{cu}.ld2",
+                "base_uuid_hex": cu,
+                "num_rows": nrows,
+                "col_sources": col_sources,
+                "explicit_local_rows": [int(r) for r in explicit_rows_by_chunk.get((p_idx, slot_idx), [])],
+            }
+        )
+
+    if not chunk_tasks:
+        return 0
+
+    existing_del_pages: dict[int, str] = {}
+    for p_idx in candidate_pages:
+        drel = _del_page_rel_for_page(base_snap, p_idx)
+        if drel is not None:
+            existing_del_pages[p_idx] = drel
+
+    view_pages: list[dict[str, Any]] = []
+    for v_doc in base_snap._root.get("selection_views", []):
+        vname = str(v_doc["view_name"])
+        vhashes = v_doc.get("view_page_hashes") or []
+        for p_idx in sorted(candidate_pages):
+            if p_idx < len(vhashes):
+                vh_hex = _uuid_list_to_hex(vhashes[p_idx])
+                if vh_hex != _ZERO_HASH_HEX:
+                    view_pages.append(
+                        {
+                            "view_name": vname,
+                            "page_idx": p_idx,
+                            "old_view_page_rel": f"selections/{vname}/{vh_hex}.lds",
+                        }
+                    )
+
+    plan = {
+        "chunks": chunk_tasks,
+        "pred": rust_pred,
+        "col_specs": col_specs,
+        "existing_del_pages": existing_del_pages,
+        "view_pages": view_pages,
+        "max_workers": max_workers,
+    }
+    repo = base_snap._repo
+    res = json.loads(
+        rs.ldv2_crud_delete_dv(
+            repo._get_store(),
+            json.dumps(plan),
+            repo._dek_map,
+            repo._require_encryption,
+        )
+    )
+    newly_deleted = int(res["total_newly_deleted"])
+    if newly_deleted == 0:
+        return 0
+
+    old_dv = new_root.get("deletion_vector")
+    if old_dv is not None:
+        del_hashes = list(old_dv["del_page_hashes"])
+        old_del_prefix = [int(x) for x in old_dv["del_page_row_prefix"]]
+        page_del_counts = [old_del_prefix[i + 1] - old_del_prefix[i] for i in range(num_pages)]
+    else:
+        del_hashes = [_ZERO_HASH] * num_pages
+        page_del_counts = [0] * num_pages
+
+    for po in res["page_outcomes"]:
+        p_idx = int(po["page_idx"])
+        h_hex = str(po["new_del_page_hash_hex"])
+        del_hashes[p_idx] = _hex_to_uuid_list(h_hex)
+        page_del_counts[p_idx] = int(po["page_total_deleted"])
+        new_ca_keys.append(f"deletions/{h_hex}.ldsv")
+
+    new_del_prefix = [0]
+    for c in page_del_counts:
+        new_del_prefix.append(new_del_prefix[-1] + c)
+    total_del = new_del_prefix[-1]
+
+    new_root["deletion_vector"] = {
+        "total_deleted_rows": total_del,
+        "del_page_hashes": del_hashes,
+        "del_page_row_prefix": new_del_prefix,
+    }
+    physical_rows = int(new_root["base_pages"]["page_row_prefix"][-1])
+    new_root["meta"]["total_rows"] = physical_rows - total_del
+
+    # Apply Rust-computed view updates
+    if res.get("view_updates"):
+        v_by_name = {str(v["view_name"]): v for v in new_root.get("selection_views", [])}
+        updates_by_view: dict[str, dict[int, dict[str, Any]]] = {}
+        for vu in res["view_updates"]:
+            updates_by_view.setdefault(str(vu["view_name"]), {})[int(vu["page_idx"])] = vu
+        for vname, pmap in updates_by_view.items():
+            v_doc = v_by_name.get(vname)
+            if v_doc is None:
+                continue
+            old_rp = [int(x) for x in (v_doc.get("view_page_row_prefix") or [])]
+            has_rp = len(old_rp) == num_pages + 1
+            old_wp = [float(x) for x in (v_doc.get("view_page_weight_prefix") or [])]
+            has_wp = len(old_wp) == num_pages + 1
+            rp_deltas = [old_rp[i + 1] - old_rp[i] for i in range(num_pages)] if has_rp else [0] * num_pages
+            wp_deltas = [old_wp[i + 1] - old_wp[i] for i in range(num_pages)] if has_wp else [0.0] * num_pages
+
+            for p_idx, vu in pmap.items():
+                nh = str(vu["new_page_hash_hex"])
+                if nh == _ZERO_HASH_HEX:
+                    v_doc["view_page_hashes"][p_idx] = _ZERO_HASH
+                else:
+                    v_doc["view_page_hashes"][p_idx] = _hex_to_uuid_list(nh)
+                    new_ca_keys.append(f"selections/{vname}/{nh}.lds")
+                rp_deltas[p_idx] = int(vu["page_selected_rows"])
+                wp_deltas[p_idx] = float(vu["page_weight_sum"])
+
+            if has_rp:
+                nrp = [0]
+                for d in rp_deltas:
+                    nrp.append(nrp[-1] + d)
+                v_doc["view_page_row_prefix"] = nrp
+                v_doc["total_selected_rows"] = nrp[-1]
+            else:
+                v_doc["total_selected_rows"] = max(
+                    0,
+                    int(v_doc.get("total_selected_rows", 0)) - sum(0 for _ in ()),
+                )
+            if has_wp:
+                nwp = [0.0]
+                for d in wp_deltas:
+                    nwp.append(nwp[-1] + d)
+                v_doc["view_page_weight_prefix"] = nwp
+
+    return newly_deleted
+
+
+def _plan_overlay_update_inputs(
+    base_snap: Snapshot,
+    updates: Any,
+    *,
+    where: ColumnExpr | Any | None,
+    on: str | None,
+    max_workers: int | None,
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+) -> (
+    tuple[
+        list[str],
+        list[tuple[int, int, dict[str, Any]]],
+        list[dict[str, Any]],
+        dict[tuple[int, int], list[dict[str, Any]]],
+        set[str],
+        set[str],
+    ]
+    | None
+):
+    """Attempts to compile a `branch.update(...)` call into Rust `OverlayUpdatePlan` inputs.
+
+    Returns `None` if Python fallback is needed (callables, unsupported dtypes, schema widening).
+    """
+    from litdata.ldv2.crud import (
+        _build_column_layout,
+        _can_prune_chunk_for_expr,
+        _locate_global_indices,
+        _prepare_zonemap_maps,
+    )
+
+    if callable(updates) or (where is not None and not isinstance(where, ColumnExpr)):
+        return None
+
+    active_cols, res_map, layers_by_id, _, _, _ = _build_column_layout(base_snap)
+    num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+
+    modified_cols_set: set[str] = set()
+    null_written_cols: set[str] = set()
+
+    if on is not None:
+        if on not in active_cols:
+            raise KeyError(f"Key column {on!r} not found in snapshot {base_snap.id!r}")
+        key_to_patch: dict[Any, dict[str, Any]] = {}
+        if isinstance(updates, Mapping):
+            for k, patch in updates.items():
+                if not isinstance(patch, Mapping):
+                    raise TypeError(f"Update value for key {k!r} must be a dict of column updates")
+                if patch:
+                    key_to_patch[k] = dict(patch)
+        else:
+            for rec in updates:
+                if not isinstance(rec, Mapping) or on not in rec:
+                    raise KeyError(f"Each record in `update(..., on={on!r})` must contain key column {on!r}")
+                k = rec[on]
+                patch = {ck: cv for ck, cv in rec.items() if ck != on}
+                if patch:
+                    key_to_patch[k] = patch
+        if not key_to_patch:
+            return ([], [], [], {}, set(), set())
+
+        keys_list = list(key_to_patch.keys())
+        # Pre-encode patches
+        enc_patches_by_tidx: list[dict[str, dict[str, Any]]] = []
+        for k in keys_list:
+            ep: dict[str, dict[str, Any]] = {}
+            for cname, val in key_to_patch[k].items():
+                if cname not in active_cols:
+                    raise KeyError(f"Column {cname!r} not found in snapshot {base_snap.id!r}")
+                ev = encode_patch_value_for_col(active_cols[cname], val)
+                if ev is None:
+                    return None
+                if ev["kind"] == "Null":
+                    null_written_cols.add(cname)
+                ep[cname] = ev
+                modified_cols_set.add(cname)
+            enc_patches_by_tidx.append(ep)
+
+        hits = rust_find_keys(
+            base_snap,
+            on,
+            keys_list,
+            active_cols=active_cols,
+            res_map=res_map,
+            layers_by_id=layers_by_id,
+            sidecar_cache=sidecar_cache,
+            max_workers=max_workers,
+        )
+        if hits is None:
+            return None
+        if not hits:
+            return ([], [], [], {}, set(), set())
+
+        chunk_patches_by_col: dict[tuple[int, int], dict[str, list[tuple[int, dict[str, Any]]]]] = {}
+        for h in hits:
+            ck = (int(h["page_idx"]), int(h["slot_idx"]))
+            lr = int(h["local_row"])
+            ep = enc_patches_by_tidx[int(h["target_idx"])]
+            for cname, ev in ep.items():
+                chunk_patches_by_col.setdefault(ck, {}).setdefault(cname, []).append((lr, ev))
+
+        candidate_chunks: list[tuple[int, int, dict[str, Any]]] = []
+        chunk_sparse_ops: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        for (p_idx, slot_idx), pbc in sorted(chunk_patches_by_col.items()):
+            ent = base_snap._load_base_page(p_idx)[slot_idx]
+            candidate_chunks.append((p_idx, slot_idx, ent))
+            chunk_sparse_ops[(p_idx, slot_idx)] = [{"op": "UpdateSparse", "patches_by_col": pbc}]
+        return (sorted(modified_cols_set), candidate_chunks, [], chunk_sparse_ops, set(), null_written_cols)
+
+    if (
+        where is None
+        and isinstance(updates, Mapping)
+        and updates
+        and all(isinstance(k, (int, np.integer)) and not isinstance(k, bool) for k in updates)
+    ):
+        idx_map: dict[int, dict[str, dict[str, Any]]] = {}
+        total_rows = base_snap.total_rows
+        for raw_idx, patch in updates.items():
+            if not isinstance(patch, Mapping):
+                raise TypeError(f"Update value for index {raw_idx!r} must be a dict of column updates")
+            g_idx = int(raw_idx)
+            if g_idx < 0:
+                g_idx += total_rows
+            if g_idx < 0 or g_idx >= total_rows:
+                raise IndexError(f"Row index {raw_idx} out of range for dataset with {total_rows} rows")
+            if not patch:
+                continue
+            ep = {}
+            for cname, val in patch.items():
+                if cname not in active_cols:
+                    raise KeyError(f"Column {cname!r} not found in snapshot {base_snap.id!r}")
+                ev = encode_patch_value_for_col(active_cols[cname], val)
+                if ev is None:
+                    return None
+                if ev["kind"] == "Null":
+                    null_written_cols.add(cname)
+                ep[cname] = ev
+                modified_cols_set.add(cname)
+            idx_map[g_idx] = ep
+
+        if not idx_map:
+            return ([], [], [], {}, set(), set())
+
+        located = _locate_global_indices(base_snap, idx_map.keys())
+        candidate_chunks = []
+        chunk_sparse_ops = {}
+        for (p_idx, slot_idx), pairs in sorted(located.items()):
+            ent = base_snap._load_base_page(p_idx)[slot_idx]
+            idx_pbc: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+            for local_i, g_idx in pairs:
+                for cname, ev in idx_map[g_idx].items():
+                    idx_pbc.setdefault(cname, []).append((int(local_i), ev))
+            candidate_chunks.append((p_idx, slot_idx, ent))
+            chunk_sparse_ops[(p_idx, slot_idx)] = [{"op": "UpdateSparse", "patches_by_col": idx_pbc}]
+        return (sorted(modified_cols_set), candidate_chunks, [], chunk_sparse_ops, set(), null_written_cols)
+
+    # Broadcast patch dict with optional ColumnExpr `where=`
+    if not isinstance(updates, Mapping):
+        return None
+    if not updates:
+        return ([], [], [], {}, set(), set())
+
+    enc_broadcast: dict[str, dict[str, Any]] = {}
+    for cname, val in updates.items():
+        if cname not in active_cols:
+            raise KeyError(f"Column {cname!r} not found in snapshot {base_snap.id!r}")
+        ev = encode_patch_value_for_col(active_cols[cname], val)
+        if ev is None:
+            return None
+        if ev["kind"] == "Null":
+            null_written_cols.add(cname)
+        enc_broadcast[cname] = ev
+        modified_cols_set.add(cname)
+
+    if where is None:
+        rust_pred: dict[str, Any] = {"op": "AlwaysTrue"}
+        where_cols: set[str] = set()
+    else:
+        assert isinstance(where, ColumnExpr)
+        where_cols = where.referenced_columns()
+        missing_wc = where_cols - set(active_cols.keys())
+        if missing_wc:
+            raise KeyError(f"Column(s) {sorted(missing_wc)!r} not found in snapshot {base_snap.id!r}")
+        compiled = try_compile_pred_to_rust(where)
+        if compiled is None:
+            return None
+        rust_pred = compiled
+
+    flid_to_base, sc_flid_to_name, ref_sc_layers = _prepare_zonemap_maps(active_cols, res_map, where_cols)
+    candidate_chunks = []
+    for p_idx in range(num_pages):
+        for slot_idx, ent in enumerate(base_snap._load_base_page(p_idx)):
+            if int(ent["num_rows"]) == 0:
+                continue
+            if isinstance(where, ColumnExpr) and _can_prune_chunk_for_expr(
+                where,
+                p_idx,
+                slot_idx,
+                ent,
+                base_snap,
+                active_cols,
+                res_map,
+                layers_by_id,
+                flid_to_base,
+                sc_flid_to_name,
+                ref_sc_layers,
+                where_cols,
+                sidecar_cache,
+            ):
+                continue
+            candidate_chunks.append((p_idx, slot_idx, ent))
+
+    global_ops = [{"op": "UpdateBroadcast", "pred": rust_pred, "patches": enc_broadcast}]
+    return (sorted(modified_cols_set), candidate_chunks, global_ops, {}, where_cols, null_written_cols)
+
+
+def try_rust_overlay_update(
+    branch: Branch,
+    updates: Any,
+    *,
+    where: ColumnExpr | Any | None = None,
+    on: str | None = None,
+    codecs: dict[str, tuple[int, int]] | None = None,
+    max_workers: int | None = None,
+    message: str = "",
+    author: str = "",
+    metadata: dict[str, str] | None = None,
+    key_id: int | None = None,
+) -> Snapshot | None:
+    """Fast-path native Rust sparse/dense column overlay update. Returns `None` to fall back to Python."""
+    repo = branch._repo
+    ref_doc, ref_meta = branch.head_ref()
+    base_snap = repo.snapshot(ref_doc["snapshot_id"])
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+
+    planned = _plan_overlay_update_inputs(
+        base_snap,
+        updates,
+        where=where,
+        on=on,
+        max_workers=max_workers,
+        sidecar_cache=sidecar_cache,
+    )
+    if planned is None:
+        return None
+    modified_cols, candidate_chunks, global_ops, chunk_sparse_ops, pred_cols, null_written_cols = planned
+    if not modified_cols or not candidate_chunks:
+        return base_snap
+
+    enc_key_id = key_id if key_id is not None else repo._default_key_id
+    tx_id = uuid.uuid4().hex
+    with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+        new_root = json.loads(json.dumps(base_snap._root))
+        new_ca_keys: list[str] = []
+        total_updated = _apply_overlay_update_to_root(
+            base_snap,
+            new_root,
+            modified_cols=modified_cols,
+            candidate_chunks=candidate_chunks,
+            global_ops=global_ops,
+            chunk_sparse_ops=chunk_sparse_ops,
+            pred_cols=pred_cols,
+            null_written_cols=null_written_cols,
+            user_codecs=codecs,
+            enc_key_id=enc_key_id,
+            max_workers=max_workers,
+            sidecar_cache=sidecar_cache,
+            new_ca_keys=new_ca_keys,
+        )
+        if total_updated is None:
+            return None
+        if total_updated == 0:
+            return base_snap
+
+        return repo._commit_new_snapshot(
+            branch_name=branch.name,
+            parent_ref_doc=ref_doc,
+            parent_ref_meta=ref_meta,
+            new_root=new_root,
+            tx_id=tx_id,
+            lease=lease,
+            newly_written_ca_keys=new_ca_keys,
+            message=message or f"Update {total_updated} row(s)",
+            author=author,
+            metadata=metadata,
+            key_id=enc_key_id,
+        )
+
+
+def _plan_delete_dv_inputs(
+    base_snap: Snapshot,
+    *,
+    indices: Iterable[int] | None,
+    where: ColumnExpr | Any | None,
+    on: str | None,
+    keys: Iterable[Any] | None,
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+) -> (
+    tuple[
+        list[tuple[int, int, dict[str, Any]]],
+        dict[tuple[int, int], list[int]],
+        dict[str, Any] | None,
+        set[str],
+    ]
+    | None
+):
+    """Compiles a `branch.delete(...)` call into Rust `DeleteDvPlan` inputs (returns `None` for Python callables)."""
+    from litdata.ldv2.crud import (
+        _build_column_layout,
+        _can_prune_chunk_for_expr,
+        _locate_global_indices,
+        _prepare_zonemap_maps,
+    )
+
+    active_cols, res_map, layers_by_id, _, _, _ = _build_column_layout(base_snap)
+    num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+
+    if indices is not None:
+        located = _locate_global_indices(base_snap, indices)
+        if not located:
+            return ([], {}, None, set())
+        candidate_chunks: list[tuple[int, int, dict[str, Any]]] = []
+        explicit_rows: dict[tuple[int, int], list[int]] = {}
+        for (p_idx, slot_idx), pairs in sorted(located.items()):
+            ent = base_snap._load_base_page(p_idx)[slot_idx]
+            candidate_chunks.append((p_idx, slot_idx, ent))
+            explicit_rows[(p_idx, slot_idx)] = sorted({int(li) for li, _ in pairs})
+        return (candidate_chunks, explicit_rows, None, set())
+
+    if on is not None:
+        if on not in active_cols:
+            raise KeyError(f"Key column {on!r} not found in snapshot {base_snap.id!r}")
+        assert keys is not None
+        key_list = list(keys)
+        if not key_list:
+            return ([], {}, None, set())
+        pred_expr: ColumnExpr = col(on).isin(key_list)
+        where_cols = {on}
+    else:
+        if not isinstance(where, ColumnExpr):
+            return None
+        pred_expr = where
+        where_cols = pred_expr.referenced_columns()
+
+    missing_wc = where_cols - set(active_cols.keys())
+    if missing_wc:
+        raise KeyError(f"Column(s) {sorted(missing_wc)!r} not found in snapshot {base_snap.id!r}")
+    rust_pred = try_compile_pred_to_rust(pred_expr)
+    if rust_pred is None:
+        return None
+
+    flid_to_base, sc_flid_to_name, ref_sc_layers = _prepare_zonemap_maps(active_cols, res_map, where_cols)
+    candidate_chunks = []
+    for p_idx in range(num_pages):
+        for slot_idx, ent in enumerate(base_snap._load_base_page(p_idx)):
+            if int(ent["num_rows"]) == 0:
+                continue
+            if _can_prune_chunk_for_expr(
+                pred_expr,
+                p_idx,
+                slot_idx,
+                ent,
+                base_snap,
+                active_cols,
+                res_map,
+                layers_by_id,
+                flid_to_base,
+                sc_flid_to_name,
+                ref_sc_layers,
+                where_cols,
+                sidecar_cache,
+            ):
+                continue
+            candidate_chunks.append((p_idx, slot_idx, ent))
+
+    return (candidate_chunks, {}, rust_pred, where_cols)
+
+
+def try_rust_delete_dv(
+    branch: Branch,
+    *,
+    indices: Iterable[int] | None = None,
+    where: ColumnExpr | Any | None = None,
+    on: str | None = None,
+    keys: Iterable[Any] | None = None,
+    max_workers: int | None = None,
+    message: str = "",
+    author: str = "",
+    metadata: dict[str, str] | None = None,
+    key_id: int | None = None,
+) -> Snapshot | None:
+    """Fast-path native Rust RoaringBitmap Deletion Vector delete. Returns `None` to fall back to Python."""
+    repo = branch._repo
+    ref_doc, ref_meta = branch.head_ref()
+    base_snap = repo.snapshot(ref_doc["snapshot_id"])
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+
+    planned = _plan_delete_dv_inputs(
+        base_snap,
+        indices=indices,
+        where=where,
+        on=on,
+        keys=keys,
+        sidecar_cache=sidecar_cache,
+    )
+    if planned is None:
+        return None
+    candidate_chunks, explicit_rows, rust_pred, pred_cols = planned
+    if not candidate_chunks:
+        return base_snap
+
+    enc_key_id = key_id if key_id is not None else repo._default_key_id
+    tx_id = uuid.uuid4().hex
+    with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+        new_root = json.loads(json.dumps(base_snap._root))
+        new_ca_keys: list[str] = []
+        newly_deleted = _apply_delete_dv_to_root(
+            base_snap,
+            new_root,
+            candidate_chunks=candidate_chunks,
+            explicit_rows_by_chunk=explicit_rows,
+            rust_pred=rust_pred,
+            pred_cols=pred_cols,
+            max_workers=max_workers,
+            sidecar_cache=sidecar_cache,
+            new_ca_keys=new_ca_keys,
+        )
+        if newly_deleted is None:
+            return None
+        if newly_deleted == 0:
+            return base_snap
+
+        return repo._commit_new_snapshot(
+            branch_name=branch.name,
+            parent_ref_doc=ref_doc,
+            parent_ref_meta=ref_meta,
+            new_root=new_root,
+            tx_id=tx_id,
+            lease=lease,
+            newly_written_ca_keys=new_ca_keys,
+            message=message or f"Delete {newly_deleted} row(s)",
+            author=author,
+            metadata=metadata,
+            key_id=enc_key_id,
+        )
+
+
+def try_rust_transform_rewrite(
+    branch: Branch,
+    *,
+    mode: str,
+    updates: Any = None,
+    indices: Iterable[int] | None = None,
+    where: ColumnExpr | Any | None = None,
+    on: str | None = None,
+    keys: Iterable[Any] | None = None,
+    codecs: dict[str, tuple[int, int]] | None = None,
+    max_workers: int | None = None,
+    message: str = "",
+    author: str = "",
+    metadata: dict[str, str] | None = None,
+    key_id: int | None = None,
+) -> Snapshot | None:
+    """Parallel Rust CoW physical rewrite for `strategy="rewrite"` (`update` or `delete`).
+
+    Automatically folds `overlay-*` base overlays into rewritten base chunks (clearing those overlay slots)
+    and strips Deletion Vector tombstones on any rewritten chunk.
+    """
+    from litdata.ldv2.crud import (
+        _build_column_layout,
+        _encode_and_put_base_page,
+        _encode_and_put_sidecar_page,
+    )
+
+    repo = branch._repo
+    ref_doc, ref_meta = branch.head_ref()
+    base_snap = repo.snapshot(ref_doc["snapshot_id"])
+    active_cols, res_map, layers_by_id, base_col_ids, sidecar_col_ids_by_layer, col_layer = _build_column_layout(
+        base_snap
+    )
+    num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+
+    global_ops: list[dict[str, Any]] = []
+    chunk_ops_map: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    null_written_cols: set[str] = set()
+
+    if mode == "update":
+        planned = _plan_overlay_update_inputs(
+            base_snap,
+            updates,
+            where=where,
+            on=on,
+            max_workers=max_workers,
+            sidecar_cache=sidecar_cache,
+        )
+        if planned is None:
+            return None
+        mod_cols, candidate_chunks, g_ops, c_ops, _p_cols, null_written_cols = planned
+        if not mod_cols or not candidate_chunks:
+            return base_snap
+        global_ops = g_ops
+        chunk_ops_map = c_ops
+    elif mode == "delete":
+        planned_d = _plan_delete_dv_inputs(
+            base_snap,
+            indices=indices,
+            where=where,
+            on=on,
+            keys=keys,
+            sidecar_cache=sidecar_cache,
+        )
+        if planned_d is None:
+            return None
+        candidate_chunks, explicit_rows, rust_pred, _p_cols = planned_d
+        if not candidate_chunks:
+            return base_snap
+        if rust_pred is not None:
+            global_ops = [{"op": "DeletePred", "pred": rust_pred}]
+        for ck, rows_list in explicit_rows.items():
+            if rows_list:
+                chunk_ops_map.setdefault(ck, []).append({"op": "DeleteRows", "local_rows": rows_list})
+    else:
+        return None
+
+    # Build base_cols (including overlaid base columns so overlays fold back into rewritten base chunks!)
+    overlay_layer_ids = {
+        int(layer["layer_id"])
+        for layer in base_snap._root.get("sidecar_layers", [])
+        if is_base_overlay_layer(layer, active_cols, res_map)
+    }
+    base_col_specs: list[dict[str, Any]] = []
+    for cname, flid in base_col_ids.items():
+        sp = col_schema_spec_for_rust(active_cols[cname], flid, user_codecs=codecs)
+        if sp is None:
+            return None
+        if cname in null_written_cols:
+            sp["nullable"] = True
+        base_col_specs.append(sp)
+
+    sidecar_layer_specs: list[dict[str, Any]] = []
+    for layer in base_snap._root.get("sidecar_layers", []):
+        lid = int(layer["layer_id"])
+        is_ov = lid in overlay_layer_ids
+        l_specs: list[dict[str, Any]] = []
+        if not is_ov:
+            for cname, flid in sidecar_col_ids_by_layer.get(lid, {}).items():
+                sp = col_schema_spec_for_rust(active_cols[cname], flid, user_codecs=codecs)
+                if sp is None:
+                    return None
+                if cname in null_written_cols:
+                    sp["nullable"] = True
+                l_specs.append(sp)
+        sidecar_layer_specs.append({"layer_id": lid, "cols": l_specs, "is_base_overlay": is_ov})
+
+    all_active_names = list(active_cols.keys())
+    chunk_tasks: list[dict[str, Any]] = []
+    candidate_pages: set[int] = set()
+    for p_idx, slot_idx, ent in candidate_chunks:
+        nrows = int(ent["num_rows"])
+        if nrows == 0:
+            continue
+        col_sources: dict[str, dict[str, Any]] = {}
+        for cname in all_active_names:
+            src = col_read_source_for_chunk(
+                cname, p_idx, slot_idx, base_snap, active_cols, res_map, layers_by_id, sidecar_cache
+            )
+            if src is None:
+                return None
+            col_sources[cname] = src
+        present_sc: list[int] = []
+        for layer in base_snap._root.get("sidecar_layers", []):
+            lid = int(layer["layer_id"])
+            if lid in overlay_layer_ids:
+                continue
+            ck = (lid, p_idx)
+            if ck not in sidecar_cache:
+                sidecar_cache[ck] = base_snap._load_sidecar_page(layers_by_id[lid], p_idx)
+            slots = sidecar_cache[ck]
+            if slot_idx < len(slots) and slots[slot_idx] is not None:
+                present_sc.append(lid)
+        cu = ent["chunk_uuid_hex"]
+        candidate_pages.add(p_idx)
+        chunk_tasks.append(
+            {
+                "page_idx": p_idx,
+                "slot_idx": slot_idx,
+                "base_rel": f"chunks/{cu[:2]}/{cu}.ld2",
+                "base_uuid_hex": cu,
+                "num_rows": nrows,
+                "del_page_rel": _del_page_rel_for_page(base_snap, p_idx),
+                "col_sources": col_sources,
+                "present_sidecar_layers": present_sc,
+                "chunk_ops": chunk_ops_map.get((p_idx, slot_idx), []),
+            }
+        )
+
+    if not chunk_tasks:
+        return base_snap
+
+    view_pages: list[dict[str, Any]] = []
+    for v_doc in base_snap._root.get("selection_views", []):
+        vname = str(v_doc["view_name"])
+        vhashes = v_doc.get("view_page_hashes") or []
+        for p_idx in sorted(candidate_pages):
+            if p_idx < len(vhashes):
+                vh = _uuid_list_to_hex(vhashes[p_idx])
+                if vh != _ZERO_HASH_HEX:
+                    view_pages.append(
+                        {"view_name": vname, "page_idx": p_idx, "old_view_page_rel": f"selections/{vname}/{vh}.lds"}
+                    )
+
+    enc_key_id = key_id if key_id is not None else repo._default_key_id
+    existing_pytree = str(base_snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
+    base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
+    plan = {
+        "chunks": chunk_tasks,
+        "ops": global_ops,
+        "base_cols": base_col_specs,
+        "sidecar_layers": sidecar_layer_specs,
+        "base_snap_hash_hex": base_snap_hash_hex,
+        "pytree_spec": existing_pytree if existing_pytree != "{}" else None,
+        "key_id": enc_key_id,
+        "max_workers": max_workers,
+        "view_pages": view_pages,
+    }
+
+    tx_id = uuid.uuid4().hex
+    store = repo._get_store()
+    with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+        res = json.loads(
+            rs.ldv2_crud_transform_chunks(
+                store,
+                json.dumps(plan),
+                repo._dek_map,
+                repo._require_encryption,
+            )
+        )
+        outcomes_by_page: dict[int, dict[int, dict[str, Any]]] = {}
+        for co in res["chunk_outcomes"]:
+            if co["status"] != "unchanged":
+                outcomes_by_page.setdefault(int(co["page_idx"]), {})[int(co["slot_idx"])] = co
+        if not outcomes_by_page:
+            return base_snap
+
+        new_root = json.loads(json.dumps(base_snap._root))
+        new_ca_keys: list[str] = []
+        all_new_entries: list[dict[str, Any]] = []
+        cols_by_name = {
+            c["name"]: c for c in new_root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+        }
+        for cname in null_written_cols:
+            if cname in cols_by_name:
+                cols_by_name[cname]["flags"] = int(cols_by_name[cname]["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+
+        old_row_prefix = [int(x) for x in base_snap._root["base_pages"]["page_row_prefix"]]
+        old_chunk_prefix = [int(x) for x in (base_snap._root["base_pages"].get("page_chunk_prefix") or [])]
+        have_chunk_prefix = len(old_chunk_prefix) == num_pages + 1
+
+        root_layers = list(new_root.get("sidecar_layers", []))
+        new_base_hashes: list[list[int]] = []
+        new_row_prefix = [0]
+        new_chunk_prefix = [0]
+        new_sc_hashes: dict[int, list[list[int]]] = {int(layer["layer_id"]): [] for layer in root_layers}
+        sc_byte_deltas: dict[int, int] = {int(layer["layer_id"]): 0 for layer in root_layers}
+        base_byte_delta = 0
+        dropped_pages: set[int] = set()
+        touched_pages_surv_entries: dict[int, list[dict[str, Any]]] = {}
+        chunk_remap_for_dv: dict[int, dict[str, tuple[str | None, dict[int, int] | None]]] = {}
+
+        for p_idx in range(num_pages):
+            if p_idx not in outcomes_by_page:
+                new_base_hashes.append(base_snap._root["base_pages"]["page_hashes"][p_idx])
+                new_row_prefix.append(new_row_prefix[-1] + (old_row_prefix[p_idx + 1] - old_row_prefix[p_idx]))
+                if have_chunk_prefix:
+                    new_chunk_prefix.append(
+                        new_chunk_prefix[-1] + (old_chunk_prefix[p_idx + 1] - old_chunk_prefix[p_idx])
+                    )
+                for layer in root_layers:
+                    lid = int(layer["layer_id"])
+                    new_sc_hashes[lid].append(layer["sidecar_page_hashes"][p_idx])
+                continue
+
+            old_entries = base_snap._load_base_page(p_idx)
+            old_sc_pages: dict[int, list[dict[str, Any] | None]] = {}
+            for layer in root_layers:
+                lid = int(layer["layer_id"])
+                loaded = base_snap._load_sidecar_page(layers_by_id[lid], p_idx)
+                old_sc_pages[lid] = list(loaded) if loaded else [None] * len(old_entries)
+
+            surv_base: list[dict[str, Any]] = []
+            surv_sc: dict[int, list[dict[str, Any] | None]] = {int(layer["layer_id"]): [] for layer in root_layers}
+            p_outcomes = outcomes_by_page[p_idx]
+            p_dv_remap: dict[str, tuple[str | None, dict[int, int] | None]] = {}
+
+            for s_idx, old_ent in enumerate(old_entries):
+                old_u = str(old_ent["chunk_uuid_hex"])
+                co = p_outcomes.get(s_idx)
+                if co is None:
+                    surv_base.append(dict(old_ent))
+                    for lid in surv_sc:
+                        sc_s = old_sc_pages[lid][s_idx]
+                        surv_sc[lid].append(dict(sc_s) if sc_s is not None else None)
+                    continue
+                if co["status"] == "dropped":
+                    base_byte_delta -= int(old_ent.get("chunk_bytes", 0))
+                    for lid in surv_sc:
+                        sc_s = old_sc_pages[lid][s_idx]
+                        if sc_s is not None:
+                            sc_byte_deltas[lid] -= int(sc_s.get("chunk_bytes", 0))
+                    p_dv_remap[old_u] = (None, None)
+                    continue
+                # Rewritten chunk (tombstones already stripped by Rust!)
+                new_be = co["new_base_entry"]
+                assert new_be is not None
+                all_new_entries.append(new_be)
+                base_byte_delta += int(new_be.get("chunk_bytes", 0)) - int(old_ent.get("chunk_bytes", 0))
+                surv_base.append(new_be)
+                # Empty row_map strips any prior DV tombstones for this rewritten chunk
+                p_dv_remap[old_u] = (str(new_be["chunk_uuid_hex"]), {})
+                new_sc_map = co.get("new_sidecar_entries") or {}
+                for lid in surv_sc:
+                    old_s = old_sc_pages[lid][s_idx]
+                    old_b = int(old_s.get("chunk_bytes", 0)) if old_s is not None else 0
+                    if str(lid) in new_sc_map:
+                        new_s = new_sc_map[str(lid)]
+                        new_b = int(new_s.get("chunk_bytes", 0)) if new_s is not None else 0
+                        sc_byte_deltas[lid] += new_b - old_b
+                        if new_s is not None:
+                            all_new_entries.append(new_s)
+                        surv_sc[lid].append(new_s)
+                    elif lid in overlay_layer_ids:
+                        # Folded into base chunk -> clear overlay slot!
+                        sc_byte_deltas[lid] -= old_b
+                        surv_sc[lid].append(None)
+                    else:
+                        surv_sc[lid].append(dict(old_s) if old_s is not None else None)
+
+            if not surv_base:
+                dropped_pages.add(p_idx)
+                continue
+
+            touched_pages_surv_entries[p_idx] = surv_base
+            chunk_remap_for_dv[p_idx] = p_dv_remap
+            new_base_hashes.append(_encode_and_put_base_page(store, surv_base, new_ca_keys))
+            new_row_prefix.append(new_row_prefix[-1] + sum(int(e["num_rows"]) for e in surv_base))
+            if have_chunk_prefix:
+                new_chunk_prefix.append(new_chunk_prefix[-1] + len(surv_base))
+            for layer in root_layers:
+                lid = int(layer["layer_id"])
+                new_sc_hashes[lid].append(
+                    _encode_and_put_sidecar_page(store, str(layer["layer_name"]), surv_sc[lid], new_ca_keys)
+                )
+
+        new_root["base_pages"]["page_hashes"] = new_base_hashes
+        new_root["base_pages"]["page_row_prefix"] = new_row_prefix
+        if have_chunk_prefix:
+            new_root["base_pages"]["page_chunk_prefix"] = new_chunk_prefix
+            new_root["meta"]["total_chunks"] = new_chunk_prefix[-1]
+        else:
+            new_root["meta"]["total_chunks"] = sum(
+                len(touched_pages_surv_entries[p])
+                if p in touched_pages_surv_entries
+                else len(base_snap._load_base_page(p))
+                for p in range(num_pages)
+                if p not in dropped_pages
+            )
+        new_root["meta"]["total_base_bytes"] = max(
+            0, int(new_root["meta"].get("total_base_bytes", 0)) + base_byte_delta
+        )
+
+        total_sc_delta = 0
+        for layer in root_layers:
+            lid = int(layer["layer_id"])
+            layer["sidecar_page_hashes"] = new_sc_hashes[lid]
+            layer["total_bytes"] = max(0, int(layer.get("total_bytes", 0)) + sc_byte_deltas[lid])
+            total_sc_delta += sc_byte_deltas[lid]
+        new_root["meta"]["total_sidecar_bytes"] = max(
+            0, int(new_root["meta"].get("total_sidecar_bytes", 0)) + total_sc_delta
+        )
+
+        # Update Deletion Vector (stripping rewritten chunks, dropping dropped pages)
+        from litdata.ldv2.crud import _sync_deletion_vector_cow
+
+        if base_snap._has_active_deletions():
+            _sync_deletion_vector_cow(
+                store,
+                base_snap,
+                new_root,
+                touched_pages_base_entries=touched_pages_surv_entries,
+                chunk_remap_by_page=chunk_remap_for_dv,
+                dropped_pages=dropped_pages,
+                appended_page_count=0,
+                new_ca_keys=new_ca_keys,
+            )
+        else:
+            new_root["meta"]["total_rows"] = new_row_prefix[-1]
+
+        # Apply Rust-computed view updates (respecting dropped pages!)
+        vu_by_view: dict[str, dict[int, dict[str, Any]]] = {}
+        for vu in res.get("view_updates") or []:
+            vu_by_view.setdefault(str(vu["view_name"]), {})[int(vu["page_idx"])] = vu
+        for v_doc in new_root.get("selection_views", []):
+            vname = str(v_doc["view_name"])
+            pmap = vu_by_view.get(vname, {})
+            old_vh = list(v_doc.get("view_page_hashes") or [])
+            old_rp = [int(x) for x in (v_doc.get("view_page_row_prefix") or [])]
+            has_rp = len(old_rp) == num_pages + 1
+            old_wp = [float(x) for x in (v_doc.get("view_page_weight_prefix") or [])]
+            has_wp = len(old_wp) == num_pages + 1
+            n_vh: list[list[int]] = []
+            n_rp = [0]
+            n_wp = [0.0]
+            for p_idx in range(num_pages):
+                if p_idx in dropped_pages:
+                    continue
+                if p_idx in pmap:
+                    vu = pmap[p_idx]
+                    nh = str(vu["new_page_hash_hex"])
+                    if nh == _ZERO_HASH_HEX:
+                        n_vh.append(_ZERO_HASH)
+                    else:
+                        n_vh.append(_hex_to_uuid_list(nh))
+                        new_ca_keys.append(f"selections/{vname}/{nh}.lds")
+                    n_rp.append(n_rp[-1] + int(vu["page_selected_rows"]))
+                    n_wp.append(n_wp[-1] + float(vu["page_weight_sum"]))
+                else:
+                    n_vh.append(old_vh[p_idx])
+                    n_rp.append(n_rp[-1] + (old_rp[p_idx + 1] - old_rp[p_idx]) if has_rp else n_rp[-1])
+                    n_wp.append(n_wp[-1] + (old_wp[p_idx + 1] - old_wp[p_idx]) if has_wp else n_wp[-1])
+            v_doc["view_page_hashes"] = n_vh
+            if has_rp:
+                v_doc["view_page_row_prefix"] = n_rp
+                v_doc["total_selected_rows"] = n_rp[-1]
+            if has_wp:
+                v_doc["view_page_weight_prefix"] = n_wp
+
+        if all_new_entries:
+            new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
+                new_root["schema"].get("group_layouts_json", "{}"), all_new_entries
+            )
+
+        default_msg = (
+            f"Update {res['total_rows_updated']} row(s)"
+            if mode == "update"
+            else f"Delete {res['total_rows_deleted']} row(s)"
+        )
+        return repo._commit_new_snapshot(
+            branch_name=branch.name,
+            parent_ref_doc=ref_doc,
+            parent_ref_meta=ref_meta,
+            new_root=new_root,
+            tx_id=tx_id,
+            lease=lease,
+            newly_written_ca_keys=new_ca_keys,
+            message=message or default_msg,
+            author=author,
+            metadata=metadata,
+            key_id=enc_key_id,
+        )
+
+
+def _append_records_to_root(
+    branch: Branch,
+    base_snap: Snapshot,
+    new_root: dict[str, Any],
+    *,
+    records: list[dict[str, Any]],
+    chunk_size: int | None,
+    chunk_bytes: int,
+    user_codecs: dict[str, tuple[int, int]] | None,
+    enc_key_id: int | None,
+    new_ca_keys: list[str],
+) -> int:
+    """Appends `records` as fresh base page(s) directly onto `new_root` (padding layers, views, DV)."""
+    from litdata.ldv2.branch import _base_column_layout
+    from litdata.ldv2.crud import _validate_and_widen_schema
+
+    if not records:
+        return 0
+
+    repo = branch._repo
+    active_cols = {
+        c["name"]: c for c in new_root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+    }
+    res_map = {int(r["logical_column_id"]): r for r in new_root["resolution"]}
+    base_schema_by_name, base_col_ids = _base_column_layout(active_cols, res_map)
+    nullable_base = {
+        name for name, c in base_schema_by_name.items() if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) != 0
+    }
+    base_only_recs = [{k: v for k, v in rec.items() if k in base_col_ids} for rec in records]
+    # Preserve sidecar column values if provided on appended records
+    non_overlay_layers: dict[int, tuple[str, dict[str, int]]] = {}
+    for layer in new_root.get("sidecar_layers", []):
+        if is_base_overlay_layer(layer, active_cols, res_map):
+            continue
+        lid = int(layer["layer_id"])
+        l_cids = {
+            cname: int(res_map[int(c["logical_column_id"])]["file_local_column_id"])
+            for cname, c in active_cols.items()
+            if int(res_map[int(c["logical_column_id"])]["layer_id"]) == lid
+        }
+        if l_cids:
+            non_overlay_layers[lid] = (str(layer["layer_name"]), l_cids)
+
+    dir_entries, appended_schemas, added_rows, written_ca = repo._write_chunks_and_pages(
+        records=base_only_recs,
+        col_ids=base_col_ids,
+        chunk_size=chunk_size,
+        chunk_bytes=chunk_bytes,
+        codecs=user_codecs,
+        key_id=enc_key_id,
+        nullable_cols=nullable_base,
+    )
+    if not dir_entries:
+        return 0
+    _validate_and_widen_schema(new_root, appended_schemas, active_cols)
+
+    new_page_hashes, new_page_rows, new_page_chunks, page_ca = repo._pack_and_upload_base_pages(dir_entries)
+    new_ca_keys.extend(written_ca)
+    new_ca_keys.extend(page_ca)
+
+    prefix = [int(x) for x in new_root["base_pages"]["page_row_prefix"]]
+    acc = prefix[-1]
+    for pr in new_page_rows:
+        acc += pr
+        prefix.append(acc)
+    new_root["base_pages"]["page_row_prefix"] = prefix
+    c_prefix = [int(x) for x in (new_root["base_pages"].get("page_chunk_prefix") or [])]
+    if len(c_prefix) == len(new_root["base_pages"]["page_hashes"]) + 1:
+        c_acc = c_prefix[-1]
+        for pc in new_page_chunks:
+            c_acc += pc
+            c_prefix.append(c_acc)
+        new_root["base_pages"]["page_chunk_prefix"] = c_prefix
+    new_root["base_pages"]["page_hashes"].extend(new_page_hashes)
+
+    n_new_pages = len(new_page_hashes)
+    # Write sidecar chunks for non-overlay sidecar layers if incoming records supplied those columns
+    store = repo._get_store()
+    dek = repo._dek_map[enc_key_id] if (enc_key_id and repo._dek_map) else None
+    base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
+    written_local_rels: list[str] = []
+    extra_layout_entries: list[dict[str, Any]] = list(dir_entries)
+    sidecar_added_bytes = 0
+
+    from litdata.ldv2.crud import (
+        _encode_and_put_sidecar_page,
+        _sanitize_bitpack_codecs,
+        _sync_local_paths,
+        _write_sidecar_chunk,
+    )
+    from litdata.ldv2.types import infer_and_pack_columns
+
+    for layer in new_root.get("sidecar_layers", []):
+        lid = int(layer["layer_id"])
+        info = non_overlay_layers.get(lid)
+        if info is None or not any(any(cn in rec for cn in info[1]) for rec in records):
+            layer["sidecar_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
+            continue
+        lname, l_cids = info
+        rec_cursor = 0
+        new_slots_all: list[dict[str, Any] | None] = []
+        for ent in dir_entries:
+            nr = int(ent["num_rows"])
+            chunk_recs = records[rec_cursor : rec_cursor + nr]
+            rec_cursor += nr
+            if any(any(cn in r for cn in l_cids) for r in chunk_recs):
+                sc_batch: dict[str, list[Any]] = {}
+                for cn in l_cids:
+                    cmeta = active_cols[cn]
+                    if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
+                        dval = decode_default_value_bytes(cmeta, 1)[0]
+                        if isinstance(dval, np.generic):
+                            dval = dval.item()
+                    else:
+                        dval = None
+                    sc_batch[cn] = [r.get(cn, dval) for r in chunk_recs]
+                sc_codecs = {c: v for c, v in (user_codecs or {}).items() if c in l_cids}
+                n_sc, sc_rust, sc_sdescs = infer_and_pack_columns(sc_batch, l_cids, codecs=sc_codecs or None)
+                _sanitize_bitpack_codecs(sc_rust)
+                _validate_and_widen_schema(new_root, sc_sdescs, active_cols)
+                slot = _write_sidecar_chunk(
+                    store,
+                    sc_rust,
+                    n_sc,
+                    base_ent=ent,
+                    base_snap_hash_hex=base_snap_hash_hex,
+                    enc_key_id=enc_key_id,
+                    dek=dek,
+                    written_local_rels=written_local_rels,
+                )
+                extra_layout_entries.append(slot)
+                sidecar_added_bytes += int(slot.get("chunk_bytes", 0))
+                new_slots_all.append(slot)
+            else:
+                new_slots_all.append(None)
+
+        slot_cursor = 0
+        for p_count in new_page_chunks:
+            p_slots = new_slots_all[slot_cursor : slot_cursor + p_count]
+            slot_cursor += p_count
+            layer["sidecar_page_hashes"].append(_encode_and_put_sidecar_page(store, lname, p_slots, new_ca_keys))
+
+    _sync_local_paths(store, written_local_rels)
+
+    for view in new_root.get("selection_views", []):
+        view["view_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
+        vrp = view.get("view_page_row_prefix")
+        if vrp:
+            vrp.extend([int(vrp[-1])] * n_new_pages)
+        vwp = view.get("view_page_weight_prefix")
+        if vwp:
+            vwp.extend([float(vwp[-1])] * n_new_pages)
+    dv = new_root.get("deletion_vector")
+    if dv is not None:
+        dv["del_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
+        drp = dv.get("del_page_row_prefix")
+        if drp:
+            drp.extend([int(drp[-1])] * n_new_pages)
+
+    added_bytes = sum(int(e.get("chunk_bytes", 0)) for e in dir_entries)
+    new_root["meta"]["total_rows"] = int(new_root["meta"]["total_rows"]) + added_rows
+    new_root["meta"]["total_chunks"] = int(new_root["meta"]["total_chunks"]) + len(dir_entries)
+    new_root["meta"]["total_base_bytes"] = int(new_root["meta"].get("total_base_bytes", 0)) + added_bytes
+    new_root["meta"]["total_sidecar_bytes"] = int(new_root["meta"].get("total_sidecar_bytes", 0)) + sidecar_added_bytes
+    new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
+        new_root["schema"].get("group_layouts_json", "{}"), extra_layout_entries
+    )
+    return added_rows
+
+
+def _apply_upsert_to_root(
+    branch: Branch,
+    base_snap: Snapshot,
+    new_root: dict[str, Any],
+    *,
+    records: Iterable[dict[str, Any]],
+    on: str,
+    chunk_size: int | None,
+    chunk_bytes: int,
+    user_codecs: dict[str, tuple[int, int]] | None,
+    enc_key_id: int | None,
+    max_workers: int | None,
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+    new_ca_keys: list[str],
+) -> tuple[int, int] | None:
+    """Applies Rust parallel key-lookup + overlay update + append directly onto `new_root`."""
+    from litdata.ldv2.crud import _build_column_layout
+
+    active_cols, res_map, layers_by_id, _, _, _ = _build_column_layout(base_snap)
+    if on not in active_cols:
+        raise KeyError(f"Key column {on!r} not found in snapshot {base_snap.id!r}")
+
+    incoming_by_key: dict[Any, dict[str, Any]] = {}
+    for rec in records:
+        if not isinstance(rec, Mapping) or on not in rec:
+            raise KeyError(f"Each record in `upsert(..., on={on!r})` must contain key column {on!r}")
+        incoming_by_key[rec[on]] = dict(rec)
+    if not incoming_by_key:
+        return (0, 0)
+
+    keys_list = list(incoming_by_key.keys())
+    hits = rust_find_keys(
+        base_snap,
+        on,
+        keys_list,
+        active_cols=active_cols,
+        res_map=res_map,
+        layers_by_id=layers_by_id,
+        sidecar_cache=sidecar_cache,
+        max_workers=max_workers,
+    )
+    if hits is None:
+        return None
+
+    matched_tidx: set[int] = set()
+    modified_cols_set: set[str] = set()
+    null_written_cols: set[str] = set()
+    chunk_patches_by_col: dict[tuple[int, int], dict[str, list[tuple[int, dict[str, Any]]]]] = {}
+
+    for h in hits:
+        tidx = int(h["target_idx"])
+        matched_tidx.add(tidx)
+        rec = incoming_by_key[keys_list[tidx]]
+        ck = (int(h["page_idx"]), int(h["slot_idx"]))
+        lr = int(h["local_row"])
+        for cname, val in rec.items():
+            if cname == on:
+                continue
+            if cname not in active_cols:
+                raise KeyError(f"Column {cname!r} not found in snapshot {base_snap.id!r}")
+            ev = encode_patch_value_for_col(active_cols[cname], val)
+            if ev is None:
+                return None
+            if ev["kind"] == "Null":
+                null_written_cols.add(cname)
+            modified_cols_set.add(cname)
+            chunk_patches_by_col.setdefault(ck, {}).setdefault(cname, []).append((lr, ev))
+
+    n_upd = 0
+    if chunk_patches_by_col:
+        candidate_chunks: list[tuple[int, int, dict[str, Any]]] = []
+        chunk_sparse_ops: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        for (p_idx, slot_idx), pbc in sorted(chunk_patches_by_col.items()):
+            ent = base_snap._load_base_page(p_idx)[slot_idx]
+            candidate_chunks.append((p_idx, slot_idx, ent))
+            chunk_sparse_ops[(p_idx, slot_idx)] = [{"op": "UpdateSparse", "patches_by_col": pbc}]
+
+        upd_res = _apply_overlay_update_to_root(
+            base_snap,
+            new_root,
+            modified_cols=sorted(modified_cols_set),
+            candidate_chunks=candidate_chunks,
+            global_ops=[],
+            chunk_sparse_ops=chunk_sparse_ops,
+            pred_cols=set(),
+            null_written_cols=null_written_cols,
+            user_codecs=user_codecs,
+            enc_key_id=enc_key_id,
+            max_workers=max_workers,
+            sidecar_cache=sidecar_cache,
+            new_ca_keys=new_ca_keys,
+        )
+        if upd_res is None:
+            return None
+        n_upd = upd_res
+
+    new_records = [incoming_by_key[k] for idx, k in enumerate(keys_list) if idx not in matched_tidx]
+    n_ins = 0
+    if new_records:
+        n_ins = _append_records_to_root(
+            branch,
+            base_snap,
+            new_root,
+            records=new_records,
+            chunk_size=chunk_size,
+            chunk_bytes=chunk_bytes,
+            user_codecs=user_codecs,
+            enc_key_id=enc_key_id,
+            new_ca_keys=new_ca_keys,
+        )
+    return (n_upd, n_ins)
+
+
+def try_rust_upsert(
+    branch: Branch,
+    records: Iterable[dict[str, Any]],
+    *,
+    on: str,
+    chunk_size: int | None = None,
+    chunk_bytes: int = 64 * 1024 * 1024,
+    codecs: dict[str, tuple[int, int]] | None = None,
+    max_workers: int | None = None,
+    message: str = "",
+    author: str = "",
+    metadata: dict[str, str] | None = None,
+    key_id: int | None = None,
+) -> Snapshot | None:
+    """Fast-path native Rust parallel upsert (overlay updates + zero-copy append in ONE atomic commit)."""
+    repo = branch._repo
+    ref_doc, ref_meta = branch.head_ref()
+    base_snap = repo.snapshot(ref_doc["snapshot_id"])
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+    enc_key_id = key_id if key_id is not None else repo._default_key_id
+    tx_id = uuid.uuid4().hex
+
+    with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+        new_root = json.loads(json.dumps(base_snap._root))
+        new_ca_keys: list[str] = []
+        res = _apply_upsert_to_root(
+            branch,
+            base_snap,
+            new_root,
+            records=records,
+            on=on,
+            chunk_size=chunk_size,
+            chunk_bytes=chunk_bytes,
+            user_codecs=codecs,
+            enc_key_id=enc_key_id,
+            max_workers=max_workers,
+            sidecar_cache=sidecar_cache,
+            new_ca_keys=new_ca_keys,
+        )
+        if res is None:
+            return None
+        n_upd, n_ins = res
+        if n_upd == 0 and n_ins == 0:
+            return base_snap
+
+        return repo._commit_new_snapshot(
+            branch_name=branch.name,
+            parent_ref_doc=ref_doc,
+            parent_ref_meta=ref_meta,
+            new_root=new_root,
+            tx_id=tx_id,
+            lease=lease,
+            newly_written_ca_keys=new_ca_keys,
+            message=message or f"Upsert ({n_upd} updated, {n_ins} inserted)",
+            author=author,
+            metadata=metadata,
+            key_id=enc_key_id,
+        )
+
+
+def try_rust_compact(
+    branch: Branch,
+    *,
+    target_chunk_bytes: int = 64 * 1024 * 1024,
+    chunk_size: int | None = None,
+    fold_sidecars: bool = False,
+    view: str | None = None,
+    codecs: dict[str, tuple[int, int]] | None = None,
+    max_workers: int | None = None,
+    message: str = "",
+    author: str = "",
+    metadata: dict[str, str] | None = None,
+    key_id: int | None = None,
+) -> Snapshot | None:
+    """Fast-path parallel Rust compaction: strips DVs, folds base overlays (or all sidecars), remaps views."""
+    from litdata.ldv2.crud import (
+        _build_column_layout,
+        _encode_and_put_base_page,
+        _encode_and_put_sidecar_page,
+        _encode_and_put_view_page,
+    )
+
+    repo = branch._repo
+    ref_doc, ref_meta = branch.head_ref()
+    base_snap = repo.snapshot(ref_doc["snapshot_id"])
+    active_cols, res_map, layers_by_id, base_col_ids, sidecar_col_ids_by_layer, col_layer = _build_column_layout(
+        base_snap
+    )
+    if view is not None:
+        base_snap._view_entry(view)
+
+    num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+    enc_key_id = key_id if key_id is not None else repo._default_key_id
+    existing_pytree = str(base_snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
+    base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
+    all_active_col_names = list(active_cols.keys())
+
+    # Identify overlay layers that should always fold back into base chunks on compact()
+    overlay_layer_ids: set[int] = set()
+    for layer in base_snap._root.get("sidecar_layers", []):
+        if is_base_overlay_layer(layer, active_cols, res_map):
+            overlay_layer_ids.add(int(layer["layer_id"]))
+
+    if fold_sidecars:
+        base_target_col_names = list(all_active_col_names)
+        base_target_flids = {cname: idx for idx, cname in enumerate(base_target_col_names)}
+        kept_layer_docs: list[dict[str, Any]] = []
+    else:
+        base_target_col_names = [
+            cname for cname in all_active_col_names if col_layer[cname] == 0 or col_layer[cname] in overlay_layer_ids
+        ]
+        base_target_flids = {cname: int(base_col_ids[cname]) for cname in base_target_col_names}
+        kept_layer_docs = [
+            json.loads(json.dumps(layer))
+            for layer in base_snap._root.get("sidecar_layers", [])
+            if int(layer["layer_id"]) not in overlay_layer_ids
+        ]
+
+    base_col_specs: list[dict[str, Any]] = []
+    for cname in base_target_col_names:
+        sp = col_schema_spec_for_rust(active_cols[cname], base_target_flids[cname], user_codecs=codecs)
+        if sp is None:
+            return None
+        base_col_specs.append(sp)
+
+    sidecar_layer_specs: list[dict[str, Any]] = []
+    for layer in kept_layer_docs:
+        lid = int(layer["layer_id"])
+        l_cids = sidecar_col_ids_by_layer.get(lid, {})
+        l_specs: list[dict[str, Any]] = []
+        for cname, flid in l_cids.items():
+            sp = col_schema_spec_for_rust(active_cols[cname], flid, user_codecs=codecs)
+            if sp is None:
+                return None
+            l_specs.append(sp)
+        sidecar_layer_specs.append({"layer_id": lid, "cols": l_specs, "is_base_overlay": False})
+
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+    input_chunks: list[dict[str, Any]] = []
+    for p_idx in range(num_pages):
+        del_rel = _del_page_rel_for_page(base_snap, p_idx)
+        for slot_idx, ent in enumerate(base_snap._load_base_page(p_idx)):
+            nrows = int(ent["num_rows"])
+            if nrows == 0:
+                continue
+            col_sources: dict[str, dict[str, Any]] = {}
+            for cname in all_active_col_names:
+                src = col_read_source_for_chunk(
+                    cname, p_idx, slot_idx, base_snap, active_cols, res_map, layers_by_id, sidecar_cache
+                )
+                if src is None:
+                    return None
+                col_sources[cname] = src
+            cu = ent["chunk_uuid_hex"]
+            input_chunks.append(
+                {
+                    "page_idx": p_idx,
+                    "base_rel": f"chunks/{cu[:2]}/{cu}.ld2",
+                    "base_uuid_hex": cu,
+                    "num_rows": nrows,
+                    "chunk_bytes": int(ent.get("chunk_bytes", 0)),
+                    "del_page_rel": del_rel,
+                    "col_sources": col_sources,
+                }
+            )
+
+    def _build_view_spec(v_doc: dict[str, Any]) -> dict[str, Any]:
+        vname = str(v_doc["view_name"])
+        page_rels: list[str | None] = []
+        for h in v_doc.get("view_page_hashes") or []:
+            hx = _uuid_list_to_hex(h)
+            page_rels.append(None if hx == _ZERO_HASH_HEX else f"selections/{vname}/{hx}.lds")
+        has_w = bool(v_doc.get("view_page_weight_prefix"))
+        return {"view_name": vname, "has_weights": has_w, "page_rels": page_rels}
+
+    filter_view_spec = _build_view_spec(base_snap._view_entry(view)) if view is not None else None
+    preserved_views_docs = base_snap._root.get("selection_views", []) if view is None else []
+    preserved_view_specs = [_build_view_spec(v_doc) for v_doc in preserved_views_docs]
+
+    plan = {
+        "input_chunks": input_chunks,
+        "base_cols": base_col_specs,
+        "sidecar_layers": sidecar_layer_specs,
+        "fold_sidecars": bool(fold_sidecars),
+        "target_chunk_size": chunk_size,
+        "target_chunk_bytes": int(target_chunk_bytes),
+        "filter_view": filter_view_spec,
+        "preserved_views": preserved_view_specs,
+        "base_snap_hash_hex": base_snap_hash_hex,
+        "pytree_spec": existing_pytree if existing_pytree != "{}" else None,
+        "key_id": enc_key_id,
+        "max_workers": max_workers,
+    }
+
+    tx_id = uuid.uuid4().hex
+    store = repo._get_store()
+    with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+        res = json.loads(
+            rs.ldv2_crud_compact(
+                store,
+                json.dumps(plan),
+                repo._dek_map,
+                repo._require_encryption,
+            )
+        )
+        new_root = json.loads(json.dumps(base_snap._root))
+        new_root["deletion_vector"] = None
+        new_ca_keys: list[str] = []
+
+        # Update column resolution (fold overlays & optionally all sidecars)
+        active_res_by_lcid = {int(r["logical_column_id"]): r for r in new_root["resolution"]}
+        for cname, flid in base_target_flids.items():
+            lcid = int(active_cols[cname]["logical_column_id"])
+            res_doc = active_res_by_lcid.get(lcid)
+            if res_doc is not None:
+                res_doc["layer_id"] = 0
+                res_doc["file_local_column_id"] = flid
+                res_doc["flags"] = 0
+                res_doc["fallback_layer_id"] = 0
+                res_doc["fallback_file_local_column_id"] = 0
+
+        new_base_entries: list[dict[str, Any]] = res["base_entries"]
+        sc_entries_raw: dict[str, list[dict[str, Any] | None]] = res.get("sidecar_entries_by_layer") or {}
+        pv_chunks_raw: dict[str, list[dict[str, Any] | None]] = res.get("preserved_view_chunks") or {}
+
+        all_new_entries: list[dict[str, Any]] = list(new_base_entries)
+        new_base_hashes: list[list[int]] = []
+        new_row_prefix = [0]
+        new_chunk_prefix = [0]
+        new_sc_hashes: dict[int, list[list[int]]] = {int(layer["layer_id"]): [] for layer in kept_layer_docs}
+        new_view_hashes: dict[str, list[list[int]]] = {str(v["view_name"]): [] for v in preserved_views_docs}
+        new_view_rp: dict[str, list[int]] = {str(v["view_name"]): [0] for v in preserved_views_docs}
+        new_view_wp: dict[str, list[float]] = {str(v["view_name"]): [0.0] for v in preserved_views_docs}
+
+        n_out = len(new_base_entries)
+        if n_out > 0:
+            sample = new_base_entries[0]
+            max_spans = max((len(e.get("spans", [])) for e in new_base_entries), default=0)
+            eff_spans = 0 if max_spans > 64 else len(sample.get("spans", []))
+            entry_bytes = 104 + 112 * eff_spans + 24 * len(sample.get("zone_maps", []))
+            per_page = max(1, int(rs.ldv2_compute_chunks_per_page(entry_bytes)))
+        else:
+            per_page = 1
+        for p_start in range(0, n_out, per_page):
+            p_end = min(p_start + per_page, n_out)
+            p_entries = new_base_entries[p_start:p_end]
+            new_base_hashes.append(_encode_and_put_base_page(store, p_entries, new_ca_keys))
+            new_row_prefix.append(new_row_prefix[-1] + sum(int(e["num_rows"]) for e in p_entries))
+            new_chunk_prefix.append(new_chunk_prefix[-1] + len(p_entries))
+
+            for layer in kept_layer_docs:
+                lid = int(layer["layer_id"])
+                layer_list = sc_entries_raw.get(str(lid), [None] * n_out)
+                p_slots = layer_list[p_start:p_end]
+                for s in p_slots:
+                    if s is not None:
+                        all_new_entries.append(s)
+                new_sc_hashes[lid].append(
+                    _encode_and_put_sidecar_page(store, str(layer["layer_name"]), p_slots, new_ca_keys)
+                )
+
+            for v_doc in preserved_views_docs:
+                vname = str(v_doc["view_name"])
+                v_list = pv_chunks_raw.get(vname, [None] * n_out)
+                raw_surv = [c for c in v_list[p_start:p_end] if c is not None]
+                has_w = any(
+                    c.get("weights") is not None and len(c["weights"]) == len(c["rows"]) and len(c["rows"]) > 0
+                    for c in raw_surv
+                )
+                surv = [
+                    (c if has_w else {"chunk_uuid_hex": c["chunk_uuid_hex"], "rows": c["rows"], "weights": None})
+                    for c in raw_surv
+                ]
+                new_view_hashes[vname].append(_encode_and_put_view_page(store, vname, surv, has_w, new_ca_keys))
+                new_view_rp[vname].append(new_view_rp[vname][-1] + sum(len(c["rows"]) for c in surv))
+                if has_w:
+                    w_sum = sum(sum(float(w) for w in (c.get("weights") or [])) for c in surv)
+                    new_view_wp[vname].append(new_view_wp[vname][-1] + w_sum)
+                else:
+                    new_view_wp[vname].append(new_view_wp[vname][-1] + sum(len(c["rows"]) for c in surv))
+
+        new_root["base_pages"]["page_hashes"] = new_base_hashes
+        new_root["base_pages"]["page_row_prefix"] = new_row_prefix
+        new_root["base_pages"]["page_chunk_prefix"] = new_chunk_prefix
+
+        for layer in kept_layer_docs:
+            lid = int(layer["layer_id"])
+            layer["sidecar_page_hashes"] = new_sc_hashes[lid]
+        new_root["sidecar_layers"] = kept_layer_docs
+
+        if view is not None:
+            new_root["selection_views"] = []
+        else:
+            updated_views: list[dict[str, Any]] = []
+            for v_doc in preserved_views_docs:
+                vname = str(v_doc["view_name"])
+                v_copy = json.loads(json.dumps(v_doc))
+                v_copy["view_page_hashes"] = new_view_hashes[vname]
+                v_copy["view_page_row_prefix"] = new_view_rp[vname]
+                v_copy["total_selected_rows"] = new_view_rp[vname][-1]
+                if len(new_view_wp[vname]) == len(new_view_hashes[vname]) + 1 and (
+                    v_doc.get("view_page_weight_prefix")
+                ):
+                    v_copy["view_page_weight_prefix"] = new_view_wp[vname]
+                else:
+                    v_copy["view_page_weight_prefix"] = []
+                updated_views.append(v_copy)
+            new_root["selection_views"] = updated_views
+
+        total_base_bytes = sum(int(e.get("chunk_bytes", 0)) for e in new_base_entries)
+        total_sidecar_bytes = sum(
+            int(s.get("chunk_bytes", 0))
+            for layer in kept_layer_docs
+            for s in sc_entries_raw.get(str(int(layer["layer_id"])), [])
+            if s is not None
+        )
+        new_root["meta"]["total_rows"] = new_row_prefix[-1]
+        new_root["meta"]["total_chunks"] = n_out
+        new_root["meta"]["total_base_bytes"] = total_base_bytes
+        new_root["meta"]["total_sidecar_bytes"] = total_sidecar_bytes
+        if all_new_entries:
+            new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
+                new_root["schema"].get("group_layouts_json", "{}"), all_new_entries
+            )
+
+        desc = f"Compact into {n_out} chunk(s)"
+        if view is not None:
+            desc += f" (materialized view {view!r})"
+        if fold_sidecars:
+            desc += " (folded sidecars)"
+
+        return repo._commit_new_snapshot(
+            branch_name=branch.name,
+            parent_ref_doc=ref_doc,
+            parent_ref_meta=ref_meta,
+            new_root=new_root,
+            tx_id=tx_id,
+            lease=lease,
+            newly_written_ca_keys=new_ca_keys,
+            message=message or desc,
+            author=author,
+            metadata=metadata,
+            key_id=enc_key_id,
+        )
+
+
+def execute_transaction(
+    branch: Branch,
+    ops: list[tuple[str, Any]],
+    *,
+    message: str = "",
+    author: str = "",
+    metadata: dict[str, str] | None = None,
+    key_id: int | None = None,
+    strategy: str = "auto",
+    max_workers: int | None = None,
+) -> Snapshot:
+    """Executes a batch of CRUD + metadata operations as ONE single atomic MVCC snapshot commit.
+
+    Maintains an in-memory staging `Snapshot(repo, working_root)` between operations so chained
+    operations observe exact sequential semantics without writing intermediate `LDSM` manifests
+    or moving the branch ref until all ops succeed.
+    """
+    from litdata.ldv2.snapshot import Snapshot as SnapshotCls
+
+    repo = branch._repo
+    repo._ensure_cas_verified()
+    ref_doc, ref_meta = branch.head_ref()
+    initial_snap = repo.snapshot(ref_doc["snapshot_id"])
+    enc_key_id = key_id if key_id is not None else repo._default_key_id
+    tx_id = uuid.uuid4().hex
+
+    with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=initial_snap.id) as lease:
+        working_root = json.loads(json.dumps(initial_snap._root))
+        new_ca_keys: list[str] = []
+        any_change = False
+        summary_parts: list[str] = []
+
+        for op_kind, payload in ops:
+            cur_snap = SnapshotCls(repo, working_root)
+            sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+
+            if op_kind == "update":
+                p_strat = payload.get("strategy") or strategy
+                if p_strat not in ("auto", "overlay", "rewrite"):
+                    raise ValueError(f"Unknown update strategy {p_strat!r}; expected 'auto', 'overlay', or 'rewrite'")
+                planned = (
+                    _plan_overlay_update_inputs(
+                        cur_snap,
+                        payload["updates"],
+                        where=payload.get("where"),
+                        on=payload.get("on"),
+                        max_workers=max_workers,
+                        sidecar_cache=sidecar_cache,
+                    )
+                    if p_strat in ("auto", "overlay")
+                    else None
+                )
+                if planned is not None:
+                    mod_cols, cand_chunks, g_ops, c_ops, p_cols, null_cols = planned
+                    if mod_cols and cand_chunks:
+                        n_u = _apply_overlay_update_to_root(
+                            cur_snap,
+                            working_root,
+                            modified_cols=mod_cols,
+                            candidate_chunks=cand_chunks,
+                            global_ops=g_ops,
+                            chunk_sparse_ops=c_ops,
+                            pred_cols=p_cols,
+                            null_written_cols=null_cols,
+                            user_codecs=payload.get("codecs"),
+                            enc_key_id=enc_key_id,
+                            max_workers=max_workers,
+                            sidecar_cache=sidecar_cache,
+                            new_ca_keys=new_ca_keys,
+                        )
+                        if n_u is not None:
+                            if n_u > 0:
+                                any_change = True
+                                summary_parts.append(f"update {n_u}")
+                            continue
+                raise NotImplementedError(
+                    "Transaction update currently supports declarative/index/key native updates; "
+                    "run Python callable updates as standalone branch.update() calls."
+                )
+
+            if op_kind == "delete":
+                p_strat = payload.get("strategy") or strategy
+                if p_strat not in ("auto", "dv", "rewrite"):
+                    raise ValueError(f"Unknown delete strategy {p_strat!r}; expected 'auto', 'dv', or 'rewrite'")
+                planned_del = _plan_delete_dv_inputs(
+                    cur_snap,
+                    indices=payload.get("indices"),
+                    where=payload.get("where"),
+                    on=payload.get("on"),
+                    keys=payload.get("keys"),
+                    sidecar_cache=sidecar_cache,
+                )
+                if planned_del is None:
+                    raise NotImplementedError(
+                        "Transaction delete currently supports declarative/index/key deletes; "
+                        "run Python callable deletes as standalone branch.delete() calls."
+                    )
+                cand_chunks, exp_rows, r_pred, p_cols = planned_del
+                if cand_chunks:
+                    n_d = _apply_delete_dv_to_root(
+                        cur_snap,
+                        working_root,
+                        candidate_chunks=cand_chunks,
+                        explicit_rows_by_chunk=exp_rows,
+                        rust_pred=r_pred,
+                        pred_cols=p_cols,
+                        max_workers=max_workers,
+                        sidecar_cache=sidecar_cache,
+                        new_ca_keys=new_ca_keys,
+                    )
+                    if n_d is None:
+                        raise RuntimeError("Failed to execute Rust deletion vector delete inside transaction")
+                    if n_d > 0:
+                        any_change = True
+                        summary_parts.append(f"delete {n_d}")
+
+            elif op_kind == "upsert":
+                up_res = _apply_upsert_to_root(
+                    branch,
+                    cur_snap,
+                    working_root,
+                    records=payload["records"],
+                    on=payload["on"],
+                    chunk_size=payload.get("chunk_size"),
+                    chunk_bytes=int(payload.get("chunk_bytes", 64 * 1024 * 1024)),
+                    user_codecs=payload.get("codecs"),
+                    enc_key_id=enc_key_id,
+                    max_workers=max_workers,
+                    sidecar_cache=sidecar_cache,
+                    new_ca_keys=new_ca_keys,
+                )
+                if up_res is None:
+                    raise NotImplementedError(
+                        "Transaction upsert currently supports native column dtypes without schema widening"
+                    )
+                n_u, n_i = up_res
+                if n_u > 0 or n_i > 0:
+                    any_change = True
+                    summary_parts.append(f"upsert ({n_u}u/{n_i}i)")
+
+            elif op_kind == "append":
+                n_a = _append_records_to_root(
+                    branch,
+                    cur_snap,
+                    working_root,
+                    records=payload["records"],
+                    chunk_size=payload.get("chunk_size"),
+                    chunk_bytes=int(payload.get("chunk_bytes", 64 * 1024 * 1024)),
+                    user_codecs=payload.get("codecs"),
+                    enc_key_id=enc_key_id,
+                    new_ca_keys=new_ca_keys,
+                )
+                if n_a > 0:
+                    any_change = True
+                    summary_parts.append(f"append {n_a}")
+
+            elif op_kind in ("rename", "drop", "cast"):
+                # Apply metadata mutation directly to working_root
+                from litdata.ldv2.exceptions import SchemaEvolutionError
+                from litdata.ldv2.types import SAFE_WIDENINGS, TYPE_NAME_TO_ID
+
+                cols = working_root["schema"]["columns"]
+                if op_kind == "rename":
+                    for old_n, new_n in payload.items():
+                        active_names = {c["name"] for c in cols if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0}
+                        if old_n not in active_names:
+                            raise KeyError(f"Column {old_n!r} not found")
+                        if new_n in active_names and new_n != old_n:
+                            raise SchemaEvolutionError(f"Column {new_n!r} already exists")
+                        for c in cols:
+                            if c["name"] == old_n and (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
+                                c["name"] = new_n
+                                any_change = True
+                elif op_kind == "drop":
+                    for dn in payload:
+                        found = False
+                        for c in cols:
+                            if c["name"] == dn and (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
+                                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
+                                found = True
+                                any_change = True
+                        if not found:
+                            raise KeyError(f"Column {dn!r} not found")
+                elif op_kind == "cast":
+                    for cn, target in payload.items():
+                        tid = TYPE_NAME_TO_ID[target] if isinstance(target, str) else int(target)
+                        for c in cols:
+                            if c["name"] == cn and (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
+                                cur_tid = int(c["logical_type_id"])
+                                if cur_tid != tid:
+                                    if tid not in SAFE_WIDENINGS.get(cur_tid, set()):
+                                        raise SchemaEvolutionError(f"Unsafe cast on {cn!r}: {cur_tid} -> {tid}")
+                                    c["logical_type_id"] = tid
+                                    any_change = True
+                summary_parts.append(op_kind)
+            else:
+                raise ValueError(f"Unknown transaction operation {op_kind!r}")
+
+        if not any_change:
+            return initial_snap
+
+        return repo._commit_new_snapshot(
+            branch_name=branch.name,
+            parent_ref_doc=ref_doc,
+            parent_ref_meta=ref_meta,
+            new_root=working_root,
+            tx_id=tx_id,
+            lease=lease,
+            newly_written_ca_keys=new_ca_keys,
+            message=message or f"Transaction: {', '.join(summary_parts)}",
+            author=author,
+            metadata=metadata,
+            key_id=enc_key_id,
+        )

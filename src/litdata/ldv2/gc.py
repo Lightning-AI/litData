@@ -33,6 +33,7 @@ LDV2_SCOPED_PREFIXES = (
     "sidecars/",
     "sidecar_pages/",
     "selections/",
+    "deletions/",
 )
 
 
@@ -383,6 +384,15 @@ def _compute_live_snapshots_and_keys(
                     continue
                 live_keys.add(f"selections/{vname}/{h_hex}.lds")
 
+        # Deletion vector pages (LDSV tombstones)
+        dv = snap.get("deletion_vector")
+        if dv:
+            for h_bytes in dv.get("del_page_hashes", []):
+                h_hex = bytes(h_bytes).hex()
+                if h_hex == _ZERO_HASH_HEX:
+                    continue
+                live_keys.add(f"deletions/{h_hex}.ldsv")
+
     return (
         live_snapshots,
         live_keys,
@@ -488,7 +498,7 @@ def run_gc(
                     if p.startswith("snapshots/") and p.endswith(".ldm"):
                         report.candidate_snapshots.append(p[len("snapshots/") : -len(".ldm")])
                         report.deleted_snapshots.append(p)
-                    elif p.startswith(("pages/", "sidecar_pages/", "selections/")):
+                    elif p.startswith(("pages/", "sidecar_pages/", "selections/", "deletions/")):
                         report.deleted_pages.append(p)
                     else:
                         report.deleted_chunks.append(p)
@@ -619,7 +629,7 @@ def run_gc(
                 continue
             if path.startswith("snapshots/"):
                 snaps_to_del.append((path, sz_1))
-            elif path.startswith(("pages/", "sidecar_pages/", "selections/")):
+            elif path.startswith(("pages/", "sidecar_pages/", "selections/", "deletions/")):
                 pages_to_del.append((path, sz_1))
             else:
                 chunks_to_del.append((path, sz_1))

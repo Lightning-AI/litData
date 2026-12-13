@@ -23,9 +23,9 @@ use crate::ldv2::format::{
     TlvRecordHeader, BLOB_REF_ROW_SIZE, CODEC_BITPACK, CODEC_NONE, CODEC_ZSTD,
     COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN, COL_FLAG_ZONE_HAS_NULLS, ENC_BLOB_REF,
     ENC_FIXED_WIDTH, ENC_PACKED_GROUP_MEMBER, ENC_VIDEO_SEGMENT, FILE_HEADER_INCOMPAT_MASK,
-    FILE_HEADER_KNOWN_FLAGS, FLAG_ENCRYPTED_AES_256_GCM, FORMAT_MAJOR, FORMAT_MINOR,
-    FORMAT_VERSION_U16, STRIPE_SHIFT_INLINE, TLV_FLAG_REQUIRED, TYPE_BOOL, TYPE_FIXED_TENSOR,
-    VIDEO_SEGMENT_ROW_SIZE,
+    FILE_HEADER_KNOWN_FLAGS, FLAG_ENCRYPTED_AES_256_GCM, FLAG_SPARSE_PATCH, FORMAT_MAJOR,
+    FORMAT_MINOR, FORMAT_VERSION_U16, STRIPE_SHIFT_INLINE, TLV_FLAG_REQUIRED, TYPE_BOOL,
+    TYPE_FIXED_TENSOR, VIDEO_SEGMENT_ROW_SIZE,
 };
 use crate::ldv2::writer::WrittenChunk;
 
@@ -85,6 +85,7 @@ pub const LDSM_TLV_SIDECAR_LAYERS: u16 = 0x0005;
 pub const LDSM_TLV_SELECTION_VIEWS: u16 = 0x0006;
 pub const LDSM_TLV_STORAGE_NAMESPACES: u16 = 0x0007;
 pub const LDSM_TLV_COMMIT_META: u16 = 0x0008;
+pub const LDSM_TLV_DELETION_VECTOR: u16 = 0x0009;
 
 // LDSV constants
 pub const LDSV_HEADER_SIZE: usize = 64;
@@ -332,6 +333,15 @@ pub struct CommitMeta {
     pub metadata: Vec<(String, String)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletionVectorEntry {
+    pub total_deleted_rows: u64,
+    /// Cumulative tombstoned rows per base directory page (`len == num_pages + 1`, starts at 0).
+    pub del_page_row_prefix: Vec<u64>,
+    /// BLAKE3-256 hashes of `deletions/<hex>.ldsv` pages (`[0; 32]` sentinel when 0 deletions on page).
+    pub del_page_hashes: Vec<[u8; 32]>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotRoot {
     pub tx_id: [u8; 16],
@@ -343,6 +353,8 @@ pub struct SnapshotRoot {
     pub selection_views: Vec<SelectionViewEntry>,
     pub storage_namespaces: Vec<StorageNamespaceEntry>,
     pub commit_meta: Option<CommitMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_vector: Option<DeletionVectorEntry>,
 }
 
 /// Encodes a `SnapshotRoot` into canonical binary `LDSM` bytes (optionally authenticated via `LDSMAuthTag`).
@@ -545,6 +557,36 @@ pub fn encode_ldsm(snap: &SnapshotRoot, auth: Option<(u32, &[u8; 32])>) -> Ldv2R
         tlvs.push((LDSM_TLV_COMMIT_META, 0, b));
     }
 
+    // TLV 0x0009 DELETION_VECTOR (optional, TLV_REQUIRED = 1 when present)
+    if let Some(dv) = &snap.deletion_vector {
+        if dv.del_page_hashes.len() != num_pages {
+            return Err(Ldv2Error::InvalidArgument(
+                "del_page_hashes len must equal num_pages".into(),
+            ));
+        }
+        if dv.del_page_row_prefix.len() != num_pages + 1 {
+            return Err(Ldv2Error::InvalidArgument(
+                "del_page_row_prefix len must equal num_pages + 1".into(),
+            ));
+        }
+        if dv.del_page_row_prefix.first().copied().unwrap_or(1) != 0
+            || dv.del_page_row_prefix.last().copied().unwrap_or(0) != dv.total_deleted_rows
+        {
+            return Err(Ldv2Error::InvalidArgument(
+                "del_page_row_prefix must start at 0 and end at total_deleted_rows".into(),
+            ));
+        }
+        let mut b = Vec::with_capacity(8 + (num_pages + 1) * 8 + num_pages * 32);
+        b.extend_from_slice(&dv.total_deleted_rows.to_le_bytes());
+        for &p in &dv.del_page_row_prefix {
+            b.extend_from_slice(&p.to_le_bytes());
+        }
+        for h in &dv.del_page_hashes {
+            b.extend_from_slice(h);
+        }
+        tlvs.push((LDSM_TLV_DELETION_VECTOR, TLV_FLAG_REQUIRED, b));
+    }
+
     let mut payload = Vec::new();
     for (tag, flags, data) in &tlvs {
         let hdr = TlvRecordHeader {
@@ -672,6 +714,7 @@ pub fn decode_ldsm(
     let mut selection_views = Vec::new();
     let mut storage_namespaces = Vec::new();
     let mut commit_meta = None;
+    let mut deletion_vector = None;
 
     for _ in 0..header.tlv_count {
         if pos + 8 > payload.len() {
@@ -734,6 +777,18 @@ pub fn decode_ldsm(
             }
             LDSM_TLV_STORAGE_NAMESPACES => storage_namespaces = decode_storage_namespaces(data)?,
             LDSM_TLV_COMMIT_META => commit_meta = Some(decode_commit_meta(data)?),
+            LDSM_TLV_DELETION_VECTOR => {
+                let np = base_pages
+                    .as_ref()
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat(
+                            "missing BASE_PAGE_TABLE before DELETION_VECTOR".into(),
+                        )
+                    })?
+                    .page_hashes
+                    .len();
+                deletion_vector = Some(decode_deletion_vector(data, np)?);
+            }
             unknown => {
                 if (rec.flags & TLV_FLAG_REQUIRED) != 0 {
                     return Err(Ldv2Error::UnsupportedFeature(format!(
@@ -756,10 +811,14 @@ pub fn decode_ldsm(
         .ok_or_else(|| Ldv2Error::InvalidFormat("missing COLUMN_RESOLUTION_TABLE".into()))?;
     let base_pages =
         base_pages.ok_or_else(|| Ldv2Error::InvalidFormat("missing BASE_PAGE_TABLE".into()))?;
-    if base_pages.page_row_prefix.last().copied().unwrap_or(0) != meta.total_rows {
+    let physical_rows = base_pages.page_row_prefix.last().copied().unwrap_or(0);
+    let deleted_rows = deletion_vector
+        .as_ref()
+        .map(|dv| dv.total_deleted_rows)
+        .unwrap_or(0);
+    if deleted_rows > physical_rows || physical_rows - deleted_rows != meta.total_rows {
         return Err(Ldv2Error::InvalidFormat(format!(
-            "BASE_PAGE_TABLE final row prefix {} != SNAPSHOT_META.total_rows {}",
-            base_pages.page_row_prefix.last().copied().unwrap_or(0),
+            "BASE_PAGE_TABLE physical rows {physical_rows} - deleted_rows {deleted_rows} != SNAPSHOT_META.total_rows {}",
             meta.total_rows
         )));
     }
@@ -783,6 +842,7 @@ pub fn decode_ldsm(
             selection_views,
             storage_namespaces,
             commit_meta,
+            deletion_vector,
         },
     ))
 }
@@ -1146,6 +1206,13 @@ pub fn build_sidecar_chunk_dir_entry(
         .map_err(|_| Ldv2Error::InvalidArgument("span_count exceeds u32".into()))?;
     let zone_map_count = u32::try_from(zone_maps.len())
         .map_err(|_| Ldv2Error::InvalidArgument("zone_map_count exceeds u32".into()))?;
+    let dir_num_rows = if (written.header.flags & FLAG_SPARSE_PATCH) != 0 {
+        written
+            .sidecar_base_num_rows
+            .unwrap_or(written.header.num_rows)
+    } else {
+        written.header.num_rows
+    };
     let header = SidecarChunkDirHeader {
         sidecar_uuid: written.header.chunk_uuid,
         base_chunk_uuid,
@@ -1153,7 +1220,7 @@ pub fn build_sidecar_chunk_dir_entry(
         schema_fingerprint: written.schema_fingerprint,
         chunk_bytes: written.bytes.len() as u64,
         footer_off: written.footer_off,
-        num_rows: written.header.num_rows,
+        num_rows: dir_num_rows,
         key_id: written.header.key_id,
         footer_len: written.footer_len,
         footer_crc32c: written.footer_crc32c,
@@ -2566,6 +2633,42 @@ fn decode_commit_meta(data: &[u8]) -> Ldv2Result<CommitMeta> {
         message,
         author,
         metadata,
+    })
+}
+
+fn decode_deletion_vector(data: &[u8], num_pages: usize) -> Ldv2Result<DeletionVectorEntry> {
+    let mut c = Cursor::new(data);
+    let total_deleted_rows = c.read_u64()?;
+    let mut del_page_row_prefix = Vec::with_capacity(num_pages + 1);
+    for _ in 0..=num_pages {
+        del_page_row_prefix.push(c.read_u64()?);
+    }
+    if del_page_row_prefix.first().copied().unwrap_or(1) != 0 {
+        return Err(Ldv2Error::InvalidFormat(
+            "DELETION_VECTOR del_page_row_prefix[0] != 0".into(),
+        ));
+    }
+    for w in del_page_row_prefix.windows(2) {
+        if w[1] < w[0] {
+            return Err(Ldv2Error::InvalidFormat(
+                "DELETION_VECTOR del_page_row_prefix not non-decreasing".into(),
+            ));
+        }
+    }
+    if del_page_row_prefix.last().copied().unwrap_or(0) != total_deleted_rows {
+        return Err(Ldv2Error::InvalidFormat(
+            "DELETION_VECTOR final prefix != total_deleted_rows".into(),
+        ));
+    }
+    let mut del_page_hashes = Vec::with_capacity(num_pages);
+    for _ in 0..num_pages {
+        del_page_hashes.push(c.read_bytes32()?);
+    }
+    c.ensure_eof()?;
+    Ok(DeletionVectorEntry {
+        total_deleted_rows,
+        del_page_row_prefix,
+        del_page_hashes,
     })
 }
 

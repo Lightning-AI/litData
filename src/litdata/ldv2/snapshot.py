@@ -21,6 +21,7 @@ from litdata.ldv2.types import (
     COL_RES_FLAG_FALLBACK_TO_BASE,
     COL_SCHEMA_FLAG_HAS_DEFAULT,
     COL_SCHEMA_FLAG_TOMBSTONED,
+    FLAG_SPARSE_PATCH,
     PRIM_BYTE_WIDTH,
     TYPE_BOOL,
     TYPE_FIXED_TENSOR,
@@ -56,6 +57,7 @@ class Snapshot:
         self._base_page_row_offsets_cache: dict[int, list[int]] = {}
         self._sidecar_page_cache: dict[tuple[str, int], list[dict[str, Any] | None]] = {}
         self._view_page_cache: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
+        self._deletion_page_cache: dict[int, dict[str, set[int]]] = {}
         self._group_layouts_cache: dict[int, dict[int, tuple[int, int, int, int]]] | None = None
         self._total_bytes_cache: int | None = None
 
@@ -284,6 +286,43 @@ class Snapshot:
             if existing is not None:
                 return existing
             self._view_page_cache[cache_key] = by_uuid
+        return by_uuid
+
+    def _has_active_deletions(self) -> bool:
+        dv = self._root.get("deletion_vector")
+        return dv is not None and int(dv.get("total_deleted_rows", 0)) > 0
+
+    def _load_deletion_page(self, page_idx: int, base_rows: dict[str, int]) -> dict[str, set[int]]:
+        """Loads and decodes the ``LDSV`` deletion vector page as ``{chunk_uuid_hex: set(deleted_rows)}``."""
+        dv = self._root.get("deletion_vector")
+        if dv is None:
+            return {}
+        hashes = dv.get("del_page_hashes") or []
+        if page_idx >= len(hashes):
+            return {}
+        with self._lock():
+            cached = self._deletion_page_cache.get(page_idx)
+        if cached is not None:
+            return cached
+        h_hex = _uuid_list_to_hex(hashes[page_idx])
+        if h_hex == _ZERO_HASH_HEX:
+            with self._lock():
+                self._deletion_page_cache.setdefault(page_idx, {})
+                return self._deletion_page_cache[page_idx]
+        raw = self._repo._get_immutable(
+            f"deletions/{h_hex}.ldsv",
+            f"dpage:{h_hex}",
+        )
+        actual = rs.ldv2_blake3_256_hex(raw)
+        if actual != h_hex:
+            raise VerificationError(f"BLAKE3-256 mismatch for deletions/{h_hex}.ldsv (got {actual})")
+        chunks = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
+        by_uuid: dict[str, set[int]] = {c["chunk_uuid_hex"]: {int(r) for r in c["rows"]} for c in chunks}
+        with self._lock():
+            existing = self._deletion_page_cache.get(page_idx)
+            if existing is not None:
+                return existing
+            self._deletion_page_cache[page_idx] = by_uuid
         return by_uuid
 
     def _prefetch_base_pages(self, page_indices: Iterable[int], *, concurrency: int = 32) -> None:
@@ -611,6 +650,7 @@ class Snapshot:
 
         # Resolve sidecar slots up front so COL_RES_FLAG_FALLBACK_TO_BASE (layer 0) coalesces into the base read!
         resolved_sidecar_reads: list[tuple[dict[str, Any], list[tuple[str, dict[str, Any], int]]]] = []
+        resolved_sparse_reads: list[tuple[dict[str, Any], list[tuple[str, dict[str, Any], int, dict[str, Any]]]]] = []
         fallback_sidecar_layers: dict[int, list[tuple[str, dict[str, Any], int]]] = {}
 
         def _fill_missing_col(logical_name: str, c_meta: dict[str, Any]) -> None:
@@ -642,9 +682,12 @@ class Snapshot:
                 continue
             if slot["base_chunk_uuid_hex"] != cu or int(slot["num_rows"]) != int(base_entry["num_rows"]):
                 raise VerificationError(f"Sidecar {slot['sidecar_uuid_hex']} binding mismatch against base chunk {cu}")
-            resolved_sidecar_reads.append(
-                (slot, [(logical_name, c_meta, flid) for logical_name, c_meta, flid, _ in col_specs_with_res])
-            )
+            if (int(slot.get("file_flags", 0)) & FLAG_SPARSE_PATCH) != 0:
+                resolved_sparse_reads.append((slot, col_specs_with_res))
+            else:
+                resolved_sidecar_reads.append(
+                    (slot, [(logical_name, c_meta, flid) for logical_name, c_meta, flid, _ in col_specs_with_res])
+                )
 
         for fb_layer_id, fb_specs in fallback_sidecar_layers.items():
             fb_layer = layers_by_id[fb_layer_id]
@@ -726,6 +769,69 @@ class Snapshot:
                 target_tid = int(c_meta["logical_type_id"])
                 target_ed = int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
                 out[logical_name] = decode_rust_column(raw_col, target_tid, target_ed)
+
+        # 2b. Read sparse row-patch overlay sidecar chunks (FLAG_SPARSE_PATCH)
+        if resolved_sparse_reads:
+            base_reader_cached: Any = None
+            fb_sidecar_readers: dict[int, Any] = {}
+            base_rel = f"chunks/{cu[:2]}/{cu}.ld2"
+            for slot, col_specs_with_res in resolved_sparse_reads:
+                su = slot["sidecar_uuid_hex"]
+                sidecar_rel = f"sidecars/{su[:2]}/{su}.col.ld2"
+                s_reader = self._open_chunk_reader(
+                    sidecar_rel,
+                    f"sidecar:{su}",
+                    expected_uuid_hex=su,
+                    expected_footer_auth_hex=slot.get("footer_auth_or_blake3_hex") or None,
+                )
+                for logical_name, c_meta, flid, res in col_specs_with_res:
+                    fb_layer = int(res.get("fallback_layer_id", 0))
+                    fb_flid = int(res.get("fallback_file_local_column_id", 0))
+                    if fb_layer == 0:
+                        if base_reader_cached is None:
+                            base_reader_cached = self._open_chunk_reader(
+                                base_rel,
+                                f"chunk:{cu}",
+                                expected_uuid_hex=cu,
+                                expected_footer_auth_hex=base_entry.get("footer_auth_or_blake3_hex") or None,
+                            )
+                        fb_reader = base_reader_cached
+                    elif fb_layer in layers_by_id:
+                        fb_reader = fb_sidecar_readers.get(fb_layer)
+                        if fb_reader is None:
+                            fbl = layers_by_id[fb_layer]
+                            fb_ck = (fb_layer, page_idx)
+                            if fb_ck not in sidecar_page_cache:
+                                sidecar_page_cache[fb_ck] = self._load_sidecar_page(fbl, page_idx)
+                            fb_slots = sidecar_page_cache[fb_ck]
+                            fb_slot = fb_slots[chunk_slot] if chunk_slot < len(fb_slots) else None
+                            if fb_slot is None:
+                                _fill_missing_col(logical_name, c_meta)
+                                continue
+                            fsu = fb_slot["sidecar_uuid_hex"]
+                            fb_reader = self._open_chunk_reader(
+                                f"sidecars/{fsu[:2]}/{fsu}.col.ld2",
+                                f"sidecar:{fsu}",
+                                expected_uuid_hex=fsu,
+                                expected_footer_auth_hex=fb_slot.get("footer_auth_or_blake3_hex") or None,
+                            )
+                            fb_sidecar_readers[fb_layer] = fb_reader
+                    else:
+                        _fill_missing_col(logical_name, c_meta)
+                        continue
+                    raw_col = rs.ldv2_read_column_with_sparse_overlay(
+                        fb_reader,
+                        fb_flid,
+                        s_reader,
+                        flid,
+                        local_row_indices,
+                        fast_py=True,
+                    )
+                    target_tid = int(c_meta["logical_type_id"])
+                    target_ed = (
+                        int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
+                    )
+                    out[logical_name] = decode_rust_column(raw_col, target_tid, target_ed)
 
         return out
 
@@ -809,6 +915,54 @@ class Snapshot:
             grouped: dict[tuple[int, int], list[tuple[int, int, dict[str, Any]]]] = {}
             for out_pos, g in enumerate(idx_list):
                 p_idx, slot_idx, ent, local_r = pos_to_loc[g]
+                grouped.setdefault((p_idx, slot_idx), []).append((out_pos, local_r, ent))
+        elif self._has_active_deletions():
+            dv = self._root["deletion_vector"]
+            base_prefix = [int(x) for x in self._root["base_pages"]["page_row_prefix"]]
+            del_prefix = [int(x) for x in dv["del_page_row_prefix"]]
+            live_prefix = [b - d for b, d in zip(base_prefix, del_prefix)]
+            total = live_prefix[-1]
+            for g in idx_list:
+                if g < 0 or g >= total:
+                    raise IndexError(f"Row index {g} out of range [0, {total})")
+            wanted_by_page_dv: dict[int, list[int]] = {}
+            for g in set(idx_list):
+                p_idx = bisect.bisect_right(live_prefix, g) - 1
+                wanted_by_page_dv.setdefault(p_idx, []).append(g)
+            pos_to_loc_dv: dict[int, tuple[int, int, dict[str, Any], int]] = {}
+            for p_idx, page_wanted in wanted_by_page_dv.items():
+                entries = self._load_base_page(p_idx)
+                base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
+                del_map = self._load_deletion_page(p_idx, base_rows)
+                cursor = live_prefix[p_idx]
+                chunk_live_offsets = [cursor]
+                chunk_info: list[tuple[int, dict[str, Any], set[int] | None]] = []
+                for slot_idx, ent in enumerate(entries):
+                    nrows = int(ent["num_rows"])
+                    dset = del_map.get(ent["chunk_uuid_hex"])
+                    live_n = nrows - (len(dset) if dset else 0)
+                    if live_n <= 0:
+                        continue
+                    chunk_info.append((slot_idx, ent, dset))
+                    cursor += live_n
+                    chunk_live_offsets.append(cursor)
+                surviving_cache: dict[int, list[int]] = {}
+                for g in page_wanted:
+                    ci = bisect.bisect_right(chunk_live_offsets, g) - 1
+                    slot_idx, ent, dset = chunk_info[ci]
+                    rel = g - chunk_live_offsets[ci]
+                    if not dset:
+                        phys_r = rel
+                    else:
+                        surv = surviving_cache.get(ci)
+                        if surv is None:
+                            surv = [r for r in range(int(ent["num_rows"])) if r not in dset]
+                            surviving_cache[ci] = surv
+                        phys_r = surv[rel]
+                    pos_to_loc_dv[g] = (p_idx, slot_idx, ent, phys_r)
+            grouped = {}
+            for out_pos, g in enumerate(idx_list):
+                p_idx, slot_idx, ent, local_r = pos_to_loc_dv[g]
                 grouped.setdefault((p_idx, slot_idx), []).append((out_pos, local_r, ent))
         else:
             prefix = [int(x) for x in self._root["base_pages"]["page_row_prefix"]]
@@ -952,6 +1106,8 @@ class Snapshot:
             else:
                 prefetch_workers = default_pf
 
+        has_dv = self._has_active_deletions()
+
         def _iter_chunk_tasks() -> Iterator[
             tuple[int, int, dict[str, Any], list[int] | None, dict[tuple[int, int], list[dict[str, Any] | None]]]
         ]:
@@ -960,9 +1116,13 @@ class Snapshot:
                     continue
                 entries = self._load_base_page(p_idx)
                 v_chunks: dict[str, dict[str, Any]] | None = None
+                del_map: dict[str, set[int]] | None = None
                 if v_entry is not None:
                     base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
                     v_chunks = self._load_view_page(v_entry, p_idx, base_rows)
+                elif has_dv:
+                    base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
+                    del_map = self._load_deletion_page(p_idx, base_rows)
                 sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
                 self._prewarm_sidecar_pages(col_names, (p_idx,), sidecar_cache)
                 for slot_idx, ent in enumerate(entries):
@@ -973,9 +1133,17 @@ class Snapshot:
                         surviving = [int(r) for r in vc["rows"]]
                         yield (p_idx, slot_idx, ent, surviving, sidecar_cache)
                     else:
-                        if int(ent["num_rows"]) == 0:
+                        nrows = int(ent["num_rows"])
+                        if nrows == 0:
                             continue
-                        yield (p_idx, slot_idx, ent, None, sidecar_cache)
+                        dset = del_map.get(ent["chunk_uuid_hex"]) if del_map else None
+                        if dset:
+                            surviving = [r for r in range(nrows) if r not in dset]
+                            if not surviving:
+                                continue
+                            yield (p_idx, slot_idx, ent, surviving, sidecar_cache)
+                        else:
+                            yield (p_idx, slot_idx, ent, None, sidecar_cache)
 
         if prefetch_workers <= 1 or self.total_chunks <= 1:
             for p_idx, slot_idx, ent, local_rows, sidecar_cache in _iter_chunk_tasks():
@@ -1055,7 +1223,7 @@ class Snapshot:
                 return pa.FixedSizeListArray.from_arrays(flat, stride)
             return pa.array(val)
 
-        if store.is_local() and view is None and all_base_only:
+        if store.is_local() and view is None and all_base_only and not self._has_active_deletions():
             base_specs = [
                 (cname, active[cname], int(res_map[int(active[cname]["logical_column_id"])]["file_local_column_id"]))
                 for cname in col_names

@@ -210,6 +210,71 @@ def _compute_three_way_merge(
             while len(vwp) < total_pages + 1:
                 vwp.append(float(vwp[-1]))
 
+    # 3b. Merge deletion vector (LDSM_TLV_DELETION_VECTOR) per base page
+    lca_dv = lca.get("deletion_vector")
+    dst_dv = dst.get("deletion_vector")
+    src_dv = src.get("deletion_vector")
+    if lca_dv is not None or dst_dv is not None or src_dv is not None:
+        lca_dh = list(lca_dv["del_page_hashes"]) if lca_dv else [_ZERO_HASH] * n_lca
+        lca_dp = [int(x) for x in lca_dv["del_page_row_prefix"]] if lca_dv else [0] * (n_lca + 1)
+        dst_dh = list(dst_dv["del_page_hashes"]) if dst_dv else [_ZERO_HASH] * len(dst["base_pages"]["page_hashes"])
+        dst_dp = (
+            [int(x) for x in dst_dv["del_page_row_prefix"]]
+            if dst_dv
+            else [0] * (len(dst["base_pages"]["page_hashes"]) + 1)
+        )
+        src_dh_raw = list(src_dv["del_page_hashes"]) if src_dv else [_ZERO_HASH] * len(src["base_pages"]["page_hashes"])
+        src_dp_raw = (
+            [int(x) for x in src_dv["del_page_row_prefix"]]
+            if src_dv
+            else [0] * (len(src["base_pages"]["page_hashes"]) + 1)
+        )
+
+        aligned_src_dh = _align_src_page_hashes(src_dh_raw)
+        aligned_src_dp = _align_src_view_prefix(src_dp_raw, is_float=False)
+        if len(aligned_src_dp) != total_pages + 1:
+            aligned_src_dp = [0] * (total_pages + 1)
+
+        while len(dst_dh) < total_pages:
+            dst_dh.append(_ZERO_HASH)
+        while len(dst_dp) < total_pages + 1:
+            dst_dp.append(dst_dp[-1])
+        while len(lca_dh) < total_pages:
+            lca_dh.append(_ZERO_HASH)
+        while len(lca_dp) < total_pages + 1:
+            lca_dp.append(lca_dp[-1])
+
+        merged_dh: list[list[int]] = []
+        merged_dp: list[int] = [0]
+        for p in range(total_pages):
+            lh = lca_dh[p]
+            dh = dst_dh[p]
+            sh = aligned_src_dh[p]
+            dd = dst_dp[p + 1] - dst_dp[p]
+            sd = aligned_src_dp[p + 1] - aligned_src_dp[p]
+            if sh == lh:
+                merged_dh.append(dh)
+                merged_dp.append(merged_dp[-1] + dd)
+            elif dh == lh:
+                merged_dh.append(sh)
+                merged_dp.append(merged_dp[-1] + sd)
+            elif dh == sh:
+                merged_dh.append(dh)
+                merged_dp.append(merged_dp[-1] + dd)
+            else:
+                raise MergeConflictError(f"Both branches modified deletion vector on base page {p}")
+
+        total_del = merged_dp[-1]
+        if total_del > 0:
+            merged["deletion_vector"] = {
+                "total_deleted_rows": total_del,
+                "del_page_hashes": merged_dh,
+                "del_page_row_prefix": merged_dp,
+            }
+        else:
+            merged["deletion_vector"] = None
+        merged["meta"]["total_rows"] = int(merged["base_pages"]["page_row_prefix"][-1]) - total_del
+
     # 4. Merge logical columns strictly by immutable `column_uuid`!
     lca_layer_id_to_name: dict[int, str] = {0: ""}
     for layer in lca.get("sidecar_layers", []):

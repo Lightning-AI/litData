@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 pub mod cache;
 pub mod codecs;
+pub mod crud;
 pub mod crypto;
 pub mod dlpack;
 pub mod format;

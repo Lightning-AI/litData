@@ -57,19 +57,39 @@ if TYPE_CHECKING:
 
 
 class Transaction:
-    """Batches multiple metadata mutations (`rename_columns`, `drop_columns`, `cast_columns`)
-    into ONE atomic `LDSM` snapshot commit on `__exit__`.
+    """Batches multiple metadata and/or CRUD mutations into ONE atomic `LDSM` snapshot commit on `__exit__`.
+
+    Supports both zero-copy metadata ops (``rename_columns``, ``drop_columns``, ``cast_columns``)
+    and data mutations (``update``, ``delete``, ``upsert``, ``append``). If an exception is raised
+    inside the ``with`` block, nothing is committed.
     """
 
     def __init__(
-        self, branch: Branch, message: str = "", author: str = "", metadata: dict[str, str] | None = None
+        self,
+        branch: Branch,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        *,
+        key_id: int | None = None,
+        strategy: str = "auto",
+        max_workers: int | None = None,
     ) -> None:
         self._branch = branch
         self._message = message
         self._author = author
         self._metadata = metadata or {}
+        self._key_id = key_id
+        self._strategy = strategy
+        self._max_workers = max_workers
         self._ops: list[tuple[str, Any]] = []
+        self._has_data_ops = False
         self.committed_snapshot: Snapshot | None = None
+
+    @property
+    def snapshot(self) -> Snapshot | None:
+        """The committed ``Snapshot`` after the transaction exits cleanly (``None`` before exit or on abort)."""
+        return self.committed_snapshot
 
     def rename_columns(self, mapping: dict[str, str]) -> Transaction:
         self._ops.append(("rename", dict(mapping)))
@@ -83,15 +103,149 @@ class Transaction:
         self._ops.append(("cast", dict(mapping)))
         return self
 
+    def update(
+        self,
+        updates: Any,
+        *,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        on: str | None = None,
+        input_columns: list[str] | None = None,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        strategy: str | None = None,
+    ) -> Transaction:
+        self._has_data_ops = True
+        self._ops.append(
+            (
+                "update",
+                {
+                    "updates": updates,
+                    "where": where,
+                    "on": on,
+                    "input_columns": input_columns,
+                    "codecs": codecs,
+                    "strategy": strategy or self._strategy,
+                },
+            )
+        )
+        return self
+
+    def delete(
+        self,
+        *,
+        indices: Iterable[int] | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        on: str | None = None,
+        keys: Iterable[Any] | None = None,
+        input_columns: list[str] | None = None,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        strategy: str | None = None,
+    ) -> Transaction:
+        self._has_data_ops = True
+        self._ops.append(
+            (
+                "delete",
+                {
+                    "indices": list(indices) if indices is not None else None,
+                    "where": where,
+                    "on": on,
+                    "keys": list(keys) if keys is not None else None,
+                    "input_columns": input_columns,
+                    "codecs": codecs,
+                    "strategy": strategy or self._strategy,
+                },
+            )
+        )
+        return self
+
+    def upsert(
+        self,
+        records: Iterable[dict[str, Any]],
+        *,
+        on: str,
+        chunk_size: int | None = None,
+        chunk_bytes: int = 64 * 1024 * 1024,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        strategy: str | None = None,
+    ) -> Transaction:
+        self._has_data_ops = True
+        self._ops.append(
+            (
+                "upsert",
+                {
+                    "records": list(records),
+                    "on": on,
+                    "chunk_size": chunk_size,
+                    "chunk_bytes": chunk_bytes,
+                    "codecs": codecs,
+                    "strategy": strategy or self._strategy,
+                },
+            )
+        )
+        return self
+
+    def append(
+        self,
+        records: Iterable[dict[str, Any]],
+        *,
+        chunk_size: int | None = None,
+        chunk_bytes: int = 64 * 1024 * 1024,
+        codecs: dict[str, tuple[int, int]] | None = None,
+    ) -> Transaction:
+        self._has_data_ops = True
+        self._ops.append(
+            (
+                "append",
+                {
+                    "records": list(records),
+                    "chunk_size": chunk_size,
+                    "chunk_bytes": chunk_bytes,
+                    "codecs": codecs,
+                },
+            )
+        )
+        return self
+
     def __enter__(self) -> Transaction:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if exc_type is not None or not self._ops:
             return
-        self.committed_snapshot = self._branch._apply_metadata_ops(
-            self._ops, message=self._message, author=self._author, metadata=self._metadata
+        if not self._has_data_ops:
+            self.committed_snapshot = self._branch._apply_metadata_ops(
+                self._ops, message=self._message, author=self._author, metadata=self._metadata
+            )
+            return
+        from litdata.ldv2._crud_rust import execute_transaction
+
+        self.committed_snapshot = execute_transaction(
+            self._branch,
+            self._ops,
+            message=self._message,
+            author=self._author,
+            metadata=self._metadata,
+            key_id=self._key_id,
+            strategy=self._strategy,
+            max_workers=self._max_workers,
         )
+
+
+def _base_column_layout(
+    active_cols: dict[str, dict[str, Any]], res_map: dict[int, dict[str, Any]]
+) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    """Returns ``(base_schema_by_name, col_ids)`` including base columns currently overlaid by a sidecar."""
+    base_schema_by_name: dict[str, dict[str, Any]] = {}
+    col_ids: dict[str, int] = {}
+    for name, c in active_cols.items():
+        r = res_map[int(c["logical_column_id"])]
+        lid = int(r["layer_id"])
+        if lid == 0:
+            base_schema_by_name[name] = c
+            col_ids[name] = int(r["file_local_column_id"])
+        elif (int(r.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0 and int(r.get("fallback_layer_id", 0)) == 0:
+            base_schema_by_name[name] = c
+            col_ids[name] = int(r.get("fallback_file_local_column_id", 0))
+    return base_schema_by_name, col_ids
 
 
 # =============================================================================
@@ -148,8 +302,19 @@ class Branch:
         *,
         author: str = "",
         metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+        strategy: str = "auto",
+        max_workers: int | None = None,
     ) -> Transaction:
-        return Transaction(self, message=message, author=author, metadata=metadata)
+        return Transaction(
+            self,
+            message=message,
+            author=author,
+            metadata=metadata,
+            key_id=key_id,
+            strategy=strategy,
+            max_workers=max_workers,
+        )
 
     def rename_columns(
         self,
@@ -444,13 +609,7 @@ class Branch:
 
         active_cols = base_snap._active_columns_by_name()
         res_map = base_snap._resolution_by_logical_id()
-        base_schema_by_name = {
-            name: c for name, c in active_cols.items() if int(res_map[int(c["logical_column_id"])]["layer_id"]) == 0
-        }
-        col_ids = {
-            name: int(res_map[int(c["logical_column_id"])]["file_local_column_id"])
-            for name, c in base_schema_by_name.items()
-        }
+        base_schema_by_name, col_ids = _base_column_layout(active_cols, res_map)
         nullable_base_cols = {
             name for name, c in base_schema_by_name.items() if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) != 0
         }
@@ -509,13 +668,7 @@ class Branch:
 
         active_cols = base_snap._active_columns_by_name()
         res_map = base_snap._resolution_by_logical_id()
-        base_schema_by_name = {
-            name: c for name, c in active_cols.items() if int(res_map[int(c["logical_column_id"])]["layer_id"]) == 0
-        }
-        col_ids = {
-            name: int(res_map[int(c["logical_column_id"])]["file_local_column_id"])
-            for name, c in base_schema_by_name.items()
-        }
+        base_schema_by_name, col_ids = _base_column_layout(active_cols, res_map)
         added_rows = sum(int(e["num_rows"]) for e in dir_entries)
         with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
             return self._commit_appended_dir_entries(
@@ -683,6 +836,12 @@ class Branch:
                 vwp = view.get("view_page_weight_prefix")
                 if vwp:
                     vwp.extend([float(vwp[-1])] * n_new_pages)
+            dv = new_root.get("deletion_vector")
+            if dv is not None:
+                dv["del_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
+                drp = dv.get("del_page_row_prefix")
+                if drp:
+                    drp.extend([int(drp[-1])] * n_new_pages)
 
             # Propagate COL_SCHEMA_FLAG_NULLABLE if appended rows introduced nulls on any base column
             for c in new_root["schema"]["columns"]:
@@ -727,15 +886,14 @@ class Branch:
                     active_map: dict[str, dict[str, Any]], res_map: dict[int, dict[str, Any]]
                 ) -> dict[str, tuple[Any, ...]]:
                     sig: dict[str, tuple[Any, ...]] = {}
-                    for n, c in active_map.items():
-                        r = res_map[int(c["logical_column_id"])]
-                        if int(r["layer_id"]) == 0:
-                            sig[n] = (
-                                tuple(c["column_uuid"]),
-                                int(r["file_local_column_id"]),
-                                int(c["logical_type_id"]),
-                                int(c.get("elem_dtype_id", 0)),
-                            )
+                    base_map, base_ids = _base_column_layout(active_map, res_map)
+                    for n, c in base_map.items():
+                        sig[n] = (
+                            tuple(c["column_uuid"]),
+                            int(base_ids[n]),
+                            int(c["logical_type_id"]),
+                            int(c.get("elem_dtype_id", 0)),
+                        )
                     return sig
 
                 if _base_sig(base_active, base_res) != _base_sig(cur_active, cur_res):
@@ -1642,12 +1800,14 @@ class Branch:
         on: str | None = None,
         input_columns: list[str] | None = None,
         codecs: dict[str, tuple[int, int]] | None = None,
+        strategy: str = "auto",
+        max_workers: int | None = None,
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
         key_id: int | None = None,
     ) -> Snapshot:
-        """Modify samples on this branch via copy-on-write MVCC commit (only touched chunks are rewritten).
+        """Modify samples on this branch via copy-on-write MVCC commit.
 
         Supports:
         - Row index mapping: ``branch.update({0: {"label": 7}, 42: {"caption": "fixed"}})``
@@ -1656,7 +1816,9 @@ class Branch:
         - Predicate patch or transform: ``branch.update({"label": -1}, where=ld.col("score") < 0.2)`` or
           ``branch.update(lambda row: {"caption": row["caption"].strip()}, where=ld.col("source") == "web")``
 
-        When all modified columns live in sidecar layers, base chunks are untouched.
+        With ``strategy="auto"`` (default) or ``"overlay"``, narrow updates write lightweight sparse
+        row-patch or dense column overlays in Rust without rewriting untouched columns.
+        Pass ``strategy="rewrite"`` to physically rewrite touched base chunks in place.
         """
         from litdata.ldv2.crud import branch_update
 
@@ -1667,6 +1829,8 @@ class Branch:
             on=on,
             input_columns=input_columns,
             codecs=codecs,
+            strategy=strategy,
+            max_workers=max_workers,
             message=message,
             author=author,
             metadata=metadata,
@@ -1682,6 +1846,8 @@ class Branch:
         keys: Iterable[Any] | None = None,
         input_columns: list[str] | None = None,
         codecs: dict[str, tuple[int, int]] | None = None,
+        strategy: str = "auto",
+        max_workers: int | None = None,
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
@@ -1690,8 +1856,10 @@ class Branch:
         """Delete samples on this branch via copy-on-write MVCC commit.
 
         Pass exactly one of ``indices=[...]``, ``where=ld.col(...)``, or ``on="id", keys=[...]``.
-        Untouched chunks and pages are shared zero-copy; fully emptied chunks and pages are dropped.
-        Follow with ``repo.gc(...)`` to physically reclaim storage of deleted samples.
+        With ``strategy="auto"`` (default) or ``"dv"``, deletes write compact RoaringBitmap Deletion Vectors
+        (``deletions/<blake3>.ldsv``) without rewriting base chunks; call ``branch.compact()`` to physically
+        reclaim tombstoned rows and ``repo.gc(...)`` to reclaim unreferenced storage.
+        Pass ``strategy="rewrite"`` to physically rewrite touched chunks immediately.
         """
         from litdata.ldv2.crud import branch_delete
 
@@ -1703,6 +1871,8 @@ class Branch:
             keys=keys,
             input_columns=input_columns,
             codecs=codecs,
+            strategy=strategy,
+            max_workers=max_workers,
             message=message,
             author=author,
             metadata=metadata,
@@ -1717,6 +1887,8 @@ class Branch:
         chunk_size: int | None = None,
         chunk_bytes: int = 64 * 1024 * 1024,
         codecs: dict[str, tuple[int, int]] | None = None,
+        strategy: str = "auto",
+        max_workers: int | None = None,
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
@@ -1732,6 +1904,8 @@ class Branch:
             chunk_size=chunk_size,
             chunk_bytes=chunk_bytes,
             codecs=codecs,
+            strategy=strategy,
+            max_workers=max_workers,
             message=message,
             author=author,
             metadata=metadata,
@@ -1746,6 +1920,7 @@ class Branch:
         fold_sidecars: bool = False,
         view: str | None = None,
         codecs: dict[str, tuple[int, int]] | None = None,
+        max_workers: int | None = None,
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
@@ -1753,6 +1928,7 @@ class Branch:
     ) -> Snapshot:
         """Re-pack fragmented chunks into evenly sized ``.ld2`` shards in one atomic MVCC commit.
 
+        Physically strips Deletion Vector tombstones and resolves sparse/dense column overlays.
         Pass ``fold_sidecars=True`` to merge sidecar columns into base chunks, or ``view="name"``
         to physically materialize a filtered selection view as the new base dataset.
         """
@@ -1765,6 +1941,7 @@ class Branch:
             fold_sidecars=fold_sidecars,
             view=view,
             codecs=codecs,
+            max_workers=max_workers,
             message=message,
             author=author,
             metadata=metadata,

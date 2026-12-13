@@ -81,6 +81,9 @@ COL_SCHEMA_FLAG_HAS_DEFAULT = 1 << 2
 # ColumnResolution.flags bitmask constants
 COL_RES_FLAG_FALLBACK_TO_BASE = 1 << 0
 
+# FileHeader.flags bitmask constant for sparse row-patch `.col.ld2` overlays
+FLAG_SPARSE_PATCH = 1 << 3
+
 # LDSV weights_codec constants
 LDSV_WEIGHTS_F32 = 0
 LDSV_WEIGHTS_F16 = 1
@@ -638,10 +641,23 @@ class IsInExpr(ColumnExpr):
         non_null = [v for v in self.values if v is not None]
         if not non_null:
             return True
-        if not isinstance(self.inner, ColRef) or len(non_null) > 4096:
+        if not isinstance(self.inner, ColRef):
             return False
         zm = zone_maps_by_col_name.get(self.inner.name)
         if zm is None:
+            return False
+        if len(non_null) > 4096:
+            # Fast O(N) range-bound ZoneMap check: if chunk [min, max] lies strictly outside
+            # [min(non_null), max(non_null)], guaranteed 0 matches!
+            if all(isinstance(v, (bool, int, float, np.number, np.bool_)) for v in non_null):
+                lo = min(non_null)
+                hi = max(non_null)
+                if BinaryExpr(">=", self.inner, LiteralExpr(lo)).zone_map_can_prune(
+                    zone_maps_by_col_name, rust_prune_fn, False
+                ) or BinaryExpr("<=", self.inner, LiteralExpr(hi)).zone_map_can_prune(
+                    zone_maps_by_col_name, rust_prune_fn, False
+                ):
+                    return True
             return False
         return all(
             BinaryExpr("==", self.inner, LiteralExpr(v)).zone_map_can_prune(zone_maps_by_col_name, rust_prune_fn, False)
@@ -663,11 +679,7 @@ class NullCheckExpr(ColumnExpr):
             return np.asarray(
                 [(v is None) if self.check_null else (v is not None) for v in vals.ravel()], dtype=np.bool_
             ).reshape(vals.shape)
-        return (
-            np.zeros(vals.shape, dtype=np.bool_)
-            if self.check_null
-            else np.ones(vals.shape, dtype=np.bool_)
-        )
+        return np.zeros(vals.shape, dtype=np.bool_) if self.check_null else np.ones(vals.shape, dtype=np.bool_)
 
     def describe(self) -> str:
         return f"({self.inner.describe()}.{'is_null' if self.check_null else 'is_not_null'}())"
@@ -697,6 +709,120 @@ def _wrap_expr(v: Any) -> ColumnExpr:
 def col(name: str) -> ColRef:
     """Creates a column reference for `create_view(where=..., weights=...)`."""
     return ColRef(name)
+
+
+def encode_scalar_for_rust(val: Any, logical_type_id: int | None = None) -> dict[str, Any] | None:
+    """Encodes a Python/NumPy scalar or fixed tensor into Rust `ScalarValue` JSON dict.
+
+    Returns ``None`` for values that require Python-side packing (e.g. ragged lists, var tensors).
+    """
+    if val is None:
+        return {"kind": "Null"}
+    if isinstance(val, (bool, np.bool_)):
+        return {"kind": "Bool", "val": bool(val)}
+    if isinstance(val, (int, np.integer)):
+        iv = int(val)
+        if logical_type_id in (TYPE_F16, TYPE_BF16, TYPE_F32, TYPE_F64):
+            return {"kind": "F64", "val": float(iv)}
+        if -(1 << 63) <= iv < (1 << 63):
+            return {"kind": "I64", "val": iv}
+        if 0 <= iv < (1 << 64):
+            return {"kind": "U64", "val": iv}
+        return None
+    if isinstance(val, (float, np.floating)):
+        fv = float(val)
+        if np.isnan(fv) or np.isinf(fv):
+            return None
+        return {"kind": "F64", "val": fv}
+    if isinstance(val, str):
+        return {"kind": "Utf8", "val": val}
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        b = bytes(val)
+        if logical_type_id == TYPE_FIXED_TENSOR:
+            return {"kind": "RawFixed", "val": list(b)}
+        return {"kind": "Binary", "val": list(b)}
+    if isinstance(val, np.ndarray) and logical_type_id == TYPE_FIXED_TENSOR:
+        return {"kind": "RawFixed", "val": list(np.ascontiguousarray(val).tobytes())}
+    return None
+
+
+_CMP_TO_RUST = {
+    "==": "Eq",
+    "!=": "Ne",
+    "<": "Lt",
+    "<=": "Le",
+    ">": "Gt",
+    ">=": "Ge",
+}
+_CMP_FLIP = {
+    "==": "==",
+    "!=": "!=",
+    "<": ">",
+    "<=": ">=",
+    ">": "<",
+    ">=": "<=",
+}
+
+
+def try_compile_pred_to_rust(expr: ColumnExpr) -> dict[str, Any] | None:
+    """Compiles a declarative `ColumnExpr` AST into Rust `CrudPred` JSON.
+
+    Returns ``None`` if `expr` contains arithmetic ops or non-scalar literals so callers can
+    seamlessly fall back to Python evaluation.
+    """
+    if isinstance(expr, UnaryExpr):
+        if expr.op == "~":
+            inner = try_compile_pred_to_rust(expr.inner)
+            if inner is None:
+                return None
+            return {"op": "Not", "inner": inner}
+        return None
+    if isinstance(expr, NullCheckExpr):
+        if isinstance(expr.inner, ColRef):
+            return {"op": "IsNull" if expr.check_null else "IsNotNull", "col": expr.inner.name}
+        return None
+    if isinstance(expr, IsInExpr):
+        if not isinstance(expr.inner, ColRef):
+            return None
+        enc_vals: list[dict[str, Any]] = []
+        for v in expr.values:
+            if v is None:
+                continue
+            ev = encode_scalar_for_rust(v)
+            if ev is None:
+                return None
+            enc_vals.append(ev)
+        return {"op": "IsIn", "col": expr.inner.name, "vals": enc_vals}
+    if isinstance(expr, BinaryExpr):
+        if expr.op == "&":
+            l_rust = try_compile_pred_to_rust(expr.left)
+            r_rust = try_compile_pred_to_rust(expr.right)
+            if l_rust is None or r_rust is None:
+                return None
+            return {"op": "And", "left": l_rust, "right": r_rust}
+        if expr.op == "|":
+            l_rust = try_compile_pred_to_rust(expr.left)
+            r_rust = try_compile_pred_to_rust(expr.right)
+            if l_rust is None or r_rust is None:
+                return None
+            return {"op": "Or", "left": l_rust, "right": r_rust}
+        if expr.op in _CMP_TO_RUST:
+            if isinstance(expr.left, ColRef) and isinstance(expr.right, LiteralExpr):
+                ev = encode_scalar_for_rust(expr.right.value)
+                if ev is None:
+                    return None
+                return {"op": "Cmp", "col": expr.left.name, "cmp": _CMP_TO_RUST[expr.op], "val": ev}
+            if isinstance(expr.left, LiteralExpr) and isinstance(expr.right, ColRef):
+                ev = encode_scalar_for_rust(expr.left.value)
+                if ev is None:
+                    return None
+                return {"op": "Cmp", "col": expr.right.name, "cmp": _CMP_TO_RUST[_CMP_FLIP[expr.op]], "val": ev}
+            if isinstance(expr.left, ColRef) and isinstance(expr.right, ColRef):
+                return {"op": "CmpCols", "left": expr.left.name, "cmp": _CMP_TO_RUST[expr.op], "right": expr.right.name}
+        return None
+    if isinstance(expr, LiteralExpr) and isinstance(expr.value, (bool, np.bool_)):
+        return {"op": "AlwaysTrue" if bool(expr.value) else "AlwaysFalse"}
+    return None
 
 
 # =============================================================================

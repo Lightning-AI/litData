@@ -866,6 +866,7 @@ fn build_write_options(opts_json: &str, dek: Option<&[u8]>) -> PyResult<(u32, Ch
             user_metadata: opts.user_metadata,
             blob_ref_tables,
             extra_tlvs: Vec::new(),
+            sparse_row_indices: None,
             sync_file: opts.sync_file,
         },
     ))
@@ -1274,6 +1275,17 @@ impl PyChunkReaderV2 {
             .zip(self.inner.column_names.iter())
             .map(|(c, name)| (c.column_id, name.clone()))
             .collect()
+    }
+
+    pub fn is_sparse_patch(&self) -> bool {
+        self.inner.sparse_row_map.is_some()
+    }
+
+    pub fn sparse_row_indices(&self) -> Option<Vec<u32>> {
+        self.inner
+            .sparse_row_map
+            .as_ref()
+            .map(|bm| bm.iter().collect())
     }
 
     pub fn schema_json(&self) -> PyResult<String> {
@@ -4110,6 +4122,152 @@ pub fn ldv2_crc32c(data: &[u8]) -> u32 {
     crc32c::crc32c(data)
 }
 
+#[pyfunction]
+#[pyo3(signature = (base_reader, base_col_id, sparse_reader, sparse_col_id, row_indices=None, fast_py=true))]
+pub fn ldv2_read_column_with_sparse_overlay(
+    py: Python<'_>,
+    base_reader: &PyChunkReaderV2,
+    base_col_id: u32,
+    sparse_reader: &PyChunkReaderV2,
+    sparse_col_id: u32,
+    row_indices: Option<&Bound<'_, PyAny>>,
+    fast_py: bool,
+) -> PyResult<Py<PyAny>> {
+    let rows_opt = match row_indices {
+        Some(obj) => Some(extract_row_indices_u32(obj)?),
+        None => None,
+    };
+    let br = Arc::clone(&base_reader.inner);
+    let sr = Arc::clone(&sparse_reader.inner);
+    let col = py
+        .detach(move || {
+            crate::ldv2::crud::ops::take_merged_sparse_overlay(
+                &br,
+                base_col_id,
+                &sr,
+                sparse_col_id,
+                rows_opt.as_deref(),
+            )
+        })
+        .map_err(to_py_err)?;
+    decoded_column_to_py_ex(py, col, fast_py)
+}
+
+#[pyfunction]
+#[pyo3(signature = (store, plan_json, dek_map=None, require_encryption=false))]
+pub fn ldv2_crud_overlay_update(
+    py: Python<'_>,
+    store: &PyLdv2Store,
+    plan_json: &str,
+    dek_map: Option<&Bound<'_, PyDict>>,
+    require_encryption: bool,
+) -> PyResult<String> {
+    let plan: crate::ldv2::crud::engine::OverlayUpdatePlan = serde_json::from_str(plan_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid OverlayUpdatePlan JSON: {e}")))?;
+    let kr = parse_key_ring(dek_map)?;
+    let st = Arc::clone(&store.inner);
+    let res = py
+        .detach(move || {
+            crate::ldv2::crud::engine::execute_overlay_update(
+                &st,
+                plan,
+                kr.as_ref(),
+                require_encryption,
+            )
+        })
+        .map_err(to_py_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (store, plan_json, dek_map=None, require_encryption=false))]
+pub fn ldv2_crud_delete_dv(
+    py: Python<'_>,
+    store: &PyLdv2Store,
+    plan_json: &str,
+    dek_map: Option<&Bound<'_, PyDict>>,
+    require_encryption: bool,
+) -> PyResult<String> {
+    let plan: crate::ldv2::crud::engine::DeleteDvPlan = serde_json::from_str(plan_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid DeleteDvPlan JSON: {e}")))?;
+    let kr = parse_key_ring(dek_map)?;
+    let st = Arc::clone(&store.inner);
+    let res = py
+        .detach(move || {
+            crate::ldv2::crud::engine::execute_delete_dv(&st, plan, kr.as_ref(), require_encryption)
+        })
+        .map_err(to_py_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (store, plan_json, dek_map=None, require_encryption=false))]
+pub fn ldv2_crud_transform_chunks(
+    py: Python<'_>,
+    store: &PyLdv2Store,
+    plan_json: &str,
+    dek_map: Option<&Bound<'_, PyDict>>,
+    require_encryption: bool,
+) -> PyResult<String> {
+    let plan: crate::ldv2::crud::engine::TransformPlan = serde_json::from_str(plan_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid TransformPlan JSON: {e}")))?;
+    let kr = parse_key_ring(dek_map)?;
+    let st = Arc::clone(&store.inner);
+    let res = py
+        .detach(move || {
+            crate::ldv2::crud::engine::execute_transform_chunks(
+                &st,
+                plan,
+                kr.as_ref(),
+                require_encryption,
+            )
+        })
+        .map_err(to_py_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (store, plan_json, dek_map=None, require_encryption=false))]
+pub fn ldv2_crud_find_keys(
+    py: Python<'_>,
+    store: &PyLdv2Store,
+    plan_json: &str,
+    dek_map: Option<&Bound<'_, PyDict>>,
+    require_encryption: bool,
+) -> PyResult<String> {
+    let plan: crate::ldv2::crud::engine::FindKeysPlan = serde_json::from_str(plan_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid FindKeysPlan JSON: {e}")))?;
+    let kr = parse_key_ring(dek_map)?;
+    let st = Arc::clone(&store.inner);
+    let res = py
+        .detach(move || {
+            crate::ldv2::crud::engine::execute_find_keys(&st, plan, kr.as_ref(), require_encryption)
+        })
+        .map_err(to_py_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (store, plan_json, dek_map=None, require_encryption=false))]
+pub fn ldv2_crud_compact(
+    py: Python<'_>,
+    store: &PyLdv2Store,
+    plan_json: &str,
+    dek_map: Option<&Bound<'_, PyDict>>,
+    require_encryption: bool,
+) -> PyResult<String> {
+    let plan: crate::ldv2::crud::engine::CompactPlan = serde_json::from_str(plan_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid CompactPlan JSON: {e}")))?;
+    let kr = parse_key_ring(dek_map)?;
+    let st = Arc::clone(&store.inner);
+    let res = py
+        .detach(move || {
+            crate::ldv2::crud::engine::execute_compact(&st, plan, kr.as_ref(), require_encryption)
+        })
+        .map_err(to_py_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "Ldv2CasConflictError",
@@ -4137,5 +4295,11 @@ pub fn register_ldv2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ldv2_blake3_256_hex, m)?)?;
     m.add_function(wrap_pyfunction!(ldv2_crc32c, m)?)?;
     m.add_function(wrap_pyfunction!(ldv2_zone_map_can_prune, m)?)?;
+    m.add_function(wrap_pyfunction!(ldv2_read_column_with_sparse_overlay, m)?)?;
+    m.add_function(wrap_pyfunction!(ldv2_crud_overlay_update, m)?)?;
+    m.add_function(wrap_pyfunction!(ldv2_crud_delete_dv, m)?)?;
+    m.add_function(wrap_pyfunction!(ldv2_crud_transform_chunks, m)?)?;
+    m.add_function(wrap_pyfunction!(ldv2_crud_find_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(ldv2_crud_compact, m)?)?;
     Ok(())
 }

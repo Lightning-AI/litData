@@ -60,10 +60,7 @@ def _read_all_rows(snap: Any, *, columns: list[str] | None = None, view: str | N
 
 def test_column_expr_isin_and_null_checks(tmp_path: Path) -> None:
     repo = DatasetRepo(str(tmp_path / "repo"))
-    records = [
-        {"id": i, "tag": None if i % 4 == 0 else f"t{i}", "val": float(i)}
-        for i in range(20)
-    ]
+    records = [{"id": i, "tag": None if i % 4 == 0 else f"t{i}", "val": float(i)} for i in range(20)]
     repo.optimize(None, records, chunk_size=5)
     b = repo.branch("main")
 
@@ -91,12 +88,10 @@ def test_update_by_index_cow_preserves_untouched_chunks(tmp_path: Path) -> None:
     orig_uuids = _chunk_uuids(b.snapshot())
     assert len(orig_uuids) == 3
 
-    # Update row 0 (chunk 0) and row -1 == 29 (chunk 2); chunk 1 must stay untouched!
+    # Default strategy="auto" uses zero-copy sparse overlays -> ALL base chunk UUIDs stay untouched!
     s2 = b.update({0: {"label": 99, "caption": "patched first"}, -1: {"label": 88}})
-    new_uuids = _chunk_uuids(s2)
-    assert new_uuids[0] != orig_uuids[0]
-    assert new_uuids[1] == orig_uuids[1]  # Untouched chunk shared zero-copy!
-    assert new_uuids[2] != orig_uuids[2]
+    assert _chunk_uuids(s2) == orig_uuids
+    assert any(layer["layer_name"].startswith("overlay-") for layer in s2._root.get("sidecar_layers", []))
 
     rows = _read_all_rows(s2)
     assert len(rows) == 30
@@ -107,6 +102,14 @@ def test_update_by_index_cow_preserves_untouched_chunks(tmp_path: Path) -> None:
     assert rows[15]["caption"] == "caption 15"
     assert rows[29]["label"] == 88
     assert rows[29]["caption"] == "caption 29"
+
+    # Explicit strategy="rewrite" physically rewrites ONLY touched chunks, sharing chunk 1 zero-copy!
+    s3 = b.update({0: {"label": 77}, -1: {"label": 66}}, strategy="rewrite")
+    new_uuids = _chunk_uuids(s3)
+    assert new_uuids[0] != orig_uuids[0]
+    assert new_uuids[1] == orig_uuids[1]  # Untouched chunk shared zero-copy!
+    assert new_uuids[2] != orig_uuids[2]
+    assert s3.take([0, 29])["label"] == [77, 66]
 
     with pytest.raises(IndexError):
         b.update({999: {"label": 1}})
@@ -120,11 +123,13 @@ def test_update_by_where_dict_and_callable(tmp_path: Path) -> None:
     b = repo.branch("main")
     orig_uuids = _chunk_uuids(b.snapshot())
 
-    # Predicate dict patch (only touches chunks with id >= 18 -> chunk 3 only!)
+    # Predicate dict patch (auto overlay -> base chunk UUIDs stay zero-copy, only chunk 3 gets an overlay slot!)
     s1 = b.update({"label": -1}, where=col("id") >= 18)
-    u1 = _chunk_uuids(s1)
-    assert u1[:3] == orig_uuids[:3]  # Chunks 0..2 pruned by ZoneMap!
-    assert u1[3] != orig_uuids[3]
+    assert _chunk_uuids(s1) == orig_uuids
+    ov_layer = next(layer for layer in s1._root["sidecar_layers"] if layer["layer_name"].startswith("overlay-"))
+    ov_slots = s1._load_sidecar_page(ov_layer, 0)
+    assert ov_slots[:3] == [None, None, None]  # Chunks 0..2 pruned by ZoneMap!
+    assert ov_slots[3] is not None
 
     rows1 = _read_all_rows(s1)
     assert all(r["label"] == -1 for r in rows1 if r["id"] >= 18)
@@ -196,14 +201,22 @@ def test_update_sidecar_only_fast_path_never_rewrites_base_chunks(tmp_path: Path
     assert all(abs(r["quality"] - 0.5) < 1e-5 for r in rows[5:])
     assert len(_read_all_rows(s_sc, view="even")) == 10
 
-    # Now modify BOTH a base column AND a sidecar column -> sidecar rebinds to new base chunk UUID cleanly!
+    # Modify BOTH a base column AND a sidecar column:
+    # - auto strategy writes a sparse overlay for `caption` and updates sidecar `quality` without touching base!
     s_both = b.update({0: {"caption": "new base", "quality": np.float32(0.11)}})
-    assert _chunk_uuids(s_both)[0] != base_uuids_before[0]
-    assert _chunk_uuids(s_both)[1] == base_uuids_before[1]
+    assert _chunk_uuids(s_both) == base_uuids_before
     r0 = _read_all_rows(s_both)[0]
     assert r0["caption"] == "new base"
     assert abs(r0["quality"] - 0.11) < 1e-5
     assert _read_all_rows(s_both, view="even")[0]["caption"] == "new base"
+
+    # - explicit strategy="rewrite" rewrites chunk 0 and rebinds sidecar cleanly while sharing chunk 1 zero-copy!
+    s_rw = b.update({0: {"caption": "rewritten base", "quality": np.float32(0.22)}}, strategy="rewrite")
+    assert _chunk_uuids(s_rw)[0] != base_uuids_before[0]
+    assert _chunk_uuids(s_rw)[1] == base_uuids_before[1]
+    r0_rw = _read_all_rows(s_rw)[0]
+    assert r0_rw["caption"] == "rewritten base"
+    assert abs(r0_rw["quality"] - 0.22) < 1e-5
 
     repo.verify("main", deep=True)
 
@@ -246,12 +259,11 @@ def test_delete_indices_where_keys_sidecars_views_and_empty_dataset(tmp_path: Pa
     u0 = _chunk_uuids(b.snapshot())
     assert len(u0) == 4
 
-    # 1. Delete partial rows in chunk 0 + entire chunk 1 (ids 6..11) by `where=`
+    # 1. Delete partial rows in chunk 0 + entire chunk 1 (ids 6..11) by `where=` (uses Deletion Vector by default!)
     s1 = b.delete(where=(col("id") == 2) | ((col("id") >= 6) & (col("id") < 12)))
     assert s1.total_rows == 24 - 7
-    assert s1.total_chunks == 3  # chunk 1 dropped completely!
-    u1 = _chunk_uuids(s1)
-    assert u1[1:] == u0[2:]  # chunks 2 and 3 untouched!
+    assert _chunk_uuids(s1) == u0  # Base chunks stay 100% untouched via Deletion Vector!
+    assert s1._root["deletion_vector"]["total_deleted_rows"] == 7
 
     rows1 = _read_all_rows(s1)
     surv_ids = [r["id"] for r in rows1]
@@ -281,12 +293,15 @@ def test_delete_indices_where_keys_sidecars_views_and_empty_dataset(tmp_path: Pa
     assert s3.total_rows == s2.total_rows - 2
     repo.verify("main", deep=True)
 
-    # 4. Delete ALL remaining rows -> valid 0-row snapshot, then append back!
+    # 4. Delete ALL remaining rows -> valid 0-row snapshot, compact reclaims all chunks, then append back!
     s_empty = b.delete(where=col("id") >= 0)
     assert s_empty.total_rows == 0
-    assert s_empty.total_chunks == 0
     assert _read_all_rows(s_empty) == []
     assert _read_all_rows(s_empty, view="evens") == []
+    s_empty_comp = b.compact(chunk_size=6)
+    assert s_empty_comp.total_rows == 0
+    assert s_empty_comp.total_chunks == 0
+    assert s_empty_comp._root.get("deletion_vector") is None
     repo.verify("main", deep=True)
 
     # Append fresh rows onto the emptied dataset
@@ -552,4 +567,194 @@ def test_update_with_typed_media_image(tmp_path: Path) -> None:
     # Updated JPEG should decode brighter (~200) than untouched sample (~50)
     assert float(samples[0]["image"].float().mean()) > 150.0
     assert float(samples[1]["image"].float().mean()) < 100.0
+    repo.verify("main", deep=True)
+
+
+def test_sparse_overlay_merge_promotion_append_and_arrow(tmp_path: Path) -> None:
+    """Verify sparse row-patch overlays (FLAG_SPARSE_PATCH), anti-fragmentation merge, dense promotion, & append."""
+    from litdata.ldv2.types import FLAG_SPARSE_PATCH
+
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    records = [{"id": i, "label": i % 4, "blob": bytes([i % 251]) * 4096, "tag": f"t{i}"} for i in range(40)]
+    repo.optimize(None, records, chunk_size=20)
+    b = repo.branch("main")
+    orig_uuids = _chunk_uuids(b.snapshot())
+
+    # 1. Single-row update on chunk 0 -> writes SPARSE patch (1/20 rows < 20%!) without rewriting 80KB blob chunk!
+    s1 = b.update({3: {"label": 99}})
+    assert _chunk_uuids(s1) == orig_uuids
+    ov_layers = [lay for lay in s1._root["sidecar_layers"] if lay["layer_name"].startswith("overlay-")]
+    assert len(ov_layers) == 1
+    slots1 = s1._load_sidecar_page(ov_layers[0], 0)
+    assert slots1[0] is not None
+    assert (int(slots1[0]["file_flags"]) & FLAG_SPARSE_PATCH) != 0
+    assert slots1[1] is None  # chunk 1 untouched!
+    assert s1.take([0, 3, 19, 25])["label"] == [0, 99, 3, 1]
+
+    # 2. Repeated sparse update on the SAME column reuses the SAME overlay layer (zero layer fragmentation!)
+    s2 = b.update({7: {"label": 88}, 3: {"label": 77}})
+    ov_layers2 = [lay for lay in s2._root["sidecar_layers"] if lay["layer_name"].startswith("overlay-")]
+    assert len(ov_layers2) == 1
+    slots2 = s2._load_sidecar_page(ov_layers2[0], 0)
+    assert slots2[0] is not None
+    assert (int(slots2[0]["file_flags"]) & FLAG_SPARSE_PATCH) != 0
+    assert s2.take([3, 7, 8])["label"] == [77, 88, 0]
+
+    # 3. ZoneMap soundness: predicate matching a sparse-patched value MUST find it (never falsely pruned!)
+    s3 = b.update({"tag": "patched_77"}, where=col("label") == 77)
+    assert s3.take([3, 7])["tag"] == ["patched_77", "t7"]
+
+    # 4. Updating >20% of chunk 0 promotes `label` overlay automatically to dense (FLAG_SPARSE_PATCH cleared)
+    s4 = b.update({"label": 5}, where=col("id") < 10)
+    ov_label = next(lay for lay in s4._root["sidecar_layers"] if lay["layer_name"] == ov_layers[0]["layer_name"])
+    slots4 = s4._load_sidecar_page(ov_label, 0)
+    assert slots4[0] is not None
+    assert (int(slots4[0]["file_flags"]) & FLAG_SPARSE_PATCH) == 0
+    assert all(v == 5 for v in s4.take(list(range(10)))["label"])
+
+    # 5. Appending new rows AFTER overlays works seamlessly (new page falls back to base!)
+    s5 = b.append([{"id": 40, "label": 12, "blob": b"\xab" * 4096, "tag": "appended"}])
+    assert s5.total_rows == 41
+    assert s5.take([40])["label"] == [12]
+    assert s5.take([40])["tag"] == ["appended"]
+
+    # 6. `to_arrow()`, `Ldv2StreamingDataset`, and `compact()` all match exactly
+    tbl = s5.to_arrow(columns=["id", "label", "tag"])
+    assert tbl.num_rows == 41
+    assert tbl["label"].to_pylist()[3] == 5
+    assert tbl["label"].to_pylist()[40] == 12
+
+    ds = s5.stream(columns=["id", "label", "tag"], shuffle=False)
+    streamed = list(ds)
+    assert len(streamed) == 41
+    assert streamed[3]["tag"] == "patched_77"
+    assert streamed[40]["label"] == 12
+
+    # 7. `compact()` folds internal `overlay-*` layers cleanly back into base chunks!
+    s6 = b.compact(chunk_size=25)
+    assert s6._root["sidecar_layers"] == []
+    assert s6.total_rows == 41
+    assert s6.take([3, 40])["tag"] == ["patched_77", "appended"]
+    repo.verify("main", deep=True)
+
+
+def test_deletion_vector_streaming_arrow_append_merge_gc_and_rewrite(tmp_path: Path) -> None:
+    """Verify Deletion Vectors end-to-end across take/iter_batches/to_arrow/stream/append/merge/gc/compact."""
+    from litdata.ldv2.exceptions import MergeConflictError
+
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    repo.optimize(None, _make_sample_records(30), chunk_size=10)
+    b = repo.branch("main")
+    orig_uuids = _chunk_uuids(b.snapshot())
+
+    # Delete rows via DV (default) -> base chunks untouched, logical row count drops cleanly
+    s1 = b.delete(where=(col("id") >= 5) & (col("id") < 12))
+    assert _chunk_uuids(s1) == orig_uuids
+    assert s1.total_rows == 23
+    assert s1._root["deletion_vector"]["total_deleted_rows"] == 7
+
+    # Check take(), to_arrow(), iter_batches(), and Ldv2StreamingDataset all skip tombstones identically
+    expected_ids = [i for i in range(30) if not (5 <= i < 12)]
+    assert s1.take(list(range(len(expected_ids))), columns=["id"])["id"] == expected_ids
+    assert s1.to_arrow(columns=["id"])["id"].to_pylist() == expected_ids
+    assert [r["id"] for r in s1.stream(columns=["id"], shuffle=False)] == expected_ids
+
+    # Chained index update & index delete use LOGICAL indices (post-DV!)
+    s2 = b.update({5: {"label": 777}})  # logical row 5 == id 12!
+    assert s2.take([5], columns=["id", "label"]) == {"id": [12], "label": [777]}
+
+    # Appending after DV preserves DV and pads deletion pages
+    s3 = b.append([{"id": 30, "key": "sample_030", "caption": "new", "label": 3, "score": 1.0}])
+    assert s3.total_rows == 24
+    assert s3.take([23], columns=["id"]) == {"id": [30]}
+    repo.verify("main", deep=True)
+
+    # 3-way merge of DV branch into clean branch adopts DV cleanly; conflicting DV on same page raises!
+    b_clean = repo.create_branch("clean_base", source=s1.parent_ids[0])
+    b_clean.append([{"id": 99, "key": "sample_099", "caption": "extra", "label": 1, "score": 0.5}])
+    b_del = repo.create_branch("del_branch", source=s1.parent_ids[0])
+    b_del.delete(indices=[0, 1])
+    merged = b_clean.merge("del_branch")
+    assert merged.total_rows == 30 + 1 - 2
+    assert 0 not in merged.to_arrow(columns=["id"])["id"].to_pylist()
+    assert 99 in merged.to_arrow(columns=["id"])["id"].to_pylist()
+    repo.verify("clean_base", deep=True)
+
+    b_c1 = repo.create_branch("dv_c1", source=s1.parent_ids[0])
+    b_c2 = repo.create_branch("dv_c2", source=s1.parent_ids[0])
+    b_c1.delete(indices=[0])
+    b_c2.delete(indices=[1])
+    with pytest.raises(MergeConflictError):
+        b_c1.merge("dv_c2")
+
+    # Explicit strategy="rewrite" physically drops emptied chunks immediately
+    b_rw = repo.create_branch("rw_del", source=s1.parent_ids[0])
+    s_rw = b_rw.delete(where=(col("id") >= 10) & (col("id") < 20), strategy="rewrite")
+    assert s_rw.total_rows == 20
+    assert s_rw.total_chunks == 2
+    assert s_rw._root.get("deletion_vector") is None
+
+    # Compact on main strips DV and GC preserves live deletion pages on other branches
+    s_comp = b.compact(chunk_size=12)
+    assert s_comp._root.get("deletion_vector") is None
+    assert s_comp.total_rows == 24
+    repo.gc(retention_hours=0.0, min_retained_snapshots=1, orphan_grace_hours=0.0, cooldown_secs=0.0)
+    repo.verify("main", deep=True)
+    repo.verify("clean_base", deep=True)
+
+
+def test_single_commit_crud_transaction_and_rollback(tmp_path: Path) -> None:
+    """Verify `with branch.transaction() as tx:` fuses update+delete+upsert+append into ONE atomic MVCC commit."""
+    repo = DatasetRepo(str(tmp_path / "repo"))
+    repo.optimize(None, _make_sample_records(30), chunk_size=10)
+    b = repo.branch("main")
+    s0 = b.snapshot()
+    orig_uuids = _chunk_uuids(s0)
+
+    # 1. Multi-step curation pipeline committed as ONE single atomic snapshot!
+    with b.transaction(message="curate v2") as tx:
+        tx.update({"label": -1}, where=col("id") < 5)
+        # Chained op sees the overlay written by the previous op in the same transaction!
+        tx.delete(where=col("label") == -1)
+        tx.upsert(
+            [
+                {"id": 15, "key": "sample_015", "caption": "upserted 15", "label": 42, "score": 0.99},
+                {"id": 30, "key": "sample_030", "caption": "inserted 30", "label": 7, "score": 0.88},
+            ],
+            on="key",
+        )
+        tx.append([{"id": 31, "key": "sample_031", "caption": "appended 31", "label": 8, "score": 0.77}])
+
+    s1 = tx.snapshot
+    assert s1 is not None
+    assert s1.id == b.snapshot().id
+    assert s1.seq == s0.seq + 1  # Exactly ONE atomic MVCC commit for all 4 ops!
+    assert s1.total_rows == 30 - 5 + 1 + 1
+    # Original 3 base chunks untouched zero-copy!
+    assert _chunk_uuids(s1)[:3] == orig_uuids
+
+    rows = _read_all_rows(s1)
+    ids = [r["id"] for r in rows]
+    assert all(i not in ids for i in range(5))
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[15]["caption"] == "upserted 15"
+    assert by_id[15]["label"] == 42
+    assert by_id[30]["caption"] == "inserted 30"
+    assert by_id[31]["caption"] == "appended 31"
+    repo.verify("main", deep=True)
+
+    # 2. Exception inside transaction aborts cleanly with ZERO visible mutation!
+    head_before = b.snapshot().id
+
+    def _failing_tx() -> None:
+        with b.transaction(message="should abort") as tx_fail:
+            tx_fail.update({0: {"label": 999}})
+            tx_fail.delete(indices=[1])
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _failing_tx()
+
+    assert b.snapshot().id == head_before
+    assert b.snapshot().total_rows == s1.total_rows
     repo.verify("main", deep=True)

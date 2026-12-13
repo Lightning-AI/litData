@@ -533,6 +533,21 @@ impl LocalPosixStore {
         if rels.is_empty() {
             return Ok(());
         }
+        // On Linux, when flushing many newly written chunk/overlay files in a single commit,
+        // calling fsync() + fsync_dir() per file triggers hundreds of serialized ext4/xfs
+        // journal commits. A single `syncfs(root_fd)` durably flushes every dirty data block,
+        // inode, and parent directory entry on the store's filesystem in one journal barrier.
+        // Fall back transparently to per-file fsync if syncfs is unavailable/denied (e.g. seccomp).
+        #[cfg(target_os = "linux")]
+        if rels.len() >= 16 {
+            use std::os::unix::io::AsRawFd;
+            if let Ok(dir) = File::open(&self.root) {
+                let rc = unsafe { libc::syncfs(dir.as_raw_fd()) };
+                if rc == 0 {
+                    return Ok(());
+                }
+            }
+        }
         let mut paths = Vec::with_capacity(rels.len());
         let mut dirs = std::collections::HashSet::<PathBuf>::new();
         for rel in rels {
@@ -576,8 +591,37 @@ impl LocalPosixStore {
         if let Some(err) = err_slot.into_inner().unwrap() {
             return Err(err);
         }
-        for d in &dir_list {
-            Self::fsync_dir(d)?;
+        if dir_list.len() <= 1 {
+            for d in &dir_list {
+                Self::fsync_dir(d)?;
+            }
+        } else {
+            let dir_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 16)
+                .min(dir_list.len());
+            let dir_err = std::sync::Mutex::new(None::<Ldv2Error>);
+            let dir_idx = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..dir_workers {
+                    s.spawn(|| loop {
+                        let i = dir_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= dir_list.len() {
+                            break;
+                        }
+                        if let Err(e) = Self::fsync_dir(&dir_list[i]) {
+                            let mut g = dir_err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = dir_err.into_inner().unwrap() {
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1934,6 +1978,27 @@ impl Ldv2Store {
 
     pub fn cache(&self) -> Option<&Arc<NodeCache>> {
         self.cache.as_ref()
+    }
+
+    /// Opens a validated `ChunkReaderV2` for `rel` — zero-copy `mmap` on local POSIX,
+    /// `NodeCache`/remote fetch on cloud object stores.
+    pub fn open_chunk_reader(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Ldv2Result<ChunkReaderV2> {
+        match &self.backend {
+            StoreBackend::Local(l) => {
+                let path = l.resolve(rel)?;
+                ChunkReaderV2::open_file_with_options(&path, key_ring, require_encryption)
+            }
+            #[cfg(feature = "cloud")]
+            StoreBackend::Cloud(_) => {
+                self.open_chunk_reader_remote(rel, cache_key, key_ring, require_encryption)
+            }
+        }
     }
 
     pub fn get(&self, rel: &str) -> Ldv2Result<GetResultBytes> {

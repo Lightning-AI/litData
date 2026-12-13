@@ -381,12 +381,17 @@ class _Ldv2StreamingDatasetBase:
                     dyn_tok_layer_id = int(res_entry["layer_id"])
                     dyn_tok_flid = int(res_entry["file_local_column_id"])
 
+        has_dv = snap._has_active_deletions()
         for p_idx in needed_pages:
             page_entries = snap._load_base_page(p_idx)
             v_chunks: dict[str, dict[str, Any]] | None = None
+            del_map: dict[str, set[int]] | None = None
             if v_entry is not None:
                 base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in page_entries}
                 v_chunks = snap._load_view_page(v_entry, p_idx, base_rows)
+            elif has_dv:
+                base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in page_entries}
+                del_map = snap._load_deletion_page(p_idx, base_rows)
             for slot_idx, ent in enumerate(page_entries):
                 nrows = int(ent["num_rows"])
                 if nrows <= 0:
@@ -399,6 +404,12 @@ class _Ldv2StreamingDatasetBase:
                     surviving = list(vc["rows"])
                     if not surviving:
                         continue
+                elif del_map:
+                    dset = del_map.get(ent["chunk_uuid_hex"])
+                    if dset:
+                        surviving = [r for r in range(nrows) if r not in dset]
+                        if not surviving:
+                            continue
                 cu = ent["chunk_uuid_hex"]
                 local_path = os.path.join(local_root, "chunks", cu[:2], f"{cu}.ld2") if is_local else None
                 if dyn_tokens_cfg is not None:

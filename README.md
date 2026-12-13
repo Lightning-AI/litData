@@ -110,7 +110,7 @@ for batch in dataloader:
 
 ## 3. Version, curate, and filter datasets <a id="dataset-repo"></a>
 
-Any optimized dataset can be opened as a versioned `DatasetRepo`. Branch experiments without copying data, attach new columns as zero-rewrite sidecars, run MVCC copy-on-write curation (`append`, `update`, `delete`, `upsert`, `compact`), save filtered views with ZoneMap chunk pruning, and stream only the columns your training job needs:
+Any optimized dataset can be opened as a versioned `DatasetRepo`. Branch experiments without copying data, attach new columns as zero-rewrite sidecars, run native Rust MVCC curation (`append`, `update`, `delete`, `upsert`, `compact`, and atomic multi-op `branch.transaction()`), save filtered views with ZoneMap chunk pruning, and stream only the columns your training job needs:
 
 ```python
 import numpy as np
@@ -127,10 +127,16 @@ def score_batch(batch):
 
 exp.add_columns(score_batch, input_columns=["index"], max_workers=16)
 
-# Copy-on-write curation: only touched chunks are rewritten
+# Native Rust MVCC curation: sparse/dense column overlays + Roaring Deletion Vectors (zero base-chunk rewrite!)
 exp.update({"label": 0}, where=ld.col("quality_score") < 0.2)
 exp.delete(where=ld.col("index").isin(corrupt_ids) | ld.col("quality_score").is_null())
 exp.upsert(corrected_and_new_rows, on="index")  # atomic update + append in one commit
+
+# Or batch multiple curation ops into a single atomic MVCC snapshot commit
+with exp.transaction(message="clean and relabel batch") as tx:
+    tx.update({"label": 0}, where=ld.col("quality_score") < 0.2)
+    tx.delete(where=ld.col("index").isin(corrupt_ids))
+    tx.upsert(corrected_and_new_rows, on="index")
 
 # Save a zero-copy filtered view (ZoneMaps skip non-matching chunks)
 exp.create_view("hq", where=ld.col("quality_score") >= 0.85)

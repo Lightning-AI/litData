@@ -164,6 +164,8 @@ class ChunkReaderV2:
     def read_column(self, name: str) -> dict[str, Any]: ...
     def read_columns(self, names: Sequence[str], fast_py: bool = False) -> list[dict[str, Any]]: ...
     def read_columns_arrow_buffers(self, names: Sequence[str]) -> list[dict[str, Any]]: ...
+    def is_sparse_patch(self, name: str) -> bool: ...
+    def sparse_row_indices(self, name: str) -> list[int] | None: ...
     def take_column_rows(self, name: str, row_indices: Any) -> dict[str, Any]: ...
     def take_columns_rows(
         self, names: Sequence[str], row_indices: Any, fast_py: bool = False
@@ -524,6 +526,46 @@ def ldv2_zone_map_can_prune(
     value: int | float | None,
     negated: bool,
 ) -> bool: ...
+def ldv2_read_column_with_sparse_overlay(
+    store: Ldv2Store,
+    base_rel: str,
+    base_col_id: int,
+    overlay_rel: str,
+    overlay_col_id: int,
+    row_indices: Sequence[int] | None = None,
+    dek_map: dict[int, bytes] | None = None,
+    require_encryption: bool = False,
+) -> dict[str, Any]: ...
+def ldv2_crud_overlay_update(
+    store: Ldv2Store,
+    plan_json: str,
+    dek_map: dict[int, bytes] | None = None,
+    require_encryption: bool = False,
+) -> str: ...
+def ldv2_crud_delete_dv(
+    store: Ldv2Store,
+    plan_json: str,
+    dek_map: dict[int, bytes] | None = None,
+    require_encryption: bool = False,
+) -> str: ...
+def ldv2_crud_transform_chunks(
+    store: Ldv2Store,
+    plan_json: str,
+    dek_map: dict[int, bytes] | None = None,
+    require_encryption: bool = False,
+) -> str: ...
+def ldv2_crud_find_keys(
+    store: Ldv2Store,
+    plan_json: str,
+    dek_map: dict[int, bytes] | None = None,
+    require_encryption: bool = False,
+) -> str: ...
+def ldv2_crud_compact(
+    store: Ldv2Store,
+    plan_json: str,
+    dek_map: dict[int, bytes] | None = None,
+    require_encryption: bool = False,
+) -> str: ...
 def nested_dumps(obj: Any) -> bytes: ...
 def nested_loads(data: Any) -> Any: ...
 def nested_dumps_batch(items: list[Any]) -> list[bytes]: ...
