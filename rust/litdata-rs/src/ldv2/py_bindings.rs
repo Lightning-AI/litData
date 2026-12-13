@@ -117,6 +117,45 @@ struct PyChunkWriteOpts {
     sync_file: bool,
 }
 
+/// Validates that `cmv` is a 1D, read-only, contiguous byte (`"B"`) `memoryview` pointing at
+/// the exact backing slice `raw` before slicing it via `PySequence_GetSlice`.
+fn validate_chunk_mv_ptr(cmv: &Bound<'_, PyAny>, raw: &[u8]) -> Option<*mut pyo3::ffi::PyObject> {
+    #[allow(unsafe_code)]
+    let matches_raw = unsafe {
+        if pyo3::ffi::PyMemoryView_Check(cmv.as_ptr()) != 0 {
+            let mut view: pyo3::ffi::Py_buffer = std::mem::zeroed();
+            if pyo3::ffi::PyObject_GetBuffer(
+                cmv.as_ptr(),
+                &mut view,
+                pyo3::ffi::PyBUF_ND | pyo3::ffi::PyBUF_FORMAT | pyo3::ffi::PyBUF_STRIDES,
+            ) == 0
+            {
+                let fmt_ok = !view.format.is_null()
+                    && std::ffi::CStr::from_ptr(view.format).to_bytes() == b"B";
+                let stride_ok = view.ndim == 1 && (view.strides.is_null() || *view.strides == 1);
+                let ok = view.buf == raw.as_ptr().cast_mut().cast()
+                    && view.len == raw.len() as pyo3::ffi::Py_ssize_t
+                    && view.itemsize == 1
+                    && view.readonly != 0
+                    && fmt_ok
+                    && stride_ok;
+                pyo3::ffi::PyBuffer_Release(&mut view);
+                ok
+            } else {
+                pyo3::ffi::PyErr_Clear();
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if matches_raw {
+        Some(cmv.as_ptr())
+    } else {
+        None
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1686,6 +1725,254 @@ impl PyChunkReaderV2 {
         Ok(Some((slices, labels)))
     }
 
+    /// Single-call `(list[memoryview | bytes], list[int])` batch for ImageNet/Vision
+    /// (`image`/`jpeg`: BINARY, `label`: INT32 or INT64).
+    ///
+    /// When `copy_bytes=false` and a validated worker-local `chunk_mv` (`raw_mmap_memoryview()`)
+    /// is provided, slices `chunk_mv` directly via `PySequence_GetSlice` to avoid per-row
+    /// `PyLdv2BufferSlice` allocations and cross-socket `Arc<Mmap>` atomic refcount contention.
+    /// When `copy_bytes=true` (e.g. `BytesSerializer`), returns owned `bytes` directly without
+    /// touching `Arc<Mmap>` refcounts.
+    #[pyo3(signature = (bytes_col, i32_col, row_indices, copy_bytes=false, chunk_mv=None))]
+    pub fn take_bytes_views_and_i64<'py>(
+        &self,
+        py: Python<'py>,
+        bytes_col: &str,
+        i32_col: &str,
+        row_indices: &Bound<'_, PyAny>,
+        copy_bytes: bool,
+        chunk_mv: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<(Bound<'py, PyList>, Bound<'py, PyList>)>> {
+        let Some(bl) = self
+            .inner
+            .fast_varlen_layout(bytes_col)
+            .map_err(to_py_err)?
+        else {
+            return Ok(None);
+        };
+        if bl.is_utf8 {
+            return Ok(None);
+        }
+        let Some(il) = self.inner.fast_fixed_layout(i32_col).map_err(to_py_err)? else {
+            return Ok(None);
+        };
+        let is_i64 = match (il.logical_type_id, il.elem_width) {
+            (TYPE_I32, 4) => false,
+            (TYPE_I64, 8) => true,
+            _ => return Ok(None),
+        };
+        let indices = extract_row_indices_usize(row_indices)?;
+        let raw = self.inner.raw_bytes();
+        let num_rows = self.inner.header.num_rows as usize;
+        let mv_ptr = if !copy_bytes {
+            chunk_mv.and_then(|cmv| validate_chunk_mv_ptr(cmv, raw))
+        } else {
+            None
+        };
+        let fallback_backing = if !copy_bytes && mv_ptr.is_none() {
+            Some(self.inner.backing_clone())
+        } else {
+            None
+        };
+        let n_out = indices.len();
+        #[allow(unsafe_code)]
+        let views_list: Bound<'py, PyList> = unsafe {
+            let ptr = pyo3::ffi::PyList_New(n_out as pyo3::ffi::Py_ssize_t);
+            Bound::from_owned_ptr_or_err(py, ptr)?.cast_into_unchecked()
+        };
+        #[allow(unsafe_code)]
+        let labels_list: Bound<'py, PyList> = unsafe {
+            let ptr = pyo3::ffi::PyList_New(n_out as pyo3::ffi::Py_ssize_t);
+            Bound::from_owned_ptr_or_err(py, ptr)?.cast_into_unchecked()
+        };
+        for (out_idx, r) in indices.into_iter().enumerate() {
+            if r >= num_rows {
+                return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
+            }
+            let (off, len) = self.inner.fast_varlen_span(&bl, r).map_err(to_py_err)?;
+            self.inner
+                .verify_fast_fixed_row(&il, r)
+                .map_err(to_py_err)?;
+            let lo_lbl = il.base_off + r * il.row_stride;
+            let lbl = if is_i64 {
+                i64::from_le_bytes(raw[lo_lbl..lo_lbl + 8].try_into().unwrap())
+            } else {
+                i32::from_le_bytes(raw[lo_lbl..lo_lbl + 4].try_into().unwrap()) as i64
+            };
+            let py_item_ptr = if copy_bytes {
+                PyBytes::new(py, &raw[off..off + len]).into_ptr()
+            } else if let Some(cmv_ptr) = mv_ptr {
+                let lo = pyo3::ffi::Py_ssize_t::try_from(off)
+                    .map_err(|_| PyValueError::new_err("slice offset overflow"))?;
+                let hi = pyo3::ffi::Py_ssize_t::try_from(off + len)
+                    .map_err(|_| PyValueError::new_err("slice end overflow"))?;
+                #[allow(unsafe_code)]
+                let sub_mv = unsafe {
+                    let ptr = pyo3::ffi::PySequence_GetSlice(cmv_ptr, lo, hi);
+                    Bound::from_owned_ptr_or_err(py, ptr)?
+                };
+                sub_mv.into_ptr()
+            } else {
+                let backing = fallback_backing.as_ref().unwrap();
+                let s = Bound::new(
+                    py,
+                    PyLdv2BufferSlice {
+                        backing: backing.clone(),
+                        offset: off,
+                        len,
+                    },
+                )?;
+                #[allow(unsafe_code)]
+                let mv = unsafe {
+                    let ptr = pyo3::ffi::PyMemoryView_FromObject(s.as_ptr());
+                    Bound::from_owned_ptr_or_err(py, ptr)?
+                };
+                mv.into_ptr()
+            };
+            #[allow(unsafe_code)]
+            let py_lbl = unsafe {
+                let ptr = pyo3::ffi::PyLong_FromLongLong(lbl);
+                Bound::from_owned_ptr_or_err(py, ptr)?
+            };
+            #[allow(unsafe_code)]
+            unsafe {
+                pyo3::ffi::PyList_SET_ITEM(
+                    views_list.as_ptr(),
+                    out_idx as pyo3::ffi::Py_ssize_t,
+                    py_item_ptr,
+                );
+                pyo3::ffi::PyList_SET_ITEM(
+                    labels_list.as_ptr(),
+                    out_idx as pyo3::ffi::Py_ssize_t,
+                    py_lbl.into_ptr(),
+                );
+            }
+        }
+        Ok(Some((views_list, labels_list)))
+    }
+
+    /// Single-call owned `list[bytes]` + direct contiguous `int64`/`int32` label write into a
+    /// caller-owned buffer for raw-bytes `image_label` direct batch mode (`BytesSerializer`).
+    /// Eliminates per-row `PyLdv2BufferSlice` allocations, `Arc<Mmap>` atomic contention,
+    /// per-row Python tuples, and `default_collate` overhead while preserving stripe CRC32C checks.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (bytes_col, i32_col, row_indices, dst_lbl_buf, dst_row_offset=0, label_itemsize=8))]
+    pub fn take_bytes_and_i64_into<'py>(
+        &self,
+        py: Python<'py>,
+        bytes_col: &str,
+        i32_col: &str,
+        row_indices: &Bound<'_, PyAny>,
+        dst_lbl_buf: &Bound<'_, PyAny>,
+        dst_row_offset: usize,
+        label_itemsize: usize,
+    ) -> PyResult<Option<Bound<'py, PyList>>> {
+        if label_itemsize != 4 && label_itemsize != 8 {
+            return Ok(None);
+        }
+        let Some(bl) = self
+            .inner
+            .fast_varlen_layout(bytes_col)
+            .map_err(to_py_err)?
+        else {
+            return Ok(None);
+        };
+        if bl.is_utf8 {
+            return Ok(None);
+        }
+        let Some(il) = self.inner.fast_fixed_layout(i32_col).map_err(to_py_err)? else {
+            return Ok(None);
+        };
+        let is_i64 = match (il.logical_type_id, il.elem_width) {
+            (TYPE_I32, 4) => false,
+            (TYPE_I64, 8) => true,
+            _ => return Ok(None),
+        };
+        let indices = extract_row_indices_usize(row_indices)?;
+        if indices.is_empty() {
+            #[allow(unsafe_code)]
+            let empty_list: Bound<'py, PyList> = unsafe {
+                let ptr = pyo3::ffi::PyList_New(0);
+                Bound::from_owned_ptr_or_err(py, ptr)?.cast_into_unchecked()
+            };
+            return Ok(Some(empty_list));
+        }
+        let wbuf = WritablePyBuf::acquire(dst_lbl_buf)?;
+        let dst_slice = wbuf.as_send_slice();
+        let start = dst_row_offset
+            .checked_mul(label_itemsize)
+            .ok_or_else(|| PyValueError::new_err("dst_row_offset overflow"))?;
+        let needed = indices
+            .len()
+            .checked_mul(label_itemsize)
+            .ok_or_else(|| PyValueError::new_err("label buffer byte length overflow"))?;
+        let end = start
+            .checked_add(needed)
+            .ok_or_else(|| PyValueError::new_err("label buffer end overflow"))?;
+        if end > dst_slice.len {
+            drop(wbuf);
+            return Ok(None);
+        }
+        #[allow(unsafe_code)]
+        let dst_ptr = unsafe { dst_slice.as_mut_ptr().add(start) };
+        if self.inner.backing_overlaps(dst_ptr, needed) {
+            drop(wbuf);
+            return Err(PyValueError::new_err(
+                "destination label buffer aliases ChunkReaderV2 backing memory",
+            ));
+        }
+        let raw = self.inner.raw_bytes();
+        let num_rows = self.inner.header.num_rows as usize;
+        // Phase 1: validate every row index, span, and stripe CRC32C before mutating `dst_lbl_buf`.
+        let mut staged: Vec<(usize, usize, i64)> = Vec::with_capacity(indices.len());
+        for &r in &indices {
+            if r >= num_rows {
+                drop(wbuf);
+                return Err(PyIndexError::new_err(format!("row {r} >= {num_rows}")));
+            }
+            let (off, len) = self.inner.fast_varlen_span(&bl, r).map_err(to_py_err)?;
+            self.inner
+                .verify_fast_fixed_row(&il, r)
+                .map_err(to_py_err)?;
+            let lo = il.base_off + r * il.row_stride;
+            let lbl = if is_i64 {
+                i64::from_le_bytes(raw[lo..lo + 8].try_into().unwrap())
+            } else {
+                i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap()) as i64
+            };
+            staged.push((off, len, lbl));
+        }
+        // Phase 2: build owned `list[bytes]` and commit validated labels into `dst_bytes`.
+        #[allow(unsafe_code)]
+        let out_list: Bound<'py, PyList> = unsafe {
+            let ptr = pyo3::ffi::PyList_New(staged.len() as pyo3::ffi::Py_ssize_t);
+            Bound::from_owned_ptr_or_err(py, ptr)?.cast_into_unchecked()
+        };
+        // SAFETY: `wbuf` is pinned writable for the duration of this loop, `needed > 0` implies
+        // `dst_ptr` is non-null, and `[start..end]` is in bounds.
+        #[allow(unsafe_code)]
+        let dst_bytes = unsafe { std::slice::from_raw_parts_mut(dst_ptr, needed) };
+        for (i, (off, len, lbl)) in staged.into_iter().enumerate() {
+            let py_b = PyBytes::new(py, &raw[off..off + len]);
+            #[allow(unsafe_code)]
+            unsafe {
+                pyo3::ffi::PyList_SET_ITEM(
+                    out_list.as_ptr(),
+                    i as pyo3::ffi::Py_ssize_t,
+                    py_b.into_ptr(),
+                );
+            }
+            let doff = i * label_itemsize;
+            if label_itemsize == 8 {
+                dst_bytes[doff..doff + 8].copy_from_slice(&lbl.to_ne_bytes());
+            } else {
+                dst_bytes[doff..doff + 4].copy_from_slice(&(lbl as i32).to_ne_bytes());
+            }
+        }
+        drop(wbuf);
+        Ok(Some(out_list))
+    }
+
     /// Single-call zero-copy JPEG slices + direct write of `INT32`/`INT64` labels into a caller-owned
     /// contiguous `int64` (`label_itemsize=8`) or `int32` (`label_itemsize=4`) buffer
     /// (e.g. a `PinnedBatchRing` label slot), avoiding Python `list[int]` + `torch.as_tensor`.
@@ -2225,47 +2512,7 @@ impl PyChunkReaderV2 {
         // Validate optional worker-local `chunk_mv` is a 1D, read-only, contiguous byte ("B")
         // memoryview pointing at this exact backing.
         let mv_ptr: Option<*mut pyo3::ffi::PyObject> = if !copy_bytes {
-            if let Some(cmv) = chunk_mv {
-                #[allow(unsafe_code)]
-                let matches_raw = unsafe {
-                    if pyo3::ffi::PyMemoryView_Check(cmv.as_ptr()) != 0 {
-                        let mut view: pyo3::ffi::Py_buffer = std::mem::zeroed();
-                        if pyo3::ffi::PyObject_GetBuffer(
-                            cmv.as_ptr(),
-                            &mut view,
-                            pyo3::ffi::PyBUF_ND
-                                | pyo3::ffi::PyBUF_FORMAT
-                                | pyo3::ffi::PyBUF_STRIDES,
-                        ) == 0
-                        {
-                            let fmt_ok = !view.format.is_null()
-                                && std::ffi::CStr::from_ptr(view.format).to_bytes() == b"B";
-                            let stride_ok =
-                                view.ndim == 1 && (view.strides.is_null() || *view.strides == 1);
-                            let ok = view.buf == raw.as_ptr().cast_mut().cast()
-                                && view.len == raw.len() as pyo3::ffi::Py_ssize_t
-                                && view.itemsize == 1
-                                && view.readonly != 0
-                                && fmt_ok
-                                && stride_ok;
-                            pyo3::ffi::PyBuffer_Release(&mut view);
-                            ok
-                        } else {
-                            pyo3::ffi::PyErr_Clear();
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                };
-                if matches_raw {
-                    Some(cmv.as_ptr())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            chunk_mv.and_then(|cmv| validate_chunk_mv_ptr(cmv, raw))
         } else {
             None
         };

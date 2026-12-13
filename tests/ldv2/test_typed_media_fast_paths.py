@@ -198,3 +198,169 @@ def test_direct_dict_batch_llm_tokens_and_vlm(tmp_path: Path, num_workers: int) 
     assert isinstance(vlm_batches[0]["caption"], list)
     assert vlm_batches[0]["label"].dtype == torch.int32
     assert sorted(int(x) for b in vlm_batches for x in b["label"].tolist()) == list(range(16))
+
+
+class _ZeroCopyViewDecoder:
+    """Test decoder asserting it receives zero-copy ``memoryview`` slices (never copied ``bytes``)."""
+
+    def __init__(self) -> None:
+        self.seen_types: list[type] = []
+
+    def deserialize(self, data: bytes | memoryview) -> int:
+        self.seen_types.append(type(data))
+        assert isinstance(data, memoryview)
+        assert bytes(data[:2]) == b"\xff\xd8"
+        return len(data)
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_image_label_bytes_serializer_direct_raw_and_chunk_mv_views(tmp_path: Path, num_workers: int) -> None:
+    """``image_label`` uses direct ``image_label_raw`` for ``BytesSerializer`` and ``chunk_mv`` for decoders."""
+    out_dir = tmp_path / f"img_lbl_raw_w{num_workers}"
+    ld.optimize(
+        fn=_emit_typed_tuple_sample,
+        inputs=list(range(16)),
+        output_dir=str(out_dir),
+        chunk_size=6,
+        num_workers=1,
+        format="v2",
+    )
+
+    # 1. BytesSerializer enters direct `image_label_raw` mode & returns owned `bytes` + int64 tensor
+    ds_raw = StreamingDataset(str(out_dir), shuffle=False, serializers={"jpeg": BytesSerializer()})
+    try:
+        iter(ds_raw)
+        wi = ds_raw._backend._worker_iter
+        assert wi is not None
+        assert wi._direct_batch_mode == "image_label_raw"
+        assert wi.can_direct_tensor()
+    finally:
+        ds_raw._backend.close()
+
+    # Partial final batch (16 = 5 + 5 + 5 + 1) across multi-chunk boundaries
+    dl_raw = StreamingDataLoader(
+        StreamingDataset(str(out_dir), shuffle=False, serializers={"jpeg": BytesSerializer()}),
+        batch_size=5,
+        num_workers=num_workers,
+        backend="thread",
+    )
+    batches = list(dl_raw)
+    assert sum(len(b[0]) for b in batches) == 16
+    assert all(type(img) is bytes and img[:2] == b"\xff\xd8" for imgs, _ in batches for img in imgs)
+    assert all(isinstance(lbls, torch.Tensor) and lbls.dtype == torch.int64 for _, lbls in batches)
+    assert sorted(int(x) for _, lbls in batches for x in lbls.tolist()) == list(range(100, 116))
+
+    # 2. BytesSerializer with transform (uses `next_batch` -> `take_bytes_views_and_i64(copy_bytes=True)`)
+    if num_workers == 0:
+        ds_tf = StreamingDataset(
+            str(out_dir),
+            shuffle=False,
+            serializers={"jpeg": BytesSerializer()},
+            transform=lambda pair: (len(pair[0]), pair[1], type(pair[0]) is bytes),
+        )
+        tf_items = list(ds_tf)
+        assert len(tf_items) == 16
+        assert all(is_bytes and nbytes > 0 for nbytes, _, is_bytes in tf_items)
+        assert [lbl for _, lbl, _ in tf_items] == list(range(100, 116))
+
+        # 3. Non-passthrough decoder reuses cached `raw_mmap_memoryview()` across shard boundaries
+        dec = _ZeroCopyViewDecoder()
+        ds_view = StreamingDataset(str(out_dir), shuffle=False, serializers={"jpeg": dec})
+        view_items = list(ds_view)
+        assert len(view_items) == 16
+        assert len(dec.seen_types) == 16
+        assert all(t is memoryview for t in dec.seen_types)
+        assert [lbl for _, lbl in view_items] == list(range(100, 116))
+        expected_lens = [len(_make_jpeg_bytes(i)) for i in range(16)]
+        assert [nbytes for nbytes, _ in view_items] == expected_lens
+
+        # 4. Flat `{"image", "label"}` schema with `BytesSerializer` on random access + streaming
+        flat_dir = tmp_path / "flat_image_label"
+        repo = DatasetRepo(str(flat_dir))
+        jpegs = [_make_jpeg_bytes(i) for i in range(10)]
+        repo.optimize(
+            None,
+            [
+                {"image": jpegs[:5], "label": np.arange(5, dtype=np.int32)},
+                {"image": jpegs[5:], "label": np.arange(5, 10, dtype=np.int32)},
+            ],
+            columnar_batches=True,
+        )
+        ds_flat = StreamingDataset(str(flat_dir), shuffle=False, serializers={"jpeg": BytesSerializer()})
+        img0, lbl0 = ds_flat[0]
+        assert type(img0) is bytes
+        assert img0 == jpegs[0]
+        assert lbl0 == 0
+        dl_flat = StreamingDataLoader(ds_flat, batch_size=4, num_workers=0)
+        flat_batches = list(dl_flat)
+        assert [img for imgs, _ in flat_batches for img in imgs] == jpegs
+        assert [int(x) for _, lbls in flat_batches for x in lbls.tolist()] == list(range(10))
+
+
+def test_take_bytes_views_and_i64_and_into_edge_cases(tmp_path: Path) -> None:
+    """Direct Rust binding tests for `take_bytes_views_and_i64` & `take_bytes_and_i64_into`."""
+    from litdata import _litdata_rs as _rs
+
+    chunk_dir = tmp_path / "bindings_edge"
+    repo = DatasetRepo(str(chunk_dir))
+    jpegs = [_make_jpeg_bytes(i) for i in range(8)]
+    labels = np.arange(50, 58, dtype=np.int64)
+    repo.optimize(None, [{"image": jpegs, "label": labels}], columnar_batches=True)
+
+    chunk_files = list((chunk_dir / "chunks").rglob("*.ld2"))
+    assert len(chunk_files) == 1
+    chunk_path = chunk_files[0]
+    reader = _rs.ChunkReaderV2.open_file(str(chunk_path))
+    cmv = reader.raw_mmap_memoryview()
+    assert isinstance(cmv, memoryview)
+
+    # 1. Valid `chunk_mv` zero-copy views
+    views, lbls = reader.take_bytes_views_and_i64("image", "label", [0, 3, 7], False, cmv)
+    assert all(isinstance(v, memoryview) for v in views)
+    assert [bytes(v) for v in views] == [jpegs[0], jpegs[3], jpegs[7]]
+    assert lbls == [50, 53, 57]
+
+    # 2. Mismatched `chunk_mv` falls back safely without reading foreign memory
+    wrong_mv = memoryview(b"unrelated-buffer-contents")
+    views_fb, lbls_fb = reader.take_bytes_views_and_i64("image", "label", [1, 2], False, wrong_mv)
+    assert all(isinstance(v, memoryview) for v in views_fb)
+    assert [bytes(v) for v in views_fb] == [jpegs[1], jpegs[2]]
+    assert lbls_fb == [51, 52]
+
+    # 3. `copy_bytes=True` returns owned `bytes`
+    owned, lbls_c = reader.take_bytes_views_and_i64("image", "label", [4, 5], True, cmv)
+    assert all(type(b) is bytes for b in owned)
+    assert owned == [jpegs[4], jpegs[5]]
+    assert lbls_c == [54, 55]
+
+    # 4. `take_bytes_and_i64_into` writes int64 & int32 at dst_row_offset and never mutates on OOB error
+    dst64 = np.full(6, -1, dtype=np.int64)
+    out_b = reader.take_bytes_and_i64_into("image", "label", [2, 6], dst64.view(np.uint8), 2, 8)
+    assert out_b == [jpegs[2], jpegs[6]]
+    assert dst64.tolist() == [-1, -1, 52, 56, -1, -1]
+
+    dst32 = np.full(4, -7, dtype=np.int32)
+    out_b32 = reader.take_bytes_and_i64_into("image", "label", [0, 7], dst32.view(np.uint8), 1, 4)
+    assert out_b32 == [jpegs[0], jpegs[7]]
+    assert dst32.tolist() == [-7, 50, 57, -7]
+
+    untouched = np.full(4, 999, dtype=np.int64)
+    with pytest.raises(IndexError):
+        reader.take_bytes_and_i64_into("image", "label", [0, 99], untouched.view(np.uint8), 0, 8)
+    assert untouched.tolist() == [999, 999, 999, 999]
+
+    # 5. Flip a byte inside the JPEG payload on disk -> stripe CRC32C MUST reject both fast paths!
+    raw_bytes = bytearray(chunk_path.read_bytes())
+    jpeg_pos = raw_bytes.find(jpegs[0])
+    assert jpeg_pos > 64
+    raw_bytes[jpeg_pos + 5] ^= 0xFF
+    bad_path = tmp_path / "corrupt.ld2"
+    bad_path.write_bytes(bytes(raw_bytes))
+    bad_reader = _rs.ChunkReaderV2.open_file(str(bad_path))
+    bad_cmv = bad_reader.raw_mmap_memoryview()
+    with pytest.raises((ValueError, RuntimeError)):
+        bad_reader.take_bytes_views_and_i64("image", "label", [0], False, bad_cmv)
+    untouched2 = np.full(2, 777, dtype=np.int64)
+    with pytest.raises((ValueError, RuntimeError)):
+        bad_reader.take_bytes_and_i64_into("image", "label", [0], untouched2.view(np.uint8), 0, 8)
+    assert untouched2.tolist() == [777, 777]

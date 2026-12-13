@@ -194,6 +194,23 @@ class ChunkReaderV2:
         i32_col: str,
         row_indices: Any,
     ) -> tuple[list[Ldv2BufferSlice], list[int]] | None: ...
+    def take_bytes_views_and_i64(
+        self,
+        bytes_col: str,
+        i32_col: str,
+        row_indices: Any,
+        copy_bytes: bool = False,
+        chunk_mv: memoryview | None = None,
+    ) -> tuple[list[memoryview | bytes], list[int]] | None: ...
+    def take_bytes_and_i64_into(
+        self,
+        bytes_col: str,
+        i32_col: str,
+        row_indices: Any,
+        dst_lbl_buf: Any,
+        dst_row_offset: int = 0,
+        label_itemsize: int = 8,
+    ) -> list[bytes] | None: ...
     def take_bytes_slices_and_i32_into(
         self,
         bytes_col: str,

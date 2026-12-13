@@ -2098,8 +2098,11 @@ impl Ldv2Store {
         })
     }
 
-    /// Attempts a zero-copy `mmap` hit in `NodeCache` (on Unix) before falling back to verified
-    /// `try_get_exact`. Returns `Ok(Some(reader))` on hit.
+    /// Attempts a zero-copy `mmap` hit in `NodeCache` (on Unix) before falling back to buffered
+    /// reads on non-Unix platforms. Skips the redundant full-chunk `xxh3_64` sweep when LDV2
+    /// header/footer verification succeeds and every payload region is already protected end-to-end
+    /// by per-stripe CRC32C, per-frame CRC32C, or AES-256-GCM; falls back to full `xxh3_64`
+    /// verification for legacy unprotected chunks. Returns `Ok(Some(reader))` on hit.
     fn try_open_cached_full_chunk(
         &self,
         cache: &NodeCache,
@@ -2111,25 +2114,47 @@ impl Ldv2Store {
             matches!(err, Ldv2Error::Corruption(_) | Ldv2Error::InvalidFormat(_))
                 || (key_ring.is_some() && matches!(err, Ldv2Error::Crypto(_)))
         };
-        if let Some((mmap, payload_len)) = cache.try_mmap_verified_entry(cache_key)? {
+        #[cfg(unix)]
+        if let Some((mmap, payload_len, expected_hash)) = cache.try_mmap_magic_checked(cache_key)? {
             match ChunkReaderV2::open_mmap_slice_with_options(
-                mmap,
+                Arc::clone(&mmap),
                 payload_len,
                 key_ring,
                 require_encryption,
             ) {
-                Ok(reader) => return Ok(Some(reader)),
+                Ok(reader) => {
+                    if !reader.is_payload_integrity_protected()
+                        && xxhash_rust::xxh3::xxh3_64(&mmap[..payload_len]) != expected_hash
+                    {
+                        drop(reader);
+                        drop(mmap);
+                        cache.remove_exact(cache_key);
+                        return Ok(None);
+                    }
+                    return Ok(Some(reader));
+                }
                 Err(ref e) if should_evict(e) => {
-                    // Corrupt cached file detected by Header/Footer CRC or HMAC -> evict & fall back to remote.
+                    // Corrupt cached file detected by Header/Footer CRC, BLAKE3, or AEAD -> evict & fall back to remote.
+                    drop(mmap);
                     cache.remove_exact(cache_key);
                     return Ok(None);
                 }
                 Err(e) => return Err(e),
             }
         }
-        if let Some(full) = cache.try_get_exact(cache_key)? {
+        #[cfg(not(unix))]
+        if let Some((full, expected_hash)) = cache.try_get_magic_checked_with_hash(cache_key)? {
             match ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption) {
-                Ok(reader) => return Ok(Some(reader)),
+                Ok(reader) => {
+                    if !reader.is_payload_integrity_protected()
+                        && xxhash_rust::xxh3::xxh3_64(reader.raw_bytes()) != expected_hash
+                    {
+                        drop(reader);
+                        cache.remove_exact(cache_key);
+                        return Ok(None);
+                    }
+                    return Ok(Some(reader));
+                }
                 Err(ref e) if should_evict(e) => {
                     cache.remove_exact(cache_key);
                     return Ok(None);
@@ -3174,16 +3199,33 @@ impl Ldv2Store {
         require_encryption: bool,
         expected_identity: Option<([u8; 16], [u8; 32])>,
     ) -> Ldv2Result<ChunkReaderV2> {
-        let reader = self.open_chunk_reader_remote(rel, cache_key, key_ring, require_encryption)?;
         if let Some((expected_uuid, expected_auth)) = expected_identity {
+            if let Some(cache) = &self.cache {
+                if let Some(reader) =
+                    self.try_open_cached_full_chunk(cache, cache_key, key_ring, require_encryption)?
+                {
+                    if reader
+                        .verify_manifest_identity(&expected_uuid, &expected_auth)
+                        .is_ok()
+                    {
+                        return Ok(reader);
+                    }
+                    // Stale or swapped cached entry -> evict and heal from remote.
+                    drop(reader);
+                    cache.remove_exact(cache_key);
+                }
+            }
+            let reader =
+                self.open_chunk_reader_remote(rel, cache_key, key_ring, require_encryption)?;
             if let Err(e) = reader.verify_manifest_identity(&expected_uuid, &expected_auth) {
                 if let Some(cache) = &self.cache {
                     cache.remove_exact(cache_key);
                 }
                 return Err(e);
             }
+            return Ok(reader);
         }
-        Ok(reader)
+        self.open_chunk_reader_remote(rel, cache_key, key_ring, require_encryption)
     }
 
     /// Opens and verifies a ready `ChunkReaderV2` from `NodeCache` or remote storage (used by
