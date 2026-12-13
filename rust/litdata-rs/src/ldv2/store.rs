@@ -86,41 +86,67 @@ pub struct PutResultMeta {
 pub(crate) fn fork_safe_runtime() -> Ldv2Result<&'static tokio::runtime::Runtime> {
     static RT_PID: AtomicU32 = AtomicU32::new(0);
     static RT_PTR: AtomicPtr<tokio::runtime::Runtime> = AtomicPtr::new(std::ptr::null_mut());
-    static RT_INIT_LOCK: Mutex<()> = Mutex::new(());
+    // PID-tagged init guard: a forked child sees `owner != child_pid` and takes over
+    // immediately without deadlocking on an inherited mutex held by a dead parent thread.
+    static RT_INIT_OWNER: AtomicU32 = AtomicU32::new(0);
 
     let pid = std::process::id();
-    if RT_PID.load(Ordering::Acquire) == pid {
-        let ptr = RT_PTR.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            return Ok(unsafe { &*ptr });
+    loop {
+        if RT_PID.load(Ordering::Acquire) == pid {
+            let ptr = RT_PTR.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                return Ok(unsafe { &*ptr });
+            }
         }
-    }
-
-    let _guard = RT_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if RT_PID.load(Ordering::Acquire) == pid {
-        let ptr = RT_PTR.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            return Ok(unsafe { &*ptr });
+        let owner = RT_INIT_OWNER.load(Ordering::Acquire);
+        if owner == pid {
+            std::thread::yield_now();
+            continue;
         }
+        if RT_INIT_OWNER
+            .compare_exchange(owner, pid, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            std::thread::yield_now();
+            continue;
+        }
+        if RT_PID.load(Ordering::Acquire) == pid {
+            let ptr = RT_PTR.load(Ordering::Acquire);
+            let _ = RT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
+            if !ptr.is_null() {
+                return Ok(unsafe { &*ptr });
+            }
+            continue;
+        }
+        // Forked child or first init: deliberately never drop an inherited parent runtime.
+        let worker_threads = std::env::var("LITDATA_LDV2_IO_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or_else(|| {
+                crate::ldv2::resources::ResourceBudget::detect().default_tokio_threads()
+            });
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads)
+            .thread_name("ldv2-io")
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ =
+                    RT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
+                return Err(Ldv2Error::Io(format!(
+                    "failed to create Tokio runtime: {e}"
+                )));
+            }
+        };
+        let leaked: *mut tokio::runtime::Runtime = Box::into_raw(Box::new(rt));
+        RT_PTR.store(leaked, Ordering::Release);
+        RT_PID.store(pid, Ordering::Release);
+        let _ = RT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
+        return Ok(unsafe { &*leaked });
     }
-    // Forked child or first init: deliberately never drop an inherited parent runtime.
-    let worker_threads = std::env::var("LITDATA_LDV2_IO_THREADS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, 64))
-        .unwrap_or_else(|| {
-            crate::ldv2::resources::ResourceBudget::detect().default_tokio_threads()
-        });
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads)
-        .thread_name("ldv2-io")
-        .enable_all()
-        .build()
-        .map_err(|e| Ldv2Error::Io(format!("failed to create Tokio runtime: {e}")))?;
-    let leaked: *mut tokio::runtime::Runtime = Box::into_raw(Box::new(rt));
-    RT_PTR.store(leaked, Ordering::Release);
-    RT_PID.store(pid, Ordering::Release);
-    Ok(unsafe { &*leaked })
 }
 
 /// Fork-safe PID-keyed `reqwest::Client` (avoids reloading OS TLS root certs on every clock probe).
@@ -128,32 +154,61 @@ pub(crate) fn fork_safe_runtime() -> Ldv2Result<&'static tokio::runtime::Runtime
 fn fork_safe_http_client() -> Ldv2Result<&'static reqwest::Client> {
     static CLIENT_PID: AtomicU32 = AtomicU32::new(0);
     static CLIENT_PTR: AtomicPtr<reqwest::Client> = AtomicPtr::new(std::ptr::null_mut());
-    static CLIENT_INIT_LOCK: Mutex<()> = Mutex::new(());
+    static CLIENT_INIT_OWNER: AtomicU32 = AtomicU32::new(0);
 
     let pid = std::process::id();
-    if CLIENT_PID.load(Ordering::Acquire) == pid {
-        let ptr = CLIENT_PTR.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            return Ok(unsafe { &*ptr });
+    loop {
+        if CLIENT_PID.load(Ordering::Acquire) == pid {
+            let ptr = CLIENT_PTR.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                return Ok(unsafe { &*ptr });
+            }
         }
-    }
-
-    let _guard = CLIENT_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if CLIENT_PID.load(Ordering::Acquire) == pid {
-        let ptr = CLIENT_PTR.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            return Ok(unsafe { &*ptr });
+        let owner = CLIENT_INIT_OWNER.load(Ordering::Acquire);
+        if owner == pid {
+            std::thread::yield_now();
+            continue;
         }
+        if CLIENT_INIT_OWNER
+            .compare_exchange(owner, pid, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            std::thread::yield_now();
+            continue;
+        }
+        if CLIENT_PID.load(Ordering::Acquire) == pid {
+            let ptr = CLIENT_PTR.load(Ordering::Acquire);
+            let _ =
+                CLIENT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
+            if !ptr.is_null() {
+                return Ok(unsafe { &*ptr });
+            }
+            continue;
+        }
+        // Forked child or first init: deliberately never drop an inherited parent HTTP client.
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = CLIENT_INIT_OWNER.compare_exchange(
+                    pid,
+                    0,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+                return Err(Ldv2Error::Io(format!(
+                    "failed to create reqwest::Client: {e}"
+                )));
+            }
+        };
+        let leaked: *mut reqwest::Client = Box::into_raw(Box::new(client));
+        CLIENT_PTR.store(leaked, Ordering::Release);
+        CLIENT_PID.store(pid, Ordering::Release);
+        let _ = CLIENT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
+        return Ok(unsafe { &*leaked });
     }
-    // Forked child or first init: deliberately never drop an inherited parent HTTP client.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| Ldv2Error::Io(format!("failed to create reqwest::Client: {e}")))?;
-    let leaked: *mut reqwest::Client = Box::into_raw(Box::new(client));
-    CLIENT_PTR.store(leaked, Ordering::Release);
-    CLIENT_PID.store(pid, Ordering::Release);
-    Ok(unsafe { &*leaked })
 }
 
 // =============================================================================
