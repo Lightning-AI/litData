@@ -4549,10 +4549,9 @@ fn test_zero_copy_dlpack_slice_and_mmap_take_advise() {
     assert_eq!(cols[2].num_rows, 4);
     match &cols[1].values {
         DecodedValues::Fixed { data, .. } => {
-            let got: Vec<i64> = data
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-                .collect();
+            let (chunks, rem) = data.as_chunks::<8>();
+            assert!(rem.is_empty());
+            let got: Vec<i64> = chunks.iter().map(|&c| i64::from_le_bytes(c)).collect();
             assert_eq!(got, vec![3, 1024, 2048, 4095]);
         }
         other => panic!("unexpected decoded values: {other:?}"),
