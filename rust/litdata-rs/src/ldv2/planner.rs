@@ -5,6 +5,7 @@
 //! and collapses to a single full-object `GetObject` iff `merged.len() > 1 && R >= collapse_threshold`
 //! (default `0.70`), strictly preserving single-range projections (`merged.len() == 1`).
 
+use crate::ldv2::format::{stripe_size_for_shift, CODEC_NONE, STRIPE_SHIFT_INLINE, TYPE_BOOL};
 use crate::ldv2::manifest::{
     DirSpanEntry, DIR_SPAN_ENCRYPTED, DIR_SPAN_HAS_FRAME_TABLE, DIR_SPAN_HAS_GLOBAL_OFFSETS,
     DIR_SPAN_HAS_STRIPE_CRCS, DIR_SPAN_NULLABLE,
@@ -193,8 +194,12 @@ pub fn plan_random_rows_rtt1(
         .min(region_end);
 
     if !is_encrypted && !has_frame_table && !has_global_offsets {
-        if has_stripe_crcs {
-            // Unframed striped column/group: fetch full region in 1 RTT so stripe CRC32C verifies cleanly.
+        let is_standalone_bool = span.row_stride == 0
+            && span.codec_id == CODEC_NONE
+            && span.physical_elem_dtype_id == TYPE_BOOL;
+        // Scalar BITPACK or other unframed column with row_stride == 0 (not 1-bit BOOL)
+        // stores a single packed bitstream across the column: fetch its full region in 1 RTT.
+        if span.row_stride == 0 && !is_standalone_bool {
             return (
                 plan_ranges(
                     &[ByteRange::new(span.region_off, region_end)],
@@ -204,7 +209,87 @@ pub fn plan_random_rows_rtt1(
                 false,
             );
         }
-        // Direct 1-RTT fixed-width seek!
+
+        if has_stripe_crcs {
+            // Inline stripe CRC (`stripe_shift == 0`, payloads <= 256 KiB) covers the entire
+            // payload with a single CRC32C, so fetch the full region in 1 RTT.
+            // Multi-stripe columns (`stripe_shift` in `16..=22`) fetch ONLY validity (if any),
+            // the tiny stripe CRC32C table, and the exact 2^stripe_shift stripe(s) covering the
+            // requested rows — STILL in 1 single RTT (up to 196x less remote egress on 50 MiB cols)!
+            let stripe_size = if span.stripe_shift == STRIPE_SHIFT_INLINE {
+                None
+            } else {
+                stripe_size_for_shift(span.stripe_shift).map(|s| s as u64)
+            };
+            let data_end = data_start.saturating_add(span.data_len).min(region_end);
+            let ft_start = span
+                .region_off
+                .saturating_add(span.frame_table_rel_off)
+                .min(region_end);
+            let ft_len = (span.frame_count as u64).saturating_mul(4);
+            let ft_end = ft_start.saturating_add(ft_len).min(region_end);
+
+            if let Some(stripe_sz) = stripe_size {
+                if ft_len > 0 && ft_end > ft_start && data_end > data_start {
+                    let mut req = Vec::with_capacity(
+                        row_indices.len().min(65_536) + 1 + usize::from(is_nullable),
+                    );
+                    if is_nullable && data_start > span.region_off {
+                        req.push(ByteRange::new(span.region_off, data_start));
+                    }
+                    req.push(ByteRange::new(ft_start, ft_end));
+                    if span.row_stride > 0 {
+                        let stride = span.row_stride as u64;
+                        for &r in row_indices {
+                            if let Some(rel_s) = (r as u64).checked_mul(stride) {
+                                let rel_e = rel_s.saturating_add(stride).min(span.data_len);
+                                if rel_s < rel_e {
+                                    let first_st = rel_s >> span.stripe_shift;
+                                    let last_st = (rel_e - 1) >> span.stripe_shift;
+                                    for st in first_st..=last_st {
+                                        let st_off = st << span.stripe_shift;
+                                        let abs_s = data_start.saturating_add(st_off).min(data_end);
+                                        let abs_e = data_start
+                                            .saturating_add(st_off.saturating_add(stripe_sz))
+                                            .min(data_end);
+                                        if abs_s < abs_e {
+                                            req.push(ByteRange::new(abs_s, abs_e));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Standalone 1-bit BOOL: byte = row_idx >> 3
+                        for &r in row_indices {
+                            let byte_rel = (r as u64) >> 3;
+                            if byte_rel < span.data_len {
+                                let st = byte_rel >> span.stripe_shift;
+                                let st_off = st << span.stripe_shift;
+                                let abs_s = data_start.saturating_add(st_off).min(data_end);
+                                let abs_e = data_start
+                                    .saturating_add(st_off.saturating_add(stripe_sz))
+                                    .min(data_end);
+                                if abs_s < abs_e {
+                                    req.push(ByteRange::new(abs_s, abs_e));
+                                }
+                            }
+                        }
+                    }
+                    return (plan_ranges(&req, chunk_bytes, cfg), false);
+                }
+            }
+            // Fallback for inline stripe CRC or degenerate metadata: full region in 1 RTT.
+            return (
+                plan_ranges(
+                    &[ByteRange::new(span.region_off, region_end)],
+                    chunk_bytes,
+                    cfg,
+                ),
+                false,
+            );
+        }
+        // Direct 1-RTT fixed-width seek (unstriped)!
         let mut req = Vec::with_capacity(row_indices.len().min(65_536) + usize::from(is_nullable));
         if is_nullable && data_start > span.region_off {
             req.push(ByteRange::new(span.region_off, data_start));

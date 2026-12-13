@@ -373,6 +373,162 @@ def _try_pack_native_torch_column(
     return converted, {"kind": "torch", "dtype": dtype_str}
 
 
+_NATIVE_MEDIA_JPEG_FORMATS = frozenset({"jpeg", "jpg", "image:jpg", "image:jpeg"})
+_NATIVE_MEDIA_IMAGE_PREFIXES = ("image:",)
+
+
+def _is_native_image_format_tag(fmt: str) -> bool:
+    return fmt in ("jpeg", "jpg", "image", "pil") or fmt.startswith(_NATIVE_MEDIA_IMAGE_PREFIXES)
+
+
+def _merge_media_codecs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any] | None:
+    if a.get("kind") != "media" or b.get("kind") != "media":
+        return None
+    fa = str(a.get("format", ""))
+    fb = str(b.get("format", ""))
+    if fa == fb:
+        return a
+    if fa in _NATIVE_MEDIA_JPEG_FORMATS and fb in _NATIVE_MEDIA_JPEG_FORMATS:
+        return {"kind": "media", "format": "jpeg"}
+    is_img_a = fa == "image" or fa.startswith("image:") or fa in ("jpeg", "jpg")
+    is_img_b = fb == "image" or fb.startswith("image:") or fb in ("jpeg", "jpg")
+    if is_img_a and is_img_b:
+        return {"kind": "media", "format": "image"}
+    return None
+
+
+def _try_pack_native_media_column(
+    values: list[Any],
+    ser_map: dict[str, Serializer],
+    custom_serializers: list[Serializer],
+) -> tuple[list[Any], dict[str, Any]] | None:
+    """Pack a homogeneous typed image column (``types.Image``, ``types.Jpeg``, ``PIL.Image``, or
+    materialized image paths) as raw untagged ``TYPE_BINARY`` bytes with a schema-level
+    ``{"kind": "media", "format": ...}`` codec in ``LDSM.schema.pytree_spec_json``.
+
+    Eliminates per-row tag envelopes so zero-copy mmap readers and ``FusedJPEGDecoder`` can
+    decode directly from chunk pages without guessing by column name.
+    """
+    if custom_serializers:
+        return None
+    non_null = [v for v in values if v is not None]
+    if not non_null:
+        return None
+
+    from litdata.types import Image as LitImage
+    from litdata.types import Jpeg as LitJpeg
+
+    try:
+        from PIL import Image as _PILImage
+
+        pil_cls: tuple[type, ...] = (_PILImage.Image,)
+    except ImportError:
+        pil_cls = ()
+
+    media_types: tuple[type, ...] = (LitImage, LitJpeg, _MaterializedTaggedValue, *pil_cls)
+    if not all(isinstance(v, media_types) for v in non_null):
+        return None
+
+    raw_blobs: list[bytes | None] = []
+    merged_codec: dict[str, Any] | None = None
+
+    for v in values:
+        if v is None:
+            raw_blobs.append(None)
+            continue
+        if isinstance(v, _MaterializedTaggedValue):
+            tb = v.tagged_bytes
+            if len(tb) < 2:
+                return None
+            tlen = struct.unpack_from("<H", tb, 0)[0]
+            if len(tb) < 2 + tlen:
+                return None
+            fmt = tb[2 : 2 + tlen].decode("utf-8")
+            if not _is_native_image_format_tag(fmt):
+                return None
+            blob = tb[2 + tlen :]
+        else:
+            fmt = ""
+            blob = b""
+            matched = False
+            for ser_name, serializer in ser_map.items():
+                if serializer.can_serialize(v):
+                    b_out, f_out = serializer.serialize(v)
+                    fmt = f_out or ser_name
+                    blob = bytes(b_out)
+                    matched = True
+                    break
+            if not matched or not _is_native_image_format_tag(fmt):
+                return None
+
+        cur_codec = {"kind": "media", "format": fmt}
+        if merged_codec is None:
+            merged_codec = cur_codec
+        elif merged_codec != cur_codec:
+            widened = _merge_media_codecs(merged_codec, cur_codec)
+            if widened is None:
+                return None
+            merged_codec = widened
+        raw_blobs.append(blob)
+
+    if merged_codec is None:
+        return None
+    return raw_blobs, merged_codec
+
+
+def make_column_types_pytree_spec(column_types: dict[str, Any] | None) -> str:
+    """Build a ``pytree_spec_json`` from explicit optimization-time ``column_types``
+    (e.g. ``{"jpeg": litdata.types.Jpeg}`` or ``{"photo": litdata.types.Image}``).
+    """
+    if not column_types:
+        return "{}"
+    from litdata.types import Image as LitImage
+    from litdata.types import Jpeg as LitJpeg
+
+    col_codecs: dict[str, dict[str, Any]] = {}
+    for cname, spec in column_types.items():
+        if spec is LitJpeg or isinstance(spec, LitJpeg):
+            fmt = "jpeg"
+        elif spec is LitImage or isinstance(spec, LitImage):
+            sub = (spec.format.lower() if isinstance(spec, LitImage) and spec.format else "").strip()
+            fmt = f"image:{sub}" if sub else "image"
+        elif isinstance(spec, str) and _is_native_image_format_tag(spec):
+            fmt = spec
+        else:
+            raise ValueError(
+                f"Unsupported column_types entry for {cname!r}: {spec!r} "
+                "(expected litdata.types.Image, litdata.types.Jpeg, or an image format tag like 'jpeg'/'image:jpg')"
+            )
+        col_codecs[str(cname)] = {"kind": "media", "format": fmt}
+    if not col_codecs:
+        return "{}"
+    return json.dumps({"v": 1, "kind": "dict", "col_codecs": col_codecs}, separators=(",", ":"), sort_keys=True)
+
+
+def resolve_column_codecs(
+    pytree_meta: dict[str, Any] | None,
+    col_names: list[str],
+    col_uuid_by_name: dict[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve per-column codecs from ``pytree_spec_json`` by immutable ``column_uuid`` or name."""
+    if not pytree_meta:
+        return {}
+    by_uuid = pytree_meta.get("col_codecs_by_uuid") or {}
+    by_name = pytree_meta.get("col_codecs") or {}
+    out: dict[str, dict[str, Any]] = {}
+    for cn in col_names:
+        codec = None
+        if by_uuid and col_uuid_by_name:
+            cu = col_uuid_by_name.get(cn)
+            if cu is not None:
+                codec = by_uuid.get(cu)
+        if codec is None:
+            codec = by_name.get(cn)
+        if isinstance(codec, dict):
+            out[cn] = codec
+    return out
+
+
 def _pack_column_values(
     values: list[Any],
     *,
@@ -431,7 +587,12 @@ def _pack_column_values(
     if torch_packed is not None:
         return torch_packed
 
-    # 3. LitData Serializer tagged envelope (100% parity with PIL, Jpeg, Video, Audio, Graph, Mesh, custom)
+    # 2b. Native typed image/media fast path (raw untagged bytes + schema-level media codec)
+    media_packed = _try_pack_native_media_column(values, ser_map, custom_serializers)
+    if media_packed is not None:
+        return media_packed
+
+    # 3. LitData Serializer tagged envelope (100% parity with Video, Audio, Graph, Mesh, custom)
     encoded: list[bytes | None] = [None if v is None else _serialize_one_tagged(v, ser_map) for v in values]
     return encoded, {"kind": "tagged"}
 
@@ -589,10 +750,14 @@ def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
         if existing is None:
             merged_codecs[cname] = codec
         elif existing != codec:
-            raise ValueError(
-                "The config isn't consistent between chunks: "
-                f"Incompatible column codec for {cname!r} across workers: {existing!r} vs {codec!r}"
-            )
+            widened = _merge_media_codecs(existing, codec)
+            if widened is not None:
+                merged_codecs[cname] = widened
+            else:
+                raise ValueError(
+                    "The config isn't consistent between chunks: "
+                    f"Incompatible column codec for {cname!r} across workers: {existing!r} vs {codec!r}"
+                )
     out = dict(da)
     out["col_codecs"] = merged_codecs
     if da.get("col_codecs_by_uuid") or db.get("col_codecs_by_uuid"):
@@ -602,10 +767,14 @@ def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
             if existing is None:
                 merged_by_uuid[cu] = codec
             elif existing != codec:
-                raise ValueError(
-                    "The config isn't consistent between chunks: "
-                    f"Incompatible column codec for column_uuid {cu!r} across workers: {existing!r} vs {codec!r}"
-                )
+                widened = _merge_media_codecs(existing, codec)
+                if widened is not None:
+                    merged_by_uuid[cu] = widened
+                else:
+                    raise ValueError(
+                        "The config isn't consistent between chunks: "
+                        f"Incompatible column codec for column_uuid {cu!r} across workers: {existing!r} vs {codec!r}"
+                    )
         out["col_codecs_by_uuid"] = merged_by_uuid
     return json.dumps(out, separators=(",", ":"), sort_keys=True)
 
@@ -681,13 +850,28 @@ class PyTreeRowDecoder:
             from litdata.streaming.serializers import _get_serializers
 
             self._ser_map = _get_serializers(self._serializers, allow_pickle=self._allow_pickle)
-        # Mirror PyTreeLoader._data_format_to_key: prefer subtype override after `:` when registered,
-        # otherwise use prefix before `:`, plus alias TIFFSerializer's `"tiff"` format tag to `"tifffile"`.
-        if ":" in data_format:
-            prefix, sub_type = data_format.split(":", 1)
-            key = sub_type if sub_type in self._ser_map else prefix
-        else:
+        # Mirror PyTreeLoader._data_format_to_key: prefer explicit exact match or subtype override after `:`,
+        # honor caller-registered `jpeg`/`jpg` aliases for `image:jpg`/`image:jpeg`, otherwise use prefix before `:`.
+        if data_format in self._ser_map:
             key = data_format
+        elif ":" in data_format:
+            prefix, sub_type = data_format.split(":", 1)
+            if sub_type in self._ser_map:
+                key = sub_type
+            elif (
+                sub_type in ("jpg", "jpeg")
+                and self._serializers
+                and ("jpeg" in self._serializers or "jpg" in self._serializers)
+            ):
+                key = "jpeg" if "jpeg" in self._serializers else "jpg"
+            else:
+                key = prefix
+        else:
+            if data_format in ("jpg", "jpeg") and self._serializers and data_format not in self._serializers:
+                alt = "jpeg" if data_format == "jpg" else "jpg"
+                key = alt if alt in self._serializers else data_format
+            else:
+                key = data_format
         if key not in self._ser_map and key == "tiff" and "tifffile" in self._ser_map:
             key = "tifffile"
         base = self._ser_map.get(key)
@@ -802,6 +986,8 @@ class PyTreeRowDecoder:
         ck = codec["kind"]
         if ck == "torch":
             return self._decode_torch(val, codec["dtype"])
+        if ck == "media":
+            return self._get_ser(codec["format"]).deserialize(val if isinstance(val, bytes) else bytes(val))
         if ck == "tagged":
             return self._decode_tagged(val)
         return val

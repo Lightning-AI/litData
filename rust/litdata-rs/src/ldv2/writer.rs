@@ -370,18 +370,42 @@ pub fn write_chunk_to_vec(
     let align = if opts.align_4k { 4096usize } else { 64usize };
 
     // Assign eligible non-nullable fixed-width columns to ColumnGroups.
-    // Default rule: non-nullable primitive scalars (<= 8 B) and small fixed tensors (<= 16 B)
-    // with codec_id == CODEC_NONE auto-pack into group 0 unless force_standalone == true.
+    // Explicit `explicit_group_id` is always honored.
+    // Auto-packing into group 0 is limited to narrow schemas (<= 3 auto-eligible columns AND
+    // <= 24 total payload bytes/row) so wide tabular/multimodal schemas (e.g. 15+ scalars) stay
+    // standalone and avoid 10-18x read amplification on 1-2 column projections locally and on S3/R2.
+    let mut auto_candidates: Vec<(usize, usize)> = Vec::new();
+    let mut has_explicit_group0 = false;
+    for (idx, col) in columns_in.iter().enumerate() {
+        if col.explicit_group_id == Some(0) {
+            has_explicit_group0 = true;
+        }
+        let can_pack = col.explicit_group_id.is_none()
+            && col.validity.is_none()
+            && !col.force_standalone
+            && !col.align_4k
+            && col.codec_id == CODEC_NONE;
+        if can_pack {
+            if let Some((width, _)) = packed_member_width_and_align(&col.payload)? {
+                let auto_eligible = match &col.payload {
+                    ColumnPayload::Scalar { .. } => width <= 8,
+                    ColumnPayload::FixedTensor { .. } => width <= 16,
+                    _ => false,
+                };
+                if auto_eligible {
+                    auto_candidates.push((idx, width));
+                }
+            }
+        }
+    }
+    let auto_total_width: usize = auto_candidates.iter().map(|(_, w)| *w).sum();
+    let allow_auto_group0 =
+        !has_explicit_group0 && auto_candidates.len() <= 3 && auto_total_width <= 24;
+
     let mut group_members: Vec<Vec<usize>> = Vec::new();
     let mut col_group_assignment: Vec<Option<u32>> = vec![None; columns_in.len()];
 
     for (idx, col) in columns_in.iter().enumerate() {
-        let can_pack = col.validity.is_none()
-            && !col.force_standalone
-            && !col.align_4k
-            && col.codec_id == CODEC_NONE
-            && packed_member_width_and_align(&col.payload)?.is_some();
-
         let target_gid = if let Some(explicit) = col.explicit_group_id {
             if col.validity.is_some() {
                 return Err(Ldv2Error::InvalidArgument(format!(
@@ -402,18 +426,8 @@ pub fn write_chunk_to_vec(
                 )));
             }
             Some(explicit)
-        } else if can_pack {
-            let (width, _) = packed_member_width_and_align(&col.payload)?.unwrap();
-            let auto_eligible = match &col.payload {
-                ColumnPayload::Scalar { .. } => width <= 8,
-                ColumnPayload::FixedTensor { .. } => width <= 16,
-                _ => false,
-            };
-            if auto_eligible {
-                Some(0)
-            } else {
-                None
-            }
+        } else if allow_auto_group0 && auto_candidates.iter().any(|(i, _)| *i == idx) {
+            Some(0)
         } else {
             None
         };

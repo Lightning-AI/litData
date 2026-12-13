@@ -341,13 +341,32 @@ def _write_catalog_atomic(catalog_path: str, payload: bytes) -> None:
                 os.replace(tmp_path, catalog_path)
             tmp_path = None
         except OSError:
+            if os.name == "nt" and tmp_path is not None:
+                src_tmp = tmp_path
+                for attempt in range(10):
+                    if _has_valid_catalog_magic(catalog_path):
+                        return
+                    time.sleep(0.02 * (attempt + 1))
+                    try:
+                        os.rename(src_tmp, catalog_path)
+                        tmp_path = None
+                        return
+                    except OSError:
+                        pass
             if _has_valid_catalog_magic(catalog_path):
                 return
             raise
     finally:
         if tmp_path is not None:
-            with suppress(OSError):
-                os.remove(tmp_path)
+            for attempt in range(5 if os.name == "nt" else 1):
+                try:
+                    os.remove(tmp_path)
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    if os.name == "nt" and attempt + 1 < 5:
+                        time.sleep(0.02 * (attempt + 1))
 
 
 class _MmapShardCatalogBacking:
@@ -357,12 +376,12 @@ class _MmapShardCatalogBacking:
         self.catalog_path = catalog_path
         fd: int | None = None
         last_err: OSError | None = None
-        attempts = 6 if os.name == "nt" else 1
+        attempts = 12 if os.name == "nt" else 1
         for attempt in range(attempts):
             try:
                 fd = os.open(catalog_path, os.O_RDONLY)
                 break
-            except PermissionError as exc:
+            except (PermissionError, FileNotFoundError) as exc:
                 last_err = exc
                 if attempt + 1 < attempts:
                     time.sleep(0.02 * (attempt + 1))

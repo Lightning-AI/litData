@@ -32,7 +32,7 @@
 
 Large-scale PyTorch training often becomes I/O-bound: datasets outgrow local disk, object stores choke on millions of small files, curating new features forces full dataset rewrites, and multi-source mixtures need clean pause/resume across cluster resizes.
 
-LitData is a pure-PyTorch data library with a bundled GIL-free Rust storage engine built to solve that without adding a framework around your training loop. It streams directly from S3, GCS, R2, Azure, Hugging Face Hub, or local/NFS storage — either as-is over existing files or from versioned **LitData v2** columnar chunks — and includes Git-like dataset versioning (`DatasetRepo`), multi-node preprocessing, elastic mixtures, and sequence packing.
+LitData is a pure-PyTorch data library with a bundled GIL-free Rust storage engine built to deliver peak throughput out of the box — with zero manual tuning flags and no framework wrapper around your training loop. Its **cgroup- &amp; topology-aware AutoTuner** (`ResourceBudget::detect()`) automatically sizes Tokio/Rayon thread pools, AnyBlob cloud concurrency, and prefetch depth from an 8-core container or single `1×H200` up to multi-rank `8×H200` DDP nodes. It streams directly from S3, GCS, R2, Azure, Hugging Face Hub, or local/NFS storage — either as-is over existing files or from versioned **LitData v2** columnar chunks — and includes Git-like dataset versioning (`DatasetRepo`), multi-node preprocessing, elastic mixtures, and sequence packing.
 
 | Primitive | Use when |
 | --- | --- |
@@ -52,7 +52,7 @@ LitData and [torchdata](https://github.com/meta-pytorch/data) operate at differe
 | --- | --- | --- |
 | Storage format | **LitData v2** columnar `.ld2` format by default via [`optimize()`](#option-2-optimize-for-maximum-performance) (zero-rewrite `.col.ld2` sidecars, Git-like snapshots/branches via [`DatasetRepo`](#dataset-repo), and legacy `format="v1"` `.bin` support); also reads Parquet, MDS, HF Hub, and [raw files](#stream-raw) | None (bring your own) |
 | Remote storage | Chunk-level and HTTP Range column-projected streaming from S3, GCS, Azure, R2, HF Hub; async prefetch, cache eviction, POSIX-fast mmap, retries | Per-file reads (`FileLister` / `FileReader`, fsspec + smart_open); no chunk cache |
-| Execution &amp; IPC | `StreamingDataLoader` with bundled GIL-free Rust engine, `backend="process" \| "thread" \| "auto"` (Python 3.14t), SHM coalescing, optional `iceoryx2`, preallocated pinned host ring (`pinned_ring_size`), async CUDA H2D prefetch (`prefetch_device="cuda"`), and `FusedJPEGDecoder` | Standard PyTorch process workers / `torchdata.nodes` |
+| Execution &amp; IPC | `StreamingDataLoader` with bundled GIL-free Rust engine, `backend="auto"` default (free-threaded `"thread"` on Python 3.13t/3.14t, SHM-coalesced `"process"` with GIL), optional `iceoryx2`, preallocated pinned host ring (`pinned_ring_size`), async CUDA H2D prefetch (`prefetch_device="cuda"`), and `FusedJPEGDecoder` | Standard PyTorch process workers / `torchdata.nodes` |
 | Mixtures &amp; curricula | `CombinedStreamingDataset`, `WeightScheduler`, live `set_weights()`, `Pipeline` (`.tokenize`, `.pack`, `.group_repeat`, `.mix_replay`) | Compose manually with `torchdata.nodes` |
 | Mid-epoch resume | `state_dict()` / `load_state_dict()` with O(L) elastic logical lanes across arbitrary rank/worker resizes | `StatefulDataLoader.state_dict()` (per-worker state) |
 | Preprocessing | Distributed [`map()`](#transform-datasets) / `optimize()`, zero-rewrite `add_columns()`, keyed lookup, and local `dataset_update()` | `ParallelMapper` (runs live each epoch) |
@@ -178,8 +178,8 @@ dataset = ld.StreamingDataset(
     seed=42,
 )
 
-# backend="auto" uses threads on free-threaded Python 3.13t/3.14t and SHM-coalesced processes otherwise
-dataloader = ld.StreamingDataLoader(dataset, batch_size=64, num_workers=4, backend="auto")
+# backend="auto" is the default (threads on free-threaded Python 3.13t/3.14t, SHM-coalesced processes otherwise)
+dataloader = ld.StreamingDataLoader(dataset, batch_size=64, num_workers=4)
 for batch in dataloader:
     img, cls = batch["image"], batch["class"]
 ```
@@ -493,27 +493,20 @@ dataset = ld.StreamingDataset("imdb-opt", shuffle=True, drop_last=True)
 
 ### Hub throughput comparison
 
-Both `StreamingDataset("hf://...")` and `optimize_hf` outperform Hugging Face `datasets` streaming (`load_dataset(..., streaming=True)`) across all 15 splits below. `optimize_hf` is fastest on 12/15; direct parquet remains faster on [OpenThoughts](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k), [food101](https://huggingface.co/datasets/ethz/food101), and [cifar100](https://huggingface.co/datasets/uoft-cs/cifar100).
+With LitData v2 (`format="v2"`, the default in `optimize_hf`), `optimize_hf` beats both direct `StreamingDataset("hf://...")` Parquet streaming and Hugging Face `datasets` streaming (`load_dataset(..., streaming=True)`) on **every split tested (8/8)** — including [OpenThoughts-114k](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k), [food101](https://huggingface.co/datasets/ethz/food101), and [cifar100](https://huggingface.co/datasets/uoft-cs/cifar100) where legacy v1 previously trailed Parquet.
 
-Sequential one-epoch read after a 200-row warmup (`scripts/bench/bench_hf_hub_suite.py`):
+Sequential one-epoch read (25,000 rows after a 200-row warmup on an 8×H200 baremetal host; `benchmarks/suites/bench_hf_hub.py`, local v2 cache vs remote `hf://` Parquet & HF streaming):
 
-| Dataset | `optimize_hf` rows/s | Parquet (`hf://`) rows/s | HF streaming rows/s |
-| --- | ---: | ---: | ---: |
-| [HuggingFaceH4/ultrachat_200k](https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k) / train_sft | **47,285** | 31,209 | 6,752 |
-| [open-thoughts/OpenThoughts-114k](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k) / train | 6,508 | **12,292** | 1,492 |
-| [abisee/cnn_dailymail](https://huggingface.co/datasets/abisee/cnn_dailymail) / train / 3.0.0 | **57,944** | 44,286 | 13,874 |
-| [teknium/OpenHermes-2.5](https://huggingface.co/datasets/teknium/OpenHermes-2.5) / train | **108,420** | 74,502 | 8,280 |
-| [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) / train | **164,825** | 141,235 | 58,331 |
-| [fancyzhx/amazon_polarity](https://huggingface.co/datasets/fancyzhx/amazon_polarity) / train | **214,217** | 162,448 | 14,613 |
-| [Yelp/yelp_review_full](https://huggingface.co/datasets/Yelp/yelp_review_full) / train | **123,670** | 88,400 | 58,621 |
-| [EdinburghNLP/xsum](https://huggingface.co/datasets/EdinburghNLP/xsum) / train | **55,941** | 37,684 | 15,377 |
-| [Anthropic/hh-rlhf](https://huggingface.co/datasets/Anthropic/hh-rlhf) / train | **92,741** | 46,573 | 18,263 |
-| [JeanKaddour/minipile](https://huggingface.co/datasets/JeanKaddour/minipile) / train | **81,871** | 50,160 | 3,928 |
-| [ethz/food101](https://huggingface.co/datasets/ethz/food101) / train | 1,989 | **4,782** | 384 |
-| [zh-plus/tiny-imagenet](https://huggingface.co/datasets/zh-plus/tiny-imagenet) / train | **57,855** | 43,535 | 6,491 |
-| [uoft-cs/cifar10](https://huggingface.co/datasets/uoft-cs/cifar10) / train | **31,671** | 20,657 | 8,843 |
-| [uoft-cs/cifar100](https://huggingface.co/datasets/uoft-cs/cifar100) / train | 22,448 | **24,332** | 7,553 |
-| [s3prl/superb](https://huggingface.co/datasets/s3prl/superb) / train / ks | **7,101** | 6,775 | 314 |
+| Dataset | Modality | `optimize_hf` (v2) rows/s | Parquet (`hf://`) rows/s | HF streaming rows/s | v2 vs Parquet | v2 vs HF |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [HuggingFaceH4/ultrachat_200k](https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k) / train_sft | Nested text | **49,035** | 17,202 | 13,510 | **2.85×** | **3.63×** |
+| [open-thoughts/OpenThoughts-114k](https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k) / train | Nested text | **19,778** | 12,636 | 4,360 | **1.57×** | **4.54×** |
+| [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) / train | Text | **440,863** | 47,949 | 35,193 | **9.19×** | **12.53×** |
+| [fancyzhx/amazon_polarity](https://huggingface.co/datasets/fancyzhx/amazon_polarity) / train | Text | **1,384,076** | 45,357 | 30,452 | **30.52×** | **45.45×** |
+| [ethz/food101](https://huggingface.co/datasets/ethz/food101) / train | Image | **21,077** | 16,674 | 853 | **1.26×** | **24.70×** |
+| [zh-plus/tiny-imagenet](https://huggingface.co/datasets/zh-plus/tiny-imagenet) / train | Image | **129,205** | 62,962 | 8,087 | **2.05×** | **15.98×** |
+| [uoft-cs/cifar10](https://huggingface.co/datasets/uoft-cs/cifar10) / train | Image | **173,238** | 89,708 | 8,989 | **1.93×** | **19.27×** |
+| [uoft-cs/cifar100](https://huggingface.co/datasets/uoft-cs/cifar100) / train | Image | **145,207** | 86,944 | 8,461 | **1.67×** | **17.16×** |
 
 Streaming your own Parquet files from disk or S3: [Stream parquet datasets](#stream-parquet).
 
@@ -527,7 +520,7 @@ Streaming your own Parquet files from disk or S3: [Stream parquet datasets](#str
   <summary>LitData v2 columnar storage, DatasetRepo versioning, and CLI <a id="dataset-repo-reference"></a></summary>
   &nbsp;
 
-- **Default columnar storage (`format="v2"`):** `optimize()` writes columnar `.ld2` chunks with BLAKE3-256 content-addressed manifests (`LDSM`/`LDPG`), native AI/sub-byte dtypes (`bf16`, `fp8_e4m3fn`, `fp8_e5m2`, `fp4_e2m1`, `int4`, `uint4`, `complex64`/`complex128`), `CODEC_ADAPTIVE` + SWAR SIMD `BITPACK`/`LZ4`/`ZSTD` compression, per-stripe CRC32C sparse `take()`, and zero-Footer 1-RTT/2-RTT HTTP/2 Range remote column projection. Pass `format="v1"` for legacy `.bin` chunks; `StreamingDataset` auto-detects both transparently.
+- **Default columnar storage (`format="v2"`):** `optimize()` and `optimize_hf()` write columnar `.ld2` chunks with BLAKE3-256 content-addressed manifests (`LDSM`/`LDPG`), native AI/sub-byte dtypes (`bf16`, `fp8_e4m3fn`, `fp8_e5m2`, `fp4_e2m1`, `int4`, `uint4`, `complex64`/`complex128`), `CODEC_ADAPTIVE` + SWAR SIMD `BITPACK`/`LZ4`/`ZSTD` compression, per-stripe CRC32C 1-RTT remote sparse `take()`, AnyBlob split parallel range GETs (>16 MiB) with bounded concurrency and TTFB-only hedging, progressive slow-start `iter_batches()` remote prefetch, zero-copy `to_arrow()` string/bytes export, and automatic boto3 `storage_options` normalization for Cloudflare R2 / MinIO / S3. Pass `format="v1"` for legacy `.bin` chunks; `StreamingDataset` auto-detects both transparently.
 - **Git-like versioning (`ld.DatasetRepo` &amp; `ld.col`):** Create branches (`create_branch`), attach computed columns as zero-rewrite `.col.ld2` sidecars (`add_columns`), materialize Roaring selection views (`LDSV`) with ZoneMap chunk pruning (`create_view(..., where=ld.col(...))`), evolve schemas instantly (`rename_columns`, `drop_columns`, `cast_columns`), CAS-safe `append()`, 3-way DAG `merge()`, immutable release `create_tag()`, non-destructive `rollback()`, `diff()`, `log()`, `verify(deep=True)`, and two-phase lease-safe `gc()`.
 - **Authenticated encryption:** Native hardware-accelerated `AES-256-GCM` + domain-separated `HKDF-SHA256` with `require_encryption=True` and key rings (`dek_map={key_id: dek_bytes}`).
 - **Bundled Rust engine (`litdata._litdata_rs`):** Compiled directly into `litdata` prebuilt wheels for Linux (`x86_64`, `aarch64`), macOS (Apple Silicon &amp; Intel), and Windows (`x64`) across CPython `3.10–3.14` and free-threaded `3.14t` (`LITDATA_USE_RUST=auto|1|0`).
@@ -539,7 +532,7 @@ Streaming your own Parquet files from disk or S3: [Stream parquet datasets](#str
   <summary>Threaded backend, elastic logical lanes, and Pipeline <a id="pipeline-and-threads"></a></summary>
   &nbsp;
 
-- **Threaded &amp; auto-free-threaded `StreamingDataLoader`:** Pass `backend="thread"` (or `backend="auto"` to pick threads automatically when `sys._is_gil_enabled() is False` on Python 3.13t/3.14t) for sub-50 ms TTFB, shared chunk mmaps, zero pickling overhead, and fork-free `ParquetLoader` workers.
+- **Auto-optimized `StreamingDataLoader` (`backend="auto"` default):** Automatically uses native threaded workers on free-threaded Python 3.13t/3.14t (`sys._is_gil_enabled() is False`) for sub-50 ms TTFB, shared chunk mmaps, zero pickling overhead, and fork-free `ParquetLoader`, and SHM-coalesced process workers on GIL Python (override explicitly with `backend="thread"` or `backend="process"`).
 - **Zero-copy process IPC:** Process workers automatically coalesce large multi-leaf batches into a single `/dev/shm` segment (`shm_coalesce="auto"` by default, threshold 64 KiB). For multi-GiB/s IPC on GIL Python 3.13, install `iceoryx2` + `msgpack` and pass `ipc_backend="iceoryx2"` (optionally `iceoryx2_zero_copy=True`).
 - **O(L) elastic logical lanes, named mixtures &amp; 50+ source scaling:** `CombinedStreamingDataset({"web": ds_web, "code": ds_code}, weights={"web": 0.7, "code": 0.3}, num_lanes=64, rng_mode="counter")` auto-detects distributed rank/world size, supports arbitrary rank/worker resizing with ~KB checkpoints, scales cleanly to 50+ sources (parallel startup, shared `max_cache_size`, lazy activation for `weight == 0` sources), and supports live `set_weights()` across both thread and process workers (lock-free POSIX SHM).
 - **Fault-tolerant `WeightScheduler` (PyTorch `lr_scheduler`-style):** Drive multi-phase curricula, linear/cosine anneals, mid-training cooldowns, or online loss-adaptive mixing with `MultiStepWeightScheduler`, `LinearWeightScheduler`, `CosineAnnealingWeightScheduler`, `CooldownWeightScheduler`, `LambdaWeightScheduler`, `SequentialWeightScheduler`, or `LossAdaptiveWeightScheduler`. Scheduler state is automatically embedded in and restored from `StreamingDataLoader`, `CombinedStreamingDataset`, and `Pipeline` checkpoints (including across elastic resizes).
@@ -887,7 +880,7 @@ On **Vast / NFS / local disk**, POSIX-fast is on by default (`LITDATA_POSIX_FAST
 |----------|-------------|
 | All usual `torch.utils.data.DataLoader` kwargs | `batch_size`, `num_workers`, `collate_fn`, `pin_memory`, … |
 | `shuffle` / `drop_last` | Forwarded to the streaming dataset |
-| `backend` | `"process"` (default), `"thread"` (shared mmaps, zero pickling, fork-free Parquet), or `"auto"` (`"thread"` on free-threaded Python 3.13t/3.14t) |
+| `backend` | `"auto"` (default — `"thread"` on free-threaded Python 3.13t/3.14t, SHM-coalesced `"process"` with GIL), `"process"`, or `"thread"` (shared mmaps, zero pickling, fork-free Parquet) |
 | `shm_coalesce` | `"auto"` (default) packs large multi-leaf process batches into a single `/dev/shm` segment (`shm_coalesce_threshold_bytes=64 KiB`) |
 | `ipc_backend` | `"auto"`, `"shm"`, `"iceoryx2"` (`pip install iceoryx2 msgpack`, optional `iceoryx2_zero_copy=True`), or `"pickle"` |
 | `pinned_ring_size` | `0` (default, off) — pinned host batch ring slots allocated lazily on the first batch (`>= 2 * num_workers` recommended, e.g. `32`; reused across epochs with `persistent_workers=True`, `backend="process"`, or `num_workers=0`). Direct-into-slot decode for local uncompressed `StreamingDataset` chunks under `backend="thread"` (no custom `collate_fn` / `transform`); remote datasets, `backend="process"` (including `iceoryx2`), and `num_workers=0` use slot copies |
@@ -3020,35 +3013,61 @@ Env overrides: `LITDATA_LOG_FILE`, `LITDATA_TRACE_LEVEL`, `LITDATA_TRACE_CATEGOR
 
 # Benchmarks
 
-All charts below were measured sequentially on an idle **8× NVIDIA H200** host (`192 vCPUs`, Python 3.13 GIL and free-threaded Python 3.14t `PYTHON_GIL=0`, pure NVMe &amp; direct S3, zero FUSE).
+All benchmarks below were measured on real **ext4 NVMe** and **live Cloudflare R2** (`1,281,167` bit-identical ImageNet-1K JPEGs = `136.83 GiB`, `2,320` shards) across four NVIDIA H200 hardware tiers (**`1×` / `2×` / `4×` / `8× H200`**) on Python 3.13 and free-threaded Python 3.14t (`PYTHON_GIL=0`), out of the box with **zero manual tuning flags**.
 
-**For complete numerical tables** — including NVMe pretrain, v2 vs Parquet vs v1, Remote S3 Range projection &amp; cold OS I/O, ImageNet-1.2M across NVMe / Cloudflare R2 / AWS S3 / Vast NFS, raw files (`StreamingRawDataset`), Time to optimize, threaded / Python 3.14t / `iceoryx2`, pinned host ring + CUDA H2D + `FusedJPEGDecoder`, and bundled Rust serializers — see [**`benchmarks/RESULTS.md`**](benchmarks/RESULTS.md) ([reproduce the S3 benchmark](https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries)).
+For complete numerical tables, raw per-SKU JSON results (`benchmarks/results/{1xh200,2xh200,4xh200,8xh200}/`), and reproduction commands, see [**`benchmarks/RESULTS.md`**](benchmarks/RESULTS.md) and [**`benchmarks/README.md`**](benchmarks/README.md).
 
-### 1. Pretrain streaming: LitData v2 vs v1 (NVMe, Python 3.13 &amp; 3.14t)
+### 1. ML DataLoaders: LLM Tokens, Multimodal VLM &amp; Elastic Checkpointing
 
-*Up to **1.49M samp/s (`6.12 BTok/s`)** on `text_4096` and **107.3 GiB/s** zero-copy on `vlm_mammoth` (**2.8×–21×** faster than v1, **2.0× less RSS** at DOP=64).*
+LitData v2 leads every dataloader category on both free-threaded Python 3.14t and standard Python 3.13 (`8×H200`):
 
-![LitData v2 vs v1 Local NVMe Pretrain Streaming on H200](docs/source/_static/images/benchmarks/ldv2_pretrain_throughput.png)
+- **LLM token pretraining (`100k × uint16[2048]`):** **3,055k samp/s (`6.26 BTok/s`)** on Py3.14t and **1,197k samp/s** on Py3.13 (**1.6×** LitData v1, **6×** Lance native Rust, **10×** WebDataset &amp; HF Datasets, **48×** Zephon 0.3 best, **1,975×** Zephon Parquet).
+- **Multimodal VLM JPEGs (`20k × 256²` + captions):** **647k samp/s (`26.2 GiB/s`)** on Py3.14t and **139k samp/s** on Py3.13 (**#1** vs Lance Rust, HF Datasets, Zephon, Grain, WebDataset &amp; MDS).
+- **Mid-epoch elastic checkpoint resume:** **1.46 ms / 660 B** exact sample-level resume (**2.8×** LitData v1, **40×–87×** faster than MDS &amp; Grain, **205×–2,752×** faster than Zephon).
 
-### 2. Storage format comparison: LitData v2 vs Parquet vs v1
+![LLM Token Pretraining DataLoaders](docs/source/_static/images/benchmarks/svg/01_llm_dataloaders.svg)
 
-*Up to **29.2× faster writes** (even with AES-256-GCM encryption), **3.39× faster full scans**, **33.2M rows/s** 1/17 projection beating Parquet, and **1,750× faster** per-stripe CRC32C sparse `take()`.*
+![Multimodal VLM JPEG DataLoaders](docs/source/_static/images/benchmarks/svg/02_vlm_dataloaders.svg)
 
-![Storage Format Benchmarks: LitData v2 vs Parquet vs v1](docs/source/_static/images/benchmarks/ldv2_format_comparison.png)
+![Elastic Checkpoint Resume Latency](docs/source/_static/images/benchmarks/svg/03_elastic_checkpoint_resume.svg)
 
-### 3. Remote S3 Range projection, cold NVMe OS I/O &amp; ImageNet-1.2M → H200
+### 2. Cloud ImageNet-1K Streaming (`1.28M` real JPEGs = `136.83 GiB` on Cloudflare R2)
 
-***280.4× less remote S3 egress** (`0.99 MB` vs `278.4 MB`), **353.6× less cold NVMe OS I/O**, and **36,895 img/s** (`34.5 s`/epoch) ImageNet-1.2M → H200 (`33,396 img/s` on standard Py3.13 GIL).*
+Streaming the exact same 2,320-shard ImageNet-1K dataset from live Cloudflare R2 (`8×H200`):
 
-![LitData v2 Remote S3 Egress, Cold NVMe OS I/O & ImageNet-1.2M Efficiency](docs/source/_static/images/benchmarks/ldv2_cloud_io_reduction.png)
+- **Raw JPEG streaming:** **7,537 img/s** Cold R2 on Py3.13 (**1.74×** Vortex, **2.25×** MosaicML MDS, **2.70×** WebDataset, **14.6×** Zephon) and **269,466 img/s (`29.5 GiB/s`, 4.8 s/epoch)** Warm NVMe on Py3.14t (**41,120 img/s** on Py3.13).
+- **Decoded `224×224` RGB vision training:** **6,707 img/s** Cold R2 and **20,812 img/s** (`61.6 s`/epoch) Warm NVMe with `FusedJPEGDecoder` (**1.41×** LitData v1, **8.4×** PIL).
 
-### 4. Bundled Rust serializers (`LITDATA_USE_RUST=1` vs pure Python)
+![ImageNet-1K Cloud Streaming on Live Cloudflare R2](docs/source/_static/images/benchmarks/svg/04_r2_imagenet1m_raw_streaming.svg)
 
-*Up to **7.6× faster** binary JSON serialization and **5.5× faster** Rayon-parallel SIMD JPEG array decoding — bundled directly in `pip install litdata`.*
+![ImageNet-1K Decoded 224x224 RGB Training on Live R2](docs/source/_static/images/benchmarks/svg/05_r2_imagenet1m_decoded224.svg)
 
-![High-ROI Rust Serializers Speedup on NVIDIA H200](docs/source/_static/images/benchmarks/rust_serializers_speedup.png)
+### 3. Storage Engine, Cloud Random Access &amp; H200 GPU Tensor Loading
 
-> See [**`benchmarks/RESULTS.md`**](benchmarks/RESULTS.md) for all full numerical tables, hardware notes, and reproduction commands.
+- **Cold real NVMe full scan (`500k` rows × `10` cols):** **1,674 MiB/s** (**#1 overall** across 14 engines; even **AES-256-GCM encrypted at 1,466 MiB/s** beats plaintext Polars, Vortex, Lance, and Parquet).
+- **Live Cloudflare R2 random access:** **615 ms** (`take(1)`) and **650 ms** (`take(10)`) via 1-RTT range reads — faster than Lance v2, Vortex 0.97, and Parquet.
+- **NVIDIA H200 GPU tensor loading (H2D):** **#1 across all 4 ML dtypes** (`fp32`, `uint16`, `bf16`, `fp8_e4m3`) — up to **6.36 GiB/s** on `4×H200` (**1.9×–3.7×** faster than Vortex, **1.5×–3.0×** faster than Safetensors, **1.8×–4.4×** faster than Lance, and **10×–24×** faster than Parquet).
+
+![Cold Real NVMe Full-Table Scan Leaderboard](docs/source/_static/images/benchmarks/svg/06_nvme_cold_scan.svg)
+
+![Live Cloudflare R2 Random Access Latency](docs/source/_static/images/benchmarks/svg/07_r2_random_access.svg)
+
+![NVIDIA H200 GPU Tensor Loading Host-to-Device Throughput](docs/source/_static/images/benchmarks/svg/08_h200_gpu_tensor_h2d.svg)
+
+### 4. Out-of-the-Box GPU Node Scaling (`1×` / `2×` / `4×` / `8× H200`)
+
+LitData auto-tunes worker pools, concurrency, and prefetch depth from Linux cgroup CPU/RAM limits and GPU topology with **zero manual flags** (bare `StreamingDataLoader` + `types.Jpeg`):
+
+| Hardware SKU | Snapshot Cold R2 | Snapshot Warm NVMe | DDP H2D Py3.13 Cold R2 | DDP H2D Py3.13 Warm NVMe | DDP H2D Py3.14t Warm NVMe | NVMe Cold Scan (`v2` vs Vortex / Parquet) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`1× H200`** (`24 vCPU · 108 GiB`) | **4,130 img/s** (`1.79 GiB` RSS) | **11,493 img/s** | **1,826 img/s** (`156` thr) | **3,419 img/s** (`148` thr) | **4,691 img/s** (`3.7 GiB` RSS) | **2,957** vs 1,672 / 945 MiB/s |
+| **`2× H200`** (`48 vCPU · 216 GiB`) | **4,679 img/s** (`2.06 GiB` RSS) | **14,678 img/s** | **3,286 img/s** (`292` thr) | **6,689 img/s** (`276` thr) | **8,441 img/s** (`6.3 GiB` RSS) | **5,408** vs 2,632 / 1,478 MiB/s |
+| **`4× H200`** (`96 vCPU · 433 GiB`) | **3,588 img/s** (`2.01 GiB` RSS) | **13,250 img/s** | **4,703 img/s** (`549` thr) | **8,647 img/s** (`516` thr) | **12,312 img/s** (`11.9 GiB` RSS) | **5,976** vs 2,204 / 1,178 MiB/s |
+| **`8× H200`** (`192 vCPU · 866 GiB`) | **3,435 img/s** (`2.91 GiB` RSS) | **12,144 img/s** | **6,537 img/s** (`1,027` thr) | **12,517 img/s** (`966` thr) | **23,383 img/s** (`22.3 GiB` RSS) | **1,674** vs 1,211 / 840 MiB/s (`500k` 17-col) |
+
+![Out-of-the-Box GPU Node Scaling from 1x to 8x H200](docs/source/_static/images/benchmarks/svg/09_gpu_node_scaling.svg)
+
+> See [**`benchmarks/RESULTS.md`**](benchmarks/RESULTS.md) for all 12 standalone charts, full numerical tables (including warm NVMe scan, 8-distribution random `take(256)`, Hugging Face Hub streaming, remote S3 range projection, time to optimize, and bundled Rust serializers), raw JSON results, and reproduction commands.
 
 ---
 

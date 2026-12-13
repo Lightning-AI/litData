@@ -430,6 +430,7 @@ class Branch:
         metadata: dict[str, str] | None = None,
         key_id: int | None = None,
         columnar_batches: bool = False,
+        pytree_spec_json: str = "{}",
     ) -> Snapshot:
         """Appends new base chunks onto this branch as fresh position-independent `LDPG` page(s).
 
@@ -484,6 +485,7 @@ class Branch:
                 author=author,
                 metadata=metadata,
                 key_id=key_id,
+                pytree_spec_json=pytree_spec_json,
             )
 
     def append_prewritten_chunks(

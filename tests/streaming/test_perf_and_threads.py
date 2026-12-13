@@ -630,11 +630,13 @@ def test_threaded_backend_exception_propagation(tmp_path):
 
 
 def test_threaded_backend_auto_resolution(tmp_path):
-    """backend='auto' selects 'thread' on free-threaded Python (gil=False) and 'process' with GIL."""
+    """StreamingDataLoader defaults to backend='auto' ('thread' on GIL=0, 'process' with GIL)."""
     data_dir = _write_int_dataset(str(tmp_path / "auto"), num_items=32, chunk_size=16)
+    dl_default = StreamingDataLoader(StreamingDataset(data_dir), batch_size=4, num_workers=2)
     dl = StreamingDataLoader(StreamingDataset(data_dir), batch_size=4, num_workers=2, backend="auto")
     gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
     expected = "process" if gil_enabled else "thread"
+    assert dl_default.backend == expected
     assert dl.backend == expected
 
 
