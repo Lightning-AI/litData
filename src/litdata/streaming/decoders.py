@@ -63,6 +63,11 @@ _INT32_MAX = (1 << 31) - 1
 _MAX_DIM = 65535
 _MAX_IMAGE_PIXELS = 90_000_000
 
+
+class _ImagePixelLimitError(ValueError):
+    """Raised when an image exceeds ``_MAX_IMAGE_PIXELS`` / ``_MAX_DIM`` (never silently bypassed)."""
+
+
 _EMPTY_BACKEND_INFO: dict[str, Any] = {
     "available": False,
     "libjpeg_path": None,
@@ -74,17 +79,43 @@ _NATIVE_LOCK = threading.Lock()
 _NATIVE_INITIALIZED = False
 _NATIVE_LIB: ctypes.CDLL | None = None
 _NATIVE_INFO: dict[str, Any] = dict(_EMPTY_BACKEND_INFO)
-_DEFAULT_JPEG_DECODER: FusedJPEGDecoder | None = None
+_DEFAULT_JPEG_DECODER_CACHE: tuple[bool, FusedJPEGDecoder] | None = None
 _DEFAULT_JPEG_DECODER_LOCK = threading.Lock()
 
 _FORK_GEN = 0
 _FORK_RESET_LOCK = threading.Lock()
 _LIVE_DECODERS_LOCK = threading.Lock()
 _LIVE_DECODERS: weakref.WeakSet[FusedJPEGDecoder] = weakref.WeakSet()
+_FORK_HELD_LOCKS: list[threading.Lock] = []
+
+
+def _on_fork_before() -> None:
+    # Acquire module locks in strict global order matching normal execution:
+    # _DEFAULT_JPEG_DECODER_LOCK -> _NATIVE_LOCK -> _FORK_RESET_LOCK -> _LIVE_DECODERS_LOCK -> _CLONE_LOCK
+    locks: list[threading.Lock] = [
+        _DEFAULT_JPEG_DECODER_LOCK,
+        _NATIVE_LOCK,
+        _FORK_RESET_LOCK,
+        _LIVE_DECODERS_LOCK,
+    ]
+    cls = globals().get("FusedJPEGDecoder")
+    if cls is not None:
+        locks.append(cls._CLONE_LOCK)
+    _FORK_HELD_LOCKS.clear()
+    for lk in locks:
+        lk.acquire()
+        _FORK_HELD_LOCKS.append(lk)
+
+
+def _on_fork_parent() -> None:
+    for lk in reversed(_FORK_HELD_LOCKS):
+        lk.release()
+    _FORK_HELD_LOCKS.clear()
 
 
 def _on_fork_child() -> None:
     global _FORK_GEN, _NATIVE_LOCK, _FORK_RESET_LOCK, _LIVE_DECODERS_LOCK, _DEFAULT_JPEG_DECODER_LOCK
+    _FORK_HELD_LOCKS.clear()
     _FORK_GEN += 1
     _NATIVE_LOCK = threading.Lock()
     _FORK_RESET_LOCK = threading.Lock()
@@ -118,7 +149,11 @@ def _retire_thread_counter(
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_on_fork_child)
+    os.register_at_fork(
+        before=_on_fork_before,
+        after_in_parent=_on_fork_parent,
+        after_in_child=_on_fork_child,
+    )
 _FALLBACK_WARNED = False
 _FALLBACK_CACHE_DIR: Path | None = None
 
@@ -205,7 +240,15 @@ def _get_fallback_cache_dir(uid: int) -> Path:
     fallback = Path(tempfile.mkdtemp(prefix=f"litdata-native-{uid}-"))
     if os.name == "posix":
         os.chmod(fallback, 0o700)
-    atexit.register(shutil.rmtree, str(fallback), True)
+    owner_pid = os.getpid()
+
+    def _cleanup_fallback(path_str: str = str(fallback), pid: int = owner_pid) -> None:
+        # Only the process that created the fallback cache directory may remove it on exit
+        # so forked DataLoader workers never wipe the parent/sibling compiled helper cache.
+        if os.getpid() == pid:
+            shutil.rmtree(path_str, ignore_errors=True)
+
+    atexit.register(_cleanup_fallback)
     _FALLBACK_CACHE_DIR = fallback
     return fallback
 
@@ -550,18 +593,14 @@ def _load_native_lib() -> ctypes.CDLL | None:
 def _reset_native_cache_for_testing() -> None:
     """Reset the cached native handle (internal test helper)."""
     global _NATIVE_INITIALIZED, _NATIVE_LIB, _NATIVE_INFO, _FALLBACK_WARNED
-    global _DEFAULT_JPEG_DECODER, _DEFAULT_JPEG_DECODER_WANT_NATIVE
-    with _NATIVE_LOCK:
-        _NATIVE_INITIALIZED = False
-        _NATIVE_LIB = None
-        _NATIVE_INFO = dict(_EMPTY_BACKEND_INFO)
-        _FALLBACK_WARNED = False
+    global _DEFAULT_JPEG_DECODER_CACHE
     with _DEFAULT_JPEG_DECODER_LOCK:
-        _DEFAULT_JPEG_DECODER = None
-        _DEFAULT_JPEG_DECODER_WANT_NATIVE = None
-
-
-_DEFAULT_JPEG_DECODER_WANT_NATIVE: bool | None = None
+        _DEFAULT_JPEG_DECODER_CACHE = None
+        with _NATIVE_LOCK:
+            _NATIVE_INITIALIZED = False
+            _NATIVE_LIB = None
+            _NATIVE_INFO = dict(_EMPTY_BACKEND_INFO)
+            _FALLBACK_WARNED = False
 
 
 def _is_native_disabled() -> bool:
@@ -571,18 +610,18 @@ def _is_native_disabled() -> bool:
 
 def _get_default_jpeg_decoder() -> FusedJPEGDecoder:
     """Return the process-shared default native-resolution ``FusedJPEGDecoder()`` (CHW RGB)."""
-    global _DEFAULT_JPEG_DECODER, _DEFAULT_JPEG_DECODER_WANT_NATIVE
+    global _DEFAULT_JPEG_DECODER_CACHE
     want_native = not _is_native_disabled()
-    dec = _DEFAULT_JPEG_DECODER
-    if dec is not None and want_native == _DEFAULT_JPEG_DECODER_WANT_NATIVE:
-        return dec
+    cached = _DEFAULT_JPEG_DECODER_CACHE
+    if cached is not None and cached[0] == want_native:
+        return cached[1]
     with _DEFAULT_JPEG_DECODER_LOCK:
-        dec = _DEFAULT_JPEG_DECODER
-        if dec is None or want_native != _DEFAULT_JPEG_DECODER_WANT_NATIVE:
+        cached = _DEFAULT_JPEG_DECODER_CACHE
+        if cached is None or cached[0] != want_native:
             dec = FusedJPEGDecoder()
-            _DEFAULT_JPEG_DECODER = dec
-            _DEFAULT_JPEG_DECODER_WANT_NATIVE = want_native
-        return dec
+            _DEFAULT_JPEG_DECODER_CACHE = (want_native, dec)
+            return dec
+        return cached[1]
 
 
 class _FastRng:
@@ -651,11 +690,19 @@ def _parse_exif_orientation(data: bytes | bytearray | memoryview, seg_start: int
     max_entries = min(num_entries, (seg_end - entry_pos) // 12)
     entry_fmt = f"{prefix}HHI"
     short_fmt = f"{prefix}H"
+    long_fmt = f"{prefix}I"
     for _ in range(max_entries):
         tag, typ, count = struct.unpack_from(entry_fmt, data, entry_pos)
         if tag == 0x0112:
-            if typ == 3 and count == 1:
-                orient = int(struct.unpack_from(short_fmt, data, entry_pos + 8)[0])
+            if count == 1:
+                if typ == 3:
+                    orient = int(struct.unpack_from(short_fmt, data, entry_pos + 8)[0])
+                elif typ == 1:
+                    orient = int(data[entry_pos + 8])
+                elif typ == 4:
+                    orient = int(struct.unpack_from(long_fmt, data, entry_pos + 8)[0])
+                else:
+                    return 2
                 return orient if 1 <= orient <= 8 else 1
             return 1
         entry_pos += 12
@@ -694,7 +741,9 @@ def _jpeg_exif_orientation(data: bytes | bytearray | memoryview) -> int:
         if marker == 0xE1 and seg_len >= 16:
             seg_start = pos + 2
             if data[seg_start : seg_start + 6] == b"Exif\x00\x00":
-                return _parse_exif_orientation(data, seg_start, pos + seg_len)
+                orient = _parse_exif_orientation(data, seg_start, pos + seg_len)
+                if orient != 1:
+                    return orient
         pos += seg_len
     return 1
 
@@ -734,8 +783,16 @@ def _compute_crop_box_py(
     for _ in range(10):
         target_area = area * rng.uniform(scale[0], scale[1])
         aspect = math.exp(rng.uniform(log_rmin, log_rmax))
-        w = _round_half_away(math.sqrt(target_area * aspect))
-        h = _round_half_away(math.sqrt(target_area / aspect))
+        prod = target_area * aspect
+        quot = target_area / aspect
+        if not (math.isfinite(prod) and math.isfinite(quot) and prod >= 0.0 and quot >= 0.0):
+            continue
+        wf = math.sqrt(prod)
+        hf = math.sqrt(quot)
+        if not (math.isfinite(wf) and math.isfinite(hf)) or wf > float(orig_w) + 0.5 or hf > float(orig_h) + 0.5:
+            continue
+        w = _round_half_away(wf)
+        h = _round_half_away(hf)
         if 0 < w <= orig_w and 0 < h <= orig_h:
             cx = rng.randint(0, orig_w - w)
             cy = rng.randint(0, orig_h - h)
@@ -744,10 +801,12 @@ def _compute_crop_box_py(
     in_ratio = orig_w / float(orig_h)
     if in_ratio < ratio[0]:
         cw = orig_w
-        ch = max(1, _round_half_away(cw / ratio[0]))
+        chf = cw / ratio[0]
+        ch = orig_h if (not math.isfinite(chf) or chf >= float(orig_h)) else max(1, _round_half_away(chf))
     elif in_ratio > ratio[1]:
         ch = orig_h
-        cw = max(1, _round_half_away(ch * ratio[1]))
+        cwf = ch * ratio[1]
+        cw = orig_w if (not math.isfinite(cwf) or cwf >= float(orig_w)) else max(1, _round_half_away(cwf))
     else:
         cw = orig_w
         ch = orig_h
@@ -780,7 +839,7 @@ def _decode_fallback(
         with Image.open(io.BytesIO(raw)) as img:
             w0, h0 = img.size
             if w0 <= 0 or h0 <= 0 or w0 > _MAX_DIM or h0 > _MAX_DIM or w0 * h0 > _MAX_IMAGE_PIXELS:
-                raise ValueError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
+                raise _ImagePixelLimitError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
             img.load()
             transposed = ImageOps.exif_transpose(img)
             rgb = transposed.convert("RGB")
@@ -790,6 +849,8 @@ def _decode_fallback(
             if (cw, ch) != (out_w, out_h):
                 cropped_img = cropped_img.resize((out_w, out_h), Image.Resampling.BILINEAR)
             arr = np.asarray(cropped_img, dtype=np.uint8)
+    except _ImagePixelLimitError:
+        raise
     except Exception as exc:
         raise ValueError(f"Failed to decode JPEG via PIL: {exc}") from exc
 
@@ -815,11 +876,13 @@ def _decode_native_fallback(
         with Image.open(io.BytesIO(raw)) as img:
             w0, h0 = img.size
             if w0 <= 0 or h0 <= 0 or w0 > _MAX_DIM or h0 > _MAX_DIM or w0 * h0 > _MAX_IMAGE_PIXELS:
-                raise ValueError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
+                raise _ImagePixelLimitError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
             img.load()
             transposed = ImageOps.exif_transpose(img)
             rgb = transposed.convert("RGB")
             arr = np.asarray(rgb, dtype=np.uint8)
+    except _ImagePixelLimitError:
+        raise
     except Exception as exc:
         raise ValueError(f"Failed to decode JPEG via PIL: {exc}") from exc
 
@@ -1300,8 +1363,14 @@ class FusedJPEGDecoder(Serializer):
                             seed=int(seeds[i]),
                         )
                         dst[i].copy_(decoded)
+                    except _ImagePixelLimitError:
+                        raise
                     except Exception as exc:
                         raise ValueError(f"Failed to decode JPEG image (native error code {rc}).") from exc
+                elif rc == -4:
+                    raise _ImagePixelLimitError(
+                        f"JPEG image exceeds maximum allowed pixel limit (native error code {rc})."
+                    )
                 else:
                     if ln == 0:
                         raise ValueError("Failed to decode JPEG: empty buffer.")
@@ -1389,8 +1458,14 @@ class FusedJPEGDecoder(Serializer):
                             seed=int(seeds[i]),
                         )
                         dst[i].copy_(decoded)
+                    except _ImagePixelLimitError:
+                        raise
                     except Exception as exc:
                         raise ValueError(f"Failed to decode JPEG image (native error code {rc}).") from exc
+                elif rc == -4:
+                    raise _ImagePixelLimitError(
+                        f"JPEG image exceeds maximum allowed pixel limit (native error code {rc})."
+                    )
                 else:
                     if lens[i] == 0:
                         raise ValueError("Failed to decode JPEG: empty buffer.")
@@ -1476,8 +1551,12 @@ class FusedJPEGDecoder(Serializer):
                     )
                     dst.copy_(decoded)
                     return dst
+                except _ImagePixelLimitError:
+                    raise
                 except Exception as exc:
                     raise ValueError(f"Failed to decode JPEG image (native error code {rc}).") from exc
+            if rc == -4:
+                raise _ImagePixelLimitError(f"JPEG image exceeds maximum allowed pixel limit (native error code {rc}).")
             if rc not in (-99, -10):
                 raise ValueError(f"Failed to decode JPEG image (native error code {rc}).")
 
@@ -1551,15 +1630,27 @@ class FusedJPEGDecoder(Serializer):
                 if rc == -8:
                     try:
                         return _decode_native_fallback(data, layout=self.layout)
+                    except _ImagePixelLimitError:
+                        raise
                     except Exception as exc:
                         raise ValueError(f"Failed to decode JPEG image (native error code {rc}).") from exc
+                if rc == -4:
+                    raise _ImagePixelLimitError(
+                        f"JPEG image exceeds maximum allowed pixel limit (native error code {rc})."
+                    )
                 if rc not in (-99, -10):
                     raise ValueError(f"Failed to decode JPEG image (native error code {rc}).")
             elif hdr_rc == -8:
                 try:
                     return _decode_native_fallback(data, layout=self.layout)
+                except _ImagePixelLimitError:
+                    raise
                 except Exception as exc:
                     raise ValueError(f"Failed to decode JPEG header (native error code {hdr_rc}).") from exc
+            elif hdr_rc == -4:
+                raise _ImagePixelLimitError(
+                    f"JPEG header exceeds maximum allowed pixel limit (native error code {hdr_rc})."
+                )
             elif hdr_rc not in (-99, -10):
                 raise ValueError(f"Failed to decode JPEG header (native error code {hdr_rc}).")
         return _decode_native_fallback(data, layout=self.layout)

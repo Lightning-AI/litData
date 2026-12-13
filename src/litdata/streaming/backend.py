@@ -365,6 +365,27 @@ def create_dataset_backend(
             tag = input_dir.name
 
     if direct_repo is not None:
+        if format not in ("auto", "v2"):
+            raise ValueError(
+                f"format={format!r} is incompatible with an LDV2 {type(input_dir).__name__} object; "
+                "use format='auto' or format='v2'."
+            )
+        conflicting = [
+            name
+            for name, val in (
+                ("encryption", encryption),
+                ("dek_map", dek_map),
+                ("storage_options", storage_options if storage_options else None),
+                ("cache_dir", cache_dir),
+                ("max_cache_size", max_cache_size),
+            )
+            if val is not None
+        ]
+        if conflicting:
+            raise ValueError(
+                f"Cannot pass repo-level argument(s) {', '.join(conflicting)} when input_dir is already a "
+                f"{type(input_dir).__name__}; configure them on DatasetRepo(...) instead."
+            )
         from litdata.ldv2.stream import Ldv2StreamingDataset
 
         delegate = Ldv2StreamingDataset(

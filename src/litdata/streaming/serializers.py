@@ -242,26 +242,34 @@ class JPEGSerializer(Serializer):
 
 def _try_default_jpeg_decode(data: bytes | bytearray | memoryview) -> torch.Tensor | None:
     """Decode JPEG bytes via process-shared native ``FusedJPEGDecoder`` when available; return ``None`` on fallback."""
-    from litdata.streaming.decoders import _get_default_jpeg_decoder
+    from litdata.streaming.decoders import _get_default_jpeg_decoder, _ImagePixelLimitError
 
     dec = _get_default_jpeg_decoder()
     if dec.is_native_available and _is_jpeg_soi(data):
         try:
             return dec(data)
+        except _ImagePixelLimitError:
+            raise
         except Exception:
             return None
     return None
 
 
 def _is_jpeg_soi(data: bytes | bytearray | memoryview) -> bool:
-    if isinstance(data, memoryview) and (data.ndim != 1 or data.format != "B"):
-        data = data.cast("B")
+    if isinstance(data, memoryview):
+        if not data.c_contiguous:
+            data = data.tobytes()
+        elif data.ndim != 1 or data.format != "B":
+            data = data.cast("B")
     return len(data) >= 2 and data[0] == 0xFF and data[1] == 0xD8
 
 
 def _sniff_image_ext(data: bytes | bytearray | memoryview, default: str = "jpg") -> str:
-    if isinstance(data, memoryview) and (data.ndim != 1 or data.format != "B"):
-        data = data.cast("B")
+    if isinstance(data, memoryview):
+        if not data.c_contiguous:
+            data = data.tobytes()
+        elif data.ndim != 1 or data.format != "B":
+            data = data.cast("B")
     head = bytes(data[:12])
     if len(head) >= 8 and head[:8] == b"\x89PNG\r\n\x1a\n":
         return "png"
@@ -1593,9 +1601,9 @@ def _jpeg_has_exif_app1(data: bytes) -> bool:
             return False
         marker = data[idx]
         idx += 1
-        if marker == 0xDA:  # SOS — image data
+        if marker in (0xDA, 0xD9):  # SOS or EOI
             return False
-        if marker in {0xD8, 0xD9} or 0xD0 <= marker <= 0xD7 or marker == 0x01:
+        if marker in {0x00, 0x01, 0xD8} or 0xD0 <= marker <= 0xD7:
             continue
         if idx + 2 > n:
             return False
@@ -1627,6 +1635,8 @@ def _get_torchvision_io() -> tuple[Any, Any, Any] | None:
 
 def _decode_image_tensor(data: bytes) -> torch.Tensor:
     """Decode image bytes to an RGB CHW tensor. Apply EXIF orientation when a JPEG APP1 Exif marker is present."""
+    if len(data) == 0:
+        raise ValueError("Empty image buffer")
     has_exif = _jpeg_has_exif_app1(data)
     rs = _get_rust_module()
     if has_exif:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -513,7 +514,7 @@ def test_crud_on_encrypted_and_memory_cloud_store(tmp_path: Path) -> None:
     enc_repo.verify("main", deep=True)
 
     # 2. Remote non-local object store (`memory://`)
-    mem_repo = DatasetRepo("memory://crud_cloud_test")
+    mem_repo = DatasetRepo(f"memory://crud_cloud_test_{uuid.uuid4().hex}")
     mem_repo.optimize(None, _make_sample_records(10), chunk_size=5)
     mb = mem_repo.branch("main")
     mb.update({"label": 7}, where=col("id") < 3)

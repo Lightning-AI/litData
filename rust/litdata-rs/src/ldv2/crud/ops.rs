@@ -212,9 +212,7 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                 TYPE_U32 => cmp_int_loop!(u32, 4),
                 TYPE_U64 => cmp_int_loop!(u64, 8),
                 TYPE_F16 => {
-                    if let Some(rhs_i) =
-                        scalar_as_i128(val).filter(|v| v.unsigned_abs() > (1u128 << 53))
-                    {
+                    if let Some(rhs_i) = scalar_as_i128(val) {
                         let rev = invert_cmp_op(op);
                         for i in 0..n {
                             if validity.is_some_and(|v| v[i] == 0) {
@@ -247,9 +245,7 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                     }
                 }
                 TYPE_BF16 => {
-                    if let Some(rhs_i) =
-                        scalar_as_i128(val).filter(|v| v.unsigned_abs() > (1u128 << 53))
-                    {
+                    if let Some(rhs_i) = scalar_as_i128(val) {
                         let rev = invert_cmp_op(op);
                         for i in 0..n {
                             if validity.is_some_and(|v| v[i] == 0) {
@@ -282,9 +278,7 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                     }
                 }
                 TYPE_F32 => {
-                    if let Some(rhs_i) =
-                        scalar_as_i128(val).filter(|v| v.unsigned_abs() > (1u128 << 53))
-                    {
+                    if let Some(rhs_i) = scalar_as_i128(val) {
                         let rev = invert_cmp_op(op);
                         for i in 0..n {
                             if validity.is_some_and(|v| v[i] == 0) {
@@ -295,7 +289,7 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                             out[i] = cmp_i128_f64(rhs_i, x, rev);
                         }
                     } else if let Some(rhs_f64) = scalar_as_f64(val) {
-                        // Match NumPy 2.x NEP 50: float32 array vs Python float compares at f32 precision when finite.
+                        // Match NumPy 2.x NEP 50: float32 array vs Python float compares at f32 precision when within f32 range.
                         let rhs_f32 = rhs_f64 as f32;
                         let use_f32 = rhs_f64.is_finite() && rhs_f32.is_finite();
                         for i in 0..n {
@@ -712,11 +706,23 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                     let set: HashSet<u32> = vals
                         .iter()
                         .filter_map(|v| {
-                            if let Some(iv) =
-                                scalar_as_i128(v).filter(|x| x.unsigned_abs() > (1u128 << 53))
-                            {
-                                // f16 max is 65504 < 2^53: no integer > 2^53 can ever equal an f16 value.
-                                let _ = iv;
+                            if let Some(iv) = scalar_as_i128(v) {
+                                if iv.unsigned_abs() > 65504 {
+                                    return None;
+                                }
+                                let f = iv as f64;
+                                let qbits = f64_to_f16_rne(f);
+                                if (qbits & 0x7FFF) >= 0x7C00 {
+                                    return None;
+                                }
+                                let q = f16_to_f32(qbits);
+                                if cmp_i128_f64(iv, q as f64, CmpOp::Eq) {
+                                    return Some(if q == 0.0 {
+                                        0.0f32.to_bits()
+                                    } else {
+                                        q.to_bits()
+                                    });
+                                }
                                 return None;
                             }
                             scalar_as_f64(v).and_then(|f| {
@@ -758,9 +764,7 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                     let set: HashSet<u32> = vals
                         .iter()
                         .filter_map(|v| {
-                            if let Some(iv) =
-                                scalar_as_i128(v).filter(|x| x.unsigned_abs() > (1u128 << 53))
-                            {
+                            if let Some(iv) = scalar_as_i128(v) {
                                 let f = iv as f64;
                                 let qbits = f64_to_bf16_rne(f);
                                 if (qbits & 0x7FFF) >= 0x7F80 {
@@ -815,9 +819,7 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                     let set: HashSet<u32> = vals
                         .iter()
                         .filter_map(|v| {
-                            if let Some(iv) =
-                                scalar_as_i128(v).filter(|x| x.unsigned_abs() > (1u128 << 53))
-                            {
+                            if let Some(iv) = scalar_as_i128(v) {
                                 let f32v = (iv as f64) as f32;
                                 if f32v.is_finite() && cmp_i128_f64(iv, f32v as f64, CmpOp::Eq) {
                                     return Some(if f32v == 0.0 {
@@ -2114,12 +2116,23 @@ pub fn merge_sparse_overlay_column(
         )));
     }
     // If base chunk was physically narrower (e.g. int32 before cast_columns("int64")) or all-null
-    // placeholder, widen base losslessly to match patch before splicing!
+    // placeholder, or shape/list_depth differs, widen base losslessly to match patch before splicing!
+    let shape_or_depth_differs = match (&base.values, &patch.values) {
+        (DecodedValues::Fixed { shape: bs, .. }, DecodedValues::Fixed { shape: ps, .. }) => {
+            bs != ps
+        }
+        (
+            DecodedValues::ListVarLen { list_depth: bd, .. },
+            DecodedValues::ListVarLen { list_depth: pd, .. },
+        ) => bd != pd,
+        _ => false,
+    };
     let needs_widen = base.logical_type_id != patch.logical_type_id
         || (matches!(
             base.logical_type_id,
             TYPE_FIXED_TENSOR | TYPE_VAR_TENSOR | TYPE_LIST
-        ) && base.elem_dtype_id != patch.elem_dtype_id);
+        ) && base.elem_dtype_id != patch.elem_dtype_id)
+        || shape_or_depth_differs;
     if k == 0 {
         if needs_widen {
             let pspec = spec_from_decoded(patch);
@@ -2341,14 +2354,38 @@ pub fn take_merged_sparse_overlay(
         }
     }
 
+    if let Some(max_r) = sparse_map.max() {
+        if max_r >= base_reader.header.num_rows {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "sparse row {max_r} >= base num_rows {}",
+                base_reader.header.num_rows
+            )));
+        }
+    }
+
     if patch_req.is_empty() {
         let base_sub = base_reader.take_column_rows(base_name, &base_req)?;
         let sp_desc = &sparse_reader.columns[sparse_idx];
+        let sp_shape = sparse_reader.column_shape_slice(sp_desc);
+        let shape_or_depth_differs = match &base_sub.values {
+            DecodedValues::Fixed { shape: bs, .. }
+                if sp_desc.logical_type_id == TYPE_FIXED_TENSOR =>
+            {
+                bs.as_slice() != sp_shape
+            }
+            DecodedValues::ListVarLen { list_depth: bd, .. }
+                if sp_desc.logical_type_id == TYPE_LIST =>
+            {
+                *bd != sp_desc.list_depth
+            }
+            _ => false,
+        };
         if base_sub.logical_type_id != sp_desc.logical_type_id
             || (matches!(
                 base_sub.logical_type_id,
                 TYPE_FIXED_TENSOR | TYPE_VAR_TENSOR | TYPE_LIST
             ) && base_sub.elem_dtype_id != sp_desc.elem_dtype_id)
+            || shape_or_depth_differs
         {
             let sp_empty = sparse_reader.take_column_rows(sparse_name, &[])?;
             let mut target_spec = spec_from_decoded(&sp_empty);
@@ -2366,18 +2403,32 @@ pub fn take_merged_sparse_overlay(
         ));
     }
     if base_req.is_empty() {
-        return sparse_reader.take_column_rows(sparse_name, &patch_req);
+        let mut patch_sub = sparse_reader.take_column_rows(sparse_name, &patch_req)?;
+        patch_sub.column_id = base_reader.columns[base_idx].column_id;
+        patch_sub.name = base_name.to_string();
+        return Ok(patch_sub);
     }
 
     let mut base_sub = base_reader.take_column_rows(base_name, &base_req)?;
     let patch_sub = sparse_reader.take_column_rows(sparse_name, &patch_req)?;
 
     // Widen base_sub to patch_sub if schema widened after base chunk creation (e.g. cast_columns).
+    let shape_or_depth_differs = match (&base_sub.values, &patch_sub.values) {
+        (DecodedValues::Fixed { shape: bs, .. }, DecodedValues::Fixed { shape: ps, .. }) => {
+            bs != ps
+        }
+        (
+            DecodedValues::ListVarLen { list_depth: bd, .. },
+            DecodedValues::ListVarLen { list_depth: pd, .. },
+        ) => bd != pd,
+        _ => false,
+    };
     if base_sub.logical_type_id != patch_sub.logical_type_id
         || (matches!(
             base_sub.logical_type_id,
             TYPE_FIXED_TENSOR | TYPE_VAR_TENSOR | TYPE_LIST
         ) && base_sub.elem_dtype_id != patch_sub.elem_dtype_id)
+        || shape_or_depth_differs
     {
         let pspec = spec_from_decoded(&patch_sub);
         base_sub = widen_decoded_column(base_sub, &pspec)?;

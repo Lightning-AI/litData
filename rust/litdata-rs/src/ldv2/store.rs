@@ -16,11 +16,9 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "cloud")]
 use std::sync::atomic::{AtomicPtr, AtomicU32};
-#[cfg(feature = "cloud")]
-use std::sync::RwLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -330,8 +328,17 @@ impl LocalPosixStore {
     }
 
     fn verify_containment(&self, target: &Path) -> Ldv2Result<()> {
-        if !self.root.exists() {
-            return Ok(());
+        match fs::symlink_metadata(&self.root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Ldv2Error::Io(e.to_string())),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !self.root.exists() {
+                    return Err(Ldv2Error::InvalidArgument(format!(
+                        "repository root '{}' is a dangling symlink (blocked)",
+                        self.root.display()
+                    )));
+                }
+            }
         }
         let canon_root = fs::canonicalize(&self.root)?;
         let mut probe = target.to_path_buf();
@@ -516,6 +523,15 @@ impl LocalPosixStore {
                 Ldv2Error::Io(e.to_string())
             }
         })?;
+        Self::file_summary_from_meta(rel, &meta, known_bytes, Some(path))
+    }
+
+    fn file_summary_from_meta(
+        rel: &str,
+        meta: &fs::Metadata,
+        known_bytes: Option<&[u8]>,
+        path: Option<&Path>,
+    ) -> Ldv2Result<ObjectSummary> {
         let mtime_dur = meta
             .modified()
             .ok()
@@ -523,17 +539,30 @@ impl LocalPosixStore {
             .unwrap_or_default();
         let mtime_ms = mtime_dur.as_millis() as i64;
         const SHA256_ETAG_MAX_BYTES: u64 = 1024 * 1024;
-        let etag = if meta.len() <= SHA256_ETAG_MAX_BYTES {
+        let size = known_bytes.map_or(meta.len(), |b| b.len() as u64);
+        let etag = if size <= SHA256_ETAG_MAX_BYTES {
             match known_bytes {
                 Some(b) => Some(Self::compute_etag(b)),
-                None => fs::read(path).ok().map(|b| Self::compute_etag(&b)),
+                None => {
+                    let p = path.ok_or_else(|| {
+                        Ldv2Error::Io(format!("missing path to compute ETag for '{rel}'"))
+                    })?;
+                    let bytes = fs::read(p).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            Ldv2Error::NotFound(rel.to_string())
+                        } else {
+                            Ldv2Error::Io(e.to_string())
+                        }
+                    })?;
+                    Some(Self::compute_etag(&bytes))
+                }
             }
         } else {
-            Some(Self::stat_etag(&meta, mtime_dur))
+            Some(Self::stat_etag(meta, mtime_dur))
         };
         Ok(ObjectSummary {
             path: rel.trim_start_matches('/').to_string(),
-            size: meta.len(),
+            size,
             last_modified_unix_ms: mtime_ms,
             e_tag: etag,
             version: None,
@@ -552,11 +581,34 @@ impl LocalPosixStore {
         }
     }
 
+    fn is_immutable_object_rel(rel: &str) -> bool {
+        let trimmed = rel.trim_start_matches('/');
+        trimmed.starts_with("chunks/")
+            || trimmed.starts_with("sidecars/")
+            || trimmed.starts_with("deletions/")
+            || trimmed.starts_with("selections/")
+            || trimmed.starts_with("manifests/")
+    }
+
     fn atomic_write(&self, rel: &str, data: &[u8]) -> Ldv2Result<PutResultMeta> {
-        self.atomic_write_opts(rel, data, true)
+        let _lock = self.lock_commit()?;
+        self.atomic_write_opts_unlocked(rel, data, true)
     }
 
     fn atomic_write_opts(&self, rel: &str, data: &[u8], sync: bool) -> Ldv2Result<PutResultMeta> {
+        if sync || !Self::is_immutable_object_rel(rel) {
+            let _lock = self.lock_commit()?;
+            return self.atomic_write_opts_unlocked(rel, data, sync);
+        }
+        self.atomic_write_opts_unlocked(rel, data, false)
+    }
+
+    fn atomic_write_opts_unlocked(
+        &self,
+        rel: &str,
+        data: &[u8],
+        sync: bool,
+    ) -> Ldv2Result<PutResultMeta> {
         self.require_safe_write_fs()?;
         let dest = self.resolve(rel)?;
         let parent = dest.parent().unwrap_or(&self.root);
@@ -645,8 +697,16 @@ impl LocalPosixStore {
         let mut dirs = std::collections::HashSet::<PathBuf>::new();
         for rel in rels {
             let dest = self.resolve(rel)?;
-            if let Some(p) = dest.parent() {
-                dirs.insert(p.to_path_buf());
+            let mut cur = dest.parent();
+            while let Some(d) = cur {
+                if !d.starts_with(&self.root) {
+                    break;
+                }
+                dirs.insert(d.to_path_buf());
+                if d == self.root {
+                    break;
+                }
+                cur = d.parent();
             }
             paths.push(dest);
         }
@@ -665,7 +725,9 @@ impl LocalPosixStore {
                 }
             }
         }
-        let dir_list: Vec<PathBuf> = dirs.into_iter().collect();
+        let mut dir_list: Vec<PathBuf> = dirs.into_iter().collect();
+        // Sync deepest child directories before their ancestor directories up to `self.root`.
+        dir_list.sort_by_key(|b| std::cmp::Reverse(b.components().count()));
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -685,7 +747,7 @@ impl LocalPosixStore {
                     #[cfg(not(windows))]
                     let open_res = File::open(&paths[i]);
                     if let Err(e) = open_res.and_then(|f| f.sync_all()) {
-                        let mut g = err_slot.lock().unwrap();
+                        let mut g = err_slot.lock().unwrap_or_else(|e| e.into_inner());
                         if g.is_none() {
                             *g = Some(Ldv2Error::Io(format!(
                                 "fsync('{}') failed: {e}",
@@ -696,59 +758,35 @@ impl LocalPosixStore {
                 });
             }
         });
-        if let Some(err) = err_slot.into_inner().unwrap() {
+        if let Some(err) = err_slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);
         }
-        if dir_list.len() <= 1 {
-            for d in &dir_list {
-                Self::fsync_dir(d)?;
-            }
-        } else {
-            let dir_workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(1, 16)
-                .min(dir_list.len());
-            let dir_err = std::sync::Mutex::new(None::<Ldv2Error>);
-            let dir_idx = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..dir_workers {
-                    s.spawn(|| loop {
-                        let i = dir_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= dir_list.len() {
-                            break;
-                        }
-                        if let Err(e) = Self::fsync_dir(&dir_list[i]) {
-                            let mut g = dir_err.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some(err) = dir_err.into_inner().unwrap() {
-                return Err(err);
-            }
+        // Walk bottom-up by directory depth so child directory entries are durable before parents.
+        for d in &dir_list {
+            Self::fsync_dir(d)?;
         }
         Ok(())
     }
 
     fn get(&self, rel: &str) -> Ldv2Result<GetResultBytes> {
         let path = self.resolve(rel)?;
-        let data = fs::read(&path).map_err(|e| {
+        let mut f = File::open(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Ldv2Error::NotFound(rel.to_string())
             } else {
                 Ldv2Error::Io(e.to_string())
             }
         })?;
+        let fd_meta = f.metadata().map_err(|e| Ldv2Error::Io(e.to_string()))?;
+        let mut data = Vec::with_capacity(usize::try_from(fd_meta.len()).unwrap_or(0));
+        f.read_to_end(&mut data)
+            .map_err(|e| Ldv2Error::Io(e.to_string()))?;
         let known = if data.len() <= 1024 * 1024 {
             Some(data.as_slice())
         } else {
             None
         };
-        let meta = Self::file_summary(rel, &path, known)?;
+        let meta = Self::file_summary_from_meta(rel, &fd_meta, known, None)?;
         Ok(GetResultBytes { data, meta })
     }
 
@@ -790,7 +828,7 @@ impl LocalPosixStore {
         if dest.exists() {
             return Err(Ldv2Error::CasConflict(format!("already exists: {rel}")));
         }
-        self.atomic_write(rel, data)
+        self.atomic_write_opts_unlocked(rel, data, true)
     }
 
     fn put_if_match(
@@ -817,7 +855,7 @@ impl LocalPosixStore {
                 "ETag mismatch on {rel}: expected {exp}, found {cur_etag}"
             )));
         }
-        self.atomic_write(rel, data)
+        self.atomic_write_opts_unlocked(rel, data, true)
     }
 
     fn delete(&self, rel: &str) -> Ldv2Result<()> {
@@ -957,20 +995,23 @@ pub(crate) struct CloudObjectStore {
     normalized_uri: String,
     opts: HashMap<String, String>,
     base_prefix: String,
-    client: RwLock<Option<(u32, Arc<dyn ObjectStore>)>>,
+    client_pid: AtomicU32,
+    client_ptr: AtomicPtr<Arc<dyn ObjectStore>>,
+    client_init_owner: AtomicU32,
 }
 
 #[cfg(feature = "cloud")]
 impl Drop for CloudObjectStore {
     fn drop(&mut self) {
-        let slot = self.client.get_mut().unwrap_or_else(|e| e.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|(owner_pid, _)| *owner_pid != std::process::id())
-        {
-            // Inherited pre-fork HTTP pool belongs to a dead parent Tokio runtime:
-            // leak the Arc instead of dropping it in the forked child.
-            std::mem::forget(slot.take());
+        let owner_pid = *self.client_pid.get_mut();
+        let ptr = *self.client_ptr.get_mut();
+        if !ptr.is_null() && owner_pid == std::process::id() {
+            // SAFETY: `ptr` was allocated via `Box::into_raw` and belongs to the current PID.
+            // If `owner_pid != std::process::id()`, we intentionally leak the inherited pre-fork
+            // HTTP client instead of dropping dead parent Tokio tasks in a forked child.
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
         }
     }
 }
@@ -1057,27 +1098,67 @@ impl CloudObjectStore {
 
     fn store_for_pid(&self) -> Ldv2Result<Arc<dyn ObjectStore>> {
         let pid = std::process::id();
-        {
-            let guard = self.client.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((owner_pid, store)) = guard.as_ref() {
-                if *owner_pid == pid {
-                    return Ok(Arc::clone(store));
+        loop {
+            if self.client_pid.load(Ordering::Acquire) == pid {
+                let ptr = self.client_ptr.load(Ordering::Acquire);
+                if !ptr.is_null() {
+                    // SAFETY: `client_ptr` is published via `Box::into_raw` before `client_pid`
+                    // and only freed in `Drop` (when `&mut self` guarantees no active readers).
+                    return Ok(Arc::clone(unsafe { &*ptr }));
                 }
             }
-        }
-        let mut guard = self.client.write().unwrap_or_else(|e| e.into_inner());
-        if let Some((owner_pid, store)) = guard.as_ref() {
-            if *owner_pid == pid {
-                return Ok(Arc::clone(store));
+            let owner = self.client_init_owner.load(Ordering::Acquire);
+            if owner == pid {
+                std::thread::yield_now();
+                continue;
             }
+            if self
+                .client_init_owner
+                .compare_exchange(owner, pid, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                std::thread::yield_now();
+                continue;
+            }
+            if self.client_pid.load(Ordering::Acquire) == pid {
+                let ptr = self.client_ptr.load(Ordering::Acquire);
+                let _ = self.client_init_owner.compare_exchange(
+                    pid,
+                    0,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+                if !ptr.is_null() {
+                    return Ok(Arc::clone(unsafe { &*ptr }));
+                }
+                continue;
+            }
+            // Forked child: deliberately leak the inherited parent HTTP pool rather than dropping
+            // dead Tokio tasks across `fork()`.
+            let built = Self::build_client(&self.normalized_uri, &self.opts);
+            let fresh = match built {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    let _ = self.client_init_owner.compare_exchange(
+                        pid,
+                        0,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                    return Err(e);
+                }
+            };
+            let boxed = Box::into_raw(Box::new(Arc::clone(&fresh)));
+            self.client_ptr.store(boxed, Ordering::Release);
+            self.client_pid.store(pid, Ordering::Release);
+            let _ = self.client_init_owner.compare_exchange(
+                pid,
+                0,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            return Ok(fresh);
         }
-        // Forked child: leak the inherited parent HTTP pool rather than dropping dead Tokio tasks.
-        if let Some((_, stale)) = guard.take() {
-            std::mem::forget(stale);
-        }
-        let (fresh, _) = Self::build_client(&self.normalized_uri, &self.opts)?;
-        *guard = Some((pid, Arc::clone(&fresh)));
-        Ok(fresh)
     }
 
     fn open(uri: &str, options: &HashMap<String, String>) -> Ldv2Result<Self> {
@@ -1171,11 +1252,14 @@ impl CloudObjectStore {
         }
 
         let (store, base_prefix) = Self::build_client(&normalized_uri, &opts)?;
+        let boxed = Box::into_raw(Box::new(store));
         Ok(Self {
             normalized_uri,
             opts,
             base_prefix,
-            client: RwLock::new(Some((std::process::id(), store))),
+            client_pid: AtomicU32::new(std::process::id()),
+            client_ptr: AtomicPtr::new(boxed),
+            client_init_owner: AtomicU32::new(0),
         })
     }
 
@@ -1299,19 +1383,62 @@ impl CloudObjectStore {
     }
 
     fn global_inflight_sem() -> Arc<tokio::sync::Semaphore> {
-        type SemState = Option<(u32, Arc<tokio::sync::Semaphore>)>;
-        static SEM_STATE: OnceLock<Mutex<SemState>> = OnceLock::new();
+        static SEM_PID: AtomicU32 = AtomicU32::new(0);
+        static SEM_PTR: AtomicPtr<Arc<tokio::sync::Semaphore>> =
+            AtomicPtr::new(std::ptr::null_mut());
+        static SEM_INIT_OWNER: AtomicU32 = AtomicU32::new(0);
+
         let pid = std::process::id();
-        let mu = SEM_STATE.get_or_init(|| Mutex::new(None));
-        let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((owner_pid, sem)) = guard.as_ref() {
-            if *owner_pid == pid {
-                return Arc::clone(sem);
+        loop {
+            if SEM_PID.load(Ordering::Acquire) == pid {
+                let ptr = SEM_PTR.load(Ordering::Acquire);
+                if !ptr.is_null() {
+                    // SAFETY: published via `Box::into_raw` before `SEM_PID` and never freed
+                    // (intentionally leaked across `fork()` so inherited Tokio semaphores are
+                    // never dropped in a forked child).
+                    return Arc::clone(unsafe { &*ptr });
+                }
             }
+            let owner = SEM_INIT_OWNER.load(Ordering::Acquire);
+            if owner == pid {
+                std::thread::yield_now();
+                continue;
+            }
+            if SEM_INIT_OWNER
+                .compare_exchange(owner, pid, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                std::thread::yield_now();
+                continue;
+            }
+            if SEM_PID.load(Ordering::Acquire) == pid {
+                let ptr = SEM_PTR.load(Ordering::Acquire);
+                let _ =
+                    SEM_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
+                if !ptr.is_null() {
+                    return Arc::clone(unsafe { &*ptr });
+                }
+                continue;
+            }
+            let sem = Arc::new(tokio::sync::Semaphore::new(Self::cloud_global_concurrency()));
+            let leaked = Box::into_raw(Box::new(Arc::clone(&sem)));
+            SEM_PTR.store(leaked, Ordering::Release);
+            SEM_PID.store(pid, Ordering::Release);
+            let _ = SEM_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
+            return sem;
         }
-        let sem = Arc::new(tokio::sync::Semaphore::new(Self::cloud_global_concurrency()));
-        *guard = Some((pid, Arc::clone(&sem)));
-        sem
+    }
+
+    #[inline]
+    fn is_non_retryable_os_error(e: &OsError) -> bool {
+        matches!(
+            e,
+            OsError::NotFound { .. }
+                | OsError::PermissionDenied { .. }
+                | OsError::Unauthenticated { .. }
+                | OsError::InvalidPath { .. }
+                | OsError::NotSupported { .. }
+        )
     }
 
     /// TTFB header hedge threshold (ms) for small sparse reads (`<= 1 MiB`).
@@ -1324,48 +1451,85 @@ impl CloudObjectStore {
             .unwrap_or(1500)
     }
 
+    async fn hedged_get_range_with_meta(
+        store: Arc<dyn ObjectStore>,
+        path: ObjPath,
+        range: std::ops::Range<usize>,
+        hedge_ms: u64,
+        if_match: Option<String>,
+    ) -> Result<(Bytes, object_store::ObjectMeta), OsError> {
+        let sem = Self::global_inflight_sem();
+        let _permit = sem.clone().acquire_owned().await.ok();
+        let span = range.end.saturating_sub(range.start);
+        let opts = GetOptions {
+            range: Some(GetRange::Bounded(range.clone())),
+            if_match,
+            ..Default::default()
+        };
+        // Only hedge response-header TTFB (never body transfer!) on small sparse ranges (<= 1 MiB).
+        let get_res = if hedge_ms == 0 || span > 1024 * 1024 {
+            store.get_opts(&path, opts).await?
+        } else {
+            let s1 = Arc::clone(&store);
+            let p1 = path.clone();
+            let o1 = opts.clone();
+            let fut1 = async move { s1.get_opts(&p1, o1).await };
+            tokio::pin!(fut1);
+            tokio::select! {
+                res = &mut fut1 => res?,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(hedge_ms)) => {
+                    // Only launch hedge if a spare semaphore permit is immediately available.
+                    if let Ok(_hedge_permit) = sem.clone().try_acquire_owned() {
+                        let s2 = Arc::clone(&store);
+                        let p2 = path.clone();
+                        let fut2 = async move { s2.get_opts(&p2, opts).await };
+                        tokio::pin!(fut2);
+                        tokio::select! {
+                            r1 = &mut fut1 => match r1 {
+                                Ok(v) => v,
+                                Err(e) if Self::is_non_retryable_os_error(&e) => return Err(e),
+                                Err(_) => fut2.await?,
+                            },
+                            r2 = &mut fut2 => match r2 {
+                                Ok(v) => v,
+                                Err(e) if Self::is_non_retryable_os_error(&e) => return Err(e),
+                                Err(_) => fut1.await?,
+                            },
+                        }
+                    } else {
+                        fut1.await?
+                    }
+                }
+            }
+        };
+        let meta = get_res.meta.clone();
+        let bytes = get_res.bytes().await?;
+        if bytes.len() != span {
+            return Err(OsError::Generic {
+                store: "ldv2",
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "short range read for '{path}' [{}..{}): got {} bytes, expected {span}",
+                        range.start,
+                        range.end,
+                        bytes.len()
+                    ),
+                )),
+            });
+        }
+        Ok((bytes, meta))
+    }
+
     async fn hedged_get_range(
         store: Arc<dyn ObjectStore>,
         path: ObjPath,
         range: std::ops::Range<usize>,
         hedge_ms: u64,
     ) -> Result<Bytes, OsError> {
-        let sem = Self::global_inflight_sem();
-        let _permit = sem.acquire_owned().await.ok();
-        let span = range.end.saturating_sub(range.start);
-        let opts = GetOptions {
-            range: Some(GetRange::Bounded(range.clone())),
-            ..Default::default()
-        };
-        // Only hedge response-header TTFB (never body transfer!) on small sparse ranges (<= 1 MiB).
-        if hedge_ms == 0 || span > 1024 * 1024 {
-            let res = store.get_opts(&path, opts).await?;
-            return res.bytes().await;
-        }
-        let s1 = Arc::clone(&store);
-        let p1 = path.clone();
-        let o1 = opts.clone();
-        let fut1 = async move { s1.get_opts(&p1, o1).await };
-        tokio::pin!(fut1);
-        let get_res = tokio::select! {
-            res = &mut fut1 => res?,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(hedge_ms)) => {
-                let s2 = Arc::clone(&store);
-                let fut2 = async move { s2.get_opts(&path, opts).await };
-                tokio::pin!(fut2);
-                tokio::select! {
-                    r1 = &mut fut1 => match r1 {
-                        Ok(v) => v,
-                        Err(_) => fut2.await?,
-                    },
-                    r2 = &mut fut2 => match r2 {
-                        Ok(v) => v,
-                        Err(_) => fut1.await?,
-                    },
-                }
-            }
-        };
-        get_res.bytes().await
+        let (bytes, _) =
+            Self::hedged_get_range_with_meta(store, path, range, hedge_ms, None).await?;
+        Ok(bytes)
     }
 
     async fn hedged_get_full_bytes(
@@ -1374,7 +1538,7 @@ impl CloudObjectStore {
         hedge_ms: u64,
     ) -> Result<(Bytes, object_store::ObjectMeta), OsError> {
         let sem = Self::global_inflight_sem();
-        let _permit = sem.acquire_owned().await.ok();
+        let _permit = sem.clone().acquire_owned().await.ok();
         // Hedge only response-header TTFB on metadata/small object GETs; stream body once.
         let get_res = if hedge_ms == 0 {
             store.get(&path).await?
@@ -1386,18 +1550,24 @@ impl CloudObjectStore {
             tokio::select! {
                 res = &mut fut1 => res?,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(hedge_ms)) => {
-                    let s2 = Arc::clone(&store);
-                    let fut2 = async move { s2.get(&path).await };
-                    tokio::pin!(fut2);
-                    tokio::select! {
-                        r1 = &mut fut1 => match r1 {
-                            Ok(v) => v,
-                            Err(_) => fut2.await?,
-                        },
-                        r2 = &mut fut2 => match r2 {
-                            Ok(v) => v,
-                            Err(_) => fut1.await?,
-                        },
+                    if let Ok(_hedge_permit) = sem.clone().try_acquire_owned() {
+                        let s2 = Arc::clone(&store);
+                        let fut2 = async move { s2.get(&path).await };
+                        tokio::pin!(fut2);
+                        tokio::select! {
+                            r1 = &mut fut1 => match r1 {
+                                Ok(v) => v,
+                                Err(e) if Self::is_non_retryable_os_error(&e) => return Err(e),
+                                Err(_) => fut2.await?,
+                            },
+                            r2 = &mut fut2 => match r2 {
+                                Ok(v) => v,
+                                Err(e) if Self::is_non_retryable_os_error(&e) => return Err(e),
+                                Err(_) => fut1.await?,
+                            },
+                        }
+                    } else {
+                        fut1.await?
                     }
                 }
             }
@@ -1407,6 +1577,7 @@ impl CloudObjectStore {
         Ok((bytes, meta))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn split_get_range_bytes(
         store: Arc<dyn ObjectStore>,
         path: ObjPath,
@@ -1415,6 +1586,7 @@ impl CloudObjectStore {
         part_bytes: u64,
         conc: usize,
         hedge_ms: u64,
+        expect_exact_eof: bool,
     ) -> Ldv2Result<(Bytes, usize)> {
         let total = end.saturating_sub(start);
         let mut parts = Vec::new();
@@ -1427,25 +1599,49 @@ impl CloudObjectStore {
             idx += 1;
         }
         let n_parts = parts.len();
-        let mut out_parts: Vec<Option<Bytes>> = vec![None; n_parts];
+        let mut out_parts: Vec<Option<(Bytes, Option<String>, usize)>> = vec![None; n_parts];
         let mut stream = futures::stream::iter(parts.into_iter().map(|(pi, rng)| {
             let s = Arc::clone(&store);
             let p = path.clone();
             async move {
-                let b = Self::hedged_get_range(s, p, rng, hedge_ms)
+                let (b, meta) = Self::hedged_get_range_with_meta(s, p, rng, hedge_ms, None)
                     .await
                     .map_err(Self::map_err)?;
-                Ok::<_, Ldv2Error>((pi, b))
+                Ok::<_, Ldv2Error>((pi, b, meta.e_tag, meta.size))
             }
         }))
         .buffer_unordered(conc.min(n_parts.max(1)));
         while let Some(item) = stream.next().await {
-            let (pi, b) = item?;
-            out_parts[pi] = Some(b);
+            let (pi, b, etag, obj_size) = item?;
+            out_parts[pi] = Some((b, etag, obj_size));
         }
         let mut combined = Vec::with_capacity(total as usize);
-        for b in out_parts.into_iter().flatten() {
+        let mut first_etag: Option<String> = None;
+        for part in out_parts.into_iter().flatten() {
+            let (b, etag, obj_size) = part;
+            if expect_exact_eof && obj_size > 0 && (obj_size as u64) != end {
+                return Err(Ldv2Error::Io(format!(
+                    "size_hint mismatch during split GET for '{path}': hint={end}, actual={obj_size}"
+                )));
+            }
+            if let Some(ref e) = etag {
+                match &first_etag {
+                    None => first_etag = Some(e.clone()),
+                    Some(fe) if fe != e => {
+                        return Err(Ldv2Error::Io(format!(
+                            "ETag changed mid-split GET for '{path}': {fe} vs {e}"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
             combined.extend_from_slice(&b);
+        }
+        if combined.len() as u64 != total {
+            return Err(Ldv2Error::Io(format!(
+                "short split GET for '{path}': got {} bytes, expected {total}",
+                combined.len()
+            )));
         }
         Ok((Bytes::from(combined), n_parts))
     }
@@ -1467,6 +1663,8 @@ impl CloudObjectStore {
     /// AnyBlob-style size-aware GET: when `size_hint` exceeds `LITDATA_CLOUD_SPLIT_THRESHOLD_BYTES`
     /// (default 16 MiB), splits `[0..size_hint)` into parallel 4 MiB hedged range GETs with zero
     /// extra HEAD RTT (2.7x faster single-chunk throughput & 3.4x lower P95 tail on Cloudflare R2/S3).
+    /// Falls back cleanly to a full unsplit GET if a stale `size_hint` mismatches the server's
+    /// reported total object size or ETag changes mid-read.
     fn get_bytes_with_size_hint(
         &self,
         rel: &str,
@@ -1481,9 +1679,15 @@ impl CloudObjectStore {
                 let part_bytes = Self::cloud_split_part_bytes();
                 let conc = Self::cloud_split_concurrency();
                 let hedge_ms = Self::cloud_hedge_delay_ms();
-                return rt.block_on(Self::split_get_range_bytes(
-                    store, path, 0, sz, part_bytes, conc, hedge_ms,
-                ));
+                match rt.block_on(Self::split_get_range_bytes(
+                    store, path, 0, sz, part_bytes, conc, hedge_ms, true,
+                )) {
+                    Ok(res) => return Ok(res),
+                    Err(Ldv2Error::NotFound(p)) => return Err(Ldv2Error::NotFound(p)),
+                    Err(_) => {
+                        // Fall back cleanly to full unsplit GET on stale size_hint / ETag change.
+                    }
+                }
             }
         }
         let (bytes, _) = self.get_bytes(rel)?;
@@ -1512,7 +1716,7 @@ impl CloudObjectStore {
             let part_bytes = Self::cloud_split_part_bytes();
             let conc = Self::cloud_split_concurrency();
             let (bytes, _) = rt.block_on(Self::split_get_range_bytes(
-                store, path, start, end, part_bytes, conc, hedge_ms,
+                store, path, start, end, part_bytes, conc, hedge_ms, false,
             ))?;
             return Ok(bytes.to_vec());
         }
@@ -2223,7 +2427,22 @@ impl Ldv2Store {
         match &self.backend {
             StoreBackend::Local(l) => {
                 let path = l.resolve(rel)?;
-                ChunkReaderV2::open_file_with_options(&path, key_ring, require_encryption)
+                if l.allow_unsafe_local_fs {
+                    let bytes = fs::read(&path).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            Ldv2Error::NotFound(rel.to_string())
+                        } else {
+                            Ldv2Error::Io(e.to_string())
+                        }
+                    })?;
+                    ChunkReaderV2::open_bytes_shared_with_options(
+                        Bytes::from(bytes),
+                        key_ring,
+                        require_encryption,
+                    )
+                } else {
+                    ChunkReaderV2::open_file_with_options(&path, key_ring, require_encryption)
+                }
             }
             #[cfg(feature = "cloud")]
             StoreBackend::Cloud(_) => {
@@ -2746,7 +2965,10 @@ impl Ldv2Store {
                                         .try_into()
                                         .unwrap(),
                                 );
-                                if t_off <= footer_off {
+                                let tail_len = (packed.len() - FILE_HEADER_SIZE - 8) as u64;
+                                if t_off <= footer_off
+                                    && t_off.checked_add(tail_len) == Some(chunk_bytes)
+                                {
                                     let pb = Bytes::from(packed);
                                     segments.push((0u64, pb.slice(..FILE_HEADER_SIZE)));
                                     segments.push((t_off, pb.slice(FILE_HEADER_SIZE + 8..)));
@@ -3118,6 +3340,14 @@ impl Ldv2Store {
                     let fetched_bufs = self.get_ranges_bytes(rel, &misses)?;
                     http_reqs += misses.len();
                     for (r, buf) in misses.into_iter().zip(fetched_bufs) {
+                        if buf.len() as u64 != r.len() {
+                            return Err(Ldv2Error::Io(format!(
+                                "short range read for '{rel}' [{}..{}): got {} bytes",
+                                r.start,
+                                r.end,
+                                buf.len()
+                            )));
+                        }
                         bytes_fetched += buf.len() as u64;
                         let sk = format!("span:{cache_key}:{}:{}", r.start, r.end);
                         unverified_spans.push((sk, buf.clone()));
@@ -3513,6 +3743,14 @@ impl Ldv2Store {
                                 for ((_, sk), (r, b)) in
                                     uncached_keys.iter().zip(misses.iter().zip(bufs))
                                 {
+                                    if b.len() as u64 != r.len() {
+                                        return Err(Ldv2Error::Io(format!(
+                                            "short range read for '{rel}' [{}..{}): got {} bytes",
+                                            r.start,
+                                            r.end,
+                                            b.len()
+                                        )));
+                                    }
                                     bytes_fetched += b.len() as u64;
                                     unverified_cache_spans.push((sk.clone(), b.clone()));
                                     segments.push((r.start, b));
@@ -3611,16 +3849,18 @@ impl Ldv2Store {
                 size_hint,
                 key_ring,
                 require_encryption,
+                Some((expected_uuid, expected_auth)),
             )?;
-            if let Err(e) = reader.verify_manifest_identity(&expected_uuid, &expected_auth) {
-                if let Some(cache) = &self.cache {
-                    cache.remove_exact(cache_key);
-                }
-                return Err(e);
-            }
             return Ok(reader);
         }
-        self.open_chunk_reader_remote_sized(rel, cache_key, size_hint, key_ring, require_encryption)
+        self.open_chunk_reader_remote_sized(
+            rel,
+            cache_key,
+            size_hint,
+            key_ring,
+            require_encryption,
+            None,
+        )
     }
 
     /// Opens and verifies a ready `ChunkReaderV2` from `NodeCache` or remote storage (used by
@@ -3633,7 +3873,14 @@ impl Ldv2Store {
         key_ring: Option<&KeyRing>,
         require_encryption: bool,
     ) -> Ldv2Result<ChunkReaderV2> {
-        self.open_chunk_reader_remote_sized(rel, cache_key, None, key_ring, require_encryption)
+        self.open_chunk_reader_remote_sized(
+            rel,
+            cache_key,
+            None,
+            key_ring,
+            require_encryption,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3644,19 +3891,43 @@ impl Ldv2Store {
         size_hint: Option<u64>,
         key_ring: Option<&KeyRing>,
         require_encryption: bool,
+        expected_identity: Option<([u8; 16], [u8; 32])>,
     ) -> Ldv2Result<ChunkReaderV2> {
         if let Some(cache) = &self.cache {
             if let Some(reader) =
                 self.try_open_cached_full_chunk(cache, cache_key, key_ring, require_encryption)?
             {
-                return Ok(reader);
+                if let Some((exp_uuid, exp_auth)) = expected_identity {
+                    if reader
+                        .verify_manifest_identity(&exp_uuid, &exp_auth)
+                        .is_ok()
+                    {
+                        return Ok(reader);
+                    }
+                    drop(reader);
+                    cache.remove_exact(cache_key);
+                } else {
+                    return Ok(reader);
+                }
             }
             let _sf_guard = cache.lock_single_flight(cache_key)?;
             if let Some(reader) =
                 self.try_open_cached_full_chunk(cache, cache_key, key_ring, require_encryption)?
             {
-                cache.record_duplicate_fetch_prevented();
-                return Ok(reader);
+                if let Some((exp_uuid, exp_auth)) = expected_identity {
+                    if reader
+                        .verify_manifest_identity(&exp_uuid, &exp_auth)
+                        .is_ok()
+                    {
+                        cache.record_duplicate_fetch_prevented();
+                        return Ok(reader);
+                    }
+                    drop(reader);
+                    cache.remove_exact(cache_key);
+                } else {
+                    cache.record_duplicate_fetch_prevented();
+                    return Ok(reader);
+                }
             }
             let (full, _) = self.get_bytes_with_size_hint(rel, size_hint)?;
             let reader = ChunkReaderV2::open_bytes_shared_with_options(
@@ -3664,11 +3935,19 @@ impl Ldv2Store {
                 key_ring,
                 require_encryption,
             )?;
+            if let Some((exp_uuid, exp_auth)) = expected_identity {
+                reader.verify_manifest_identity(&exp_uuid, &exp_auth)?;
+            }
             let _ = cache.put_verified_exact(cache_key, &full);
             return Ok(reader);
         }
         let (full, _) = self.get_bytes_with_size_hint(rel, size_hint)?;
-        ChunkReaderV2::open_bytes_shared_with_options(full, key_ring, require_encryption)
+        let reader =
+            ChunkReaderV2::open_bytes_shared_with_options(full, key_ring, require_encryption)?;
+        if let Some((exp_uuid, exp_auth)) = expected_identity {
+            reader.verify_manifest_identity(&exp_uuid, &exp_auth)?;
+        }
+        Ok(reader)
     }
 
     /// Executes Contract 3 §1.2 Range Planner coalescing + parallel HTTP/2 `object_store::get_ranges`
@@ -4005,6 +4284,7 @@ pub struct Ldv2AsyncUploader {
     store: Arc<Ldv2Store>,
     max_inflight: usize,
     owner_pid: u32,
+    cancelled: Arc<AtomicBool>,
     inflight: Mutex<UploadQueue>,
     slot_cv: Condvar,
 }
@@ -4015,6 +4295,7 @@ impl Ldv2AsyncUploader {
             store,
             max_inflight: max_inflight.clamp(1, 16),
             owner_pid: std::process::id(),
+            cancelled: Arc::new(AtomicBool::new(false)),
             inflight: Mutex::new(UploadQueue {
                 handles: std::collections::VecDeque::new(),
                 reserved: 0,
@@ -4093,15 +4374,26 @@ impl Ldv2AsyncUploader {
         }
 
         let store = Arc::clone(&self.store);
+        let cancelled = Arc::clone(&self.cancelled);
         #[cfg(feature = "cloud")]
         let handle = {
             let rt = fork_safe_runtime()?;
-            rt.spawn_blocking(move || store.put(&rel_path, data, no_cache))
+            rt.spawn_blocking(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(Ldv2Error::Io("async upload cancelled".into()));
+                }
+                store.put(&rel_path, data, no_cache)
+            })
         };
         #[cfg(not(feature = "cloud"))]
         let handle = std::thread::Builder::new()
             .name("ldv2-upload".into())
-            .spawn(move || store.put(&rel_path, data, no_cache))
+            .spawn(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(Ldv2Error::Io("async upload cancelled".into()));
+                }
+                store.put(&rel_path, data, no_cache)
+            })
             .map_err(|e| Ldv2Error::Io(format!("failed to spawn upload thread: {e}")))?;
 
         let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
@@ -4113,6 +4405,7 @@ impl Ldv2AsyncUploader {
     }
 
     fn abort_remaining(&self) {
+        self.cancelled.store(true, Ordering::Release);
         if std::process::id() != self.owner_pid {
             return;
         }
@@ -4165,6 +4458,7 @@ impl Ldv2AsyncUploader {
 
 impl Drop for Ldv2AsyncUploader {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         if std::process::id() != self.owner_pid {
             let q = self.inflight.get_mut().unwrap_or_else(|e| e.into_inner());
             let stale = std::mem::take(&mut q.handles);

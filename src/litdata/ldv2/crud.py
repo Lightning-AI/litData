@@ -229,19 +229,149 @@ def _extract_existing_pytree_codec_names(existing_pytree: str) -> set[str]:
     return names
 
 
+def _f32_to_bf16_rne_bytes(arr: np.ndarray) -> bytes:
+    u32 = np.ascontiguousarray(arr, dtype="<f4").view("<u4")
+    is_nan = (u32 & np.uint32(0x7FFF_FFFF)) > np.uint32(0x7F80_0000)
+    rounding = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    bf16 = ((u32 + rounding) >> np.uint32(16)).astype("<u2")
+    if bool(np.any(is_nan)):
+        bf16 = np.where(is_nan, np.uint16(0x7FC0), bf16).astype("<u2")
+    return bf16.tobytes()
+
+
 def _preserve_existing_col_dtypes(
     batch: dict[str, Any],
     active_cols: dict[str, dict[str, Any]],
 ) -> dict[str, int]:
-    """Preserve narrow scalar dtypes (`int8`..`uint64`, `float16`, `float32`) when values fit; returns ts overrides."""
+    """Preserve narrow scalar, BF16, and FP8 dtypes when values fit; returns timestamp overrides."""
+    from litdata.ldv2.types import (
+        TYPE_BF16,
+        TYPE_FIXED_TENSOR,
+        TYPE_FP8_E4M3FN,
+        TYPE_FP8_E4M3FNUZ,
+        TYPE_FP8_E5M2,
+        TYPE_FP8_E5M2FNUZ,
+        TYPE_FP8_E8M0,
+        TYPE_VAR_TENSOR,
+        RawTypedTensor,
+    )
+
+    fp8_raw_types = (
+        TYPE_FP8_E4M3FN,
+        TYPE_FP8_E5M2,
+        TYPE_FP8_E4M3FNUZ,
+        TYPE_FP8_E5M2FNUZ,
+        TYPE_FP8_E8M0,
+    )
     ts_overrides: dict[str, int] = {}
     for cname, vals in list(batch.items()):
         cmeta = active_cols.get(cname)
         if cmeta is None:
             continue
         tid = int(cmeta["logical_type_id"])
+        edid = int(cmeta.get("elem_dtype_id", 0))
         if tid in (TYPE_TIMESTAMP_US, TYPE_TIMESTAMP_NS):
             ts_overrides[cname] = tid
+            continue
+        if tid == TYPE_BF16:
+            if isinstance(vals, np.ndarray) and vals.ndim == 1 and vals.dtype == np.float32:
+                raw_all = _f32_to_bf16_rne_bytes(vals)
+                batch[cname] = [
+                    RawTypedTensor(elem_dtype_id=TYPE_BF16, shape=(), raw_bytes=raw_all[i * 2 : (i + 1) * 2])
+                    for i in range(len(vals))
+                ]
+            elif isinstance(vals, list):
+                non_null = [v for v in vals if v is not None]
+                if non_null and all(
+                    isinstance(v, (RawTypedTensor, int, float, np.integer, np.floating))
+                    and not isinstance(v, (bool, np.bool_))
+                    for v in non_null
+                ):
+                    out_bf: list[Any] = []
+                    for v in vals:
+                        if v is None or isinstance(v, RawTypedTensor):
+                            out_bf.append(v)
+                        else:
+                            rb = _f32_to_bf16_rne_bytes(np.array([float(v)], dtype="<f4"))
+                            out_bf.append(RawTypedTensor(elem_dtype_id=TYPE_BF16, shape=(), raw_bytes=rb))
+                    batch[cname] = out_bf
+            continue
+        if tid in fp8_raw_types:
+            if isinstance(vals, np.ndarray) and vals.ndim == 1 and vals.dtype == np.uint8:
+                raw_u8 = np.ascontiguousarray(vals, dtype=np.uint8).tobytes()
+                batch[cname] = [
+                    RawTypedTensor(elem_dtype_id=tid, shape=(), raw_bytes=raw_u8[i : i + 1]) for i in range(len(vals))
+                ]
+            elif isinstance(vals, list):
+                non_null = [v for v in vals if v is not None]
+                if non_null and all(
+                    isinstance(v, RawTypedTensor)
+                    or (isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)) and 0 <= int(v) <= 255)
+                    for v in non_null
+                ):
+                    out_fp8: list[Any] = []
+                    for v in vals:
+                        if v is None or isinstance(v, RawTypedTensor):
+                            out_fp8.append(v)
+                        else:
+                            out_fp8.append(RawTypedTensor(elem_dtype_id=tid, shape=(), raw_bytes=bytes([int(v)])))
+                    batch[cname] = out_fp8
+            continue
+        if tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) and (edid == TYPE_BF16 or edid in fp8_raw_types):
+            if isinstance(vals, np.ndarray) and vals.ndim >= 2:
+                if edid == TYPE_BF16 and vals.dtype == np.float32:
+                    row_shape = tuple(int(d) for d in vals.shape[1:])
+                    row_bytes = int(np.prod(row_shape)) * 2 if row_shape else 2
+                    raw_all = _f32_to_bf16_rne_bytes(vals)
+                    batch[cname] = [
+                        RawTypedTensor(
+                            elem_dtype_id=TYPE_BF16,
+                            shape=row_shape,
+                            raw_bytes=raw_all[i * row_bytes : (i + 1) * row_bytes],
+                        )
+                        for i in range(vals.shape[0])
+                    ]
+                elif edid in fp8_raw_types and vals.dtype == np.uint8:
+                    row_shape = tuple(int(d) for d in vals.shape[1:])
+                    row_bytes = int(np.prod(row_shape)) if row_shape else 1
+                    raw_all = np.ascontiguousarray(vals, dtype=np.uint8).tobytes()
+                    batch[cname] = [
+                        RawTypedTensor(
+                            elem_dtype_id=edid,
+                            shape=row_shape,
+                            raw_bytes=raw_all[i * row_bytes : (i + 1) * row_bytes],
+                        )
+                        for i in range(vals.shape[0])
+                    ]
+            elif isinstance(vals, list):
+                non_null = [v for v in vals if v is not None]
+                if non_null and all(isinstance(v, (RawTypedTensor, np.ndarray)) for v in non_null):
+                    out_t: list[Any] = []
+                    ok = True
+                    for v in vals:
+                        if v is None or isinstance(v, RawTypedTensor):
+                            out_t.append(v)
+                        elif edid == TYPE_BF16 and v.dtype == np.float32:
+                            out_t.append(
+                                RawTypedTensor(
+                                    elem_dtype_id=TYPE_BF16,
+                                    shape=tuple(int(d) for d in v.shape),
+                                    raw_bytes=_f32_to_bf16_rne_bytes(v),
+                                )
+                            )
+                        elif edid in fp8_raw_types and v.dtype == np.uint8:
+                            out_t.append(
+                                RawTypedTensor(
+                                    elem_dtype_id=edid,
+                                    shape=tuple(int(d) for d in v.shape),
+                                    raw_bytes=np.ascontiguousarray(v, dtype=np.uint8).tobytes(),
+                                )
+                            )
+                        else:
+                            ok = False
+                            break
+                    if ok:
+                        batch[cname] = out_t
             continue
         if tid not in (TYPE_I8, TYPE_I16, TYPE_I32, TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_F16, TYPE_F32):
             continue

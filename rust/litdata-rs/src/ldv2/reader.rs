@@ -46,7 +46,7 @@ use crate::ldv2::format::{
     TLV_SPARSE_ROW_MAP, TLV_STRING_TABLE, TLV_USER_METADATA, TYPE_BINARY, TYPE_BOOL,
     TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_UTF8, TYPE_VAR_TENSOR, VIDEO_SEGMENT_ROW_SIZE,
 };
-use crate::ldv2::ldv2_rayon_pool;
+use crate::ldv2::install_or_run_in_ldv2_pool;
 use crate::ldv2::manifest::{
     ChunkDirHeader, DirSpanEntry, SidecarChunkDirHeader, DIR_SPAN_ALIGN_4K, DIR_SPAN_ENCRYPTED,
     DIR_SPAN_HAS_FRAME_TABLE, DIR_SPAN_HAS_STRIPE_CRCS, DIR_SPAN_NULLABLE, SPAN_KIND_COLUMN,
@@ -1776,17 +1776,44 @@ impl ChunkReaderV2 {
         require_encryption: bool,
         sequential: bool,
     ) -> Ldv2Result<Self> {
-        let file = File::open(path)?;
-        // SAFETY: LDV2 chunks are immutable write-once files.
-        let mmap = unsafe { Mmap::map(&file)? };
-        #[cfg(unix)]
-        let _ = mmap.advise(if sequential {
-            memmap2::Advice::Sequential
-        } else {
-            memmap2::Advice::Random
-        });
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "LDV2 chunk path '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        let min_len = (FILE_HEADER_SIZE + FILE_TRAILER_SIZE) as u64;
+        if meta.len() < min_len {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "LDV2 chunk '{}' too small ({} bytes < {min_len})",
+                path.display(),
+                meta.len()
+            )));
+        }
+        #[cfg(windows)]
+        let backing = {
+            use std::io::Read as _;
+            let mut buf = Vec::with_capacity(meta.len() as usize);
+            file.read_to_end(&mut buf)?;
+            Backing::Owned(Bytes::from(buf))
+        };
+        #[cfg(not(windows))]
+        let backing = {
+            // SAFETY: LDV2 chunks are immutable write-once regular files verified above.
+            let mmap = unsafe { Mmap::map(&file)? };
+            #[cfg(unix)]
+            let _ = mmap.advise(if sequential {
+                memmap2::Advice::Sequential
+            } else {
+                memmap2::Advice::Random
+            });
+            Backing::Mmap(Arc::new(mmap))
+        };
         let mut reader = Self::open_backing(
-            Backing::Mmap(Arc::new(mmap)),
+            backing,
             key_ring,
             DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize,
             require_encryption,
@@ -2520,31 +2547,42 @@ impl ChunkReaderV2 {
 
         #[cfg(unix)]
         if num_rows > 0 {
-            if let Backing::Mmap(ref mmap) = self.backing {
+            let mmap_opt = match &self.backing {
+                Backing::Mmap(m) => Some((m, m.len())),
+                Backing::MmapSlice { mmap, len } => Some((mmap, (*len).min(mmap.len()))),
+                _ => None,
+            };
+            if let Some((mmap, mmap_len)) = mmap_opt {
                 // Issue non-blocking MADV_WILLNEED on ONLY the exact requested column/group
                 // byte regions so Linux streams them with large NVMe readahead IOs instead of
                 // 4 KiB MADV_RANDOM page faults, with zero unprojected-column read amplification.
-                let mut advised_groups = 0u64;
+                let mut advised_groups = vec![false; self.groups.len()];
                 for &name in names {
                     if let Some(&idx) = self.name_to_index.get(name) {
                         let desc = &self.columns[idx];
                         let (off, len) = if desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
                             if let Ok(gi) = self.group_index_for_id(desc.group_id) {
-                                if gi < 64 && (advised_groups & (1u64 << gi)) != 0 {
-                                    continue;
-                                }
-                                if gi < 64 {
-                                    advised_groups |= 1u64 << gi;
+                                if gi < advised_groups.len() {
+                                    if advised_groups[gi] {
+                                        continue;
+                                    }
+                                    advised_groups[gi] = true;
                                 }
                                 let g = &self.groups[gi];
-                                (g.region_off as usize, g.region_len as usize)
+                                (
+                                    usize::try_from(g.region_off).unwrap_or(usize::MAX),
+                                    usize::try_from(g.region_len).unwrap_or(0),
+                                )
                             } else {
                                 (0, 0)
                             }
                         } else {
-                            (desc.region_off as usize, desc.region_len as usize)
+                            (
+                                usize::try_from(desc.region_off).unwrap_or(usize::MAX),
+                                usize::try_from(desc.region_len).unwrap_or(0),
+                            )
                         };
-                        if len >= 16 * 1024 && off.saturating_add(len) <= mmap.len() {
+                        if len >= 16 * 1024 && off.saturating_add(len) <= mmap_len {
                             let _ = mmap.advise_range(memmap2::Advice::WillNeed, off, len);
                         }
                     }
@@ -2553,7 +2591,7 @@ impl ChunkReaderV2 {
         }
 
         let mut indices = Vec::with_capacity(names.len());
-        let mut heavy_standalone = 0usize;
+        let mut seen_heavy_standalone: Vec<usize> = Vec::new();
         let mut touched_groups: Vec<usize> = Vec::new();
         for &name in names {
             let &idx = self
@@ -2567,23 +2605,24 @@ impl ChunkReaderV2 {
                     if !touched_groups.contains(&gi) {
                         touched_groups.push(gi);
                     }
-                } else if desc.is_framed() || desc.is_encrypted() {
-                    heavy_standalone += 1;
+                } else if (desc.is_framed() || desc.is_encrypted())
+                    && !seen_heavy_standalone.contains(&idx)
+                {
+                    seen_heavy_standalone.push(idx);
                 }
             }
             indices.push(idx);
         }
 
         // Parallelize across standalone framed/encrypted columns using the shared work-stealing
-        // Rayon pool when >= 3 framed/encrypted columns are requested (e.g. many single-frame
-        // Zstd/AES scalar columns alongside multi-frame tensor columns), avoiding extra Rayon
-        // dispatch overhead when only 1-2 fast columns (like LZ4) are framed.
-        if heavy_standalone >= 3 {
+        // Rayon pool when >= 3 distinct framed/encrypted columns are requested, avoiding extra
+        // Rayon dispatch overhead when only 1-2 fast columns (like LZ4) are framed.
+        if seen_heavy_standalone.len() >= 3 {
             for gi in touched_groups {
                 let decoded = self.decode_group_cow(gi)?;
                 group_cache.insert(gi, decoded);
             }
-            return ldv2_rayon_pool().install(|| {
+            return install_or_run_in_ldv2_pool(|| {
                 indices
                     .par_iter()
                     .map(|&idx| {
@@ -2657,6 +2696,9 @@ impl ChunkReaderV2 {
             }
             desc.logical_type_id
         };
+        if crate::ldv2::dlpack::ldv2_dtype_to_dlpack(dlpack_dtype_id).is_none() {
+            return Ok(None);
+        }
         let num_rows = self.header.num_rows as usize;
         let col_shape = self.column_shape(desc);
         let width = standalone_fixed_row_bytes(desc, &col_shape)?;
@@ -2675,7 +2717,7 @@ impl ChunkReaderV2 {
         {
             return Ok(None);
         }
-        let elem_align = primitive_byte_width(dlpack_dtype_id).unwrap_or(1);
+        let elem_align = crate::ldv2::dlpack::ldv2_dlpack_elem_align(dlpack_dtype_id).unwrap_or(1);
         if expected_len > 0 {
             let effective_addr = (raw_bytes.as_ptr() as usize)
                 .checked_add(offset)
@@ -2690,8 +2732,16 @@ impl ChunkReaderV2 {
                 .all_verified
                 .load(Ordering::Acquire)
         {
-            if let Backing::Mmap(ref mmap) = self.backing {
-                let _ = mmap.advise_range(memmap2::Advice::WillNeed, offset, expected_len);
+            match &self.backing {
+                Backing::Mmap(mmap) => {
+                    let _ = mmap.advise_range(memmap2::Advice::WillNeed, offset, expected_len);
+                }
+                Backing::MmapSlice { mmap, len }
+                    if offset.saturating_add(expected_len) <= (*len).min(mmap.len()) =>
+                {
+                    let _ = mmap.advise_range(memmap2::Advice::WillNeed, offset, expected_len);
+                }
+                _ => {}
             }
         }
         let raw = &raw_bytes[offset..offset + expected_len];
@@ -2722,15 +2772,16 @@ impl ChunkReaderV2 {
         if row_indices.is_empty() {
             return;
         }
-        let Backing::Mmap(ref mmap) = self.backing else {
-            return;
+        let (mmap, mmap_len) = match &self.backing {
+            Backing::Mmap(m) => (m, m.len()),
+            Backing::MmapSlice { mmap, len } => (mmap, (*len).min(mmap.len())),
+            _ => return,
         };
-        let mmap_len = mmap.len();
         if mmap_len == 0 {
             return;
         }
         let mut ranges: Vec<(usize, usize)> = Vec::new();
-        let mut advised_groups = 0u64;
+        let mut advised_groups = vec![false; self.groups.len()];
 
         let push_clamped = |ranges: &mut Vec<(usize, usize)>, off: u64, len: u64| {
             if len == 0 {
@@ -2753,11 +2804,11 @@ impl ChunkReaderV2 {
                 let Ok(gi) = self.group_index_for_id(desc.group_id) else {
                     continue;
                 };
-                if gi < 64 {
-                    if (advised_groups & (1u64 << gi)) != 0 {
+                if gi < advised_groups.len() {
+                    if advised_groups[gi] {
                         continue;
                     }
-                    advised_groups |= 1u64 << gi;
+                    advised_groups[gi] = true;
                 }
                 let Some(g) = self.groups.get(gi) else {
                     continue;
@@ -2773,22 +2824,23 @@ impl ChunkReaderV2 {
                                 g.frame_table_off,
                                 u64::from(g.frame_count) * 4,
                             );
-                            let total_stripes = (g.data_len as usize).div_ceil(ss);
-                            if row_indices.len() * 2 >= total_stripes {
+                            let data_len_usize = usize::try_from(g.data_len).unwrap_or(usize::MAX);
+                            let total_stripes = data_len_usize.div_ceil(ss);
+                            if row_indices.len().saturating_mul(2) >= total_stripes {
                                 push_clamped(&mut ranges, g.data_off, g.data_len);
                             } else {
                                 for &r in row_indices {
                                     let b0 = (r as usize).saturating_mul(stride);
-                                    let b1 = b0.saturating_add(stride).min(g.data_len as usize);
+                                    let b1 = b0.saturating_add(stride).min(data_len_usize);
                                     if b0 < b1 {
                                         let st0 = b0 / ss;
                                         let st1 = (b1 - 1) / ss;
                                         let s_off = st0.saturating_mul(ss);
                                         let s_end =
-                                            (st1 + 1).saturating_mul(ss).min(g.data_len as usize);
+                                            (st1 + 1).saturating_mul(ss).min(data_len_usize);
                                         push_clamped(
                                             &mut ranges,
-                                            g.data_off + s_off as u64,
+                                            g.data_off.saturating_add(s_off as u64),
                                             (s_end - s_off) as u64,
                                         );
                                     }
@@ -2798,7 +2850,11 @@ impl ChunkReaderV2 {
                     } else {
                         for &r in row_indices {
                             let b0 = (r as usize).saturating_mul(stride);
-                            push_clamped(&mut ranges, g.data_off + b0 as u64, stride as u64);
+                            push_clamped(
+                                &mut ranges,
+                                g.data_off.saturating_add(b0 as u64),
+                                stride as u64,
+                            );
                         }
                     }
                 } else if g.is_framed() && g.frame_count > 0 {
@@ -2808,8 +2864,8 @@ impl ChunkReaderV2 {
                                 let f = &frames[fi];
                                 push_clamped(
                                     &mut ranges,
-                                    f.comp_off,
-                                    u64::from(f.comp_len).saturating_add(GCM_TAG_SIZE as u64),
+                                    g.data_off.saturating_add(f.comp_off),
+                                    u64::from(f.comp_len),
                                 );
                             }
                         }
@@ -2848,27 +2904,27 @@ impl ChunkReaderV2 {
                             desc.frame_table_off,
                             u64::from(desc.frame_count) * 4,
                         );
-                        let total_stripes = (desc.data_len as usize).div_ceil(ss);
-                        if row_indices.len() * 2 >= total_stripes {
+                        let data_len_usize = usize::try_from(desc.data_len).unwrap_or(usize::MAX);
+                        let total_stripes = data_len_usize.div_ceil(ss);
+                        if row_indices.len().saturating_mul(2) >= total_stripes {
                             push_clamped(&mut ranges, desc.data_off, desc.data_len);
                         } else {
                             for &r in row_indices {
                                 let (b0, b1) = if is_scalar_bool {
                                     let bi = (r as usize) >> 3;
-                                    (bi, (bi + 1).min(desc.data_len as usize))
+                                    (bi, (bi + 1).min(data_len_usize))
                                 } else {
                                     let s = (r as usize).saturating_mul(width);
-                                    (s, s.saturating_add(width).min(desc.data_len as usize))
+                                    (s, s.saturating_add(width).min(data_len_usize))
                                 };
                                 if b0 < b1 {
                                     let st0 = b0 / ss;
                                     let st1 = (b1 - 1) / ss;
                                     let s_off = st0.saturating_mul(ss);
-                                    let s_end =
-                                        (st1 + 1).saturating_mul(ss).min(desc.data_len as usize);
+                                    let s_end = (st1 + 1).saturating_mul(ss).min(data_len_usize);
                                     push_clamped(
                                         &mut ranges,
-                                        desc.data_off + s_off as u64,
+                                        desc.data_off.saturating_add(s_off as u64),
                                         (s_end - s_off) as u64,
                                     );
                                 }
@@ -2882,7 +2938,11 @@ impl ChunkReaderV2 {
                         } else {
                             ((r as usize).saturating_mul(width), width)
                         };
-                        push_clamped(&mut ranges, desc.data_off + b0 as u64, blen as u64);
+                        push_clamped(
+                            &mut ranges,
+                            desc.data_off.saturating_add(b0 as u64),
+                            blen as u64,
+                        );
                     }
                 }
             } else if desc.is_framed() && desc.frame_count > 0 {
@@ -2892,8 +2952,8 @@ impl ChunkReaderV2 {
                             let f = &frames[fi];
                             push_clamped(
                                 &mut ranges,
-                                f.comp_off,
-                                u64::from(f.comp_len).saturating_add(GCM_TAG_SIZE as u64),
+                                desc.data_off.saturating_add(f.comp_off),
+                                u64::from(f.comp_len),
                             );
                         }
                     }
@@ -2902,10 +2962,20 @@ impl ChunkReaderV2 {
                 push_clamped(&mut ranges, desc.offsets_off, desc.offsets_len);
                 if desc.has_stripe_crcs() && desc.stripe_shift == STRIPE_SHIFT_INLINE {
                     push_clamped(&mut ranges, desc.data_off, desc.data_len);
-                } else if desc.data_len > 0 {
-                    // For varlen unframed columns, if many rows are requested across a small column,
-                    // advise the column payload so NVMe streams sequentially instead of QD=1 4 KiB faults.
-                    if row_indices.len() >= 16 && desc.data_len <= 8 * 1024 * 1024 {
+                } else {
+                    if desc.has_stripe_crcs() && desc.frame_count > 0 {
+                        push_clamped(
+                            &mut ranges,
+                            desc.frame_table_off,
+                            u64::from(desc.frame_count) * 4,
+                        );
+                    }
+                    if desc.data_len > 0
+                        && row_indices.len() >= 16
+                        && desc.data_len <= 8 * 1024 * 1024
+                    {
+                        // For varlen unframed columns, if many rows are requested across a small column,
+                        // advise the column payload so NVMe streams sequentially instead of QD=1 4 KiB faults.
                         push_clamped(&mut ranges, desc.data_off, desc.data_len);
                     }
                 }
@@ -3107,7 +3177,7 @@ impl ChunkReaderV2 {
                     });
                 }
             } else {
-                out.push(self.take_column_rows(name, row_indices)?);
+                out.push(self.take_column_rows_inner(name, row_indices, false)?);
             }
         }
         Ok(out)
@@ -3348,6 +3418,15 @@ impl ChunkReaderV2 {
 
     /// Reads specific row indices from a column, touching only needed frames or byte ranges.
     pub fn take_column_rows(&self, name: &str, row_indices: &[u32]) -> Ldv2Result<DecodedColumn> {
+        self.take_column_rows_inner(name, row_indices, true)
+    }
+
+    fn take_column_rows_inner(
+        &self,
+        name: &str,
+        row_indices: &[u32],
+        advise: bool,
+    ) -> Ldv2Result<DecodedColumn> {
         let &idx = self
             .name_to_index
             .get(name)
@@ -3361,7 +3440,9 @@ impl ChunkReaderV2 {
                 )));
             }
         }
-        self.advise_take_rows(&[name], row_indices);
+        if advise {
+            self.advise_take_rows(&[name], row_indices);
+        }
         let shape = self.column_shape(desc);
         if row_indices.is_empty() {
             return Ok(DecodedColumn {
@@ -5014,7 +5095,7 @@ impl ChunkReaderV2 {
                 rest = tail;
             }
             if frames.len() >= 2 && total_bytes >= 64 * 1024 {
-                ldv2_rayon_pool().install(|| {
+                install_or_run_in_ldv2_pool(|| {
                     frames
                         .par_iter()
                         .enumerate()
@@ -5033,7 +5114,7 @@ impl ChunkReaderV2 {
 
         let mut out = Vec::with_capacity(total_bytes.min(max_safe_alloc));
         if frames.len() >= 2 && total_bytes >= 64 * 1024 {
-            let decoded: Ldv2Result<Vec<Vec<u8>>> = ldv2_rayon_pool().install(|| {
+            let decoded: Ldv2Result<Vec<Vec<u8>>> = install_or_run_in_ldv2_pool(|| {
                 frames
                     .par_iter()
                     .enumerate()
@@ -5091,7 +5172,7 @@ impl ChunkReaderV2 {
             )));
         }
         if data.len() >= 2 * 1024 * 1024 && expected_count >= 4 {
-            ldv2_rayon_pool().install(|| {
+            install_or_run_in_ldv2_pool(|| {
                 data.par_chunks(stripe_size)
                     .enumerate()
                     .try_for_each(|(i, stripe)| {
@@ -5481,7 +5562,7 @@ impl ChunkReaderV2 {
                     })?;
                     let mut out = vec![0u8; total_out];
                     if total_out >= 256 * 1024 && num_rows >= 4 {
-                        ldv2_rayon_pool().install(|| {
+                        install_or_run_in_ldv2_pool(|| {
                             out.par_chunks_exact_mut(row_w).enumerate().try_for_each(
                                 |(r, dst_row)| {
                                     bitpack_decode_into(
@@ -5783,7 +5864,7 @@ impl ChunkReaderV2 {
         }
         let decode_all_frames = || -> Ldv2Result<Vec<Vec<u8>>> {
             if frames.len() >= 2 && total_uncomp_est >= 64 * 1024 {
-                ldv2_rayon_pool().install(|| {
+                install_or_run_in_ldv2_pool(|| {
                     frames
                         .par_iter()
                         .enumerate()
@@ -5856,7 +5937,7 @@ impl ChunkReaderV2 {
                         rest = tail;
                     }
                     if frames.len() >= 2 && total_uncomp_est >= 64 * 1024 {
-                        ldv2_rayon_pool().install(|| {
+                        install_or_run_in_ldv2_pool(|| {
                             frames
                                 .par_iter()
                                 .enumerate()

@@ -69,6 +69,9 @@ if TYPE_CHECKING:
     from litdata.ldv2.stream import Ldv2StreamingDataset
 
 
+_SNAPSHOT_LOCK_INIT_GUARD = threading.Lock()
+
+
 class Snapshot:
     """Immutable view of a single committed LDV2 `LDSM` snapshot."""
 
@@ -96,6 +99,9 @@ class Snapshot:
         self._group_layouts_cache: dict[int, dict[int, tuple[int, int, int, int]]] | None = None
         self._total_bytes_cache: int | None = None
         self._schema_cache: Schema | None = None
+        reg = getattr(repo, "_register_snapshot", None)
+        if callable(reg):
+            reg(self)
 
     _MAX_LOCAL_READER_CACHE = 128
 
@@ -115,15 +121,24 @@ class Snapshot:
             self._deletion_native_cache = {}
         if not hasattr(self, "_local_reader_cache") or self._local_reader_cache is None:
             self._local_reader_cache = OrderedDict()
+        reg = getattr(self._repo, "_register_snapshot", None)
+        if callable(reg):
+            reg(self)
 
     def _lock(self) -> threading.Lock:
         pid = os.getpid()
-        if getattr(self, "_cache_pid", None) != pid or self._cache_lock is None:
-            self._cache_lock = threading.Lock()
-            self._cache_pid = pid
-            # Drop inherited mmap readers after fork so child workers open fresh mappings.
-            self._local_reader_cache = OrderedDict()
-        return self._cache_lock
+        lock = getattr(self, "_cache_lock", None)
+        if getattr(self, "_cache_pid", None) == pid and lock is not None:
+            return lock
+        with _SNAPSHOT_LOCK_INIT_GUARD:
+            lock = getattr(self, "_cache_lock", None)
+            if getattr(self, "_cache_pid", None) != pid or lock is None:
+                lock = threading.Lock()
+                # Drop inherited mmap readers after fork so child workers open fresh mappings.
+                self._local_reader_cache = OrderedDict()
+                self._cache_lock = lock
+                self._cache_pid = pid
+            return lock
 
     def close(self) -> None:
         """Release cached local mmap chunk readers held by this snapshot."""
@@ -455,11 +470,11 @@ class Snapshot:
         hashes = dv.get("del_page_hashes") or []
         if page_idx >= len(hashes):
             return None
-        native_cache = getattr(self, "_deletion_native_cache", None)
-        if native_cache is None:
-            native_cache = {}
-            self._deletion_native_cache = native_cache
         with self._lock():
+            native_cache = getattr(self, "_deletion_native_cache", None)
+            if native_cache is None:
+                native_cache = {}
+                self._deletion_native_cache = native_cache
             if page_idx in native_cache:
                 return native_cache[page_idx]
         h_hex = _uuid_list_to_hex(hashes[page_idx])
@@ -496,12 +511,12 @@ class Snapshot:
         if store.is_local() or not hasattr(store, "get_many"):
             return
         hashes = dv.get("del_page_hashes") or []
-        native_cache = getattr(self, "_deletion_native_cache", None)
-        if native_cache is None:
-            native_cache = {}
-            self._deletion_native_cache = native_cache
         missing: list[tuple[int, str, str]] = []
         with self._lock():
+            native_cache = getattr(self, "_deletion_native_cache", None)
+            if native_cache is None:
+                native_cache = {}
+                self._deletion_native_cache = native_cache
             for p_idx in page_indices:
                 if p_idx in native_cache or p_idx >= len(hashes):
                     continue
@@ -1482,7 +1497,10 @@ class Snapshot:
                         # Rare dtype mismatch across chunks: spill existing values into result list.
                         result[cname] = acc.tolist()
                         del np_accum[cname]
-                        np_disabled.add(cname)
+                    elif cname in np_accum:
+                        # Spill previously accumulated 1-D values before mixing with ndim != 1 / object array.
+                        result[cname] = np_accum.pop(cname).tolist()
+                    np_disabled.add(cname)
                     out_col = result[cname]
                     if vals.ndim == 1:
                         for out_pos, v in zip(out_positions, vals.tolist()):
@@ -1494,7 +1512,7 @@ class Snapshot:
                     if cname in np_accum:
                         # Spill previously accumulated 1-D values before mixing with nullable list.
                         result[cname] = np_accum.pop(cname).tolist()
-                        np_disabled.add(cname)
+                    np_disabled.add(cname)
                     out_col = result[cname]
                     for out_pos, v in zip(out_positions, vals):
                         out_col[out_pos] = v.item() if isinstance(v, np.generic) else v

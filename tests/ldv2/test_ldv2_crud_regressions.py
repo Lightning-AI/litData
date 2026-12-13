@@ -444,7 +444,7 @@ def test_to_arrow_all_null_fp8_and_blob_ref(tmp_path: Path) -> None:
         {
             "id": i,
             "empty": None,
-            "fp8": torch.tensor([1.0, 2.0], dtype=torch.float8_e4m3fn),
+            "fp8": torch.tensor([1.0, 2.0], dtype=torch.float32).to(torch.float8_e4m3fn),
         }
         for i in range(4)
     ]
@@ -530,3 +530,152 @@ def test_parse_pytree_spec_strips_untrusted_cached_key_and_write_append_fn(tmp_p
     snap = repo.write(range(4, 8), fn=lambda i: {"id": i, "v": i * 2}, mode="append", chunk_size=2)
     assert snap.total_rows == 8
     assert snap["v"] == [i * 2 for i in range(8)]
+
+
+def test_snapshot_take_mixed_chunk_list_fallback_and_datetime64(tmp_path: Path) -> None:
+    """Snapshot.take() preserves values across chunks mixing ndarray and Python-list representations."""
+    repo = DatasetRepo(str(tmp_path / "mixed"))
+    # Chunk 0: homogeneous non-null scalars; Chunk 1: nullable scalars + datetime64 with NaT/None.
+    recs = [
+        {"id": 0, "val": 10, "ts": np.datetime64("2026-01-01T00:00:00", "us")},
+        {"id": 1, "val": 20, "ts": np.datetime64("2026-01-02T00:00:00", "us")},
+        {"id": 2, "val": None, "ts": None},
+        {"id": 3, "val": 40, "ts": np.datetime64("NaT", "us")},
+    ]
+    snap = repo.optimize(recs, chunk_size=2)
+    assert snap.schema["ts"].dtype == "timestamp_us"
+    taken = snap.take([0, 2, 3, 1])
+    assert list(taken["id"]) == [0, 2, 3, 1]
+    assert list(taken["val"]) == [10, None, 40, 20]
+    ts0 = int(np.datetime64("2026-01-01T00:00:00", "us").astype("int64"))
+    ts1 = int(np.datetime64("2026-01-02T00:00:00", "us").astype("int64"))
+    assert int(taken["ts"][0]) == ts0
+    assert taken["ts"][1] is None
+    assert taken["ts"][2] is None
+    assert int(taken["ts"][3]) == ts1
+
+
+def test_bf16_and_fp8_dtype_preservation_on_update_and_append(tmp_path: Path) -> None:
+    """Branch.update() and Branch.append() preserve bfloat16 and float8_e4m3fn column dtypes."""
+    repo = DatasetRepo(str(tmp_path / "dtypes"))
+    recs = [
+        {
+            "id": i,
+            "bf": torch.tensor([float(i), float(i) + 0.5], dtype=torch.bfloat16),
+            "fp8": torch.tensor([float(i), 1.0], dtype=torch.float32).to(torch.float8_e4m3fn),
+        }
+        for i in range(4)
+    ]
+    repo.optimize(recs, chunk_size=2)
+    br = repo.branch("main")
+    br.update({0: {"bf": torch.tensor([9.0, 9.5], dtype=torch.bfloat16)}})
+    br.append(
+        [
+            {
+                "id": 4,
+                "bf": torch.tensor([4.0, 4.5], dtype=torch.bfloat16),
+                "fp8": torch.tensor([4.0, 2.0], dtype=torch.float32).to(torch.float8_e4m3fn),
+            }
+        ]
+    )
+    snap = br.snapshot()
+    assert snap.total_rows == 5
+    bf_schema = snap.schema["bf"]
+    fp8_schema = snap.schema["fp8"]
+    assert bf_schema.dtype == "fixed_tensor<bfloat16>" or "bfloat16" in str(bf_schema)
+    assert fp8_schema.dtype == "fixed_tensor<float8_e4m3fn>" or "float8_e4m3fn" in str(fp8_schema)
+    rows = {r["id"]: r for r in snap.to_list()}
+    assert np.allclose(np.asarray(rows[0]["bf"], dtype=np.float32), [9.0, 9.5])
+    assert np.allclose(np.asarray(rows[4]["bf"], dtype=np.float32), [4.0, 4.5])
+
+
+def test_compact_zero_chunk_size_gc_closes_readers_and_merge_nullable_sidecar(tmp_path: Path) -> None:
+    """Validate compact(chunk_size=0) rejection, gc() closing tracked readers, and nullable sidecar merge."""
+    repo = DatasetRepo(str(tmp_path / "ops"))
+    repo.optimize([{"id": i, "v": i} for i in range(4)], chunk_size=2)
+    br = repo.branch("main")
+
+    with pytest.raises(ValueError, match="target_chunk_size|chunk_size|>= 1"):
+        br.compact(chunk_size=0)
+
+    # Opening a snapshot registers it; repo.gc() must close its open handles before unlinking.
+    open_snap = br.snapshot()
+    _ = open_snap.take([0])
+    br.update({0: {"v": 99}})
+    br.compact(chunk_size=4)
+    repo.gc(
+        dry_run=False,
+        retention_hours=0.0,
+        min_retained_snapshots=0,
+        orphan_grace_hours=0.0,
+        cooldown_secs=0.0,
+    )
+    assert open_snap._local_reader_cache == {}
+
+    # Merge sidecar layer added on branch B while branch A appended rows -> sidecar column becomes nullable.
+    repo2 = DatasetRepo(str(tmp_path / "merge_null"))
+    repo2.optimize([{"id": i} for i in range(2)], chunk_size=2)
+    b1 = repo2.create_branch("b1", source="main")
+    b2 = repo2.create_branch("b2", source="main")
+    b1.append([{"id": 2}, {"id": 3}])
+    b2.add_columns({"score": [10, 20]}, layer="scores")
+    b1.merge("b2")
+    merged_snap = b1.snapshot()
+    assert merged_snap.schema["score"].nullable is True
+    rows = merged_snap.to_list()
+    assert [r["score"] for r in rows] == [10, 20, None, None]
+
+
+def test_float_predicate_half_ulp_overflow_and_non_finite_keys(tmp_path: Path) -> None:
+    """Narrow-float overflow predicates do not alias infinity; non-finite keys work without JSON errors."""
+    repo = DatasetRepo(str(tmp_path / "floats"))
+    recs = [
+        {"id": 0, "f32": np.float32(np.finfo(np.float32).max), "f64": -0.0},
+        {"id": 1, "f32": np.float32(np.inf), "f64": float("inf")},
+        {"id": 2, "f32": np.float32(2.0), "f64": 1.5},
+    ]
+    repo.optimize(recs, chunk_size=3)
+    snap = repo.snapshot()
+    # 3.4028235677973366e38 rounds to f32::INFINITY in float32 but is strictly finite in float64;
+    # equality against float32 column must NOT falsely match +inf.
+    hits = snap.to_list(where=col("f32") == 3.4028235677973366e38)
+    assert hits == []
+
+    br = repo.branch("main")
+    # Non-finite float keys fall back cleanly (never fail serde_json serialization) and delete +inf.
+    br.delete(on="f64", keys=[float("inf")])
+    assert [r["id"] for r in br.snapshot().to_list()] == [0, 2]
+    # +0.0 matches -0.0 cleanly.
+    br.delete(on="f64", keys=[0.0])
+    assert [r["id"] for r in br.snapshot().to_list()] == [2]
+
+
+def test_streaming_v2_drop_last_resume_and_repo_kwargs_validation(tmp_path: Path) -> None:
+    """StreamingDataset/StreamingDataLoader preserve drop_last on resume and reject conflicting repo kwargs."""
+    from litdata.streaming.dataloader import StreamingDataLoader
+    from litdata.streaming.dataset import StreamingDataset
+
+    repo = DatasetRepo(str(tmp_path / "stream_v2"))
+    repo.optimize([{"id": i, "x": np.float32(i)} for i in range(10)], chunk_size=5)
+
+    with pytest.raises(ValueError, match="cannot be combined|conflicting|DatasetRepo"):
+        StreamingDataset(repo, cache_dir=str(tmp_path / "other_cache"))
+
+    ds = StreamingDataset(repo, shuffle=False, drop_last=True)
+    dl = StreamingDataLoader(ds, batch_size=3, num_workers=0)
+    batches = list(dl)
+    assert [len(b["id"]) for b in batches] == [3, 3, 3]
+
+    # Resume mid-epoch with drop_last=True must keep exact tail parity.
+    ds1 = StreamingDataset(repo, shuffle=False, drop_last=True)
+    dl1 = StreamingDataLoader(ds1, batch_size=3, num_workers=0)
+    it1 = iter(dl1)
+    first = next(it1)
+    sd = dl1.state_dict()
+    ds2 = StreamingDataset(repo, shuffle=False, drop_last=True)
+    dl2 = StreamingDataLoader(ds2, batch_size=3, num_workers=0)
+    dl2.load_state_dict(sd)
+    rest = list(dl2)
+    resumed_ids = first["id"].tolist() + [v for b in rest for v in b["id"].tolist()]
+    expected_ids = [v for b in batches for v in b["id"].tolist()]
+    assert resumed_ids == expected_ids

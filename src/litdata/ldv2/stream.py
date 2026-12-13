@@ -49,6 +49,7 @@ from litdata.ldv2.types import (
 if TYPE_CHECKING:
     from litdata.ldv2.repo import DatasetRepo
 
+_STREAM_LOCK_INIT_GUARD = threading.Lock()
 _BUILD_DATASET_CLS_LOCK = threading.Lock()
 
 
@@ -100,6 +101,8 @@ class _Ldv2StreamingDatasetBase:
 
         self._reader_lease: ReaderLease | None = None
         self._owner_pid = os.getpid()
+        self._reader_lru_lock = threading.Lock()
+        self._reader_lru_pid = os.getpid()
         self._chunk_index_cache: tuple[str, str | None, dict[str, Any]] | None = None
         self._row_reader_lru: OrderedDict[int, Any] = OrderedDict()
         self._row_decoded_lru: OrderedDict[int, dict[str, Any]] = OrderedDict()
@@ -108,6 +111,24 @@ class _Ldv2StreamingDatasetBase:
         self._pytree_decoders: dict[int, PyTreeRowDecoder] = {}
         self._phys_matches_cache: dict[tuple[int, tuple[str, ...]], bool] = {}
         self._maybe_acquire_reader_lease()
+
+    def _lru_lock(self) -> threading.Lock:
+        pid = os.getpid()
+        lock = getattr(self, "_reader_lru_lock", None)
+        if getattr(self, "_reader_lru_pid", None) == pid and lock is not None:
+            return lock
+        with _STREAM_LOCK_INIT_GUARD:
+            lock = getattr(self, "_reader_lru_lock", None)
+            if getattr(self, "_reader_lru_pid", None) != pid or lock is None:
+                lock = threading.Lock()
+                # Drop inherited mmap readers after fork so child workers open fresh mappings.
+                self._row_reader_lru = OrderedDict()
+                self._row_decoded_lru = OrderedDict()
+                if hasattr(self, "_flat_tokens_lru"):
+                    self._flat_tokens_lru = OrderedDict()
+                self._reader_lru_lock = lock
+                self._reader_lru_pid = pid
+            return lock
 
     def _resolve_distributed_snapshot(self, *, branch: str | None, tag: str | None, ref: str | None) -> str:
         rank = 0
@@ -212,13 +233,19 @@ class _Ldv2StreamingDatasetBase:
         self._epoch = int(epoch)
 
     def close_readers(self) -> None:
-        self._row_reader_lru.clear()
-        self._row_decoded_lru.clear()
-        if hasattr(self, "_flat_tokens_lru"):
-            self._flat_tokens_lru.clear()
-        self._sidecar_page_cache.clear()
-        if hasattr(self, "_phys_matches_cache"):
-            self._phys_matches_cache.clear()
+        with self._lru_lock():
+            self._row_reader_lru.clear()
+            self._row_decoded_lru.clear()
+            if hasattr(self, "_flat_tokens_lru"):
+                self._flat_tokens_lru.clear()
+            self._sidecar_page_cache.clear()
+            if hasattr(self, "_phys_matches_cache"):
+                self._phys_matches_cache.clear()
+        cached = getattr(self, "_chunk_index_cache", None)
+        if cached is not None:
+            snap = cached[2].get("snap") if isinstance(cached[2], dict) else None
+            if snap is not None and hasattr(snap, "close"):
+                snap.close()
 
     def close(self) -> None:
         self.close_readers()
@@ -240,6 +267,8 @@ class _Ldv2StreamingDatasetBase:
         # PyTorch DataLoader spawn/fork pickling: workers NEVER own reader leases or open mmaps!
         state = self.__dict__.copy()
         state["_reader_lease"] = None
+        state["_reader_lru_lock"] = None
+        state["_reader_lru_pid"] = None
         state["_row_reader_lru"] = OrderedDict()
         state["_row_decoded_lru"] = OrderedDict()
         state["_flat_tokens_lru"] = OrderedDict()
@@ -252,6 +281,8 @@ class _Ldv2StreamingDatasetBase:
         self.__dict__.update(state)
         self._reader_lease = None
         self._owner_pid = os.getpid()
+        self._reader_lru_lock = threading.Lock()
+        self._reader_lru_pid = os.getpid()
         if not hasattr(self, "_chunk_index_cache"):
             self._chunk_index_cache = None
         if not hasattr(self, "_row_reader_lru"):
@@ -579,25 +610,33 @@ class _Ldv2StreamingDatasetBase:
         expected_uuid_hex: str | None = None,
         expected_footer_auth_hex: str | None = None,
     ) -> Any:
-        lru = self._row_reader_lru
-        reader = lru.get(chunk_index)
-        if reader is not None:
-            lru.move_to_end(chunk_index)
-            return reader
+        with self._lru_lock():
+            lru = self._row_reader_lru
+            reader = lru.get(chunk_index)
+            if reader is not None:
+                lru.move_to_end(chunk_index)
+                return reader
         reader = rs.ChunkReaderV2.open_file(local_path, self._repo._dek_map, self._repo._require_encryption)
         if expected_uuid_hex and expected_footer_auth_hex:
             reader.verify_manifest_identity(expected_uuid_hex, expected_footer_auth_hex)
-        lru[chunk_index] = reader
-        if len(lru) > 64:
-            lru.popitem(last=False)
+        with self._lru_lock():
+            lru = self._row_reader_lru
+            existing = lru.get(chunk_index)
+            if existing is not None:
+                lru.move_to_end(chunk_index)
+                return existing
+            lru[chunk_index] = reader
+            if len(lru) > 64:
+                lru.popitem(last=False)
         return reader
 
     def _get_decoded_cols_for_chunk(self, chunk_index: int, meta: dict[str, Any]) -> dict[str, Any]:
-        lru = self._row_decoded_lru
-        cols = lru.get(chunk_index)
-        if cols is not None:
-            lru.move_to_end(chunk_index)
-            return cols
+        with self._lru_lock():
+            lru = self._row_decoded_lru
+            cols = lru.get(chunk_index)
+            if cols is not None:
+                lru.move_to_end(chunk_index)
+                return cols
         p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_index]
         cols = meta["snap"]._read_chunk_columns(
             p_idx,
@@ -606,9 +645,11 @@ class _Ldv2StreamingDatasetBase:
             meta["col_names"],
             sidecar_page_cache=self._sidecar_page_cache,
         )
-        lru[chunk_index] = cols
-        if len(lru) > 4:
-            lru.popitem(last=False)
+        with self._lru_lock():
+            lru = self._row_decoded_lru
+            lru[chunk_index] = cols
+            if len(lru) > 4:
+                lru.popitem(last=False)
         return cols
 
     def _get_flat_tokens_for_chunk(self, chunk_index: int, meta: dict[str, Any]) -> np.ndarray:

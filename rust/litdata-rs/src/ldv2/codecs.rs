@@ -12,7 +12,7 @@ use crate::ldv2::format::{
     TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8,
 };
 
-use crate::ldv2::ldv2_rayon_pool;
+use crate::ldv2::install_or_run_in_ldv2_pool;
 use rayon::prelude::*;
 use std::cell::RefCell;
 
@@ -1548,10 +1548,9 @@ pub fn compute_stripe_crcs_with_shift(data: &[u8], stripe_shift: u8) -> Ldv2Resu
     let stripe_size = stripe_size_for_shift(stripe_shift)
         .ok_or_else(|| Ldv2Error::InvalidFormat(format!("invalid stripe_shift {stripe_shift}")))?;
     if data.len() >= 2 * 1024 * 1024 && data.len() > stripe_size {
-        Ok(
-            ldv2_rayon_pool()
-                .install(|| data.par_chunks(stripe_size).map(crc32c::crc32c).collect()),
-        )
+        Ok(install_or_run_in_ldv2_pool(|| {
+            data.par_chunks(stripe_size).map(crc32c::crc32c).collect()
+        }))
     } else {
         Ok(data.chunks(stripe_size).map(crc32c::crc32c).collect())
     }
@@ -1598,7 +1597,7 @@ pub fn verify_stripe_crcs_with_shift(
         )));
     }
     if data.len() >= 2 * 1024 * 1024 && expected_count >= 4 {
-        ldv2_rayon_pool().install(|| {
+        install_or_run_in_ldv2_pool(|| {
             data.par_chunks(stripe_size)
                 .zip(stored_crcs.par_iter())
                 .enumerate()

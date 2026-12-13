@@ -233,6 +233,8 @@ def encode_key_value_for_col(cmeta: dict[str, Any], val: Any) -> dict[str, Any] 
         fv = float(val)
         if np.isnan(fv):
             return {"kind": "Null"}
+        if not np.isfinite(fv):
+            return None
         return {"kind": "F64", "val": fv}
     return encode_patch_value_for_col(cmeta, val)
 
@@ -2022,6 +2024,7 @@ def _append_records_to_root(
         codecs=user_codecs,
         key_id=enc_key_id,
         nullable_cols=nullable_base,
+        existing_col_schemas=active_cols,
     )
     if not dir_entries:
         return 0

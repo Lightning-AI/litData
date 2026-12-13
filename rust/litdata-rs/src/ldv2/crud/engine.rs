@@ -35,7 +35,7 @@ use crate::ldv2::format::{
 };
 use crate::ldv2::ldv2_rayon_pool;
 use crate::ldv2::manifest::{
-    build_base_chunk_dir_entry, build_sidecar_chunk_dir_entry, decode_ldsv_page,
+    blake3_256, build_base_chunk_dir_entry, build_sidecar_chunk_dir_entry, decode_ldsv_page,
     encode_ldsv_page_with_codec, hex_hash32, parse_hex_hash32, ChunkSelectionInput, DirSpanEntry,
     LDSV_FLAG_HAS_WEIGHTS, LDSV_WEIGHTS_F32, LDSV_WEIGHTS_UNIFORM_F32,
 };
@@ -158,6 +158,30 @@ fn open_verified_reader(
     }
 }
 
+/// Verifies the BLAKE3-256 content hash encoded in a content-addressed `.ldsv` / `.lds`
+/// relative path (e.g. `deletions/<64-hex>.ldsv` or `selections/<view>/<64-hex>.lds`).
+fn verify_content_addressed_page(rel: &str, bytes: &[u8]) -> Ldv2Result<()> {
+    let fname = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = fname
+        .strip_suffix(".ldsv")
+        .or_else(|| fname.strip_suffix(".lds"))
+        .unwrap_or(fname);
+    let expected = parse_hex_hash32(stem).map_err(|_| {
+        Ldv2Error::InvalidFormat(format!(
+            "content-addressed page '{rel}' missing 64-hex BLAKE3 digest in filename"
+        ))
+    })?;
+    let actual = blake3_256(bytes);
+    if actual != expected {
+        return Err(Ldv2Error::Corruption(format!(
+            "BLAKE3 content-hash mismatch for '{rel}': expected {}, got {}",
+            hex_hash32(&expected),
+            hex_hash32(&actual)
+        )));
+    }
+    Ok(())
+}
+
 /// Batch-loads a set of unique `.ldsv` deletion pages concurrently via `store.get_many`.
 fn load_deletion_pages_batch(
     store: &Ldv2Store,
@@ -171,6 +195,7 @@ fn load_deletion_pages_batch(
     let bufs = store.get_many(&rel_vec, 32)?;
     let mut out = HashMap::with_capacity(rel_vec.len());
     for (rel, bytes) in rel_vec.into_iter().zip(bufs) {
+        verify_content_addressed_page(&rel, &bytes)?;
         let decoded = decode_ldsv_page(&bytes, base_chunk_rows)?;
         let mut map = HashMap::with_capacity(decoded.chunks.len());
         for ch in decoded.chunks {
@@ -198,11 +223,14 @@ struct InitSegKey {
 }
 
 /// Deduplicating merger for `BlobRefTables` across compacted chunks (remaps `uri_id`,
-/// `version_id_idx`, and `init_segment_id` cleanly on `BlobRefRow` / `VideoSegmentRow`).
+/// `version_id_idx`, and `init_segment_id` cleanly on `BlobRefRow` / `VideoSegmentRow` while
+/// preserving `ns_id = 0` as standalone full-URI and keeping non-colliding `ns_id`s intact).
 #[derive(Default)]
 struct BlobRefTableMerger {
     tables: BlobRefTables,
-    ns_map: HashMap<String, u32>,
+    ns_by_id: HashMap<u32, String>,
+    ns_by_prefix: HashMap<String, u32>,
+    reserved_ns_ids: HashSet<u32>,
     uri_map: HashMap<(u32, String), u32>,
     ver_map: HashMap<String, u32>,
     init_map: HashMap<InitSegKey, u32>,
@@ -216,15 +244,48 @@ impl BlobRefTableMerger {
             && self.tables.init_segment_table.is_empty()
     }
 
+    fn alloc_fresh_ns_id(&self) -> u32 {
+        let mut cand = 1u32;
+        while self.ns_by_id.contains_key(&cand) || self.reserved_ns_ids.contains(&cand) {
+            cand = cand.saturating_add(1);
+        }
+        cand
+    }
+
     fn merge_table(&mut self, src: &BlobRefTables) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        // Reserve all non-zero ns_ids referenced in this chunk's ns_table or uri_table so
+        // fresh collision-resolution IDs never collide with passthrough manifest ns_ids.
+        for (old_ns, _) in &src.ns_table {
+            if *old_ns != 0 {
+                self.reserved_ns_ids.insert(*old_ns);
+            }
+        }
+        for (old_ns, _) in &src.uri_table {
+            if *old_ns != 0 {
+                self.reserved_ns_ids.insert(*old_ns);
+            }
+        }
+
         let mut ns_remap: HashMap<u32, u32> = HashMap::with_capacity(src.ns_table.len());
         for (old_ns, prefix) in &src.ns_table {
-            let new_ns = if let Some(&id) = self.ns_map.get(prefix) {
-                id
+            let new_ns = if self.ns_by_id.get(old_ns).is_some_and(|p| p == prefix) {
+                *old_ns
+            } else if *old_ns != 0 && !self.ns_by_id.contains_key(old_ns) {
+                self.tables.ns_table.push((*old_ns, prefix.clone()));
+                self.ns_by_id.insert(*old_ns, prefix.clone());
+                self.ns_by_prefix.entry(prefix.clone()).or_insert(*old_ns);
+                *old_ns
+            } else if *old_ns == 0 && prefix.is_empty() && !self.ns_by_id.contains_key(&0) {
+                self.tables.ns_table.push((0, String::new()));
+                self.ns_by_id.insert(0, String::new());
+                0
+            } else if let Some(&existing_id) = self.ns_by_prefix.get(prefix) {
+                existing_id
             } else {
-                let id = self.tables.ns_table.len() as u32;
+                let id = self.alloc_fresh_ns_id();
                 self.tables.ns_table.push((id, prefix.clone()));
-                self.ns_map.insert(prefix.clone(), id);
+                self.ns_by_id.insert(id, prefix.clone());
+                self.ns_by_prefix.insert(prefix.clone(), id);
                 id
             };
             ns_remap.insert(*old_ns, new_ns);
@@ -1287,7 +1348,10 @@ pub fn execute_overlay_update(
                     let dir_entry = build_sidecar_chunk_dir_entry(&written, base_uuid)?;
                     let entry_json = CrudSidecarDirEntryJson::from_written(&dir_entry, &written);
                     store.put_nosync(&sidecar_rel, written.bytes, false)?;
-                    written_rels.lock().unwrap().push(sidecar_rel);
+                    written_rels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(sidecar_rel);
 
                     col_outcomes.push(OverlayColOutcome {
                         col_name: tgt.spec.name.clone(),
@@ -1311,7 +1375,7 @@ pub fn execute_overlay_update(
             .collect::<Ldv2Result<Vec<_>>>()
     })??;
 
-    let rels = written_rels.into_inner().unwrap();
+    let rels = written_rels.into_inner().unwrap_or_else(|e| e.into_inner());
     store.sync_local_paths(&rels)?;
 
     let mut chunk_outcomes = Vec::new();
@@ -1608,7 +1672,10 @@ pub fn execute_delete_dv(
                 let rel = format!("deletions/{hash_hex}.ldsv");
                 let bytes_written = ldsv_bytes.len() as u64;
                 store.put_nosync(&rel, ldsv_bytes, false)?;
-                written_rels.lock().unwrap().push(rel);
+                written_rels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(rel);
 
                 Ok(DeleteDvPageOutcome {
                     page_idx: p_idx,
@@ -1647,6 +1714,7 @@ pub fn execute_delete_dv(
                 let raw = vp_raw_map.get(&vp.old_view_page_rel).ok_or_else(|| {
                     Ldv2Error::NotFound(format!("missing view page {}", vp.old_view_page_rel))
                 })?;
+                verify_content_addressed_page(&vp.old_view_page_rel, raw)?;
                 let decoded = decode_ldsv_page(raw, None)?;
                 let has_weights = (decoded.header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0;
                 let newly_map = &newly_by_page[&vp.page_idx];
@@ -1715,7 +1783,10 @@ pub fn execute_delete_dv(
                 let vhash_hex = hex_hash32(&vhash);
                 let vrel = format!("selections/{}/{vhash_hex}.lds", vp.view_name);
                 store.put_nosync(&vrel, vbytes, false)?;
-                written_rels.lock().unwrap().push(vrel);
+                written_rels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(vrel);
 
                 Ok(DeleteDvViewPageUpdate {
                     view_name: vp.view_name.clone(),
@@ -1728,7 +1799,7 @@ pub fn execute_delete_dv(
             .collect::<Ldv2Result<Vec<_>>>()
     })??;
 
-    let rels = written_rels.into_inner().unwrap();
+    let rels = written_rels.into_inner().unwrap_or_else(|e| e.into_inner());
     store.sync_local_paths(&rels)?;
 
     let total_newly_deleted: u64 = page_outcomes.iter().map(|p| p.page_newly_deleted).sum();
@@ -2275,7 +2346,10 @@ pub fn execute_transform_chunks(
                 let b_dir = build_base_chunk_dir_entry(&b_written)?;
                 let b_json = CrudBaseDirEntryJson::from_written(&b_dir, &b_written);
                 store.put_nosync(&new_base_rel, b_written.bytes, false)?;
-                written_rels.lock().unwrap().push(new_base_rel);
+                written_rels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(new_base_rel);
 
                 // Update sidecar layers:
                 // - Base overlay layers: values were just folded into new base -> set slot to None!
@@ -2363,7 +2437,10 @@ pub fn execute_transform_chunks(
                     let s_dir = build_sidecar_chunk_dir_entry(&s_written, new_base_uuid)?;
                     let s_json = CrudSidecarDirEntryJson::from_written(&s_dir, &s_written);
                     store.put_nosync(&s_rel, s_written.bytes, false)?;
-                    written_rels.lock().unwrap().push(s_rel);
+                    written_rels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(s_rel);
                     new_sidecars.insert(sl.layer_id, Some(s_json));
                 }
 
@@ -2437,6 +2514,7 @@ pub fn execute_transform_chunks(
                 let raw = tx_vp_raw_map.get(&vp.old_view_page_rel).ok_or_else(|| {
                     Ldv2Error::NotFound(format!("missing view page {}", vp.old_view_page_rel))
                 })?;
+                verify_content_addressed_page(&vp.old_view_page_rel, raw)?;
                 let decoded = decode_ldsv_page(raw, None)?;
                 let has_weights = (decoded.header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0;
                 let pmap = &remap_by_page[&vp.page_idx];
@@ -2508,7 +2586,10 @@ pub fn execute_transform_chunks(
                 let vhash_hex = hex_hash32(&vhash);
                 let vrel = format!("selections/{}/{vhash_hex}.lds", vp.view_name);
                 store.put_nosync(&vrel, vbytes, false)?;
-                written_rels.lock().unwrap().push(vrel);
+                written_rels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(vrel);
 
                 Ok(DeleteDvViewPageUpdate {
                     view_name: vp.view_name.clone(),
@@ -2521,7 +2602,7 @@ pub fn execute_transform_chunks(
             .collect::<Ldv2Result<Vec<_>>>()
     })??;
 
-    let rels = written_rels.into_inner().unwrap();
+    let rels = written_rels.into_inner().unwrap_or_else(|e| e.into_inner());
     store.sync_local_paths(&rels)?;
 
     Ok(TransformResult {
@@ -2678,7 +2759,12 @@ fn scalar_to_hashable_for_type(
     logical_type_id: u16,
     elem_dtype_id: u16,
 ) -> Option<HashableKey> {
-    let is_float_col = matches!(logical_type_id, TYPE_F16 | TYPE_BF16 | TYPE_F32 | TYPE_F64);
+    let is_fp8_scalar = matches!(
+        logical_type_id,
+        TYPE_FP8_E4M3FN | TYPE_FP8_E5M2 | TYPE_FP8_E4M3FNUZ | TYPE_FP8_E5M2FNUZ | TYPE_FP8_E8M0
+    );
+    let is_float_col =
+        matches!(logical_type_id, TYPE_F16 | TYPE_BF16 | TYPE_F32 | TYPE_F64) || is_fp8_scalar;
     match v {
         ScalarValue::Null => None,
         ScalarValue::Bool(b) => {
@@ -2729,6 +2815,9 @@ fn scalar_to_hashable_for_type(
         ScalarValue::RawFixed(b) => {
             if logical_type_id == TYPE_FIXED_TENSOR {
                 canonicalize_raw_fixed_float_key(b, elem_dtype_id).map(HashableKey::Binary)
+            } else if is_fp8_scalar && b.len() == 1 {
+                canonical_float_bits(decode_float_to_f64(logical_type_id, b), TYPE_F64)
+                    .map(HashableKey::F64Bits)
             } else {
                 Some(HashableKey::Binary(b.clone()))
             }
@@ -3140,7 +3229,8 @@ pub fn execute_compact(
             let bufs = store.get_many(&rels, 32)?;
             let mut out = HashMap::new();
             let mut any_weights = false;
-            for raw in bufs {
+            for (rel, raw) in rels.iter().zip(bufs) {
+                verify_content_addressed_page(rel, &raw)?;
                 let dec = decode_ldsv_page(&raw, Some(&all_base_chunk_rows))?;
                 if (dec.header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0 {
                     any_weights = true;
@@ -3240,12 +3330,21 @@ pub fn execute_compact(
     }
 
     // Partition live rows into independent output chunk bins!
+    if plan.target_chunk_size == Some(0) {
+        return Err(Ldv2Error::InvalidArgument(
+            "target_chunk_size must be >= 1 when specified".into(),
+        ));
+    }
     let mut bins: Vec<Vec<InputChunkSlice>> = Vec::new();
     let mut cur_bin: Vec<InputChunkSlice> = Vec::new();
     let mut cur_rows = 0usize;
     let mut cur_bytes = 0.0f64;
 
-    let max_rows = plan.target_chunk_size.unwrap_or(usize::MAX);
+    const MAX_CHUNK_ROWS: usize = (u32::MAX as usize) - 1;
+    let max_rows = plan
+        .target_chunk_size
+        .unwrap_or(MAX_CHUNK_ROWS)
+        .min(MAX_CHUNK_ROWS);
     let max_bytes = plan.target_chunk_bytes.max(1) as f64;
 
     for (in_idx, info) in live_infos.iter().enumerate() {
@@ -3612,7 +3711,17 @@ pub fn execute_compact(
                         }
                     }
 
-                    out_row_offset += slice_len as u32;
+                    let slice_u32 = u32::try_from(slice_len).map_err(|_| {
+                        Ldv2Error::InvalidArgument("compacted slice exceeds u32::MAX rows".into())
+                    })?;
+                    out_row_offset = out_row_offset
+                        .checked_add(slice_u32)
+                        .filter(|&n| n < u32::MAX)
+                        .ok_or_else(|| {
+                            Ldv2Error::InvalidArgument(
+                                "compacted output chunk exceeds u32::MAX - 1 rows".into(),
+                            )
+                        })?;
                 }
 
                 let out_n = out_row_offset;
@@ -3656,7 +3765,10 @@ pub fn execute_compact(
                 let b_dir = build_base_chunk_dir_entry(&b_written)?;
                 let b_json = CrudBaseDirEntryJson::from_written(&b_dir, &b_written);
                 store.put_nosync(&new_base_rel, b_written.bytes, false)?;
-                written_rels.lock().unwrap().push(new_base_rel);
+                written_rels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(new_base_rel);
 
                 // Write non-folded sidecar layers if requested
                 let mut sidecars: HashMap<u32, Option<CrudSidecarDirEntryJson>> = HashMap::new();
@@ -3714,7 +3826,10 @@ pub fn execute_compact(
                         let s_dir = build_sidecar_chunk_dir_entry(&s_written, new_base_uuid)?;
                         let s_json = CrudSidecarDirEntryJson::from_written(&s_dir, &s_written);
                         store.put_nosync(&s_rel, s_written.bytes, false)?;
-                        written_rels.lock().unwrap().push(s_rel);
+                        written_rels
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(s_rel);
                         sidecars.insert(sl.layer_id, Some(s_json));
                     }
                 }
@@ -3853,7 +3968,10 @@ pub fn execute_compact(
                     let vrel = format!("selections/{}/{vhash_hex}.lds", pv.view_name);
                     total_bytes_written += vbytes.len() as u64;
                     store.put_nosync(&vrel, vbytes, false)?;
-                    written_rels.lock().unwrap().push(vrel);
+                    written_rels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(vrel);
                     page_outs.push(CompactViewPageOut {
                         page_idx: p_idx,
                         page_hash_hex: vhash_hex,
@@ -3870,7 +3988,7 @@ pub fn execute_compact(
     };
 
     // Phase 3: Single batched durability barrier!
-    let rels = written_rels.into_inner().unwrap();
+    let rels = written_rels.into_inner().unwrap_or_else(|e| e.into_inner());
     store.sync_local_paths(&rels)?;
 
     let mut nullable_col_names: Vec<String> = all_nullable_cols.into_iter().collect();
@@ -4186,5 +4304,69 @@ mod tests {
             read_cell_as_scalar(&lbl, 32).unwrap(),
             ScalarValue::I64(999)
         );
+    }
+
+    #[test]
+    fn blob_ref_table_merger_preserves_ns_zero_and_remaps_collisions() {
+        let mut merger = BlobRefTableMerger::default();
+        // Table 1: standalone ns_id 0 + namespace ns_id 1 -> s3://bucket-a/
+        let t1 = BlobRefTables {
+            ns_table: vec![(1, "s3://bucket-a/".into())],
+            uri_table: vec![(0, "s3://full/standalone.bin".into()), (1, "a.bin".into())],
+            version_id_table: vec![],
+            init_segment_table: vec![],
+        };
+        let (u1, _, _) = merger.merge_table(&t1);
+        assert_eq!(u1, vec![0, 1]);
+        assert_eq!(
+            merger.tables.uri_table[0],
+            (0, "s3://full/standalone.bin".into())
+        );
+        assert_eq!(merger.tables.uri_table[1], (1, "a.bin".into()));
+
+        // Table 2 reuses ns_id 1 for a different prefix -> must remap to >= 2, never 0.
+        let t2 = BlobRefTables {
+            ns_table: vec![(1, "s3://bucket-b/".into())],
+            uri_table: vec![(1, "b.bin".into()), (0, "s3://full/other.bin".into())],
+            version_id_table: vec![],
+            init_segment_table: vec![],
+        };
+        let (u2, _, _) = merger.merge_table(&t2);
+        let (remapped_ns, path_b) = &merger.tables.uri_table[u2[0] as usize];
+        assert!(*remapped_ns >= 2);
+        assert_ne!(*remapped_ns, 0);
+        assert_eq!(path_b, "b.bin");
+        // Standalone ns_id 0 in chunk 2 must stay ns_id 0.
+        assert_eq!(
+            merger.tables.uri_table[u2[1] as usize],
+            (0, "s3://full/other.bin".into())
+        );
+    }
+
+    #[test]
+    fn verify_content_addressed_page_rejects_corrupted_bytes() {
+        let payload = b"authentic-ldsv-page-bytes";
+        let digest = blake3::hash(payload).to_hex().to_string();
+        let rel = format!("del/{}/{}.ldsv", &digest[0..2], digest);
+        verify_content_addressed_page(&rel, payload).unwrap();
+
+        let mut corrupted = payload.to_vec();
+        corrupted[0] ^= 0xff;
+        assert!(verify_content_addressed_page(&rel, &corrupted).is_err());
+    }
+
+    #[test]
+    fn canonical_float_bits_rejects_half_ulp_overflow_and_hashes_fp8() {
+        // f32::MAX is ~3.4028234663852886e38; 3.4028235677973366e38 rounds to f32::INFINITY.
+        assert!(canonical_float_bits(3.4028235677973366e38, TYPE_F32).is_none());
+        assert!(canonical_float_bits(65520.0, TYPE_F16).is_none());
+
+        // -0.0 and +0.0 hash identically; NaN is rejected; FP8 scalars hash canonically.
+        let neg0 = scalar_to_hashable_for_type(&ScalarValue::F64(-0.0), TYPE_F32, 0).unwrap();
+        let pos0 = scalar_to_hashable_for_type(&ScalarValue::F64(0.0), TYPE_F32, 0).unwrap();
+        assert_eq!(neg0, pos0);
+        assert!(scalar_to_hashable_for_type(&ScalarValue::F64(f64::NAN), TYPE_F64, 0).is_none());
+        let fp8 = scalar_to_hashable_for_type(&ScalarValue::F64(1.0), TYPE_FP8_E4M3FN, 0).unwrap();
+        assert_eq!(fp8, HashableKey::F64Bits(1.0f64.to_bits()));
     }
 }

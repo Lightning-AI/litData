@@ -856,24 +856,42 @@ def _normalize_item_to_template(template: Any, item: Any) -> Any:
 
 
 def _infer_batch_sample_count(batch: Any, default_bs: int) -> int:
-    """Return actual sample count in a collated batch (partial tail, 0-D tensors, custom collate)."""
+    """Return actual sample count in a collated batch (partial tail, 0-D tensors, nested dicts, custom collate)."""
     if default_bs <= 0:
         return 0
-    if isinstance(batch, torch.Tensor):
-        return int(batch.shape[0]) if batch.ndim > 0 else 1
-    if isinstance(batch, np.ndarray):
-        return int(batch.shape[0]) if batch.ndim > 0 else 1
+    if isinstance(batch, (torch.Tensor, np.ndarray)):
+        return min(default_bs, int(batch.shape[0])) if batch.ndim > 0 else 1
+
+    def _find_tensor_len(node: Any) -> int | None:
+        if isinstance(node, (torch.Tensor, np.ndarray)):
+            return min(default_bs, int(node.shape[0])) if node.ndim > 0 else None
+        if isinstance(node, dict):
+            for v in node.values():
+                found = _find_tensor_len(v)
+                if found is not None:
+                    return found
+        return None
+
+    def _find_seq_len(node: Any) -> int | None:
+        if isinstance(node, dict):
+            for v in node.values():
+                if isinstance(v, (str, bytes, bytearray, memoryview, torch.Tensor, np.ndarray)):
+                    continue
+                if isinstance(v, dict):
+                    found = _find_seq_len(v)
+                    if found is not None:
+                        return found
+                elif hasattr(v, "__len__"):
+                    return min(default_bs, len(v))
+        return None
+
     if isinstance(batch, dict):
-        for v in batch.values():
-            if isinstance(v, (str, bytes, bytearray, memoryview)):
-                continue
-            if isinstance(v, (torch.Tensor, np.ndarray)):
-                if v.ndim > 0:
-                    return min(default_bs, int(v.shape[0]))
-                continue
-            if hasattr(v, "__len__"):
-                n = len(v)
-                return min(default_bs, n) if n > 0 else default_bs
+        tlen = _find_tensor_len(batch)
+        if tlen is not None:
+            return tlen
+        slen = _find_seq_len(batch)
+        if slen is not None:
+            return slen
         return default_bs
     if isinstance(batch, (list, tuple)):
         if not batch:
@@ -883,7 +901,10 @@ def _infer_batch_sample_count(batch: Any, default_bs: int) -> int:
             if first.ndim > 0:
                 return min(default_bs, int(first.shape[0]))
             return min(default_bs, len(batch))
-        if isinstance(batch, tuple) and isinstance(first, list):
+        if isinstance(first, list):
+            for el in batch[1:]:
+                if isinstance(el, (torch.Tensor, np.ndarray)) and el.ndim > 0:
+                    return min(default_bs, int(el.shape[0]))
             n = len(first)
             return min(default_bs, n) if n > 0 else default_bs
         return min(default_bs, len(batch))
@@ -3099,9 +3120,11 @@ class StreamingDataLoader(DataLoader):
             # Inform that the dataloader is resuming (skip restore at epoch boundary: drop_first == 0 or >= epoch len).
             if elastic:
                 drop_first_eff = int(self.dataset._elastic_drop_first or 0)
-                v2_be = getattr(self.dataset, "_v2_backend", None)
+                be = getattr(self.dataset, "_backend", None)
                 total_epoch_samples = (
-                    len(v2_be._delegate) if v2_be is not None else len(self.dataset) * max(1, world_size)
+                    len(be._delegate)
+                    if be is not None and getattr(be, "format_name", None) == "v2"
+                    else len(self.dataset) * max(1, world_size)
                 )
                 if 0 < drop_first_eff < total_epoch_samples:
                     self.restore = True

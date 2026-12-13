@@ -1686,7 +1686,16 @@ def infer_and_pack_columns(
                 and raw.dtype in (np.dtype("datetime64[us]"), np.dtype("datetime64[ns]"))
             ):
                 tid = TYPE_TIMESTAMP_US if raw.dtype == np.dtype("datetime64[us]") else TYPE_TIMESTAMP_NS
-                arr = np.ascontiguousarray(raw.view(np.int64), dtype="<i8")
+                nat_mask = np.isnat(raw)
+                has_nat = bool(np.any(nat_mask))
+                if has_nat:
+                    arr = np.where(nat_mask, np.int64(0), raw.view(np.int64)).astype("<i8", copy=False)
+                    ts_validity = _pack_validity_bitmap((~nat_mask).tolist())
+                    ts_flags = COL_SCHEMA_FLAG_NULLABLE
+                else:
+                    arr = np.ascontiguousarray(raw.view(np.int64), dtype="<i8")
+                    ts_validity = None
+                    ts_flags = 0
                 rust_inputs.append(
                     {
                         "column_id": cid,
@@ -1694,7 +1703,7 @@ def infer_and_pack_columns(
                         "kind": "scalar",
                         "logical_type_id": tid,
                         "data": arr,
-                        "validity": None,
+                        "validity": ts_validity,
                         "codec_id": codec_id,
                         "codec_param": codec_param,
                     }
@@ -1705,7 +1714,7 @@ def infer_and_pack_columns(
                         "logical_column_id": cid,
                         "logical_type_id": tid,
                         "elem_dtype_id": 0,
-                        "flags": 0,
+                        "flags": ts_flags,
                         "list_depth": 0,
                         "shape": [],
                     }
@@ -1804,6 +1813,49 @@ def infer_and_pack_columns(
                     "list_depth": 0,
                     "shape": [],
                     "_all_null": True,
+                }
+            )
+        elif isinstance(sample, np.datetime64):
+            if not all(isinstance(v, np.datetime64) for v in non_null):
+                raise ValueError(
+                    f"Mixed types in timestamp column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
+            unit = np.datetime_data(sample.dtype)[0]
+            if unit not in ("us", "ns"):
+                raise ValueError(
+                    f"Unsupported numpy datetime64 unit {unit!r} in column {name!r} (supported: 'us', 'ns')"
+                )
+            target_dt = np.dtype(f"datetime64[{unit}]")
+            if any(np.datetime_data(v.dtype)[0] != unit for v in non_null):
+                raise ValueError(f"Mixed datetime64 units in column {name!r}")
+            tid = TYPE_TIMESTAMP_US if unit == "us" else TYPE_TIMESTAMP_NS
+            ts_valid = [v is not None and not bool(np.isnat(v)) for v in raw_list]
+            ts_has_nulls = not all(ts_valid)
+            ts_vals = np.array(
+                [0 if (v is None or bool(np.isnat(v))) else int(v.astype(target_dt).view(np.int64)) for v in raw_list],
+                dtype="<i8",
+            )
+            rust_inputs.append(
+                {
+                    "column_id": cid,
+                    "name": name,
+                    "kind": "scalar",
+                    "logical_type_id": tid,
+                    "data": ts_vals,
+                    "validity": _pack_validity_bitmap(ts_valid) if ts_has_nulls else None,
+                    "codec_id": codec_id,
+                    "codec_param": codec_param,
+                }
+            )
+            schema_descs.append(
+                {
+                    "name": name,
+                    "logical_column_id": cid,
+                    "logical_type_id": tid,
+                    "elem_dtype_id": 0,
+                    "flags": COL_SCHEMA_FLAG_NULLABLE if ts_has_nulls else 0,
+                    "list_depth": 0,
+                    "shape": [],
                 }
             )
         elif isinstance(sample, (bool, np.bool_)):

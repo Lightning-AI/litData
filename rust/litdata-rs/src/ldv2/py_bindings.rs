@@ -20,6 +20,7 @@ use crate::ldv2::codecs::{
 };
 use crate::ldv2::crypto::KeyRing;
 use crate::ldv2::dlpack::{
+    ldv2_dlpack_elem_align, ldv2_dtype_to_dlpack,
     py::{export_py_capsule, PyLdv2DlpackView},
     validate_tensor_layout, AlignedBuffer, DlpackSource, K_DL_CPU,
 };
@@ -27,9 +28,9 @@ use crate::ldv2::format::{
     generate_uuid_v4, hex_to_uuid, uuid_to_hex, BlobRefRow, BlobRefTables, InitSegmentEntry,
     Ldv2Error, Ldv2Result, SidecarProvenance, VideoSegmentRow, CODEC_NONE, COL_FLAG_HAS_ZONE_MAP,
     COL_FLAG_ZONE_ALL_NULL, COL_FLAG_ZONE_HAS_NAN, COL_FLAG_ZONE_HAS_NULLS,
-    ENC_PACKED_GROUP_MEMBER, FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_BOOL,
-    TYPE_FIXED_TENSOR, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_U16,
-    TYPE_U32, TYPE_U64, TYPE_U8,
+    ENC_PACKED_GROUP_MEMBER, FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_FIXED_TENSOR,
+    TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_U16, TYPE_U32, TYPE_U64,
+    TYPE_U8,
 };
 use crate::ldv2::manifest::{
     blake3_256, build_base_chunk_dir_entry, compute_chunks_per_page, decode_dir_page, decode_ldsm,
@@ -282,8 +283,37 @@ impl From<VideoSegmentRowJson> for VideoSegmentRow {
 
 type GroupLayoutsMap = HashMap<u32, Vec<(u32, u32, u16, u32)>>;
 
-fn packed_member_byte_width(c: &crate::ldv2::format::ColumnDescriptor, num_rows: u32) -> u32 {
+fn packed_member_byte_width(
+    c: &crate::ldv2::format::ColumnDescriptor,
+    num_rows: u32,
+    shape_table: &[u32],
+) -> u32 {
     if c.logical_type_id == TYPE_FIXED_TENSOR {
+        if c.shape_ndim > 0 {
+            let start = (c.shape_off as usize) / 4;
+            let end = start.saturating_add(c.shape_ndim as usize);
+            if let (Some(elem_w), Some(dims)) = (
+                crate::ldv2::format::primitive_byte_width(c.elem_dtype_id),
+                shape_table.get(start..end),
+            ) {
+                let mut total = elem_w as u64;
+                let mut overflow = false;
+                for &d in dims {
+                    match total.checked_mul(u64::from(d)) {
+                        Some(v) => total = v,
+                        None => {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+                if !overflow {
+                    if let Ok(bw) = u32::try_from(total) {
+                        return bw;
+                    }
+                }
+            }
+        }
         if num_rows > 0 && c.uncompressed_bytes > 0 {
             return (c.uncompressed_bytes / (num_rows as u64)) as u32;
         }
@@ -301,7 +331,7 @@ fn extract_group_layouts_from_written(written: &WrittenChunk) -> GroupLayoutsMap
             } else {
                 c.logical_type_id
             };
-            let bw = packed_member_byte_width(c, written.header.num_rows);
+            let bw = packed_member_byte_width(c, written.header.num_rows, &written.shape_table);
             out.entry(c.group_id)
                 .or_default()
                 .push((c.column_id, c.group_field_off, phys, bw));
@@ -1428,7 +1458,8 @@ impl PyChunkReaderV2 {
 
         let prepared: Vec<PreparedDlpack> = py
             .detach(|| -> Ldv2Result<Vec<PreparedDlpack>> {
-                let mut out = Vec::with_capacity(names.len());
+                let mut slots: Vec<Option<PreparedDlpack>> = (0..names.len()).map(|_| None).collect();
+                let mut fallback_indices: Vec<usize> = Vec::new();
                 for (i, name) in names.iter().enumerate() {
                     if allow_ro_slice {
                         if let Some(zc) = self.inner.read_column_dlpack_slice(name)? {
@@ -1440,7 +1471,7 @@ impl PyChunkReaderV2 {
                                     )));
                                 }
                             }
-                            out.push(PreparedDlpack::ZeroCopy {
+                            slots[i] = Some(PreparedDlpack::ZeroCopy {
                                 source: DlpackSource::ReadOnlySlice {
                                     backing: zc.backing,
                                     offset: zc.offset,
@@ -1452,61 +1483,69 @@ impl PyChunkReaderV2 {
                             continue;
                         }
                     }
-                    let col = self.inner.read_column(name)?;
-                    if let Some(ref exp) = expected_ltypes {
-                        if col.logical_type_id != exp[i] {
-                            return Err(Ldv2Error::InvalidArgument(format!(
-                                "column '{name}' logical_type_id {} != expected {}",
-                                col.logical_type_id, exp[i]
-                            )));
-                        }
-                    }
-                    if col.validity.is_some() {
-                        return Err(Ldv2Error::InvalidArgument(format!(
-                            "column '{name}' has null validity bitmap and cannot be exported via DLPack"
-                        )));
-                    }
-                    let dlpack_dtype_id = if col.logical_type_id == TYPE_FIXED_TENSOR {
-                        if col.elem_dtype_id == TYPE_BOOL {
-                            return Err(Ldv2Error::InvalidArgument(format!(
-                                "column '{name}' has BOOL element dtype unsupported by DLPack"
-                            )));
-                        }
-                        col.elem_dtype_id
-                    } else {
-                        if col.logical_type_id == TYPE_BOOL {
-                            return Err(Ldv2Error::InvalidArgument(format!(
-                                "column '{name}' has BOOL logical dtype unsupported by DLPack"
-                            )));
-                        }
-                        col.logical_type_id
-                    };
-                    match col.values {
-                        DecodedValues::Fixed { shape, data, .. } => {
-                            let mut full_shape = Vec::with_capacity(1 + shape.len());
-                            full_shape.push(i64::try_from(col.num_rows).map_err(|_| {
-                                Ldv2Error::InvalidFormat("num_rows exceeds i64::MAX".into())
-                            })?);
-                            if col.logical_type_id == TYPE_FIXED_TENSOR {
-                                for d in shape {
-                                    full_shape.push(i64::from(d));
-                                }
+                    fallback_indices.push(i);
+                }
+
+                if !fallback_indices.is_empty() {
+                    let fb_names: Vec<&str> =
+                        fallback_indices.iter().map(|&i| names[i].as_str()).collect();
+                    let cols = self.inner.read_columns(&fb_names)?;
+                    for (&i, col) in fallback_indices.iter().zip(cols) {
+                        let name = &names[i];
+                        if let Some(ref exp) = expected_ltypes {
+                            if col.logical_type_id != exp[i] {
+                                return Err(Ldv2Error::InvalidArgument(format!(
+                                    "column '{name}' logical_type_id {} != expected {}",
+                                    col.logical_type_id, exp[i]
+                                )));
                             }
-                            let buf = Arc::new(AlignedBuffer::from_vec(data));
-                            out.push(PreparedDlpack::Owned {
-                                source: DlpackSource::Owned(buf),
-                                dtype_id: dlpack_dtype_id,
-                                shape: full_shape,
-                            });
                         }
-                        _ => {
+                        if col.validity.is_some() {
                             return Err(Ldv2Error::InvalidArgument(format!(
-                                "column '{name}' is not a fixed-width column and cannot be exported via DLPack"
+                                "column '{name}' has null validity bitmap and cannot be exported via DLPack"
                             )));
+                        }
+                        let dlpack_dtype_id = if col.logical_type_id == TYPE_FIXED_TENSOR {
+                            col.elem_dtype_id
+                        } else {
+                            col.logical_type_id
+                        };
+                        if ldv2_dtype_to_dlpack(dlpack_dtype_id).is_none() {
+                            return Err(Ldv2Error::InvalidArgument(format!(
+                                "column '{name}' dtype {} is unsupported by DLPack",
+                                dlpack_dtype_id
+                            )));
+                        }
+                        let elem_align = ldv2_dlpack_elem_align(dlpack_dtype_id).unwrap_or(1);
+                        match col.values {
+                            DecodedValues::Fixed { shape, data, .. } => {
+                                let mut full_shape = Vec::with_capacity(1 + shape.len());
+                                full_shape.push(i64::try_from(col.num_rows).map_err(|_| {
+                                    Ldv2Error::InvalidFormat("num_rows exceeds i64::MAX".into())
+                                })?);
+                                if col.logical_type_id == TYPE_FIXED_TENSOR {
+                                    for d in shape {
+                                        full_shape.push(i64::from(d));
+                                    }
+                                }
+                                let aligned = AlignedBuffer::from_vec_aligned(data, elem_align)
+                                    .map_err(|e| Ldv2Error::InvalidFormat(format!("DLPack align failed: {e}")))?;
+                                let buf = Arc::new(aligned);
+                                slots[i] = Some(PreparedDlpack::Owned {
+                                    source: DlpackSource::Owned(buf),
+                                    dtype_id: dlpack_dtype_id,
+                                    shape: full_shape,
+                                });
+                            }
+                            _ => {
+                                return Err(Ldv2Error::InvalidArgument(format!(
+                                    "column '{name}' is not a fixed-width column and cannot be exported via DLPack"
+                                )));
+                            }
                         }
                     }
                 }
-                Ok(out)
+                Ok(slots.into_iter().map(|s| s.expect("slot populated")).collect())
             })
             .map_err(to_py_err)?;
 

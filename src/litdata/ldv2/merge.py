@@ -611,6 +611,29 @@ def _compute_three_way_merge(
                 raise MergeConflictError(f"Post-merge duplicate active column name: {c['name']!r}")
             seen_active_names.add(c["name"])
 
+    # If any sidecar layer has missing (`_ZERO_HASH`) pages after padding/alignment and a column
+    # backed by that layer has no fallback layer covering missing pages, mark the column nullable
+    # so readers and schema validators agree with the implicit NULLs on uncovered pages.
+    sparse_sidecar_layer_ids = {
+        int(layer["layer_id"])
+        for layer in merged.get("sidecar_layers", [])
+        if any(h == _ZERO_HASH for h in layer.get("sidecar_page_hashes", []))
+    }
+    if sparse_sidecar_layer_ids:
+        res_by_lcid = {int(r["logical_column_id"]): r for r in merged.get("resolution", [])}
+        for c in merged["schema"]["columns"]:
+            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0:
+                continue
+            r = res_by_lcid.get(int(c["logical_column_id"]))
+            if r is None:
+                continue
+            lid = int(r["layer_id"])
+            fb_lid = int(r.get("fallback_layer_id", 0))
+            res_flags = int(r.get("flags", 0))
+            # Overlay/fallback columns (`res_flags != 0` or `fb_lid > 0`) fall back to base/fallback.
+            if lid in sparse_sidecar_layer_ids and fb_lid == 0 and res_flags == 0:
+                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+
     # Reconcile schema-level JSON specs:
     # - pytree_spec_json: structural 3-way merge of per-column codec maps when non-codec fields agree
     # - group_layouts_json: union disjoint schema_fingerprint entries so parallel appends merge cleanly!

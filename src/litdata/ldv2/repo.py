@@ -11,6 +11,7 @@ import os
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -144,6 +145,8 @@ class DatasetRepo:
         self._store_pid: int | None = os.getpid()
         self._store_lock: threading.Lock = threading.Lock()
         self._cas_verified = False
+        self._live_snapshots: weakref.WeakSet[Snapshot] = weakref.WeakSet()
+        self._live_snapshots_lock: threading.Lock = threading.Lock()
 
     @classmethod
     def create(
@@ -354,6 +357,8 @@ class DatasetRepo:
         state["_store_state"] = (None, None, None)
         state["_store_pid"] = None
         state["_store_lock"] = None
+        state["_live_snapshots"] = None
+        state["_live_snapshots_lock"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -361,6 +366,28 @@ class DatasetRepo:
         self._store_state = (None, None, None)
         self._store_pid = os.getpid()
         self._store_lock = threading.Lock()
+        self._live_snapshots = weakref.WeakSet()
+        self._live_snapshots_lock = threading.Lock()
+
+    def _register_snapshot(self, snap: Snapshot) -> None:
+        lock = getattr(self, "_live_snapshots_lock", None)
+        live = getattr(self, "_live_snapshots", None)
+        if lock is None or live is None:
+            return
+        with lock:
+            live.add(snap)
+
+    def close_open_readers(self) -> None:
+        """Close cached local chunk readers held by live snapshots opened from this repo."""
+        lock = getattr(self, "_live_snapshots_lock", None)
+        live = getattr(self, "_live_snapshots", None)
+        if lock is None or live is None:
+            return
+        with lock:
+            snaps = list(live)
+        for snap in snaps:
+            with contextlib.suppress(Exception):
+                snap.close()
 
     def _get_store(self) -> Any:
         pid = os.getpid()
@@ -1764,6 +1791,8 @@ class DatasetRepo:
         cooldown_secs: float = 900.0,
     ) -> GcReport:
         """Runs two-phase server-timestamp GC with a strict-order Peterson barrier."""
+        if not dry_run:
+            self.close_open_readers()
         return run_gc(
             self._get_store,
             retention_hours=retention_hours,
@@ -1792,6 +1821,7 @@ class DatasetRepo:
         columnar_batches: bool = False,
         nullable_cols: set[str] | None = None,
         default_values: dict[str, Any] | None = None,
+        existing_col_schemas: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, list[str]]:
         enc_key_id, dek = self._resolve_write_encryption(key_id)
 
@@ -1878,9 +1908,22 @@ class DatasetRepo:
             eff_codecs = (
                 {k: (codecs or {}).get(k, default_codec) for k in col_ids_snap} if default_codec is not None else codecs
             )
-            nrows, rust_cols, sdescs = infer_and_pack_columns(batch_or_rows, col_ids_snap, codecs=eff_codecs)
+            ts_overrides: dict[str, int] = {}
+            pack_input = batch_or_rows
+            if existing_col_schemas:
+                from litdata.ldv2.crud import _apply_ts_overrides, _preserve_existing_col_dtypes
+
+                if isinstance(batch_or_rows, dict):
+                    col_batch: dict[str, Any] = dict(batch_or_rows)
+                else:
+                    col_batch = {k: [r.get(k) for r in batch_or_rows] for k in col_ids_snap}
+                ts_overrides = _preserve_existing_col_dtypes(col_batch, existing_col_schemas)
+                pack_input = col_batch
+            nrows, rust_cols, sdescs = infer_and_pack_columns(pack_input, col_ids_snap, codecs=eff_codecs)
             if nrows == 0:
                 return 0, [], {}
+            if ts_overrides:
+                _apply_ts_overrides(rust_cols, sdescs, ts_overrides)
             if default_codec is not None:
                 from litdata.ldv2.crud import _sanitize_bitpack_codecs
 

@@ -1149,8 +1149,18 @@ static int parse_exif_orientation_fast(const uint8_t* data, size_t seg_start, si
         if (tag == 0x0112) {
             uint16_t typ = read_u16_endian(data + entry_pos + 2, le);
             uint32_t cnt = read_u32_endian(data + entry_pos + 4, le);
-            if (typ == 3 && cnt == 1) {
-                uint16_t orient = read_u16_endian(data + entry_pos + 8, le);
+            if (cnt == 1) {
+                uint32_t orient = 1;
+                if (typ == 3) {
+                    orient = read_u16_endian(data + entry_pos + 8, le);
+                } else if (typ == 1) {
+                    orient = data[entry_pos + 8];
+                } else if (typ == 4) {
+                    orient = read_u32_endian(data + entry_pos + 8, le);
+                } else {
+                    // Conservative fallback for unusual TIFF types so PIL handles orientation.
+                    return 2;
+                }
                 return (orient >= 1 && orient <= 8) ? int(orient) : 1;
             }
             return 1;
@@ -1179,7 +1189,8 @@ static int jpeg_exif_orientation_fast(const uint8_t* data, size_t n) {
         if (marker == 0xE1 && seg_len >= 16) {
             size_t seg_start = pos + 2;
             if (std::memcmp(data + seg_start, "Exif\0\0", 6) == 0) {
-                return parse_exif_orientation_fast(data, seg_start, pos + seg_len);
+                int orient = parse_exif_orientation_fast(data, seg_start, pos + seg_len);
+                if (orient != 1) return orient;
             }
         }
         pos += seg_len;
@@ -1268,6 +1279,29 @@ int decode_jpeg_one(
     );
 }
 
+static bool validate_batch_geometry(int count, int out_h, int out_w, size_t out_stride) {
+    if (count <= 0) return true;
+    if (out_h <= 0 || out_w <= 0 || out_h > 65535 || out_w > 65535 ||
+        static_cast<uint64_t>(out_h) * static_cast<uint64_t>(out_w) > kMaxImagePixels) {
+        return false;
+    }
+    const size_t h = static_cast<size_t>(out_h);
+    const size_t w = static_cast<size_t>(out_w);
+    if (h > SIZE_MAX / w || h * w > SIZE_MAX / 3) {
+        return false;
+    }
+    const size_t frame_bytes = h * w * 3;
+    if (count > 1) {
+        if (out_stride < frame_bytes) {
+            return false;
+        }
+        if (static_cast<size_t>(count - 1) > (SIZE_MAX - frame_bytes) / out_stride) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Batch decode `count` JPEGs directly into contiguous output slices `out_base + i * out_stride`
 // in a single GIL-free FFI transition. Returns 0 if every image succeeded natively, or the
 // number of items requiring fallback/error inspection (per-item status written to `rc_out`,
@@ -1292,6 +1326,9 @@ int decode_jpeg_batch(
 ) {
     if (!g_api_ready.load(std::memory_order_acquire) || count < 0 ||
         (count > 0 && (!jpeg_ptrs || !jpeg_lens || !out_base || !seeds || !rc_out))) {
+        return -1;
+    }
+    if (!validate_batch_geometry(count, out_h, out_w, out_stride)) {
         return -1;
     }
     int non_zero = 0;
@@ -1490,17 +1527,8 @@ int decode_jpeg_batch_mt(
         (count > 0 && (!jpeg_ptrs || !jpeg_lens || !out_base || !seeds || !rc_out))) {
         return -1;
     }
-    if (count > 0) {
-        if (out_h <= 0 || out_w <= 0 || out_h > 65535 || out_w > 65535 ||
-            static_cast<uint64_t>(out_h) * static_cast<uint64_t>(out_w) > kMaxImagePixels) {
-            return -1;
-        }
-        const size_t h = static_cast<size_t>(out_h);
-        const size_t w = static_cast<size_t>(out_w);
-        if (count > 1 &&
-            (h > SIZE_MAX / w || h * w > SIZE_MAX / 3 || out_stride < h * w * 3)) {
-            return -1;
-        }
+    if (!validate_batch_geometry(count, out_h, out_w, out_stride)) {
+        return -1;
     }
     if (num_threads <= 1 || count <= 4) {
         return decode_jpeg_batch(

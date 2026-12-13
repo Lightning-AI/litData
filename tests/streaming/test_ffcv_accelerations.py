@@ -2271,5 +2271,72 @@ def test_nested_loads_depth_bool_and_exif_fill_bytes_and_batch_sample_count() ->
     assert _infer_batch_sample_count({"x": torch.zeros(3, 4)}, 8) == 3
     assert _infer_batch_sample_count(torch.tensor(42), 8) == 1
     assert _infer_batch_sample_count({"scalar": torch.tensor(42)}, 8) == 8
+    assert _infer_batch_sample_count({"nested": {"x": torch.zeros(3, 4)}}, 8) == 3
+    assert _infer_batch_sample_count([["a", "b", "c"], torch.zeros(3)], 8) == 3
     assert _infer_batch_sample_count([torch.zeros(5, 2), torch.zeros(5)], 8) == 5
     assert _infer_batch_sample_count((torch.zeros(0, 2),), 8) == 0
+
+
+def test_jpeg_pixel_limit_not_bypassed_multi_app1_exif_and_extreme_crop_ratio() -> None:
+    """Pixel-limit errors must not bypass into torchvision; multi-APP1 EXIF & extreme ratios are safe."""
+    import struct
+
+    from litdata.streaming.decoders import (
+        _compute_crop_box_py,
+        _ImagePixelLimitError,
+        _jpeg_exif_orientation,
+    )
+    from litdata.streaming.serializers import _decode_image_tensor, _jpeg_has_exif_app1, _try_default_jpeg_decode
+
+    # Empty buffer to _decode_image_tensor must raise ValueError, not IndexError.
+    with pytest.raises(ValueError, match="[Ee]mpty"):
+        _decode_image_tensor(b"")
+
+    # EOI before any EXIF must return False cleanly.
+    assert _jpeg_has_exif_app1(b"\xff\xd8\xff\xd9") is False
+
+    # Multi-APP1 EXIF: first APP1 Exif has no orientation tag, second APP1 Exif has orientation=6 (BYTE type).
+    def _make_exif_app1(tag_entries: bytes) -> bytes:
+        tiff = (
+            b"MM"
+            + struct.pack(">HI", 42, 8)
+            + struct.pack(">H", len(tag_entries) // 12)
+            + tag_entries
+            + b"\x00\x00\x00\x00"
+        )
+        payload = b"Exif\x00\x00" + tiff
+        return b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
+
+    app1_no_orient = _make_exif_app1(struct.pack(">HHII", 0x0100, 4, 1, 64))
+    app1_byte_orient6 = _make_exif_app1(struct.pack(">HHI", 0x0112, 1, 1) + bytes([6, 0, 0, 0]))
+    jpeg_multi_app1 = b"\xff\xd8" + app1_no_orient + app1_byte_orient6 + b"\xff\xda"
+    assert _jpeg_exif_orientation(jpeg_multi_app1) == 6
+
+    # Extreme aspect ratio in _compute_crop_box_py must not raise OverflowError.
+    cx, cy, cw, ch = _compute_crop_box_py(64, 64, "rrc", (0.5, 1.0), (1e-300, 1e300), 0.875, None, 12345)
+    assert 0 <= cx < 64
+    assert 0 <= cy < 64
+    assert 1 <= cw <= 64
+    assert 1 <= ch <= 64
+
+    # Decompression bomb (real JPEG with SOF0 patched to 10000 x 10000 = 100M > 90M pixel limit)
+    # must raise _ImagePixelLimitError directly out of _try_default_jpeg_decode rather than falling
+    # back to unguarded torchvision.
+    import io
+
+    from PIL import Image as PILImage
+
+    from litdata.streaming.decoders import _get_default_jpeg_decoder
+
+    buf = io.BytesIO()
+    PILImage.new("RGB", (8, 8)).save(buf, format="JPEG")
+    bomb_raw = bytearray(buf.getvalue())
+    sof0_idx = bomb_raw.index(b"\xff\xc0")
+    bomb_raw[sof0_idx + 5 : sof0_idx + 9] = struct.pack(">HH", 10000, 10000)
+    bomb_jpeg = bytes(bomb_raw)
+    if _get_default_jpeg_decoder().is_native_available:
+        with pytest.raises(_ImagePixelLimitError):
+            _try_default_jpeg_decode(bomb_jpeg)
+    else:
+        with pytest.raises(_ImagePixelLimitError):
+            _get_default_jpeg_decoder()(bomb_jpeg)

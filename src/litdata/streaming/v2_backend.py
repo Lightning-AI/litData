@@ -352,7 +352,9 @@ class V2DatasetBackend(DatasetBackend):
         try:
             if self._has_custom_getitem():
                 chunk_idx, global_idx = self._worker_iter.next_chunked_index()
-                return self._ds[ChunkedIndex(index=global_idx, chunk_index=chunk_idx)]
+                item = self._ds[ChunkedIndex(index=global_idx, chunk_index=chunk_idx)]
+                self._delegate._rows_yielded += 1
+                return item
             return self._worker_iter.__next__()
         except StopIteration:
             self._ds.current_epoch += 1
@@ -397,6 +399,8 @@ class V2DatasetBackend(DatasetBackend):
             n_written = self._worker_iter.next_batch_into(slot, batch_size, drop_last)
             if n_written > 0:
                 self._delegate._rows_yielded += n_written
+            elif n_written <= -2:
+                self._delegate._rows_yielded += -2 - n_written
             return n_written
         except StopIteration:
             self._ds.current_epoch += 1
@@ -502,6 +506,10 @@ class V2DatasetBackend(DatasetBackend):
             or state.get("resume_mode") == "elastic"
         ):
             ds._state_dict = state
+            self._delegate._resume_skip = 0
+        else:
+            ds._state_dict = None
+            ds._elastic_drop_first = None
             self._delegate._resume_skip = 0
 
     def reset(self) -> None:

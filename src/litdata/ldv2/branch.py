@@ -991,6 +991,7 @@ class Branch:
                 columnar_batches=eff_columnar,
                 nullable_cols=nullable_base_cols,
                 default_values=default_base_vals or None,
+                existing_col_schemas=base_schema_by_name,
             )
             if not dir_entries:
                 return base_snap

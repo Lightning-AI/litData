@@ -43,7 +43,7 @@ use crate::ldv2::format::{
     TYPE_ARROW_PASSTHROUGH, TYPE_BINARY, TYPE_BLOB_REF, TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST,
     TYPE_TEMPORAL_ARRAY, TYPE_UTF8, TYPE_VAR_TENSOR, TYPE_VIDEO_SEGMENT, VIDEO_SEGMENT_ROW_SIZE,
 };
-use crate::ldv2::ldv2_rayon_pool;
+use crate::ldv2::install_or_run_in_ldv2_pool;
 
 /// Payload data for a single column in a chunk.
 #[derive(Clone, Debug)]
@@ -1061,6 +1061,14 @@ pub fn write_chunk_to_vec(
             let encode_one = |&(fid, frow, rc): &(u32, u32, u32)| -> Ldv2Result<EncodedFrame> {
                 let slice =
                     &packed[(frow as usize) * row_stride..((frow + rc) as usize) * row_stride];
+                if slice.len() > DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize {
+                    return Err(Ldv2Error::InvalidArgument(format!(
+                        "group {} frame {} uncompressed size {} exceeds 64 MiB wire cap",
+                        gid_u32,
+                        fid,
+                        slice.len()
+                    )));
+                }
                 let (fc, fp, mut stored) =
                     compress_frame(group_codec_id, group_codec_param, None, slice)?;
                 let slice_u32 = u32::try_from(slice.len())
@@ -1094,7 +1102,7 @@ pub fn write_chunk_to_vec(
             };
             let encoded_frames: Vec<EncodedFrame> =
                 if frame_specs.len() >= 2 && total_uncomp >= 64 * 1024 {
-                    ldv2_rayon_pool().install(|| {
+                    install_or_run_in_ldv2_pool(|| {
                         frame_specs
                             .par_iter()
                             .map(encode_one)
@@ -1402,7 +1410,7 @@ pub fn write_chunk_to_vec(
                         })?;
                         let mut encoded = vec![0u8; total_packed];
                         if total_packed >= 256 * 1024 && n_rows >= 4 {
-                            ldv2_rayon_pool().install(|| {
+                            install_or_run_in_ldv2_pool(|| {
                                 encoded
                                     .par_chunks_exact_mut(packed_row)
                                     .enumerate()
@@ -1565,7 +1573,7 @@ pub fn write_chunk_to_vec(
 
             let encoded_frames: Vec<EncodedFrame> =
                 if raw_frames.len() >= 2 && total_raw_bytes >= 64 * 1024 {
-                    ldv2_rayon_pool().install(|| {
+                    install_or_run_in_ldv2_pool(|| {
                         raw_frames
                             .par_iter()
                             .enumerate()
@@ -1896,7 +1904,7 @@ pub fn write_chunk_to_file(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
+    if let Err(e) = crate::ldv2::cache::atomic_rename_replace(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
@@ -2145,19 +2153,20 @@ fn effective_frame_bytes(opts: &ChunkWriteOptions, encrypted: bool, codec_id: u8
 }
 
 fn compute_fixed_rows_per_frame(max_rows: u32, max_bytes: usize, row_stride: usize) -> u32 {
+    let max_rows = max_rows.max(1);
     let by_bytes = max_bytes
         .checked_div(row_stride)
         .map_or(max_rows, |q| q.max(1).min(u32::MAX as usize) as u32);
     // Avoid fragmenting narrow fixed-width scalar columns (e.g. 4-byte f32/i32) into tiny
-    // 4 KiB compressed frames under the default 1024-row cap, while honoring explicit small
-    // `max_frame_rows < 1024` overrides verbatim.
-    let target_rows = if max_rows >= 1024 && row_stride > 0 && row_stride < 64 {
+    // 4 KiB compressed frames under the default 1024-row cap, while honoring explicit
+    // `max_frame_rows` overrides verbatim.
+    let target_rows = if max_rows == 1024 && row_stride > 0 && row_stride < 64 {
         let min_rows_for_64k = ((64 * 1024) / row_stride).min(u32::MAX as usize) as u32;
         max_rows.max(min_rows_for_64k)
     } else {
-        max_rows.max(1)
+        max_rows
     };
-    target_rows.min(by_bytes)
+    target_rows.min(by_bytes).max(1)
 }
 
 struct EncodedFrame {
@@ -2438,4 +2447,17 @@ fn encode_list_frame(
     pad_to(&mut buf, 8);
     buf.extend_from_slice(&data[lo * elem_w..hi * elem_w]);
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_fixed_rows_per_frame_clamps_zero_and_respects_custom_max() {
+        assert_eq!(compute_fixed_rows_per_frame(0, 1024, 8), 1);
+        assert_eq!(compute_fixed_rows_per_frame(16, 1024, 8), 16);
+        assert_eq!(compute_fixed_rows_per_frame(1024, 65536, 8), 8192);
+        assert_eq!(compute_fixed_rows_per_frame(1024, 64, 1_000_000_000), 1);
+    }
 }
