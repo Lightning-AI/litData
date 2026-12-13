@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import os
 import threading
 from collections import deque
@@ -88,12 +89,15 @@ class Snapshot:
         state = self.__dict__.copy()
         state["_cache_lock"] = None
         state["_cache_pid"] = None
+        state["_deletion_native_cache"] = {}
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._cache_lock = threading.Lock()
         self._cache_pid = os.getpid()
+        if not hasattr(self, "_deletion_native_cache") or self._deletion_native_cache is None:
+            self._deletion_native_cache = {}
 
     def _lock(self) -> threading.Lock:
         pid = os.getpid()
@@ -207,12 +211,23 @@ class Snapshot:
         """Return metadata for a named selection view (`rows`, `has_weights`, `total_weight`, `description`)."""
         v = self._view_entry(name)
         w_prefix = v.get("view_page_weight_prefix") or []
+        has_weights = bool(v.get("has_weights", False))
+        if not has_weights:
+            for p_idx, vh in enumerate(v.get("view_page_hashes") or []):
+                if _uuid_list_to_hex(vh) == _ZERO_HASH_HEX:
+                    continue
+                entries = self._load_base_page(p_idx)
+                base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
+                vc_map = self._load_view_page(v, p_idx, base_rows)
+                if any(vc.get("weights") is not None for vc in vc_map.values()):
+                    has_weights = True
+                break
         return {
             "name": str(v["view_name"]),
             "rows": int(v["total_selected_rows"]),
-            "has_weights": bool(v.get("has_weights", False)),
+            "has_weights": has_weights,
             "total_weight": float(w_prefix[-1]) if w_prefix else float(v["total_selected_rows"]),
-            "description": str(v.get("description", "")),
+            "description": str(v.get("predicate_desc") or v.get("description") or ""),
         }
 
     def view_rows(self, name: str) -> int:
@@ -1042,7 +1057,7 @@ class Snapshot:
                         chunk_nrows = int(base_entry["num_rows"])
                         # Coalesce dense/full-scan sparse merges: fetching `row_indices=None` (1 contiguous
                         # column range GET) and scatter-overwriting patched rows is dramatically faster than
-                        # passing 99,999 individual indices into sparse range planning (Wave 2E H7).
+                        # passing 99,999 individual indices into sparse range planning.
                         use_full_base_fetch = local_row_indices is None or (len(base_row_req) * 4 >= chunk_nrows)
                         if use_full_base_fetch:
                             fb_raw_cols = self._read_remote_entry_columns(
@@ -1213,11 +1228,18 @@ class Snapshot:
             raise ValueError(f"orient must be 'columns' or 'rows', got {orient!r}")
 
         col_names = list(columns) if columns is not None else self.columns
+        if columns is not None:
+            active_names = self._active_columns_by_name()
+            missing_cols = [c for c in col_names if c not in active_names]
+            if missing_cols:
+                raise KeyError(f"Column(s) {missing_cols!r} not found in snapshot {self.id!r}")
         total_len = int(self._view_entry(view)["total_selected_rows"]) if view is not None else self.total_rows
 
         single_scalar = isinstance(indices, (int, np.integer)) and not isinstance(indices, bool)
-        if isinstance(indices, (int, np.integer)) and not isinstance(indices, bool):
-            raw_i = int(indices)
+        if isinstance(indices, bool):
+            raise TypeError(f"Row index must be an integer, got {type(indices).__name__}")
+        if single_scalar:
+            raw_i = int(indices)  # type: ignore[arg-type]
             idx_val = raw_i + total_len if raw_i < 0 else raw_i
             if idx_val < 0 or idx_val >= total_len:
                 raise IndexError(f"Row index {raw_i} out of range [0, {total_len})")
@@ -1228,6 +1250,8 @@ class Snapshot:
         else:
             idx_list = []
             for raw_i in indices:  # type: ignore[union-attr]
+                if isinstance(raw_i, bool) or not isinstance(raw_i, (int, np.integer)):
+                    raise TypeError(f"Row index must be an integer, got {type(raw_i).__name__}")
                 iv = int(raw_i)
                 if iv < 0:
                     iv += total_len
@@ -1598,8 +1622,10 @@ class Snapshot:
                 if pc not in read_cols:
                     read_cols.append(pc)
         elif where is not None and columns is not None:
-            # Callable receives the requested batch dict; keep col_names as read_cols.
-            pass
+            # Callable `where(batch)` may reference columns outside projected `columns=`.
+            for c_all in self.columns:
+                if c_all not in read_cols:
+                    read_cols.append(c_all)
 
         num_pages = len(self._root["base_pages"]["page_hashes"])
         v_entry = self._view_entry(view) if view is not None else None
@@ -1647,7 +1673,14 @@ class Snapshot:
             )
 
         def _iter_chunk_tasks() -> Iterator[
-            tuple[int, int, dict[str, Any], list[int] | None, dict[tuple[int, int], list[dict[str, Any] | None]]]
+            tuple[
+                int,
+                int,
+                dict[str, Any],
+                list[int] | None,
+                np.ndarray | None,
+                dict[tuple[int, int], list[dict[str, Any] | None]],
+            ]
         ]:
             for p_idx in range(num_pages):
                 if v_entry is not None and _uuid_list_to_hex(v_entry["view_page_hashes"][p_idx]) == _ZERO_HASH_HEX:
@@ -1663,6 +1696,8 @@ class Snapshot:
                     dv_page = self._load_deletion_page_native(p_idx, base_rows)
                 sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
                 self._prewarm_sidecar_pages(read_cols, (p_idx,), sidecar_cache)
+                # Copy prewarmed sidecar_cache per task so ThreadPoolExecutor workers never share a mutable dict.
+                frozen_sc = dict(sidecar_cache)
                 for slot_idx, ent in enumerate(entries):
                     if (
                         pred_is_expr
@@ -1691,7 +1726,11 @@ class Snapshot:
                         surviving = [int(r) for r in vc["rows"]]
                         if not surviving:
                             continue
-                        yield (p_idx, slot_idx, ent, surviving, sidecar_cache)
+                        nrows_v = int(ent["num_rows"])
+                        if nrows_v > 0 and len(surviving) > nrows_v // 4:
+                            yield (p_idx, slot_idx, ent, None, np.asarray(surviving, dtype=np.intp), dict(frozen_sc))
+                        else:
+                            yield (p_idx, slot_idx, ent, surviving, None, dict(frozen_sc))
                     else:
                         nrows = int(ent["num_rows"])
                         if nrows == 0:
@@ -1702,9 +1741,46 @@ class Snapshot:
                                 surv_arr = np.frombuffer(surv_buf, dtype=np.uint32)
                                 if surv_arr.size == 0:
                                     continue
-                                yield (p_idx, slot_idx, ent, surv_arr.tolist(), sidecar_cache)
+                                if surv_arr.size > nrows // 4:
+                                    # Dense survival (>25%): full chunk read + NumPy slice beats random gather.
+                                    yield (
+                                        p_idx,
+                                        slot_idx,
+                                        ent,
+                                        None,
+                                        surv_arr.astype(np.intp, copy=True),
+                                        dict(frozen_sc),
+                                    )
+                                else:
+                                    yield (p_idx, slot_idx, ent, surv_arr.tolist(), None, dict(frozen_sc))
                                 continue
-                        yield (p_idx, slot_idx, ent, None, sidecar_cache)
+                        yield (p_idx, slot_idx, ent, None, None, dict(frozen_sc))
+
+        def _read_and_slice_chunk(
+            p_idx: int,
+            slot_idx: int,
+            ent: dict[str, Any],
+            local_rows: list[int] | None,
+            post_slice: np.ndarray | None,
+            sc_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+        ) -> dict[str, Any]:
+            b = self._read_chunk_columns(
+                p_idx,
+                slot_idx,
+                ent,
+                read_cols,
+                local_row_indices=local_rows,
+                sidecar_page_cache=sc_cache,
+            )
+            if post_slice is not None:
+                sliced: dict[str, Any] = {}
+                for c, vals in b.items():
+                    if isinstance(vals, np.ndarray):
+                        sliced[c] = vals[post_slice]
+                    else:
+                        sliced[c] = [vals[int(i)] for i in post_slice]
+                return sliced
+            return b
 
         def _filter_chunk(batch: dict[str, Any]) -> dict[str, Any] | None:
             if where is None:
@@ -1731,15 +1807,8 @@ class Snapshot:
 
         def _raw_batches() -> Iterator[dict[str, Any]]:
             if prefetch_workers <= 1 or self.total_chunks <= 1:
-                for p_idx, slot_idx, ent, local_rows, sidecar_cache in _iter_chunk_tasks():
-                    b = self._read_chunk_columns(
-                        p_idx,
-                        slot_idx,
-                        ent,
-                        read_cols,
-                        local_row_indices=local_rows,
-                        sidecar_page_cache=sidecar_cache,
-                    )
+                for p_idx, slot_idx, ent, local_rows, post_slice, sidecar_cache in _iter_chunk_tasks():
+                    b = _read_and_slice_chunk(p_idx, slot_idx, ent, local_rows, post_slice, sidecar_cache)
                     fb = _filter_chunk(b)
                     if fb is not None:
                         yield fb
@@ -1753,16 +1822,16 @@ class Snapshot:
             # full concurrency (1 -> 4 -> 16 -> workers) to saturate cloud bandwidth on full scans.
             window = 1 if not store.is_local() else min(4, workers)
             try:
-                for p_idx, slot_idx, ent, local_rows, sidecar_cache in _iter_chunk_tasks():
+                for p_idx, slot_idx, ent, local_rows, post_slice, sidecar_cache in _iter_chunk_tasks():
                     inflight.append(
                         pool.submit(
-                            self._read_chunk_columns,
+                            _read_and_slice_chunk,
                             p_idx,
                             slot_idx,
                             ent,
-                            read_cols,
-                            local_row_indices=local_rows,
-                            sidecar_page_cache=sidecar_cache,
+                            local_rows,
+                            post_slice,
+                            sidecar_cache,
                         )
                     )
                     if len(inflight) >= window:
@@ -1796,7 +1865,13 @@ class Snapshot:
                     pass
             flat: list[Any] = []
             for p in parts:
-                flat.extend(p.tolist() if isinstance(p, np.ndarray) else p)
+                if isinstance(p, np.ndarray):
+                    if p.ndim > 1:
+                        flat.extend(p[i] for i in range(len(p)))
+                    else:
+                        flat.extend(p.tolist())
+                else:
+                    flat.extend(p)
             return flat
 
         for b in _raw_batches():
@@ -1925,18 +2000,48 @@ class Snapshot:
                         stride *= d
                     return pa.list_(et, stride)
                 return None
+            if tid == TYPE_VAR_TENSOR:
+                ed = int(c_meta.get("elem_dtype_id", 0))
+                et = _pa_type_for_elem(ed)
+                shape = [int(d) for d in (c_meta.get("shape") or [])]
+                depth = max(1, len(shape))
+                if et is not None:
+                    t: Any = et
+                    for _ in range(depth):
+                        t = pa.list_(t)
+                    return t
+                return None
+            if tid == TYPE_LIST:
+                ed = int(c_meta.get("elem_dtype_id", 0))
+                et = _pa_type_for_elem(ed)
+                depth = max(1, int(c_meta.get("list_depth", 1) or 1))
+                if et is not None:
+                    t = et
+                    for _ in range(depth):
+                        t = pa.list_(t)
+                    return t
+                return None
             return _pa_type_for_elem(tid)
 
         def _col_val_to_arrow(val: Any, c_meta: dict[str, Any]) -> Any:
             tid = int(c_meta["logical_type_id"])
             pt = _pa_type_for_col(c_meta)
+            if tid == TYPE_VAR_TENSOR:
+                # Never emit FixedSizeListArray for VarTensor (even on 1-row/uniform chunks);
+                # convert 1-D and N-D arrays to nested variable-length Arrow lists!
+                elems = [None if x is None else (x.tolist() if isinstance(x, np.ndarray) else x) for x in val]
+                if pt is not None:
+                    return pa.array(elems, type=pt)
+                return pa.array(elems)
             if tid == TYPE_FIXED_TENSOR:
                 shape = [int(d) for d in (c_meta.get("shape") or [])]
                 stride = 1
                 for d in shape:
                     stride *= d
                 if isinstance(val, np.ndarray) and val.ndim > 1 and val.dtype != object:
-                    flat = pa.array(val.reshape(-1))
+                    ed = int(c_meta.get("elem_dtype_id", 0))
+                    et = _pa_type_for_elem(ed)
+                    flat = pa.array(val.reshape(-1), type=et) if et is not None else pa.array(val.reshape(-1))
                     return pa.FixedSizeListArray.from_arrays(flat, int(np.prod(val.shape[1:])))
                 # Nullable FixedTensor (list of ndarrays / None, or object array): build FixedSizeListArray with mask!
                 elems = list(val)
@@ -1961,6 +2066,8 @@ class Snapshot:
             if isinstance(val, np.ndarray) and val.ndim > 1 and val.dtype != object:
                 flat = pa.array(val.reshape(-1))
                 return pa.FixedSizeListArray.from_arrays(flat, int(np.prod(val.shape[1:])))
+            if isinstance(val, list) and pt is not None and all(x is None for x in val):
+                return pa.nulls(len(val), type=pt)
             if pt is not None:
                 try:
                     return pa.array(val, type=pt)
@@ -1969,15 +2076,23 @@ class Snapshot:
             return pa.array(val)
 
         def _raw_col_to_arrow(raw_col: dict[str, Any], c_meta: dict[str, Any]) -> Any:
+            target_tid = int(c_meta["logical_type_id"])
             if raw_col.get("kind") == "varlen_buf":
                 n = int(raw_col["num_rows"])
-                dt = pa.large_string() if raw_col.get("is_utf8") else pa.large_binary()
-                v_raw = raw_col.get("validity_bitmap")
-                v_buf = pa.py_buffer(v_raw) if v_raw is not None else None
-                o_buf = pa.py_buffer(raw_col["offsets_buf"])
-                d_buf = pa.py_buffer(raw_col["data_buf"])
-                return pa.Array.from_buffers(dt, n, [v_buf, o_buf, d_buf], null_count=int(raw_col.get("null_count", 0)))
-            target_tid = int(c_meta["logical_type_id"])
+                if target_tid in (TYPE_UTF8, TYPE_BINARY):
+                    dt = pa.large_string() if target_tid == TYPE_UTF8 else pa.large_binary()
+                    v_raw = raw_col.get("validity_bitmap")
+                    v_buf = pa.py_buffer(v_raw) if v_raw is not None else None
+                    o_buf = pa.py_buffer(raw_col["offsets_buf"])
+                    d_buf = pa.py_buffer(raw_col["data_buf"])
+                    return pa.Array.from_buffers(
+                        dt, n, [v_buf, o_buf, d_buf], null_count=int(raw_col.get("null_count", 0))
+                    )
+                # All-null placeholder chunk packed as empty varlen -> emit typed Arrow nulls matching schema!
+                pt = _pa_type_for_col(c_meta)
+                if pt is not None:
+                    return pa.nulls(n, type=pt)
+                return _col_val_to_arrow([None] * n, c_meta)
             target_ed = int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
             val = decode_rust_column(raw_col, target_tid, target_ed)
             return _col_val_to_arrow(val, c_meta)
@@ -2079,7 +2194,10 @@ class Snapshot:
         """Materialize the snapshot (or a filtered/projected slice) as a ``polars.DataFrame``."""
         import polars as pl
 
-        return pl.from_arrow(self.to_arrow(columns=columns, view=view, where=where, prefetch=prefetch))
+        try:
+            return pl.from_arrow(self.to_arrow(columns=columns, view=view, where=where, prefetch=prefetch))
+        except ImportError:
+            return pl.DataFrame(self.to_dict(columns=columns, view=view, where=where, prefetch=prefetch))
 
     def stats(self, *, columns: list[str] | None = None) -> dict[str, dict[str, Any]]:
         """O(page-metadata) per-column min/max/null statistics from LDV2 directory ZoneMaps (zero chunk reads)."""
@@ -2104,18 +2222,27 @@ class Snapshot:
             res = res_map.get(lcid, {})
             lid = int(res.get("layer_id", 0))
             flid = int(res.get("file_local_column_id", lcid))
+            has_fb = (int(res.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0
+            fb_lid = int(res.get("fallback_layer_id", 0))
+            fb_flid = int(res.get("fallback_file_local_column_id", flid))
+            has_def = (int(c_meta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0
             col_schema = schema[cname]
 
             min_val: Any = None
             max_val: Any = None
             has_nulls = False
             saw_sparse = False
+            saw_missing_zm = False
 
             for p_idx in range(num_pages):
                 entries = base_pages[p_idx]
                 sc_slots = sc_cache.get((lid, p_idx), []) if lid > 0 else []
                 for slot_idx, ent in enumerate(entries):
+                    nrows = int(ent.get("num_rows", 0))
+                    if nrows == 0:
+                        continue
                     zm_list: list[dict[str, Any]] | None = None
+                    target_flid = flid
                     if lid == 0:
                         zm_list = ent.get("zone_maps") or []
                     elif slot_idx < len(sc_slots) and sc_slots[slot_idx] is not None:
@@ -2125,11 +2252,33 @@ class Snapshot:
                             saw_sparse = True
                             continue
                         zm_list = slot.get("zone_maps") or []
-                    else:
+                    elif has_fb and fb_lid == 0:
+                        # Fallback to base layer ZoneMap!
+                        zm_list = ent.get("zone_maps") or []
+                        target_flid = fb_flid
+                    elif has_def:
+                        # Missing sidecar slot with schema default -> fold default scalar into min/max!
+                        dv = decode_default_value_bytes(c_meta, 1)[0]
+                        if isinstance(dv, np.generic):
+                            dv = dv.item()
+                        if dv is None:
+                            has_nulls = True
+                        elif isinstance(dv, (int, float, bool)) and not (isinstance(dv, float) and math.isnan(dv)):
+                            if min_val is None or dv < min_val:
+                                min_val = dv
+                            if max_val is None or dv > max_val:
+                                max_val = dv
                         continue
+                    else:
+                        # Non-overlay sidecar missing slot without default -> rows read as None!
+                        has_nulls = True
+                        continue
+
+                    found_zm = False
                     for zm in zm_list:
-                        if int(zm.get("column_id", -1)) != flid:
+                        if int(zm.get("column_id", -1)) != target_flid:
                             continue
+                        found_zm = True
                         zflags = int(zm.get("flags", 0))
                         if bool(zm.get("has_nulls", False)) or (zflags & 3) != 0:
                             has_nulls = True
@@ -2142,11 +2291,25 @@ class Snapshot:
                         if min_b and max_b:
                             lo = _decode_zone_scalar(phys_tid, min_b)
                             hi = _decode_zone_scalar(phys_tid, max_b)
-                            if lo is not None and (min_val is None or lo < min_val):
+                            if (
+                                lo is not None
+                                and not (isinstance(lo, float) and math.isnan(lo))
+                                and (min_val is None or lo < min_val)
+                            ):
                                 min_val = lo
-                            if hi is not None and (max_val is None or hi > max_val):
+                            if (
+                                hi is not None
+                                and not (isinstance(hi, float) and math.isnan(hi))
+                                and (max_val is None or hi > max_val)
+                            ):
                                 max_val = hi
                         break
+                    if not found_zm:
+                        saw_missing_zm = True
+
+            # Conservative null-presence bound when sparse overlays or non-ZoneMapped types (varlen/list/tensor) exist.
+            if (saw_sparse or saw_missing_zm) and col_schema.nullable:
+                has_nulls = True
 
             out[cname] = {
                 "dtype": col_schema.dtype,
@@ -2221,12 +2384,14 @@ class Snapshot:
 
             dec = FusedJPEGDecoder(
                 output_size=image_size,
-                mode=image_mode,
+                mode=image_mode or "full",
                 layout=image_layout or "CHW",
             )
             if eff_serializers is None:
                 eff_serializers = {}
-            eff_serializers.setdefault("jpeg", dec)
+            if "jpeg" not in eff_serializers and "jpg" not in eff_serializers:
+                eff_serializers["jpeg"] = dec
+            eff_serializers.setdefault("image", dec)
 
         from litdata.ldv2.stream import _build_ldv2_streaming_dataset_cls
 
@@ -2278,12 +2443,14 @@ class Snapshot:
 
             dec = FusedJPEGDecoder(
                 output_size=image_size,
-                mode=image_mode,
+                mode=image_mode or "full",
                 layout=image_layout or "CHW",
             )
             if eff_serializers is None:
                 eff_serializers = {}
-            eff_serializers.setdefault("jpeg", dec)
+            if "jpeg" not in eff_serializers and "jpg" not in eff_serializers:
+                eff_serializers["jpeg"] = dec
+            eff_serializers.setdefault("image", dec)
 
         ds = StreamingDataset(
             self,

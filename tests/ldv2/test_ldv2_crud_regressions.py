@@ -1,6 +1,6 @@
 # Copyright The Lightning AI team.
 # Licensed under the Apache License, Version 2.0 (the "License");
-"""End-to-end regression tests for Wave 2 Rust + Python audit fixes."""
+"""End-to-end regression tests for LDV2 CRUD, widening, encryption, and verification invariants."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from litdata.ldv2.types import (
 
 
 def test_fixed_tensor_to_var_tensor_widening_compact_with_dv(tmp_path: Path) -> None:
-    """Wave 2A #1: FIXED_TENSOR -> VAR_TENSOR widening must emit element offsets (no panic/crash)."""
+    """FIXED_TENSOR -> VAR_TENSOR widening must emit element offsets (no panic/crash)."""
     repo = DatasetRepo(str(tmp_path))
     recs0 = [{"id": i, "t": np.full((2, 3), float(i), dtype=np.float32)} for i in range(4)]
     recs1 = [{"id": i + 4, "t": np.full((2, 2), float(i + 4), dtype=np.float32)} for i in range(4)]
@@ -45,7 +45,7 @@ def test_fixed_tensor_to_var_tensor_widening_compact_with_dv(tmp_path: Path) -> 
 
 
 def test_var_tensor_dtype_widening_compact_with_dv(tmp_path: Path) -> None:
-    """Wave 2A #2: VAR_TENSOR f32 -> f64 widening must preserve element row_offsets."""
+    """VAR_TENSOR f32 -> f64 widening must preserve element row_offsets."""
     repo = DatasetRepo(str(tmp_path))
     recs = [
         {"id": 0, "t": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
@@ -66,7 +66,7 @@ def test_var_tensor_dtype_widening_compact_with_dv(tmp_path: Path) -> None:
 
 
 def test_list_all_null_and_empty_list_widening_compact(tmp_path: Path) -> None:
-    """Wave 2A #3 & #4: all-null list[str] and empty-list [] placeholder chunks must compact cleanly."""
+    """all-null list[str] and empty-list [] placeholder chunks must compact cleanly."""
     # Case A: all-null chunk + list[str] chunk
     repo_a = DatasetRepo(str(tmp_path / "all_null_list_str"))
     recs_a = [{"id": i, "tags": None} for i in range(4)] + [{"id": i + 4, "tags": ["a", "bb"]} for i in range(4)]
@@ -96,7 +96,7 @@ def test_list_all_null_and_empty_list_widening_compact(tmp_path: Path) -> None:
 
 
 def test_f16_bf16_single_rounding_and_overflow_guards(tmp_path: Path) -> None:
-    """Wave 2A #5 & #6: f64->f16/bf16 single rounding and BF16 overflow threshold."""
+    """f64->f16/bf16 single rounding and BF16 overflow threshold."""
     # F16 double-rounding boundary: 0x3c01 = 1.0009765625; v_mid rounds DOWN to 0x3c01 in single rounding.
     v_mid = 1.00146484375 - 1e-12
     assert not rs.ldv2_zone_map_can_prune(
@@ -131,7 +131,7 @@ def test_f16_bf16_single_rounding_and_overflow_guards(tmp_path: Path) -> None:
 
 
 def test_int_gt_2p53_vs_f64_exact_comparison_and_huge_int_zonemap(tmp_path: Path) -> None:
-    """Wave 2A #7: >2^53 int vs f64 comparisons must be exact and huge ints must not raise OverflowError."""
+    """>2^53 int vs f64 comparisons must be exact and huge ints must not raise OverflowError."""
     b_2p53 = struct.pack("<d", float(1 << 53))
     assert not rs.ldv2_zone_map_can_prune(TYPE_F64, 0, b_2p53, b_2p53, "<", (1 << 53) + 1, False)
     assert not rs.ldv2_zone_map_can_prune(TYPE_F64, 0, b_2p53, b_2p53, "!=", (1 << 53) + 1, False)
@@ -149,7 +149,7 @@ def test_int_gt_2p53_vs_f64_exact_comparison_and_huge_int_zonemap(tmp_path: Path
 
 
 def test_sparse_over_sparse_widened_fixed_tensor_update(tmp_path: Path) -> None:
-    """Wave 2A #10: sparse-over-sparse overlay update after casting FIXED_TENSOR f32->f64."""
+    """sparse-over-sparse overlay update after casting FIXED_TENSOR f32->f64."""
     repo = DatasetRepo(str(tmp_path))
     recs = [{"id": i, "emb": np.full((4,), float(i), dtype=np.float32)} for i in range(20)]
     repo.optimize(None, recs, chunk_size=20)
@@ -164,7 +164,7 @@ def test_sparse_over_sparse_widened_fixed_tensor_update(tmp_path: Path) -> None:
 
 
 def test_narrow_float_upsert_key_collision_no_duplicates(tmp_path: Path) -> None:
-    """Wave 2A #13: distinct Python floats quantizing to the same float32 key must not create duplicate rows."""
+    """Distinct Python floats quantizing to the same float32 key must not create duplicate rows."""
     repo = DatasetRepo(str(tmp_path))
     recs = [{"k": np.float32(0.1), "v": 1}, {"k": np.float32(0.2), "v": 2}]
     repo.optimize(None, recs, chunk_size=2)
@@ -175,7 +175,7 @@ def test_narrow_float_upsert_key_collision_no_duplicates(tmp_path: Path) -> None
 
 
 def test_fixed_tensor_col_to_col_ieee754_equality(tmp_path: Path) -> None:
-    """Wave 2A #14: col('a') == col('b') on float tensors must follow IEEE-754 (+0==-0 True, NaN==NaN False)."""
+    """col('a') == col('b') on float tensors must follow IEEE-754 (+0==-0 True, NaN==NaN False)."""
     repo = DatasetRepo(str(tmp_path))
     recs = [
         {"id": 0, "a": np.array([0.0, 1.0], dtype=np.float32), "b": np.array([-0.0, 1.0], dtype=np.float32)},
@@ -187,7 +187,7 @@ def test_fixed_tensor_col_to_col_ieee754_equality(tmp_path: Path) -> None:
 
 
 def test_require_encryption_and_key_id_zero_rejected_before_io(tmp_path: Path) -> None:
-    """Wave 2B: key_id=0 and require_encryption without DEK/key_id must fail fast before writing."""
+    """key_id=0 and require_encryption without DEK/key_id must fail fast before writing."""
     dek = bytes(range(32))
     repo = DatasetRepo(str(tmp_path / "enc"), dek_map={1: dek}, default_key_id=1, require_encryption=True)
     with pytest.raises(ValueError, match="key_id"):
@@ -209,7 +209,7 @@ def test_require_encryption_and_key_id_zero_rejected_before_io(tmp_path: Path) -
 
 
 def test_bfloat16_raw_typed_tensor_update_and_read(tmp_path: Path) -> None:
-    """Wave 2D: RawTypedTensor (torch.bfloat16) updates and reads work end-to-end."""
+    """RawTypedTensor (torch.bfloat16) updates and reads work end-to-end."""
     repo = DatasetRepo(str(tmp_path))
     t0 = torch.tensor([1.0, 2.0, 3.0], dtype=torch.bfloat16)
     t1 = torch.tensor([4.0, 5.0, 6.0], dtype=torch.bfloat16)
@@ -223,7 +223,7 @@ def test_bfloat16_raw_typed_tensor_update_and_read(tmp_path: Path) -> None:
 
 
 def test_add_columns_dv_expansion_and_replace_pruning(tmp_path: Path) -> None:
-    """Wave 2D #7 & #14: add_columns DV expansion with object arrays and replace=True tombstoned layer cleanup."""
+    """add_columns DV expansion with object arrays and replace=True tombstoned layer cleanup."""
     repo = DatasetRepo(str(tmp_path))
     repo.optimize([{"id": i, "x": i} for i in range(6)], chunk_size=3)
     repo.delete(indices=[1, 4])
@@ -253,7 +253,7 @@ def test_add_columns_dv_expansion_and_replace_pruning(tmp_path: Path) -> None:
 
 
 def test_verify_deep_catches_corrupted_chunk_and_tampered_prefix(tmp_path: Path) -> None:
-    """Wave 2C/2D: verify(deep=True) validates LDSM prefixes, footer auth/BLAKE3, and sidecar provenance."""
+    """verify(deep=True) validates LDSM prefixes, footer auth/BLAKE3, and sidecar provenance."""
     repo = DatasetRepo(str(tmp_path))
     repo.optimize([{"id": i, "x": float(i)} for i in range(10)], chunk_size=5)
     repo.add_columns({"y": col("x") * 2.0}, layer="feats")
@@ -275,7 +275,7 @@ def test_verify_deep_catches_corrupted_chunk_and_tampered_prefix(tmp_path: Path)
 
 
 def test_append_honors_has_default_column(tmp_path: Path) -> None:
-    """Wave 2D #12: Branch.append honors COL_SCHEMA_FLAG_HAS_DEFAULT on omitted columns."""
+    """Branch.append honors COL_SCHEMA_FLAG_HAS_DEFAULT on omitted columns."""
     repo = DatasetRepo(str(tmp_path))
     repo.optimize([{"id": 0, "score": 10}, {"id": 1, "score": 20}], chunk_size=2)
     # Manually mark 'score' with HAS_DEFAULT = 77 via a snapshot root commit to exercise default backfill

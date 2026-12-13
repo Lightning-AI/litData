@@ -244,10 +244,14 @@ fn host_available_ram_bytes() -> Option<u64> {
         }
         None
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         let text = fs::read_to_string("/proc/meminfo").ok()?;
         parse_proc_meminfo_available(&text)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
     }
 }
 

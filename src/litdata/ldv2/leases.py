@@ -87,7 +87,7 @@ class ReaderLease:
         job_id: str | None = None,
         ttl_secs: float = DEFAULT_READER_LEASE_TTL_SECS,
         heartbeat_interval_secs: float = DEFAULT_READER_HB_INTERVAL_SECS,
-        zombie_margin_secs: float = DEFAULT_READER_ZOMBIE_MARGIN_SECS,
+        zombie_margin_secs: float | None = None,
         background_heartbeat: bool = False,
     ) -> None:
         self._store_factory = store if callable(store) else (lambda: store)
@@ -95,12 +95,18 @@ class ReaderLease:
         self.job_id = job_id or f"job-{uuid.uuid4().hex}"
         self.ttl_secs = ttl_secs
         self.heartbeat_interval_secs = heartbeat_interval_secs
-        self.zombie_margin_secs = zombie_margin_secs
+        self.zombie_margin_secs = (
+            min(DEFAULT_READER_ZOMBIE_MARGIN_SECS, ttl_secs * 0.25)
+            if zombie_margin_secs is None
+            else zombie_margin_secs
+        )
         self._background_heartbeat = background_heartbeat
         self.path = f"leases/readers/{snapshot_id}/{self.job_id}.json"
         self._owner_pid = os.getpid()
         self._state_lock = threading.Lock()
         self._last_ack_mono = 0.0
+        self._etag: str | None = None
+        self._version: str | None = None
         self._stop_evt = threading.Event()
         self._thread: _LeaseHeartbeatThread | None = None
         self._acquired = False
@@ -115,11 +121,47 @@ class ReaderLease:
             }
         ).encode("utf-8")
 
+    @staticmethod
+    def _parse_put_etag_version(put_res_json: Any) -> tuple[str | None, str | None]:
+        if isinstance(put_res_json, str):
+            try:
+                doc = json.loads(put_res_json)
+                if isinstance(doc, dict):
+                    return doc.get("e_tag"), doc.get("version")
+            except Exception:  # noqa: S110
+                pass
+        return None, None
+
+    def _renew_cas_locked(self, st: Any) -> None:
+        """Renew the reader lease via conditional CAS so a GC-evicted lease is never resurrected."""
+        payload = self._payload()
+        if (self._etag is not None or self._version is not None) and hasattr(st, "put_if_match"):
+            try:
+                res = st.put_if_match(self.path, payload, self._etag, self._version, True)
+            except Exception as exc:
+                cls_name = type(exc).__name__
+                if isinstance(exc, FileNotFoundError) or "CasConflict" in cls_name:
+                    self._acquired = False
+                    self._stop_evt.set()
+                    raise WriterLeaseExpiredError(
+                        f"ReaderLease {self.path!r} was evicted or modified concurrently"
+                    ) from exc
+                raise
+        else:
+            res = st.put(self.path, payload, True)
+        etag, ver = self._parse_put_etag_version(res)
+        self._etag = etag
+        self._version = ver
+        self._last_ack_mono = time.monotonic()
+
     def acquire(self) -> ReaderLease:
         """Executes the Peterson barrier: write lease -> check tombstones + HEAD snapshot."""
         st = self._store_factory()
-        st.put(self.path, self._payload(), True)
+        put_res = st.put(self.path, self._payload(), True)
+        etag, ver = self._parse_put_etag_version(put_res)
         with self._state_lock:
+            self._etag = etag
+            self._version = ver
             self._last_ack_mono = time.monotonic()
             self._acquired = True
 
@@ -143,18 +185,23 @@ class ReaderLease:
         return self
 
     def assert_valid_before_mutation(self) -> None:
-        """Enforces the monotonic zombie fence before signing a ref CAS PutObject."""
+        """Enforces the monotonic zombie fence + CAS renewal + Peterson check before ref CAS."""
         with self._state_lock:
             if not self._acquired:
                 raise WriterLeaseExpiredError("ReaderLease not acquired")
             elapsed = time.monotonic() - self._last_ack_mono
-        limit = max(0.0, self.ttl_secs - self.zombie_margin_secs)
-        if elapsed > limit:
-            raise WriterLeaseExpiredError(f"ReaderLease monotonic fence tripped ({elapsed:.1f}s > {limit:.1f}s)")
-        # Renew immediately before ref CAS write
-        self._store_factory().put(self.path, self._payload(), True)
-        with self._state_lock:
-            self._last_ack_mono = time.monotonic()
+            limit = max(0.0, self.ttl_secs - self.zombie_margin_secs)
+            if elapsed > limit:
+                raise WriterLeaseExpiredError(f"ReaderLease monotonic fence tripped ({elapsed:.1f}s > {limit:.1f}s)")
+            st = self._store_factory()
+            self._renew_cas_locked(st)
+        # Re-check GC tombstones and snapshot existence after CAS renewal
+        if self.snapshot_id in _list_tombstoned_snapshots(st):
+            raise WriterLeaseExpiredError(f"Snapshot {self.snapshot_id!r} entered a GC tombstone")
+        try:
+            st.head(f"snapshots/{self.snapshot_id}.ldm")
+        except FileNotFoundError as exc:
+            raise WriterLeaseExpiredError(f"Snapshot {self.snapshot_id!r} was deleted") from exc
 
     def _start_heartbeat(self) -> None:
         stop_evt = self._stop_evt
@@ -178,9 +225,10 @@ class ReaderLease:
                     with lease._state_lock:
                         if stop_evt.is_set() or not lease._acquired or os.getpid() != owner_pid:
                             return
-                        lease._store_factory().put(lease.path, lease._payload(), True)
-                        lease._last_ack_mono = time.monotonic()
+                        lease._renew_cas_locked(lease._store_factory())
                     backoff = 1.0
+                except WriterLeaseExpiredError:
+                    return
                 except Exception:
                     # Retry transient network/credential errors with bounded backoff rather than
                     # silently letting the lease expire on a single 503 blip.
@@ -225,7 +273,7 @@ class WriterLease:
         base_snapshot_id: str | None = None,
         hb_ttl_secs: float = DEFAULT_WRITER_HB_TTL_SECS,
         hb_interval_secs: float = DEFAULT_WRITER_HB_INTERVAL_SECS,
-        zombie_margin_secs: float = DEFAULT_WRITER_ZOMBIE_MARGIN_SECS,
+        zombie_margin_secs: float | None = None,
         background_heartbeat: bool = True,
     ) -> None:
         self._store_factory = store if callable(store) else (lambda: store)
@@ -233,7 +281,11 @@ class WriterLease:
         self.base_snapshot_id = base_snapshot_id
         self.hb_ttl_secs = hb_ttl_secs
         self.hb_interval_secs = hb_interval_secs
-        self.zombie_margin_secs = zombie_margin_secs
+        self.zombie_margin_secs = (
+            min(DEFAULT_WRITER_ZOMBIE_MARGIN_SECS, hb_ttl_secs * 0.25)
+            if zombie_margin_secs is None
+            else zombie_margin_secs
+        )
         self._background_heartbeat = background_heartbeat
         self.born_path = f"leases/writers/{self.tx_id}.born"
         self.hb_path = f"leases/writers/{self.tx_id}.hb"
@@ -270,7 +322,7 @@ class WriterLease:
 
     def _renew_hb_cas_locked(self, st: Any) -> None:
         """Renew `.hb` using conditional CAS when etag/version is known so a GC-deleted
-        heartbeat can never be silently resurrected (Wave 2B #4).
+        heartbeat can never be silently resurrected.
         """
         payload = self._meta_bytes()
         if (self._hb_etag is not None or self._hb_version is not None) and hasattr(st, "put_if_match"):

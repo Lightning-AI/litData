@@ -334,12 +334,35 @@ impl LocalPosixStore {
         }
         let canon_root = fs::canonicalize(&self.root)?;
         let mut probe = target.to_path_buf();
-        while !probe.exists() {
-            if !probe.pop() {
-                return Err(Ldv2Error::InvalidArgument(format!(
-                    "store path '{}' escapes repository root",
-                    target.display()
-                )));
+        loop {
+            match fs::symlink_metadata(&probe) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        // Reject dangling or escaping symlinks immediately!
+                        let canon_target = fs::canonicalize(&probe).map_err(|_| {
+                            Ldv2Error::InvalidArgument(format!(
+                                "store path '{}' traverses dangling symlink (blocked)",
+                                target.display()
+                            ))
+                        })?;
+                        if !canon_target.starts_with(&canon_root) {
+                            return Err(Ldv2Error::InvalidArgument(format!(
+                                "store path '{}' resolves outside repository root '{}' (symlink escape blocked)",
+                                target.display(),
+                                canon_root.display()
+                            )));
+                        }
+                    }
+                    break;
+                }
+                Err(_) => {
+                    if !probe.pop() {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "store path '{}' escapes repository root",
+                            target.display()
+                        )));
+                    }
+                }
             }
         }
         let canon_target = fs::canonicalize(&probe)?;
@@ -401,12 +424,22 @@ impl LocalPosixStore {
         self.require_safe_write_fs()?;
         fs::create_dir_all(&self.root)?;
         let lock_path = self.root.join(".commit.lock");
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)?;
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "refusing to open symlinked commit lock '{}'",
+                    lock_path.display()
+                )));
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let f = opts.open(&lock_path)?;
         f.lock()
             .map_err(|e| Ldv2Error::Io(format!("lock(.commit.lock) failed: {e}")))?;
         Ok(f)
@@ -1108,7 +1141,21 @@ impl CloudObjectStore {
     }
 
     fn full_path(&self, rel: &str) -> Ldv2Result<ObjPath> {
+        if rel.contains('\\') || rel.contains('\0') {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "invalid relative store path: {rel:?}"
+            )));
+        }
         let clean = rel.trim_start_matches('/');
+        if !clean.is_empty()
+            && clean
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "invalid relative store path: {rel:?}"
+            )));
+        }
         let joined = if self.base_prefix.is_empty() {
             clean.to_string()
         } else if clean.is_empty() {
@@ -1812,15 +1859,30 @@ impl CloudObjectStore {
     }
 
     fn list_prefix(&self, prefix: &str) -> Ldv2Result<Vec<ObjectSummary>> {
+        if prefix.contains('\\') || prefix.contains('\0') {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "invalid relative store prefix: {prefix:?}"
+            )));
+        }
         let clean_prefix = prefix.trim_start_matches('/');
+        let trimmed = clean_prefix.trim_end_matches('/');
+        if !trimmed.is_empty()
+            && trimmed
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "invalid relative store prefix: {prefix:?}"
+            )));
+        }
         // `object_store::path::Path` matches `/`-delimited directory segments only; when the caller
         // passes a partial filename prefix such as `"gc/tombstone-"`, list its parent directory
-        // prefix (`"gc/"`) and filter client-side by `s.path.starts_with(clean_prefix)`.
+        // prefix (`"gc"`) and filter client-side by `s.path.starts_with(clean_prefix)`.
         let list_dir = if clean_prefix.is_empty() || clean_prefix.ends_with('/') {
-            clean_prefix
+            trimmed
         } else {
             match clean_prefix.rfind('/') {
-                Some(idx) => &clean_prefix[..=idx],
+                Some(idx) => &clean_prefix[..idx],
                 None => "",
             }
         };

@@ -142,11 +142,29 @@ def _compute_three_way_merge(
         while len(dl["sidecar_page_hashes"]) < total_pages:
             dl["sidecar_page_hashes"].append(_ZERO_HASH)
 
-    # 3. Merge selection views strictly by `view_name`
+    # 3. Merge selection views strictly by `view_name` (including drops and drop-vs-modify conflicts!)
     lca_views = {v["view_name"]: v for v in lca.get("selection_views", [])}
+    dst_views_orig_doc = {v["view_name"]: v for v in dst.get("selection_views", [])}
     dst_views_orig = {v["view_name"]: list(v["view_page_hashes"]) for v in dst.get("selection_views", [])}
     dst_views = {v["view_name"]: v for v in merged.get("selection_views", [])}
     src_views = {v["view_name"]: v for v in src.get("selection_views", [])}
+
+    def _view_matches_lca(v_doc: dict[str, Any], lca_doc: dict[str, Any]) -> bool:
+        if not _hashes_match_lca(v_doc["view_page_hashes"], lca_doc["view_page_hashes"]):
+            return False
+        if int(v_doc.get("total_selected_rows", 0)) != int(lca_doc.get("total_selected_rows", 0)):
+            return False
+        if (v_doc.get("predicate_desc") or "") != (lca_doc.get("predicate_desc") or ""):
+            return False
+        if (v_doc.get("parent_view") or "") != (lca_doc.get("parent_view") or ""):
+            return False
+        lwp = [float(x) for x in (lca_doc.get("view_page_weight_prefix") or [])]
+        vwp = [float(x) for x in (v_doc.get("view_page_weight_prefix") or [])]
+        if bool(lwp) != bool(vwp):
+            return False
+        if lwp and (len(vwp) < len(lwp) or any(abs(vwp[i] - lwp[i]) > 1e-6 for i in range(len(lwp)))):
+            return False
+        return not (lwp and any(abs(vwp[i] - vwp[len(lwp) - 1]) > 1e-6 for i in range(len(lwp), len(vwp))))
 
     def _align_src_view_prefix(prefix: list[Any] | None, *, is_float: bool = False) -> list[Any]:
         if not prefix:
@@ -167,8 +185,14 @@ def _compute_three_way_merge(
             out.append(out[-1] + d)
         return out
 
-    for vname, sv in src_views.items():
-        if vname in dst_views:
+    dropped_views: set[str] = set()
+    for vname in sorted(set(lca_views) | set(dst_views) | set(src_views)):
+        in_lca = vname in lca_views
+        in_dst = vname in dst_views
+        in_src = vname in src_views
+        if in_dst and in_src:
+            sv = src_views[vname]
+            orig_dst_doc = dst_views_orig_doc[vname]
             orig_dst_vh = dst_views_orig[vname]
             src_vh = sv["view_page_hashes"]
             src_has_appended_vpages = (
@@ -177,8 +201,15 @@ def _compute_three_way_merge(
                 and len(src_vh) > n_lca
                 and any(h != _ZERO_HASH for h in src_vh[n_lca:])
             )
-            if src_vh != orig_dst_vh or src_has_appended_vpages:
-                if vname in lca_views and _hashes_match_lca(orig_dst_vh, lca_views[vname]["view_page_hashes"]):
+            meta_differs = (
+                int(sv.get("total_selected_rows", 0)) != int(orig_dst_doc.get("total_selected_rows", 0))
+                or (sv.get("predicate_desc") or "") != (orig_dst_doc.get("predicate_desc") or "")
+                or (sv.get("parent_view") or "") != (orig_dst_doc.get("parent_view") or "")
+                or list(sv.get("view_page_weight_prefix") or [])
+                != list(orig_dst_doc.get("view_page_weight_prefix") or [])
+            )
+            if src_vh != orig_dst_vh or src_has_appended_vpages or meta_differs:
+                if in_lca and _view_matches_lca(orig_dst_doc, lca_views[vname]):
                     dst_views[vname]["view_page_hashes"] = _align_src_page_hashes(src_vh)
                     dst_views[vname]["total_selected_rows"] = sv["total_selected_rows"]
                     dst_views[vname]["predicate_desc"] = sv.get("predicate_desc", "")
@@ -189,14 +220,31 @@ def _compute_three_way_merge(
                     dst_views[vname]["view_page_weight_prefix"] = _align_src_view_prefix(
                         sv.get("view_page_weight_prefix"), is_float=True
                     )
-                elif vname not in lca_views or not _hashes_match_lca(src_vh, lca_views[vname]["view_page_hashes"]):
+                elif not in_lca or not _view_matches_lca(sv, lca_views[vname]):
                     raise MergeConflictError(f"Both branches modified selection view {vname!r}")
-        else:
+        elif in_src and not in_dst:
+            sv = src_views[vname]
+            if in_lca:
+                # dst dropped this view since LCA!
+                if _view_matches_lca(sv, lca_views[vname]):
+                    continue  # Honor dst's drop!
+                raise MergeConflictError(f"Concurrent drop vs modify on selection view {vname!r}")
             new_v = json.loads(json.dumps(sv))
             new_v["view_page_hashes"] = _align_src_page_hashes(sv["view_page_hashes"])
             new_v["view_page_row_prefix"] = _align_src_view_prefix(sv.get("view_page_row_prefix"), is_float=False)
             new_v["view_page_weight_prefix"] = _align_src_view_prefix(sv.get("view_page_weight_prefix"), is_float=True)
             merged["selection_views"].append(new_v)
+        elif in_dst and not in_src and in_lca:
+            # src dropped this view since LCA!
+            if _view_matches_lca(dst_views_orig_doc[vname], lca_views[vname]):
+                dropped_views.add(vname)
+            else:
+                raise MergeConflictError(f"Concurrent drop vs modify on selection view {vname!r}")
+
+    if dropped_views:
+        merged["selection_views"] = [
+            dv for dv in merged.get("selection_views", []) if dv["view_name"] not in dropped_views
+        ]
 
     for dv in merged.get("selection_views", []):
         while len(dv["view_page_hashes"]) < total_pages:

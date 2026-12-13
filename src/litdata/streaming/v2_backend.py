@@ -288,6 +288,7 @@ class V2DatasetBackend(DatasetBackend):
             skip_samples = int(self._delegate._resume_skip)
             self._delegate._resume_skip = 0
 
+        self._delegate._rows_yielded = skip_samples
         self._worker_iter = Ldv2FastWorkerIter(
             plan,
             worker_id=worker_id,
@@ -333,9 +334,9 @@ class V2DatasetBackend(DatasetBackend):
                     serializers=serializers,
                     item_loader=item_loader,
                 )
-        elif isinstance(index, int):
+        elif isinstance(index, (int, np.integer)) and not isinstance(index, bool):
             item = self._delegate.read_global_index(
-                index,
+                int(index),
                 serializers=serializers,
                 item_loader=item_loader,
             )
@@ -353,6 +354,7 @@ class V2DatasetBackend(DatasetBackend):
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
+            self._delegate._rows_yielded = 0
             self._ds.reset_state_dict()
             raise
 
@@ -368,6 +370,7 @@ class V2DatasetBackend(DatasetBackend):
                 if not batch or (drop_last and len(batch) < batch_size):
                     self._ds.current_epoch += 1
                     self._delegate.set_epoch(self._ds.current_epoch)
+                    self._delegate._rows_yielded = 0
                     self._ds.reset_state_dict()
                     raise
             return batch
@@ -376,6 +379,7 @@ class V2DatasetBackend(DatasetBackend):
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
+            self._delegate._rows_yielded = 0
             self._ds.reset_state_dict()
             raise
 
@@ -388,6 +392,7 @@ class V2DatasetBackend(DatasetBackend):
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
+            self._delegate._rows_yielded = 0
             self._ds.reset_state_dict()
             raise
 

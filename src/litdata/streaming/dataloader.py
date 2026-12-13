@@ -2273,11 +2273,13 @@ class StreamingDataLoader(DataLoader):
         if resolved_backend == "process" and num_workers > 0:
             super_kwargs["worker_init_fn"] = _LitDataProcessWorkerInit(num_workers, super_kwargs.get("worker_init_fn"))
 
+        eff_drop_last = bool(drop_last) if drop_last is not None else bool(getattr(dataset, "drop_last", False))
         super().__init__(
             dataset,
             *args,
             batch_size=batch_size,
             num_workers=num_workers,
+            drop_last=eff_drop_last,
             prefetch_factor=self._prefetch_factor,
             collate_fn=collate_fn,
             **super_kwargs,
@@ -2712,7 +2714,21 @@ class StreamingDataLoader(DataLoader):
                     worker_idx_iter = self._worker_idx_iter
                     for batch in base_iter:
                         self._latest_worker_idx = next(worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += bs
+                        if isinstance(batch, dict) and batch:
+                            first_v = next(iter(batch.values()))
+                            actual_n = len(first_v) if hasattr(first_v, "__len__") else bs
+                        elif (
+                            isinstance(batch, (list, tuple))
+                            and batch
+                            and hasattr(batch[0], "__len__")
+                            and not isinstance(batch[0], (str, bytes))
+                        ):
+                            actual_n = len(batch[0])
+                        elif hasattr(batch, "__len__"):
+                            actual_n = len(batch)
+                        else:
+                            actual_n = bs
+                        self._num_samples_yielded_streaming += min(bs, actual_n) if actual_n > 0 else bs
                         yield batch
                 else:
                     for batch in base_iter:

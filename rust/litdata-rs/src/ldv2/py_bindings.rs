@@ -3810,7 +3810,7 @@ fn extract_zone_value(
     value: &Bound<'_, PyAny>,
 ) -> PyResult<Option<ZoneValue>> {
     if value.is_none() {
-        return Ok(Some(ZoneValue::F64(0.0)));
+        return Ok(None);
     }
     let is_py_int = value.is_instance_of::<pyo3::types::PyInt>();
     match physical_type_id {
@@ -3827,11 +3827,10 @@ fn extract_zone_value(
             if let Ok(v) = value.extract::<u64>() {
                 return Ok(Some(ZoneValue::U64(v)));
             }
-            match value.extract::<f64>() {
-                Ok(f) => Ok(Some(ZoneValue::F64(f))),
-                Err(_) if is_py_int => Ok(None), // Huge Python int > f64::MAX -> never prune
-                Err(e) => Err(e),
+            if is_py_int {
+                return Ok(None);
             }
+            Ok(Some(ZoneValue::F64(value.extract::<f64>()?)))
         }
         TYPE_U8 | TYPE_U16 | TYPE_U32 | TYPE_U64 => {
             if let Ok(v) = value.extract::<u64>() {
@@ -3840,27 +3839,26 @@ fn extract_zone_value(
             if let Ok(v) = value.extract::<i64>() {
                 return Ok(Some(ZoneValue::I64(v)));
             }
-            match value.extract::<f64>() {
-                Ok(f) => Ok(Some(ZoneValue::F64(f))),
-                Err(_) if is_py_int => Ok(None),
-                Err(e) => Err(e),
+            if is_py_int {
+                return Ok(None);
             }
+            Ok(Some(ZoneValue::F64(value.extract::<f64>()?)))
         }
         _ => {
             // Check exact integer extraction BEFORE f64 on float columns so >2^53 Python/NumPy
             // ints hit `codecs.rs`'s `ZoneValue::I64`/`U64` precision guard instead of silently
-            // rounding via PyO3's `PyInt -> f64` coercion (Wave 2A #7)!
+            // rounding via PyO3's `PyInt -> f64` coercion!
             if let Ok(v) = value.extract::<i64>() {
                 return Ok(Some(ZoneValue::I64(v)));
             }
             if let Ok(v) = value.extract::<u64>() {
                 return Ok(Some(ZoneValue::U64(v)));
             }
-            match value.extract::<f64>() {
-                Ok(f) => Ok(Some(ZoneValue::F64(f))),
-                Err(_) if is_py_int => Ok(None),
-                Err(e) => Err(e),
+            if is_py_int {
+                // Out-of-i64/u64 Python int (e.g. -(1<<63)-1 or (1<<64)+1): never round to f64.
+                return Ok(None);
             }
+            Ok(Some(ZoneValue::F64(value.extract::<f64>()?)))
         }
     }
 }
@@ -3893,33 +3891,39 @@ pub fn ldv2_zone_map_can_prune(
         min: min_bytes.try_into().unwrap(),
         max: max_bytes.try_into().unwrap(),
     };
-    let Some(zval) = extract_zone_value(physical_type_id, value)? else {
-        // Conservatively decline pruning for out-of-range arbitrary-precision integers.
-        return Ok(false);
-    };
-    let pred = if negated {
-        let inner = match op {
-            "eq" | "==" => SimpleZoneOp::Eq(zval),
-            "ne" | "!=" => SimpleZoneOp::Ne(zval),
-            "lt" | "<" => SimpleZoneOp::Lt(zval),
-            "le" | "<=" => SimpleZoneOp::Le(zval),
-            "gt" | ">" => SimpleZoneOp::Gt(zval),
-            "ge" | ">=" => SimpleZoneOp::Ge(zval),
-            _ => return Err(PyValueError::new_err(format!("unknown predicate op: {op}"))),
-        };
-        ZonePredicate::Not(inner)
-    } else {
+    let pred = if !negated && matches!(op, "is_null" | "is_not_null" | "is_nan") {
         match op {
-            "eq" | "==" => ZonePredicate::Eq(zval),
-            "ne" | "!=" => ZonePredicate::Ne(zval),
-            "lt" | "<" => ZonePredicate::Lt(zval),
-            "le" | "<=" => ZonePredicate::Le(zval),
-            "gt" | ">" => ZonePredicate::Gt(zval),
-            "ge" | ">=" => ZonePredicate::Ge(zval),
             "is_null" => ZonePredicate::IsNull,
             "is_not_null" => ZonePredicate::IsNotNull,
             "is_nan" => ZonePredicate::IsNan,
-            _ => return Err(PyValueError::new_err(format!("unknown predicate op: {op}"))),
+            _ => unreachable!(),
+        }
+    } else {
+        let Some(zval) = extract_zone_value(physical_type_id, value)? else {
+            // Conservatively decline pruning for None on comparison ops or arbitrary-precision ints.
+            return Ok(false);
+        };
+        if negated {
+            let inner = match op {
+                "eq" | "==" => SimpleZoneOp::Eq(zval),
+                "ne" | "!=" => SimpleZoneOp::Ne(zval),
+                "lt" | "<" => SimpleZoneOp::Lt(zval),
+                "le" | "<=" => SimpleZoneOp::Le(zval),
+                "gt" | ">" => SimpleZoneOp::Gt(zval),
+                "ge" | ">=" => SimpleZoneOp::Ge(zval),
+                _ => return Err(PyValueError::new_err(format!("unknown predicate op: {op}"))),
+            };
+            ZonePredicate::Not(inner)
+        } else {
+            match op {
+                "eq" | "==" => ZonePredicate::Eq(zval),
+                "ne" | "!=" => ZonePredicate::Ne(zval),
+                "lt" | "<" => ZonePredicate::Lt(zval),
+                "le" | "<=" => ZonePredicate::Le(zval),
+                "gt" | ">" => ZonePredicate::Gt(zval),
+                "ge" | ">=" => ZonePredicate::Ge(zval),
+                _ => return Err(PyValueError::new_err(format!("unknown predicate op: {op}"))),
+            }
         }
     };
     Ok(zone_map_can_prune(physical_type_id, &stats, pred))
@@ -4379,7 +4383,7 @@ type PyViewRowsAndWeights<'py> = Option<(
 )>;
 
 /// Native Rust RoaringBitmap wrapper for a decoded LDSV deletion or selection-view page
-/// (Wave 2E H3). Avoids JSON round-trips and materializing giant Python sets of deleted rows!
+///. Avoids JSON round-trips and materializing giant Python sets of deleted rows!
 #[pyclass(frozen, name = "Ldv2LdsvPage", module = "litdata._litdata_rs")]
 pub struct PyLdv2LdsvPage {
     has_weights: bool,

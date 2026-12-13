@@ -383,7 +383,7 @@ class Ldv2LdsvPage:
     total_rows: int
     @staticmethod
     def decode(
-        raw: bytes,
+        bytes: bytes,
         base_chunk_rows: dict[str, int] | None = None,
     ) -> Ldv2LdsvPage: ...
     def chunk_uuids(self) -> list[str]: ...

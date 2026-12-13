@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import uuid
 from collections.abc import Iterable, Mapping
@@ -164,6 +165,76 @@ _RUST_PATCH_TYPES = frozenset(
 )
 
 
+_F16_MAX = float(np.finfo(np.float16).max)
+_F32_MAX = float(np.finfo(np.float32).max)
+_BF16_MAX = 3.3895313892515355e38
+
+
+def _float_fits_narrow_dtype(tid: int, fv: float) -> bool:
+    if not np.isfinite(fv):
+        return False
+    af = abs(fv)
+    if tid == TYPE_F32:
+        return af <= _F32_MAX
+    if tid == TYPE_F16:
+        return af <= _F16_MAX
+    if tid == TYPE_BF16:
+        return af <= _BF16_MAX
+    return True
+
+
+def _canonicalize_key_for_col(cmeta: dict[str, Any], val: Any) -> Any:
+    """Canonicalize narrow-float / numpy scalar keys so colliding keys deduplicate cleanly."""
+    if val is None:
+        return None
+    tid = int(cmeta["logical_type_id"])
+    if isinstance(val, np.generic):
+        val = val.item()
+    if tid == TYPE_F32 and isinstance(val, (int, float)) and not isinstance(val, bool):
+        fv = float(val)
+        if np.isfinite(fv) and abs(fv) <= _F32_MAX:
+            q = float(np.float32(fv))
+            return 0.0 if q == 0.0 else q
+        return fv
+    if tid == TYPE_F16 and isinstance(val, (int, float)) and not isinstance(val, bool):
+        fv = float(val)
+        if np.isfinite(fv) and abs(fv) <= _F16_MAX:
+            q = float(np.float16(fv))
+            return 0.0 if q == 0.0 else q
+        return fv
+    if tid == TYPE_BF16 and isinstance(val, (int, float)) and not isinstance(val, bool):
+        fv = float(val)
+        if np.isfinite(fv) and abs(fv) <= _BF16_MAX:
+            bits = int(np.array([fv], dtype=np.float32).view(np.uint32)[0])
+            # Round-to-nearest-even to bf16
+            rounding = 0x7FFF + ((bits >> 16) & 1)
+            q_u32 = (bits + rounding) & 0xFFFF0000
+            q = float(np.array([q_u32], dtype=np.uint32).view(np.float32)[0])
+            return 0.0 if q == 0.0 else q
+        return fv
+    if tid == TYPE_F64 and isinstance(val, float) and val == 0.0:
+        return 0.0
+    return val
+
+
+def encode_key_value_for_col(cmeta: dict[str, Any], val: Any) -> dict[str, Any] | None:
+    """Encodes a lookup key for `rust_find_keys`, keeping exact `I64`/`U64` on float columns."""
+    tid = int(cmeta["logical_type_id"])
+    if tid in _FLOAT_TYPES and isinstance(val, (int, np.integer)) and not isinstance(val, (bool, np.bool_)):
+        iv = int(val)
+        if -(1 << 63) <= iv <= (1 << 63) - 1:
+            return {"kind": "I64", "val": iv}
+        if 0 <= iv <= (1 << 64) - 1:
+            return {"kind": "U64", "val": iv}
+        return None
+    if tid in _FLOAT_TYPES and isinstance(val, (float, np.floating)):
+        fv = float(val)
+        if np.isnan(fv):
+            return {"kind": "Null"}
+        return {"kind": "F64", "val": fv}
+    return encode_patch_value_for_col(cmeta, val)
+
+
 def encode_patch_value_for_col(cmeta: dict[str, Any], val: Any) -> dict[str, Any] | None:
     """Encodes a patch value strictly matching `cmeta`'s existing dtype (returns `None` if widening/Python needed)."""
     tid = int(cmeta["logical_type_id"])
@@ -187,7 +258,7 @@ def encode_patch_value_for_col(cmeta: dict[str, Any], val: Any) -> dict[str, Any
             return None
         if isinstance(val, (int, float, np.integer, np.floating)):
             fv = float(val)
-            if np.isfinite(fv):
+            if _float_fits_narrow_dtype(tid, fv):
                 return {"kind": "F64", "val": fv}
         return None
     if tid == TYPE_UTF8:
@@ -372,7 +443,7 @@ def rust_find_keys(
     key_meta = active_cols[on]
     enc_keys: list[dict[str, Any]] = []
     for k in target_keys:
-        ek = encode_patch_value_for_col(key_meta, k)
+        ek = encode_key_value_for_col(key_meta, k)
         if ek is None:
             return None
         enc_keys.append(ek)
@@ -696,6 +767,7 @@ def _apply_overlay_update_to_root(
             target_layer_doc["sidecar_page_hashes"][p_idx] = _encode_and_put_sidecar_page(
                 store, layer_name, new_slots, new_ca_keys
             )
+            sidecar_cache[(target_lid, p_idx)] = new_slots
 
     new_root["meta"]["total_sidecar_bytes"] = max(
         0, int(new_root["meta"].get("total_sidecar_bytes", 0)) + sidecar_bytes_delta
@@ -984,7 +1056,7 @@ def _plan_overlay_update_inputs(
             return ([], [], [], {}, set(), set())
 
         # Deduplicate per (chunk_key, local_row) with last-wins semantics on target_idx so narrow-float
-        # key collisions (Wave 2A #13) apply deterministically instead of emitting duplicate row entries!
+        # key collisions apply deterministically instead of emitting duplicate row entries!
         last_hit_by_row: dict[tuple[tuple[int, int], int], int] = {}
         for h in hits:
             tidx = int(h["target_idx"])
@@ -1817,7 +1889,7 @@ def _append_records_to_root(
         and (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0
     ]
     for rec in records:
-        missing_req = [c for c in required_base if c not in rec or rec[c] is None]
+        missing_req = [c for c in required_base if c not in rec]
         if missing_req:
             raise SchemaEvolutionError(
                 f"Appended/upserted record missing required non-nullable column(s): {sorted(missing_req)}"
@@ -1848,18 +1920,38 @@ def _append_records_to_root(
         tuple,
         type(None),
     )
-    has_non_native = any(not isinstance(v, _NATIVE_TYPES) for rec in records for v in rec.values())
+    existing_pt_meta = None
+    existing_pt_json = new_root.get("schema", {}).get("pytree_spec_json") or "{}"
+    if existing_pt_json != "{}":
+        with contextlib.suppress(Exception):
+            existing_pt_meta = json.loads(existing_pt_json)
+    existing_col_codecs = existing_pt_meta.get("col_codecs", {}) if isinstance(existing_pt_meta, dict) else {}
+
+    def _is_json_utf8_col(cname: str) -> bool:
+        cmeta = active_cols.get(cname)
+        return (
+            cmeta is not None and int(cmeta.get("logical_type_id", 0)) == TYPE_UTF8 and cname not in existing_col_codecs
+        )
+
+    has_non_native = any(
+        not isinstance(v, _NATIVE_TYPES) and not (isinstance(v, dict) and _is_json_utf8_col(k))
+        for rec in records
+        for k, v in rec.items()
+    )
 
     if has_non_native:
         norm_base_cols: dict[str, Any] = {}
         for cname in base_col_ids:
             col_vals = [rec.get(cname, base_defaults.get(cname)) for rec in records]
-            norm_base_cols[cname] = _normalize_column_for_v2(
-                cname,
-                col_vals,
-                ser_map_cache=ser_map_cache,
-                pytree_codecs_out=pytree_codecs_updates,
-            )
+            if _is_json_utf8_col(cname):
+                norm_base_cols[cname] = [json.dumps(v) if isinstance(v, (dict, list, tuple)) else v for v in col_vals]
+            else:
+                norm_base_cols[cname] = _normalize_column_for_v2(
+                    cname,
+                    col_vals,
+                    ser_map_cache=ser_map_cache,
+                    pytree_codecs_out=pytree_codecs_updates,
+                )
         base_only_recs = [{cname: norm_base_cols[cname][i] for cname in base_col_ids} for i in range(len(records))]
     else:
         base_only_recs = [
@@ -1938,6 +2030,16 @@ def _append_records_to_root(
         info = non_overlay_layers.get(lid)
         if info is None or not any(any(cn in rec for cn in info[1]) for rec in records):
             layer["sidecar_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
+            if info is not None:
+                for cn in info[1]:
+                    cmeta = active_cols.get(cn)
+                    if cmeta is None:
+                        continue
+                    r_doc = res_map.get(int(cmeta["logical_column_id"]), {})
+                    if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0 and (
+                        int(r_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE
+                    ) == 0:
+                        cmeta["flags"] = int(cmeta["flags"]) | COL_SCHEMA_FLAG_NULLABLE
             continue
         lname, l_cids = info
         rec_cursor = 0
@@ -2053,31 +2155,40 @@ def _apply_upsert_to_root(
     if on not in active_cols:
         raise KeyError(f"Key column {on!r} not found in snapshot {base_snap.id!r}")
 
+    key_meta = active_cols[on]
     incoming_by_key: dict[Any, dict[str, Any]] = {}
+    null_key_records: list[dict[str, Any]] = []
     for rec in records:
         if not isinstance(rec, Mapping) or on not in rec:
             raise KeyError(f"Each record in `upsert(..., on={on!r})` must contain key column {on!r}")
-        incoming_by_key[rec[on]] = dict(rec)
-    if not incoming_by_key:
+        raw_k = rec[on]
+        if raw_k is None:
+            null_key_records.append(dict(rec))
+            continue
+        ckey = _canonicalize_key_for_col(key_meta, raw_k)
+        incoming_by_key[ckey] = dict(rec)
+    if not incoming_by_key and not null_key_records:
         return (0, 0)
 
     keys_list = list(incoming_by_key.keys())
-    hits = rust_find_keys(
-        base_snap,
-        on,
-        keys_list,
-        active_cols=active_cols,
-        res_map=res_map,
-        layers_by_id=layers_by_id,
-        sidecar_cache=sidecar_cache,
-        max_workers=max_workers,
-    )
-    if hits is None:
-        return None
+    hits: list[dict[str, Any]] | None = []
+    if keys_list:
+        hits = rust_find_keys(
+            base_snap,
+            on,
+            keys_list,
+            active_cols=active_cols,
+            res_map=res_map,
+            layers_by_id=layers_by_id,
+            sidecar_cache=sidecar_cache,
+            max_workers=max_workers,
+        )
+        if hits is None:
+            return None
 
     matched_tidx: set[int] = set()
     # Keep last-wins target_idx per (chunk_key, local_row) while marking ALL colliding target_idx
-    # matched (e.g. two distinct Python floats quantizing to the same float32 key — Wave 2A #13).
+    # matched (e.g. two distinct Python floats quantizing to the same float32 key).
     last_hit_by_row: dict[tuple[tuple[int, int], int], int] = {}
     for h in hits:
         tidx = int(h["target_idx"])
@@ -2134,7 +2245,7 @@ def _apply_upsert_to_root(
             return None
         n_upd = upd_res
 
-    new_records = [incoming_by_key[k] for idx, k in enumerate(keys_list) if idx not in matched_tidx]
+    new_records = [incoming_by_key[k] for idx, k in enumerate(keys_list) if idx not in matched_tidx] + null_key_records
     n_ins = 0
     if new_records:
         n_ins = _append_records_to_root(
@@ -2325,7 +2436,9 @@ def try_rust_compact(
         for h in v_doc.get("view_page_hashes") or []:
             hx = _uuid_list_to_hex(h)
             page_rels.append(None if hx == _ZERO_HASH_HEX else f"selections/{vname}/{hx}.lds")
-        has_w = bool(v_doc.get("view_page_weight_prefix"))
+        # Rust `execute_compact` inspects the actual `.lds` page header flags (`LDSV_FLAG_HAS_WEIGHTS`);
+        # default to False for empty views with no non-zero pages so unweighted views stay unweighted.
+        has_w = False
         return {"view_name": vname, "has_weights": has_w, "page_rels": page_rels}
 
     filter_view_spec = _build_view_spec(base_snap._view_entry(view)) if view is not None else None
@@ -2333,7 +2446,7 @@ def try_rust_compact(
     preserved_view_specs = [_build_view_spec(v_doc) for v_doc in preserved_views_docs]
 
     # Precompute conservative page size so Rust can encode `.lds` preserved view pages directly
-    # without round-tripping millions of row IDs through JSON (Wave 2E H2)!
+    # without round-tripping millions of row IDs through JSON!
     n_base_cols = len(base_col_specs)
     est_spans = 0 if n_base_cols > 64 else n_base_cols
     est_entry_bytes = 104 + 112 * est_spans + 24 * n_base_cols
@@ -2371,7 +2484,7 @@ def try_rust_compact(
         new_ca_keys: list[str] = []
 
         # Update column resolution (fold overlays & optionally all sidecars) and prune dangling
-        # tombstoned resolution.layer_id references to removed sidecar layers (Wave 2D P0 #2)!
+        # tombstoned resolution.layer_id references to removed sidecar layers!
         kept_layer_ids = {int(layer["layer_id"]) for layer in kept_layer_docs}
         active_res_by_lcid = {int(r["logical_column_id"]): r for r in new_root["resolution"]}
         for cname, flid in base_target_flids.items():
@@ -2396,7 +2509,7 @@ def try_rust_compact(
                 res_doc["fallback_file_local_column_id"] = 0
                 res_doc["flags"] = 0
 
-        # Propagate observed nullability from compacted output columns (Wave 2D #10).
+        # Propagate observed nullability from compacted output columns.
         nullable_names = set(res.get("nullable_col_names") or [])
         if nullable_names:
             for c_doc in new_root["schema"]["columns"]:
@@ -2550,6 +2663,175 @@ def try_rust_compact(
         )
 
 
+def _plan_expr_rhs_overlay_inputs(
+    base_snap: Snapshot,
+    updates: Mapping[str, Any],
+    *,
+    where: ColumnExpr | None,
+    indices: Iterable[int] | None,
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+) -> (
+    tuple[
+        list[str],
+        list[tuple[int, int, dict[str, Any]]],
+        list[dict[str, Any]],
+        dict[tuple[int, int], list[dict[str, Any]]],
+        set[str],
+        set[str],
+    ]
+    | None
+):
+    """Evaluates declarative ``ColumnExpr`` RHS updates per candidate chunk into overlay sparse ops."""
+    from litdata.ldv2.crud import (
+        _build_column_layout,
+        _can_prune_chunk_for_expr,
+        _locate_global_indices,
+        _prepare_zonemap_maps,
+    )
+
+    if not isinstance(updates, Mapping) or not updates:
+        return None
+    if not any(isinstance(v, ColumnExpr) for v in updates.values()):
+        return None
+    if where is not None and not isinstance(where, ColumnExpr):
+        return None
+
+    active_cols, res_map, layers_by_id, _, _, _ = _build_column_layout(base_snap)
+    for cname in updates:
+        if cname not in active_cols:
+            raise KeyError(f"Column {cname!r} not found in snapshot {base_snap.id!r}")
+
+    ref_cols: set[str] = set()
+    for val in updates.values():
+        if isinstance(val, ColumnExpr):
+            ref_cols |= val.referenced_columns()
+    if where is not None:
+        ref_cols |= where.referenced_columns()
+    missing_rc = ref_cols - set(active_cols.keys())
+    if missing_rc:
+        raise KeyError(f"Column(s) {sorted(missing_rc)!r} not found in snapshot {base_snap.id!r}")
+
+    located_by_chunk: dict[tuple[int, int], list[int]] | None = None
+    if indices is not None:
+        total_rows = base_snap.total_rows
+        norm_idxs: list[int] = []
+        for raw_i in indices:
+            if isinstance(raw_i, (bool, np.bool_)) or not isinstance(raw_i, (int, np.integer)):
+                raise TypeError(f"Row index must be an integer, got {type(raw_i).__name__}")
+            gi = int(raw_i)
+            if gi < 0:
+                gi += total_rows
+            if gi < 0 or gi >= total_rows:
+                raise IndexError(f"Row index {raw_i} out of range for dataset with {total_rows} rows")
+            norm_idxs.append(gi)
+        if not norm_idxs:
+            return ([], [], [], {}, set(), set())
+        loc = _locate_global_indices(base_snap, norm_idxs)
+        located_by_chunk = {ck: [int(li) for li, _ in pairs] for ck, pairs in loc.items()}
+
+    flid_to_base, sc_flid_to_name, ref_sc_layers = (
+        _prepare_zonemap_maps(active_cols, res_map, where.referenced_columns())
+        if where is not None
+        else ({}, {}, set())
+    )
+    num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+    needed_cols = sorted(ref_cols)
+
+    candidate_chunks: list[tuple[int, int, dict[str, Any]]] = []
+    chunk_sparse_ops: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    modified_cols_set: set[str] = set()
+    null_written_cols: set[str] = set()
+
+    has_dels = base_snap._has_active_deletions()
+    for p_idx in range(num_pages):
+        base_entries = base_snap._load_base_page(p_idx)
+        del_map_page = (
+            base_snap._load_deletion_page(p_idx, {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in base_entries})
+            if has_dels
+            else {}
+        )
+        for slot_idx, ent in enumerate(base_entries):
+            nrows = int(ent["num_rows"])
+            if nrows == 0:
+                continue
+            ck = (p_idx, slot_idx)
+            if located_by_chunk is not None and ck not in located_by_chunk:
+                continue
+            if where is not None and _can_prune_chunk_for_expr(
+                where,
+                p_idx,
+                slot_idx,
+                ent,
+                base_snap,
+                active_cols,
+                res_map,
+                layers_by_id,
+                flid_to_base,
+                sc_flid_to_name,
+                ref_sc_layers,
+                where.referenced_columns(),
+                sidecar_cache,
+            ):
+                continue
+
+            del_set = del_map_page.get(str(ent["chunk_uuid_hex"]))
+            if located_by_chunk is not None:
+                local_mask = np.zeros(nrows, dtype=bool)
+                for li in located_by_chunk[ck]:
+                    local_mask[li] = True
+            else:
+                local_mask = np.ones(nrows, dtype=bool)
+            if del_set:
+                for dr in del_set:
+                    if 0 <= dr < nrows:
+                        local_mask[dr] = False
+            if not np.any(local_mask):
+                continue
+
+            batch = (
+                base_snap._read_chunk_columns(p_idx, slot_idx, ent, needed_cols, sidecar_page_cache=sidecar_cache)
+                if needed_cols
+                else {}
+            )
+            if where is not None:
+                wmask = np.asarray(where.evaluate(batch), dtype=bool)
+                local_mask &= wmask
+            hit_rows = np.flatnonzero(local_mask)
+            if hit_rows.size == 0:
+                continue
+
+            pbc: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+            for cname, rhs in updates.items():
+                cmeta = active_cols[cname]
+                if isinstance(rhs, ColumnExpr):
+                    eval_vals = rhs.evaluate(batch)
+                    pairs: list[tuple[int, dict[str, Any]]] = []
+                    for r_idx in hit_rows.tolist():
+                        v = eval_vals[r_idx]
+                        if isinstance(v, np.generic):
+                            v = v.item()
+                        ev = encode_patch_value_for_col(cmeta, v)
+                        if ev is None:
+                            return None
+                        if ev["kind"] == "Null":
+                            null_written_cols.add(cname)
+                        pairs.append((int(r_idx), ev))
+                    pbc[cname] = pairs
+                else:
+                    ev = encode_patch_value_for_col(cmeta, rhs)
+                    if ev is None:
+                        return None
+                    if ev["kind"] == "Null":
+                        null_written_cols.add(cname)
+                    pbc[cname] = [(int(r_idx), ev) for r_idx in hit_rows.tolist()]
+                modified_cols_set.add(cname)
+
+            candidate_chunks.append((p_idx, slot_idx, ent))
+            chunk_sparse_ops[ck] = [{"op": "UpdateSparse", "patches_by_col": pbc}]
+
+    return (sorted(modified_cols_set), candidate_chunks, [], chunk_sparse_ops, set(), null_written_cols)
+
+
 def execute_transaction(
     branch: Branch,
     ops: list[tuple[str, Any]],
@@ -2590,7 +2872,7 @@ def execute_transaction(
         new_ca_keys: list[str] = []
         any_change = False
         summary_parts: list[str] = []
-        # Reuse decoded base/sidecar page caches keyed by content-addressed page hash across ops (Wave 2E H6).
+        # Reuse decoded base/sidecar page caches keyed by content-addressed page hash across ops.
         shared_base_pages_by_hash: dict[str, list[dict[str, Any]]] = {}
         shared_sidecar_pages_by_hash: dict[tuple[str, str], list[dict[str, Any] | None]] = {}
 
@@ -2601,13 +2883,16 @@ def execute_transaction(
                 if hx in shared_base_pages_by_hash:
                     cur_snap._base_page_cache[p_idx] = shared_base_pages_by_hash[hx]
             sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+            pre_sidecar_state: dict[tuple[int, int], tuple[str, list[dict[str, Any] | None] | None]] = {}
             for layer in working_root.get("sidecar_layers", []):
                 lid = int(layer["layer_id"])
                 lname = str(layer["layer_name"])
                 for p_idx, h_bytes in enumerate(layer.get("sidecar_page_hashes") or []):
                     hx = _uuid_list_to_hex(h_bytes)
-                    if (lname, hx) in shared_sidecar_pages_by_hash:
-                        sidecar_cache[(lid, p_idx)] = shared_sidecar_pages_by_hash[(lname, hx)]
+                    cached_slots = shared_sidecar_pages_by_hash.get((lname, hx))
+                    if cached_slots is not None:
+                        sidecar_cache[(lid, p_idx)] = cached_slots
+                    pre_sidecar_state[(lid, p_idx)] = (hx, cached_slots)
 
             if op_kind == "update":
                 p_strat = payload.get("strategy") or strategy
@@ -2619,20 +2904,47 @@ def execute_transaction(
                         "use strategy='overlay'/'auto' or run branch.update(..., strategy='rewrite') standalone."
                     )
                 upd_payload = payload["updates"]
-                if payload.get("indices") is not None and isinstance(upd_payload, Mapping):
-                    upd_payload = {int(i): dict(upd_payload) for i in payload["indices"]}
-                planned = _plan_overlay_update_inputs(
-                    cur_snap,
-                    upd_payload,
-                    where=payload.get("where"),
-                    on=payload.get("on"),
-                    max_workers=max_workers,
-                    sidecar_cache=sidecar_cache,
+                raw_indices = payload.get("indices")
+                has_expr_rhs = isinstance(upd_payload, Mapping) and any(
+                    isinstance(v, ColumnExpr) for v in upd_payload.values()
                 )
-                if planned is not None:
-                    mod_cols, cand_chunks, g_ops, c_ops, p_cols, null_cols = planned
-                    if not mod_cols or not cand_chunks:
-                        continue
+                if has_expr_rhs:
+                    if payload.get("on") is not None:
+                        raise NotImplementedError(
+                            "Transaction update does not support ColumnExpr RHS with on=; "
+                            "run branch.update() standalone."
+                        )
+                    planned = _plan_expr_rhs_overlay_inputs(
+                        cur_snap,
+                        upd_payload,
+                        where=payload.get("where"),
+                        indices=raw_indices,
+                        sidecar_cache=sidecar_cache,
+                    )
+                else:
+                    if raw_indices is not None and isinstance(upd_payload, Mapping):
+                        idx_dict: dict[int, dict[str, Any]] = {}
+                        for raw_i in raw_indices:
+                            if isinstance(raw_i, (bool, np.bool_)) or not isinstance(raw_i, (int, np.integer)):
+                                raise TypeError(f"Row index must be an integer, got {type(raw_i).__name__}")
+                            idx_dict[int(raw_i)] = dict(upd_payload)
+                        upd_payload = idx_dict
+                    planned = _plan_overlay_update_inputs(
+                        cur_snap,
+                        upd_payload,
+                        where=payload.get("where"),
+                        on=payload.get("on"),
+                        max_workers=max_workers,
+                        sidecar_cache=sidecar_cache,
+                    )
+                if planned is None:
+                    raise NotImplementedError(
+                        "Transaction update currently supports declarative/index/key native updates without "
+                        "schema widening; run Python callable or schema-widening updates as standalone "
+                        "branch.update() calls."
+                    )
+                mod_cols, cand_chunks, g_ops, c_ops, p_cols, null_cols = planned
+                if mod_cols and cand_chunks:
                     n_u = _apply_overlay_update_to_root(
                         cur_snap,
                         working_root,
@@ -2648,17 +2960,17 @@ def execute_transaction(
                         sidecar_cache=sidecar_cache,
                         new_ca_keys=new_ca_keys,
                     )
-                    if n_u is not None:
-                        if n_u > 0:
-                            any_change = True
-                            summary_parts.append(f"update {n_u}")
-                        continue
-                raise NotImplementedError(
-                    "Transaction update currently supports declarative/index/key native updates; "
-                    "run Python callable updates as standalone branch.update() calls."
-                )
+                    if n_u is None:
+                        raise NotImplementedError(
+                            "Transaction update currently supports declarative/index/key native updates without "
+                            "schema widening; run Python callable or schema-widening updates as standalone "
+                            "branch.update() calls."
+                        )
+                    if n_u > 0:
+                        any_change = True
+                        summary_parts.append(f"update {n_u}")
 
-            if op_kind == "delete":
+            elif op_kind == "delete":
                 p_strat = payload.get("strategy") or strategy
                 if p_strat not in ("auto", "dv", "rewrite"):
                     raise ValueError(f"Unknown delete strategy {p_strat!r}; expected 'auto', 'dv', or 'rewrite'")
@@ -2754,7 +3066,8 @@ def execute_transaction(
             else:
                 raise ValueError(f"Unknown transaction operation {op_kind!r}")
 
-            # Harvest newly loaded base/sidecar pages into content-addressed cache for subsequent ops.
+            # Harvest newly loaded/written base & sidecar pages into content-addressed cache.
+            # Never bind an un-updated pre-op sidecar_cache list to a mutated sidecar page hash!
             cur_bp = cur_snap._root["base_pages"]["page_hashes"]
             for p_idx, ents in cur_snap._base_page_cache.items():
                 if p_idx < len(cur_bp):
@@ -2765,7 +3078,9 @@ def execute_transaction(
                 if layer_doc is not None and p_idx < len(layer_doc.get("sidecar_page_hashes") or []):
                     hx = _uuid_list_to_hex(layer_doc["sidecar_page_hashes"][p_idx])
                     if hx != _ZERO_HASH_HEX:
-                        shared_sidecar_pages_by_hash[(str(layer_doc["layer_name"]), hx)] = slots
+                        pre_hx, pre_slots = pre_sidecar_state.get((lid, p_idx), (None, None))
+                        if pre_hx is None or hx == pre_hx or slots is not pre_slots:
+                            shared_sidecar_pages_by_hash[(str(layer_doc["layer_name"]), hx)] = slots
 
         if not any_change:
             return initial_snap

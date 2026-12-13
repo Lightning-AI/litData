@@ -7,7 +7,7 @@
 //! 5. `execute_compact` — Parallel zero-copy compaction engine (strips DVs, folds overlays/sidecars)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -15,22 +15,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::ldv2::codecs::{f16_to_f32, f64_to_bf16_rne, f64_to_f16_rne};
 use crate::ldv2::crud::ops::{
-    bf16_to_f32, build_sparse_patch_column, concat_decoded_columns, decoded_column_to_input,
-    evaluate_pred, merge_sparse_overlay_column, patch_decoded_column_broadcast,
-    patch_decoded_column_sparse, read_cell_as_scalar, synthesize_default_column,
-    widen_decoded_column,
+    bf16_to_f32, build_sparse_patch_column, cmp_i128_f64, concat_decoded_columns,
+    decoded_column_to_input, evaluate_pred, merge_sparse_overlay_column,
+    patch_decoded_column_broadcast, patch_decoded_column_sparse, read_cell_as_scalar,
+    synthesize_default_column, widen_decoded_column,
 };
 use crate::ldv2::crud::{
-    parse_snap_hash16, run_in_pool, ColReadSource, ColSchemaSpec, CrudBaseDirEntryJson, CrudPred,
-    CrudSidecarDirEntryJson, ScalarValue,
+    parse_snap_hash16, run_in_pool, CmpOp, ColReadSource, ColSchemaSpec, CrudBaseDirEntryJson,
+    CrudPred, CrudSidecarDirEntryJson, ScalarValue,
 };
 use crate::ldv2::crypto::KeyRing;
 use crate::ldv2::format::{
     generate_uuid_v4, hex_to_uuid, uuid_to_hex, BlobRefTables, InitSegmentEntry, Ldv2Error,
     Ldv2Result, SidecarProvenance, CODEC_NONE, COL_FLAG_ALIGN_4K, ENC_PACKED_GROUP_MEMBER,
-    FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_BF16, TYPE_BINARY, TYPE_F16, TYPE_F32,
-    TYPE_F64, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_US,
-    TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8, TYPE_UTF8,
+    FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_BF16, TYPE_BINARY, TYPE_BLOB_REF, TYPE_F16,
+    TYPE_F32, TYPE_F64, TYPE_FIXED_TENSOR, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8,
+    TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8, TYPE_UTF8,
+    TYPE_VIDEO_SEGMENT,
 };
 use crate::ldv2::ldv2_rayon_pool;
 use crate::ldv2::manifest::{
@@ -364,7 +365,7 @@ fn reader_codec_for_col(reader: &ChunkReaderV2, col_idx: usize) -> (u8, u8, bool
 
 fn ensure_base_reader<'a>(
     store: &Ldv2Store,
-    slot: &'a mut Option<ChunkReaderV2>,
+    slot: &'a mut Option<Arc<ChunkReaderV2>>,
     hint: &BaseChunkHint<'_>,
     key_ring: Option<&KeyRing>,
     require_encryption: bool,
@@ -380,22 +381,27 @@ fn ensure_base_reader<'a>(
             require_encryption,
             expected_id,
         )?;
-        *slot = Some(r);
+        *slot = Some(Arc::new(r));
     }
-    Ok(slot.as_ref().unwrap())
+    Ok(slot.as_deref().unwrap())
 }
 
 /// Batch-preloads multiple base columns from a remote chunk in a single coalesced Range GET
-/// using `LDPG` `chunk_bytes`/footer/span hints + manifest identity enforcement (Wave 2E H1 + 2B #2).
+/// using `LDPG` `chunk_bytes`/footer/span hints + manifest identity enforcement.
 fn preload_base_cols_remote_batch(
     store: &Ldv2Store,
-    base_reader_slot: &Option<ChunkReaderV2>,
+    base_reader_slot: &Option<Arc<ChunkReaderV2>>,
     hint: &BaseChunkHint<'_>,
     requests: &[(String, u32, Option<&ColSchemaSpec>)],
     key_ring: Option<&KeyRing>,
     require_encryption: bool,
 ) -> Ldv2Result<HashMap<String, DecodedColumn>> {
     if store.is_local() || base_reader_slot.is_some() || requests.len() <= 1 {
+        return Ok(HashMap::new());
+    }
+    if requests.iter().any(|(_, _, sp)| {
+        sp.is_some_and(|s| matches!(s.logical_type_id, TYPE_BLOB_REF | TYPE_VIDEO_SEGMENT))
+    }) {
         return Ok(HashMap::new());
     }
     let expected_id = parse_expected_identity(Some(hint.uuid_hex), hint.footer_auth_hex)?;
@@ -440,7 +446,7 @@ fn preload_base_cols_remote_batch(
 #[allow(clippy::too_many_arguments)]
 fn read_base_col_projected(
     store: &Ldv2Store,
-    base_reader_slot: &mut Option<ChunkReaderV2>,
+    base_reader_slot: &mut Option<Arc<ChunkReaderV2>>,
     hint: &BaseChunkHint<'_>,
     flid: u32,
     spec: Option<&ColSchemaSpec>,
@@ -448,7 +454,7 @@ fn read_base_col_projected(
     key_ring: Option<&KeyRing>,
     require_encryption: bool,
 ) -> Ldv2Result<DecodedColumn> {
-    if let Some(br) = base_reader_slot.as_ref() {
+    if let Some(br) = base_reader_slot.as_deref() {
         if let Some(&idx) = br.id_to_index.get(&flid) {
             return br.read_column_by_index(idx);
         } else if let Some(sp) = spec {
@@ -460,7 +466,9 @@ fn read_base_col_projected(
             )));
         }
     }
-    if !store.is_local() {
+    let needs_blob_tables =
+        spec.is_some_and(|s| matches!(s.logical_type_id, TYPE_BLOB_REF | TYPE_VIDEO_SEGMENT));
+    if !store.is_local() && !needs_blob_tables {
         let expected_id = parse_expected_identity(Some(hint.uuid_hex), hint.footer_auth_hex)?;
         let fallback_names = spec
             .map(|s| vec![s.name.clone()])
@@ -505,28 +513,83 @@ fn read_base_col_projected(
 #[allow(clippy::too_many_arguments)]
 fn read_resolved_col(
     store: &Ldv2Store,
-    base_reader_slot: &mut Option<ChunkReaderV2>,
+    base_reader_slot: &mut Option<Arc<ChunkReaderV2>>,
     hint: &BaseChunkHint<'_>,
-    sidecar_readers: &mut HashMap<String, ChunkReaderV2>,
+    sidecar_readers: &mut HashMap<String, Arc<ChunkReaderV2>>,
     src: &ColReadSource,
     spec: Option<&ColSchemaSpec>,
     num_rows: usize,
     key_ring: Option<&KeyRing>,
     require_encryption: bool,
 ) -> Ldv2Result<DecodedColumn> {
+    read_resolved_col_ex(
+        store,
+        base_reader_slot,
+        hint,
+        sidecar_readers,
+        src,
+        spec,
+        num_rows,
+        key_ring,
+        require_encryption,
+        None,
+    )
+}
+
+/// Same as `read_resolved_col`, and when `blob_merger` is `Some`, remaps `BlobRef`/`VideoSegment`
+/// table indices from the exact owning reader (`base_reader` vs `sidecar_reader`, including per-source
+/// remapping BEFORE `merge_sparse_overlay_column` on sparse overlays).
+#[allow(clippy::too_many_arguments)]
+fn read_resolved_col_ex(
+    store: &Ldv2Store,
+    base_reader_slot: &mut Option<Arc<ChunkReaderV2>>,
+    hint: &BaseChunkHint<'_>,
+    sidecar_readers: &mut HashMap<String, Arc<ChunkReaderV2>>,
+    src: &ColReadSource,
+    spec: Option<&ColSchemaSpec>,
+    num_rows: usize,
+    key_ring: Option<&KeyRing>,
+    require_encryption: bool,
+    mut blob_merger: Option<&mut BlobRefTableMerger>,
+) -> Ldv2Result<DecodedColumn> {
     let raw_col = match src {
         ColReadSource::Base {
             file_local_column_id,
-        } => read_base_col_projected(
-            store,
-            base_reader_slot,
-            hint,
-            *file_local_column_id,
-            spec,
-            num_rows,
-            key_ring,
-            require_encryption,
-        )?,
+        } => {
+            let mut c = read_base_col_projected(
+                store,
+                base_reader_slot,
+                hint,
+                *file_local_column_id,
+                spec,
+                num_rows,
+                key_ring,
+                require_encryption,
+            )?;
+            if let Some(ref mut m) = blob_merger {
+                if matches!(
+                    c.values,
+                    DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
+                ) {
+                    if base_reader_slot.is_none() {
+                        let _ = ensure_base_reader(
+                            store,
+                            base_reader_slot,
+                            hint,
+                            key_ring,
+                            require_encryption,
+                        )?;
+                    }
+                    m.remap_column(
+                        &mut c,
+                        base_reader_slot
+                            .as_deref()
+                            .and_then(|br| br.blob_ref_tables.as_ref()),
+                    );
+                }
+            }
+            c
+        }
         ColReadSource::Sidecar {
             rel_path,
             file_local_column_id,
@@ -550,12 +613,12 @@ fn read_resolved_col(
                     require_encryption,
                     sc_expected_id,
                 )?;
-                sidecar_readers.insert(rel_path.clone(), r);
+                sidecar_readers.insert(rel_path.clone(), Arc::new(r));
             }
-            let sr = &sidecar_readers[rel_path];
+            let sr = Arc::clone(&sidecar_readers[rel_path]);
             let Some(&s_idx) = sr.id_to_index.get(file_local_column_id) else {
                 if let Some(fb) = fallback_base_flid {
-                    let c = read_base_col_projected(
+                    let mut c = read_base_col_projected(
                         store,
                         base_reader_slot,
                         hint,
@@ -565,6 +628,28 @@ fn read_resolved_col(
                         key_ring,
                         require_encryption,
                     )?;
+                    if let Some(ref mut m) = blob_merger {
+                        if matches!(
+                            c.values,
+                            DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
+                        ) {
+                            if base_reader_slot.is_none() {
+                                let _ = ensure_base_reader(
+                                    store,
+                                    base_reader_slot,
+                                    hint,
+                                    key_ring,
+                                    require_encryption,
+                                )?;
+                            }
+                            m.remap_column(
+                                &mut c,
+                                base_reader_slot
+                                    .as_deref()
+                                    .and_then(|br| br.blob_ref_tables.as_ref()),
+                            );
+                        }
+                    }
                     return match spec {
                         Some(sp) => widen_decoded_column(c, sp),
                         None => Ok(c),
@@ -594,14 +679,50 @@ fn read_resolved_col(
                     key_ring,
                     require_encryption,
                 )?;
+                if let Some(ref mut m) = blob_merger {
+                    if matches!(
+                        base_col.values,
+                        DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
+                    ) {
+                        if base_reader_slot.is_none() {
+                            let _ = ensure_base_reader(
+                                store,
+                                base_reader_slot,
+                                hint,
+                                key_ring,
+                                require_encryption,
+                            )?;
+                        }
+                        m.remap_column(
+                            &mut base_col,
+                            base_reader_slot
+                                .as_deref()
+                                .and_then(|br| br.blob_ref_tables.as_ref()),
+                        );
+                    }
+                    if matches!(
+                        patch_col.values,
+                        DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
+                    ) {
+                        m.remap_column(&mut patch_col, sr.blob_ref_tables.as_ref());
+                    }
+                }
                 // Widen BOTH base_col and patch_col to target `spec` BEFORE sparse merge so a
-                // narrower older sparse patch never narrows a wider synthesized default (Wave 2A #11)!
+                // narrower older sparse patch never narrows a wider synthesized default!
                 if let Some(sp) = spec {
                     base_col = widen_decoded_column(base_col, sp)?;
                     patch_col = widen_decoded_column(patch_col, sp)?;
                 }
                 merge_sparse_overlay_column(&base_col, &patch_col, smap)?
             } else {
+                if let Some(ref mut m) = blob_merger {
+                    if matches!(
+                        patch_col.values,
+                        DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
+                    ) {
+                        m.remap_column(&mut patch_col, sr.blob_ref_tables.as_ref());
+                    }
+                }
                 patch_col
             }
         }
@@ -817,8 +938,8 @@ pub fn execute_overlay_update(
                     }
                 }
 
-                let mut base_reader: Option<ChunkReaderV2> = None;
-                let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
+                let mut base_reader: Option<Arc<ChunkReaderV2>> = None;
+                let mut sidecar_readers: HashMap<String, Arc<ChunkReaderV2>> = HashMap::new();
                 let mut loaded_cols: HashMap<String, DecodedColumn> = HashMap::new();
                 let target_names: HashSet<&str> =
                     task.targets.iter().map(|t| t.spec.name.as_str()).collect();
@@ -994,7 +1115,7 @@ pub fn execute_overlay_update(
                         continue;
                     }
 
-                    // 100%-overwrite short-circuit (Wave 2E M3): skip opening old sidecar or base!
+                    // 100%-overwrite short-circuit: skip opening old sidecar or base!
                     let mut existing_sparse_reader: Option<&ChunkReaderV2> = None;
                     let mut existing_is_dense = false;
                     if new_map.len() < n {
@@ -1013,9 +1134,9 @@ pub fn execute_overlay_update(
                                     require_encryption,
                                     ov_expected_id,
                                 )?;
-                                sidecar_readers.insert(ov_rel.clone(), r);
+                                sidecar_readers.insert(ov_rel.clone(), Arc::new(r));
                             }
-                            let sr = &sidecar_readers[ov_rel];
+                            let sr = sidecar_readers[ov_rel].as_ref();
                             if sr.sparse_row_map.is_some() {
                                 existing_sparse_reader = Some(sr);
                             } else {
@@ -1039,7 +1160,7 @@ pub fn execute_overlay_update(
                             if should_use_sparse_overlay(combined_card, n, tgt.spec.logical_type_id)
                             {
                                 // Merge old sparse patch rows + new patch rows WITHOUT reading base!
-                                // Widen old_col to tgt.spec first so post-cast FIXED_TENSOR widths match (Wave 2A #10)!
+                                // Widen old_col to tgt.spec first so post-cast FIXED_TENSOR widths match!
                                 let ov_flid = tgt
                                     .existing_overlay_flid
                                     .unwrap_or(tgt.spec.file_local_column_id);
@@ -1360,8 +1481,9 @@ pub fn execute_delete_dv(
                     }
 
                     if let Some(ref pred) = plan.pred {
-                        let mut base_reader: Option<ChunkReaderV2> = None;
-                        let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
+                        let mut base_reader: Option<Arc<ChunkReaderV2>> = None;
+                        let mut sidecar_readers: HashMap<String, Arc<ChunkReaderV2>> =
+                            HashMap::new();
                         let mut cols: HashMap<String, DecodedColumn> =
                             HashMap::with_capacity(pred_cols.len());
                         let mut batch_reqs: Vec<(String, u32, Option<&ColSchemaSpec>)> = Vec::new();
@@ -1806,17 +1928,31 @@ pub fn execute_transform_chunks(
                 }
                 let initial_live_count = live_mask.iter().filter(|&&b| b).count();
 
-                let mut base_reader: Option<ChunkReaderV2> = None;
-                let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
+                let mut base_reader: Option<Arc<ChunkReaderV2>> = None;
+                let mut sidecar_readers: HashMap<String, Arc<ChunkReaderV2>> = HashMap::new();
                 let mut loaded_cols: HashMap<String, DecodedColumn> = HashMap::new();
                 let mut mutated_cols: HashSet<String> = HashSet::new();
                 let mut updated_rows_bm = RoaringBitmap::new();
                 let mut newly_deleted = 0usize;
+                let mut base_blob_merger = BlobRefTableMerger::default();
+                let mut sc_blob_mergers: HashMap<u32, BlobRefTableMerger> = HashMap::new();
+                let base_col_set: HashSet<&str> =
+                    plan.base_cols.iter().map(|c| c.name.as_str()).collect();
+                let mut col_to_sc_layer: HashMap<&str, u32> = HashMap::new();
+                for sl in &plan.sidecar_layers {
+                    if !sl.is_base_overlay {
+                        for c in &sl.cols {
+                            col_to_sc_layer.insert(c.name.as_str(), sl.layer_id);
+                        }
+                    }
+                }
 
                 let load_col = |cname: &str,
                                 loaded: &mut HashMap<String, DecodedColumn>,
-                                br: &mut Option<ChunkReaderV2>,
-                                sr: &mut HashMap<String, ChunkReaderV2>|
+                                br: &mut Option<Arc<ChunkReaderV2>>,
+                                sr: &mut HashMap<String, Arc<ChunkReaderV2>>,
+                                base_bm: &mut BlobRefTableMerger,
+                                sc_bms: &mut HashMap<u32, BlobRefTableMerger>|
                  -> Ldv2Result<()> {
                     if loaded.contains_key(cname) {
                         return Ok(());
@@ -1824,7 +1960,14 @@ pub fn execute_transform_chunks(
                     let src = task.col_sources.get(cname).ok_or_else(|| {
                         Ldv2Error::InvalidArgument(format!("missing col_source for '{cname}'"))
                     })?;
-                    let col = read_resolved_col(
+                    let merger: Option<&mut BlobRefTableMerger> = if base_col_set.contains(cname) {
+                        Some(base_bm)
+                    } else if let Some(&lid) = col_to_sc_layer.get(cname) {
+                        Some(sc_bms.entry(lid).or_default())
+                    } else {
+                        None
+                    };
+                    let col = read_resolved_col_ex(
                         store,
                         br,
                         &base_hint,
@@ -1834,6 +1977,7 @@ pub fn execute_transform_chunks(
                         n,
                         key_ring,
                         require_encryption,
+                        merger,
                     )?;
                     loaded.insert(cname.to_string(), col);
                     Ok(())
@@ -1880,6 +2024,8 @@ pub fn execute_transform_chunks(
                                     &mut loaded_cols,
                                     &mut base_reader,
                                     &mut sidecar_readers,
+                                    &mut base_blob_merger,
+                                    &mut sc_blob_mergers,
                                 )?;
                             }
                             let mut mask = evaluate_pred(pred, &loaded_cols, n)?;
@@ -1900,6 +2046,8 @@ pub fn execute_transform_chunks(
                                     &mut loaded_cols,
                                     &mut base_reader,
                                     &mut sidecar_readers,
+                                    &mut base_blob_merger,
+                                    &mut sc_blob_mergers,
                                 )?;
                                 patch_decoded_column_broadcast(
                                     loaded_cols.get_mut(cname).unwrap(),
@@ -1935,6 +2083,8 @@ pub fn execute_transform_chunks(
                                     &mut loaded_cols,
                                     &mut base_reader,
                                     &mut sidecar_readers,
+                                    &mut base_blob_merger,
+                                    &mut sc_blob_mergers,
                                 )?;
                                 patch_decoded_column_sparse(
                                     loaded_cols.get_mut(cname).unwrap(),
@@ -1978,6 +2128,8 @@ pub fn execute_transform_chunks(
                                     &mut loaded_cols,
                                     &mut base_reader,
                                     &mut sidecar_readers,
+                                    &mut base_blob_merger,
+                                    &mut sc_blob_mergers,
                                 )?;
                             }
                             let mask = evaluate_pred(pred, &loaded_cols, n)?;
@@ -2051,18 +2203,20 @@ pub fn execute_transform_chunks(
                     require_encryption,
                 )?;
 
-                // Load remaining base columns & build ColumnInputs for new base chunk,
-                // merging & remapping BlobRefTables across base + folded overlay sidecars (Wave 2A #9)!
+                // Load remaining base columns & build ColumnInputs for new base chunk;
+                // BlobRef / VideoSegment columns are already remapped per owning reader in load_col!
                 let mut base_inputs: Vec<ColumnInput> = Vec::with_capacity(plan.base_cols.len());
-                let mut base_blob_merger = BlobRefTableMerger::default();
+                let mut has_base_blob_cols = false;
                 for spec in &plan.base_cols {
                     load_col(
                         &spec.name,
                         &mut loaded_cols,
                         &mut base_reader,
                         &mut sidecar_readers,
+                        &mut base_blob_merger,
+                        &mut sc_blob_mergers,
                     )?;
-                    let mut sliced = if keep_indices.len() == n && !had_prior_dels {
+                    let sliced = if keep_indices.len() == n && !had_prior_dels {
                         loaded_cols.remove(&spec.name).unwrap()
                     } else {
                         let col = loaded_cols.remove(&spec.name).unwrap();
@@ -2072,21 +2226,7 @@ pub fn execute_transform_chunks(
                         sliced.values,
                         DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
                     ) {
-                        let src_tables: Option<&BlobRefTables> =
-                            match task.col_sources.get(&spec.name) {
-                                Some(ColReadSource::Sidecar { rel_path, .. }) => sidecar_readers
-                                    .get(rel_path)
-                                    .and_then(|sr| sr.blob_ref_tables.as_ref())
-                                    .or_else(|| {
-                                        base_reader
-                                            .as_ref()
-                                            .and_then(|br| br.blob_ref_tables.as_ref())
-                                    }),
-                                _ => base_reader
-                                    .as_ref()
-                                    .and_then(|br| br.blob_ref_tables.as_ref()),
-                            };
-                        base_blob_merger.remap_column(&mut sliced, src_tables);
+                        has_base_blob_cols = true;
                     }
                     let (cid, cparam, align_4k) = match (spec.codec_id, spec.codec_param) {
                         (Some(c), p) => (c, p.unwrap_or(0), false),
@@ -2125,8 +2265,8 @@ pub fn execute_transform_chunks(
                 if let Some(ref br) = base_reader {
                     bopts.user_metadata = br.user_metadata.clone();
                 }
-                if !base_blob_merger.is_empty() {
-                    bopts.blob_ref_tables = Some(base_blob_merger.tables);
+                if has_base_blob_cols || !base_blob_merger.is_empty() {
+                    bopts.blob_ref_tables = Some(std::mem::take(&mut base_blob_merger).tables);
                 }
 
                 let b_written = write_chunk_to_vec(keep_indices.len() as u32, base_inputs, &bopts)?;
@@ -2154,15 +2294,17 @@ pub fn execute_transform_chunks(
                         continue;
                     }
                     let mut s_inputs: Vec<ColumnInput> = Vec::with_capacity(sl.cols.len());
-                    let mut sc_blob_merger = BlobRefTableMerger::default();
+                    let mut has_sc_blob_cols = false;
                     for spec in &sl.cols {
                         load_col(
                             &spec.name,
                             &mut loaded_cols,
                             &mut base_reader,
                             &mut sidecar_readers,
+                            &mut base_blob_merger,
+                            &mut sc_blob_mergers,
                         )?;
-                        let mut sliced = if keep_indices.len() == n && !had_prior_dels {
+                        let sliced = if keep_indices.len() == n && !had_prior_dels {
                             loaded_cols.remove(&spec.name).unwrap()
                         } else {
                             let col = loaded_cols.remove(&spec.name).unwrap();
@@ -2172,18 +2314,7 @@ pub fn execute_transform_chunks(
                             sliced.values,
                             DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
                         ) {
-                            let src_tables: Option<&BlobRefTables> = match task
-                                .col_sources
-                                .get(&spec.name)
-                            {
-                                Some(ColReadSource::Sidecar { rel_path, .. }) => sidecar_readers
-                                    .get(rel_path)
-                                    .and_then(|sr| sr.blob_ref_tables.as_ref()),
-                                _ => base_reader
-                                    .as_ref()
-                                    .and_then(|br| br.blob_ref_tables.as_ref()),
-                            };
-                            sc_blob_merger.remap_column(&mut sliced, src_tables);
+                            has_sc_blob_cols = true;
                         }
                         let cid = spec.codec_id.unwrap_or(CODEC_NONE);
                         let cparam = spec.codec_param.unwrap_or(0);
@@ -2204,8 +2335,9 @@ pub fn execute_transform_chunks(
                     sopts.file_kind = FILE_KIND_SIDECAR_CHUNK;
                     sopts.encryption = enc_opt;
                     sopts.sync_file = false;
-                    if !sc_blob_merger.is_empty() {
-                        sopts.blob_ref_tables = Some(sc_blob_merger.tables);
+                    let sc_merger = sc_blob_mergers.remove(&sl.layer_id);
+                    if has_sc_blob_cols || sc_merger.as_ref().is_some_and(|m| !m.is_empty()) {
+                        sopts.blob_ref_tables = Some(sc_merger.unwrap_or_default().tables);
                     }
                     sopts.sidecar_provenance = Some(SidecarProvenance {
                         base_chunk_uuid: new_base_uuid,
@@ -2442,7 +2574,89 @@ fn canonical_float_bits(f: f64, logical_type_id: u16) -> Option<u64> {
     })
 }
 
-fn scalar_to_hashable_for_type(v: &ScalarValue, logical_type_id: u16) -> Option<HashableKey> {
+fn canonicalize_raw_fixed_float_key(bytes: &[u8], elem_dtype_id: u16) -> Option<Vec<u8>> {
+    match elem_dtype_id {
+        TYPE_F64 => {
+            if !bytes.len().is_multiple_of(8) {
+                return Some(bytes.to_vec());
+            }
+            let mut out = Vec::with_capacity(bytes.len());
+            for chunk in bytes.as_chunks::<8>().0 {
+                let f = f64::from_le_bytes(*chunk);
+                if f.is_nan() {
+                    return None;
+                }
+                if f == 0.0 {
+                    out.extend_from_slice(&0.0f64.to_le_bytes());
+                } else {
+                    out.extend_from_slice(chunk);
+                }
+            }
+            Some(out)
+        }
+        TYPE_F32 => {
+            if !bytes.len().is_multiple_of(4) {
+                return Some(bytes.to_vec());
+            }
+            let mut out = Vec::with_capacity(bytes.len());
+            for chunk in bytes.as_chunks::<4>().0 {
+                let f = f32::from_le_bytes(*chunk);
+                if f.is_nan() {
+                    return None;
+                }
+                if f == 0.0 {
+                    out.extend_from_slice(&0.0f32.to_le_bytes());
+                } else {
+                    out.extend_from_slice(chunk);
+                }
+            }
+            Some(out)
+        }
+        TYPE_F16 => {
+            if !bytes.len().is_multiple_of(2) {
+                return Some(bytes.to_vec());
+            }
+            let mut out = Vec::with_capacity(bytes.len());
+            for chunk in bytes.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(*chunk);
+                if (bits & 0x7FFF) > 0x7C00 {
+                    return None;
+                }
+                if (bits & 0x7FFF) == 0 {
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                } else {
+                    out.extend_from_slice(chunk);
+                }
+            }
+            Some(out)
+        }
+        TYPE_BF16 => {
+            if !bytes.len().is_multiple_of(2) {
+                return Some(bytes.to_vec());
+            }
+            let mut out = Vec::with_capacity(bytes.len());
+            for chunk in bytes.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(*chunk);
+                if (bits & 0x7FFF) > 0x7F80 {
+                    return None;
+                }
+                if (bits & 0x7FFF) == 0 {
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                } else {
+                    out.extend_from_slice(chunk);
+                }
+            }
+            Some(out)
+        }
+        _ => Some(bytes.to_vec()),
+    }
+}
+
+fn scalar_to_hashable_for_type(
+    v: &ScalarValue,
+    logical_type_id: u16,
+    elem_dtype_id: u16,
+) -> Option<HashableKey> {
     let is_float_col = matches!(logical_type_id, TYPE_F16 | TYPE_BF16 | TYPE_F32 | TYPE_F64);
     match v {
         ScalarValue::Null => None,
@@ -2456,14 +2670,22 @@ fn scalar_to_hashable_for_type(v: &ScalarValue, logical_type_id: u16) -> Option<
         }
         ScalarValue::I64(x) => {
             if is_float_col {
-                canonical_float_bits(*x as f64, logical_type_id).map(HashableKey::F64Bits)
+                let qbits = canonical_float_bits(*x as f64, logical_type_id)?;
+                if !cmp_i128_f64(*x as i128, f64::from_bits(qbits), CmpOp::Eq) {
+                    return None;
+                }
+                Some(HashableKey::F64Bits(qbits))
             } else {
                 Some(HashableKey::Int(*x as i128))
             }
         }
         ScalarValue::U64(x) => {
             if is_float_col {
-                canonical_float_bits(*x as f64, logical_type_id).map(HashableKey::F64Bits)
+                let qbits = canonical_float_bits(*x as f64, logical_type_id)?;
+                if !cmp_i128_f64(*x as i128, f64::from_bits(qbits), CmpOp::Eq) {
+                    return None;
+                }
+                Some(HashableKey::F64Bits(qbits))
             } else {
                 Some(HashableKey::Int(*x as i128))
             }
@@ -2483,7 +2705,13 @@ fn scalar_to_hashable_for_type(v: &ScalarValue, logical_type_id: u16) -> Option<
         }
         ScalarValue::Utf8(s) => Some(HashableKey::Utf8(s.clone())),
         ScalarValue::Binary(b) => Some(HashableKey::Binary(b.clone())),
-        ScalarValue::RawFixed(b) => Some(HashableKey::Binary(b.clone())),
+        ScalarValue::RawFixed(b) => {
+            if logical_type_id == TYPE_FIXED_TENSOR {
+                canonicalize_raw_fixed_float_key(b, elem_dtype_id).map(HashableKey::Binary)
+            } else {
+                Some(HashableKey::Binary(b.clone()))
+            }
+        }
     }
 }
 
@@ -2538,15 +2766,16 @@ pub fn execute_find_keys(
     }
 
     let key_tid = plan.key_spec.logical_type_id;
+    let key_elem_tid = plan.key_spec.elem_dtype_id;
     // Store all colliding target indices per canonical key so narrow-float quantization
     // collisions (e.g. two Python floats mapping to the same float32) report every target_idx
-    // (Wave 2A #13) and the caller does not treat shadowed indices as unmatched inserts!
+    // and the caller does not treat shadowed indices as unmatched inserts!
     let mut target_map: HashMap<HashableKey, Vec<usize>> =
         HashMap::with_capacity(plan.target_keys.len());
     let mut int_targets: HashMap<i128, Vec<usize>> = HashMap::new();
     let mut bytes_targets: HashMap<&[u8], Vec<usize>> = HashMap::new();
     for (idx, k) in plan.target_keys.iter().enumerate() {
-        if let Some(hk) = scalar_to_hashable_for_type(k, key_tid) {
+        if let Some(hk) = scalar_to_hashable_for_type(k, key_tid, key_elem_tid) {
             if let HashableKey::Int(iv) = hk {
                 int_targets.entry(iv).or_default().push(idx);
             }
@@ -2602,8 +2831,8 @@ pub fn execute_find_keys(
                     }
                 }
 
-                let mut base_reader: Option<ChunkReaderV2> = None;
-                let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
+                let mut base_reader: Option<Arc<ChunkReaderV2>> = None;
+                let mut sidecar_readers: HashMap<String, Arc<ChunkReaderV2>> = HashMap::new();
                 let col = read_resolved_col(
                     store,
                     &mut base_reader,
@@ -2713,7 +2942,7 @@ pub fn execute_find_keys(
                         continue;
                     }
                     let sv = read_cell_as_scalar(&col, i)?;
-                    if let Some(hk) = scalar_to_hashable_for_type(&sv, key_tid) {
+                    if let Some(hk) = scalar_to_hashable_for_type(&sv, key_tid, key_elem_tid) {
                         if let Some(t_idxs) = target_map.get(&hk) {
                             for &t_idx in t_idxs {
                                 hits.push(KeyMatch {
@@ -2784,7 +3013,7 @@ pub struct CompactPlan {
     #[serde(default)]
     pub preserved_views: Vec<CompactViewSpec>,
     /// When > 0, encode preserved views directly into `.lds` pages in Rust (avoiding massive
-    /// JSON round-trips of millions of row IDs through Python — Wave 2E H2).
+    /// JSON round-trips of millions of row IDs through Python).
     #[serde(default)]
     pub chunks_per_page: usize,
     pub base_snap_hash_hex: String,
@@ -2822,7 +3051,7 @@ pub struct CompactResult {
     /// Per preserved view -> encoded `.lds` page summaries, populated when `chunks_per_page > 0`.
     #[serde(default)]
     pub preserved_view_pages: HashMap<String, Vec<CompactViewPageOut>>,
-    /// Column names where at least one compacted output chunk contained null values (Wave 2D #10).
+    /// Column names where at least one compacted output chunk contained null values.
     #[serde(default)]
     pub nullable_col_names: Vec<String>,
     pub total_rows: u64,
@@ -2866,7 +3095,7 @@ pub fn execute_compact(
     }
     let snap_hash16 = parse_snap_hash16(&plan.base_snap_hash_hex)?;
 
-    // Build chunk_uuid -> num_rows map to bound every LDSV page against OOB row IDs (Wave 2B #5).
+    // Build chunk_uuid -> num_rows map to bound every LDSV page against OOB row IDs.
     let mut all_base_chunk_rows: HashMap<[u8; 16], u32> =
         HashMap::with_capacity(plan.input_chunks.len());
     for ic in &plan.input_chunks {
@@ -2881,29 +3110,40 @@ pub fn execute_compact(
         .collect();
     let del_cache = load_deletion_pages_batch(store, &unique_del_rels, Some(&all_base_chunk_rows))?;
 
-    let load_view_pages = |vspec: &CompactViewSpec| -> Ldv2Result<ViewChunkSelectionMap> {
-        let rels: Vec<String> = vspec.page_rels.iter().flatten().cloned().collect();
-        if rels.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let bufs = store.get_many(&rels, 32)?;
-        let mut out = HashMap::new();
-        for raw in bufs {
-            let dec = decode_ldsv_page(&raw, Some(&all_base_chunk_rows))?;
-            for ch in dec.chunks {
-                out.insert(ch.chunk_uuid, (ch.bitmap, ch.weights));
+    let load_view_pages =
+        |vspec: &CompactViewSpec| -> Ldv2Result<(ViewChunkSelectionMap, bool, bool)> {
+            let rels: Vec<String> = vspec.page_rels.iter().flatten().cloned().collect();
+            if rels.is_empty() {
+                return Ok((HashMap::new(), false, false));
             }
-        }
-        Ok(out)
-    };
+            let bufs = store.get_many(&rels, 32)?;
+            let mut out = HashMap::new();
+            let mut any_weights = false;
+            for raw in bufs {
+                let dec = decode_ldsv_page(&raw, Some(&all_base_chunk_rows))?;
+                if (dec.header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0 {
+                    any_weights = true;
+                }
+                for ch in dec.chunks {
+                    out.insert(ch.chunk_uuid, (ch.bitmap, ch.weights));
+                }
+            }
+            Ok((out, any_weights, true))
+        };
 
     let filter_view_map = match &plan.filter_view {
-        Some(fv) => Some(load_view_pages(fv)?),
+        Some(fv) => Some(load_view_pages(fv)?.0),
         None => None,
     };
     let mut preserved_view_maps: HashMap<String, ViewChunkSelectionMap> = HashMap::new();
+    let mut preserved_view_has_weights: HashMap<String, bool> = HashMap::new();
     for pv in &plan.preserved_views {
-        preserved_view_maps.insert(pv.view_name.clone(), load_view_pages(pv)?);
+        let (vmap, any_w, saw_page) = load_view_pages(pv)?;
+        preserved_view_maps.insert(pv.view_name.clone(), vmap);
+        preserved_view_has_weights.insert(
+            pv.view_name.clone(),
+            if saw_page { any_w } else { pv.has_weights },
+        );
     }
 
     // Phase 1: Compute exact surviving physical row lists & plan output bins deterministically.
@@ -3044,8 +3284,36 @@ pub fn execute_compact(
     }
 
     // Phase 2: Materialize, concatenate & write every output chunk IN PARALLEL on Rayon!
-    let effective_workers = ram_capped_workers(plan.max_workers, plan.target_chunk_bytes);
+    let max_input_chunk_bytes = plan
+        .input_chunks
+        .iter()
+        .map(|ic| ic.chunk_bytes)
+        .max()
+        .unwrap_or(0);
+    let effective_workers = ram_capped_workers(
+        plan.max_workers,
+        plan.target_chunk_bytes.max(max_input_chunk_bytes),
+    );
     let written_rels = Mutex::new(Vec::<String>::new());
+
+    // Share opened Arc<ChunkReaderV2> across bins ONLY for input chunks split across >1 bin
+    // so splitting a large chunk into K bins downloads & parses it once instead of K times!
+    let mut in_idx_use_count = vec![0usize; plan.input_chunks.len()];
+    for b in &bins {
+        for s in b {
+            in_idx_use_count[s.in_idx] += 1;
+        }
+    }
+    let shared_base_readers: Vec<Option<Mutex<Option<Arc<ChunkReaderV2>>>>> = in_idx_use_count
+        .iter()
+        .map(|&cnt| {
+            if cnt > 1 {
+                Some(Mutex::new(None))
+            } else {
+                None
+            }
+        })
+        .collect();
 
     struct BinOutput {
         base_entry: CrudBaseDirEntryJson,
@@ -3057,6 +3325,10 @@ pub fn execute_compact(
     }
 
     let base_col_set: HashSet<&str> = plan.base_cols.iter().map(|c| c.name.as_str()).collect();
+    let has_base_blob_cols = plan
+        .base_cols
+        .iter()
+        .any(|c| matches!(c.logical_type_id, TYPE_BLOB_REF | TYPE_VIDEO_SEGMENT));
     let mut col_to_sc_layer: HashMap<&str, u32> = HashMap::new();
     if !plan.fold_sidecars {
         for sl in &plan.sidecar_layers {
@@ -3112,44 +3384,86 @@ pub fn execute_compact(
                         spans: ic.spans.as_deref(),
                     };
 
-                    // Pre-open verified base reader once per input slice (compact reads all base cols!).
-                    let mut base_reader: Option<ChunkReaderV2> = None;
+                    // Pre-open verified base reader once per input slice (shared across bins when split!).
+                    let mut base_reader: Option<Arc<ChunkReaderV2>> = None;
                     if !plan.base_cols.is_empty() {
-                        let _ = ensure_base_reader(
-                            store,
-                            &mut base_reader,
-                            &base_hint,
-                            key_ring,
-                            require_encryption,
-                        )?;
+                        if let Some(ref cell) = shared_base_readers[sl.in_idx] {
+                            let mut guard = cell.lock().unwrap();
+                            if guard.is_none() {
+                                let expected_id = parse_expected_identity(
+                                    Some(base_hint.uuid_hex),
+                                    base_hint.footer_auth_hex,
+                                )?;
+                                let r = open_verified_reader(
+                                    store,
+                                    base_hint.rel,
+                                    &format!("chunk:{}", base_hint.uuid_hex),
+                                    Some(base_hint.chunk_bytes),
+                                    key_ring,
+                                    require_encryption,
+                                    expected_id,
+                                )?;
+                                *guard = Some(Arc::new(r));
+                            }
+                            base_reader = guard.as_ref().map(Arc::clone);
+                        } else {
+                            let _ = ensure_base_reader(
+                                store,
+                                &mut base_reader,
+                                &base_hint,
+                                key_ring,
+                                require_encryption,
+                            )?;
+                        }
                     }
-                    let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
+                    let mut sidecar_readers: HashMap<String, Arc<ChunkReaderV2>> = HashMap::new();
 
                     for spec in &all_write_specs {
                         let src = ic
                             .col_sources
                             .get(&spec.name)
                             .unwrap_or(&ColReadSource::Default);
-                        // Fast selective take path (Wave 2E M1): when reading <25% of rows directly
+                        let merger: Option<&mut BlobRefTableMerger> =
+                            if base_col_set.contains(spec.name.as_str()) {
+                                Some(&mut base_blob_merger)
+                            } else if let Some(&lid) = col_to_sc_layer.get(spec.name.as_str()) {
+                                Some(sc_blob_mergers.entry(lid).or_default())
+                            } else {
+                                None
+                            };
+                        // Fast selective take path: when reading <25% of rows directly
                         // from an open base chunk, take only those rows instead of decoding all rows.
-                        let mut part = if let (
+                        let part = if let (
                             Some(idxs),
                             ColReadSource::Base {
                                 file_local_column_id,
                             },
                             Some(br),
-                        ) = (&phys_indices, src, base_reader.as_ref())
+                        ) = (&phys_indices, src, base_reader.as_deref())
                         {
                             if idxs.len() * 4 < n_in {
                                 if let Some(&c_idx) = br.id_to_index.get(file_local_column_id) {
                                     let cname = br.column_names[c_idx].clone();
                                     let sub = br.take_column_rows(&cname, idxs)?;
-                                    widen_decoded_column(sub, spec)?
+                                    let mut widened = widen_decoded_column(sub, spec)?;
+                                    if let Some(m) = merger {
+                                        if matches!(
+                                            widened.values,
+                                            DecodedValues::BlobRef(_)
+                                                | DecodedValues::VideoSegment(_)
+                                        ) {
+                                            m.remap_column(
+                                                &mut widened,
+                                                br.blob_ref_tables.as_ref(),
+                                            );
+                                        }
+                                    }
+                                    widened
                                 } else {
                                     synthesize_default_column(spec, idxs.len())?
                                 }
                             } else {
-                                let col = read_resolved_col(
+                                let col = read_resolved_col_ex(
                                     store,
                                     &mut base_reader,
                                     &base_hint,
@@ -3159,11 +3473,12 @@ pub fn execute_compact(
                                     n_in,
                                     key_ring,
                                     require_encryption,
+                                    merger,
                                 )?;
                                 slice_decoded_column(&col, idxs)?
                             }
                         } else {
-                            let col = read_resolved_col(
+                            let col = read_resolved_col_ex(
                                 store,
                                 &mut base_reader,
                                 &base_hint,
@@ -3173,39 +3488,13 @@ pub fn execute_compact(
                                 n_in,
                                 key_ring,
                                 require_encryption,
+                                merger,
                             )?;
                             match &phys_indices {
                                 None => col,
                                 Some(idxs) => slice_decoded_column(&col, idxs)?,
                             }
                         };
-                        // Remap BlobRef / VideoSegment table indices into this output bin's merged BlobRefTables!
-                        if matches!(
-                            part.values,
-                            DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
-                        ) {
-                            let src_tables: Option<&BlobRefTables> = match src {
-                                ColReadSource::Sidecar { rel_path, .. } => sidecar_readers
-                                    .get(rel_path)
-                                    .and_then(|sr| sr.blob_ref_tables.as_ref())
-                                    .or_else(|| {
-                                        base_reader
-                                            .as_ref()
-                                            .and_then(|br| br.blob_ref_tables.as_ref())
-                                    }),
-                                _ => base_reader
-                                    .as_ref()
-                                    .and_then(|br| br.blob_ref_tables.as_ref()),
-                            };
-                            if base_col_set.contains(spec.name.as_str()) {
-                                base_blob_merger.remap_column(&mut part, src_tables);
-                            } else if let Some(&lid) = col_to_sc_layer.get(spec.name.as_str()) {
-                                sc_blob_mergers
-                                    .entry(lid)
-                                    .or_default()
-                                    .remap_column(&mut part, src_tables);
-                            }
-                        }
                         per_col_parts
                             .entry(spec.name.clone())
                             .or_default()
@@ -3213,12 +3502,16 @@ pub fn execute_compact(
                     }
 
                     // Merge preserved views for this slice!
-                    // Whenever `pv.has_weights` is true, always populate `out_view_weights` (defaulting
+                    // Whenever `view_has_w` is true, always populate `out_view_weights` (defaulting
                     // missing weights to 1.0) so mixed weighted/unweighted view pages never drop weights
-                    // on a bin and crash `encode_ldsv_page` (Wave 2A #12).
+                    // on a bin and crash `encode_ldsv_page`.
                     if !plan.preserved_views.is_empty() {
                         let in_uuid = hex_to_uuid(&ic.base_uuid_hex)?;
                         for pv in &plan.preserved_views {
+                            let view_has_w = preserved_view_has_weights
+                                .get(&pv.view_name)
+                                .copied()
+                                .unwrap_or(pv.has_weights);
                             let Some((vbm, vweights)) = preserved_view_maps
                                 .get(&pv.view_name)
                                 .and_then(|m| m.get(&in_uuid))
@@ -3232,7 +3525,7 @@ pub fn execute_compact(
                                     out_r.push(out_row_offset + r);
                                 }
                                 let added = out_r.len() - prev_len;
-                                if pv.has_weights && added > 0 {
+                                if view_has_w && added > 0 {
                                     let ow =
                                         out_view_weights.entry(pv.view_name.clone()).or_default();
                                     if ow.len() < prev_len {
@@ -3246,7 +3539,7 @@ pub fn execute_compact(
                                 }
                             } else if let Some(ref idxs) = phys_indices {
                                 if let Some(ref vw) = vweights {
-                                    if pv.has_weights {
+                                    if view_has_w {
                                         let ow = out_view_weights
                                             .entry(pv.view_name.clone())
                                             .or_default();
@@ -3274,7 +3567,7 @@ pub fn execute_compact(
                                         }
                                     }
                                     let added = out_r.len() - prev_len;
-                                    if pv.has_weights && added > 0 {
+                                    if view_has_w && added > 0 {
                                         out_view_weights
                                             .entry(pv.view_name.clone())
                                             .or_default()
@@ -3320,8 +3613,8 @@ pub fn execute_compact(
                 bopts.encryption = enc_opt;
                 bopts.sync_file = false;
                 bopts.pytree_spec = plan.pytree_spec.clone();
-                if !base_blob_merger.is_empty() {
-                    bopts.blob_ref_tables = Some(base_blob_merger.tables);
+                if has_base_blob_cols || !base_blob_merger.is_empty() {
+                    bopts.blob_ref_tables = Some(std::mem::take(&mut base_blob_merger).tables);
                 }
 
                 let b_written = write_chunk_to_vec(out_n, base_inputs, &bopts)?;
@@ -3339,6 +3632,9 @@ pub fn execute_compact(
                             sidecars.insert(sl.layer_id, None);
                             continue;
                         }
+                        let has_sc_blob_cols = sl.cols.iter().any(|c| {
+                            matches!(c.logical_type_id, TYPE_BLOB_REF | TYPE_VIDEO_SEGMENT)
+                        });
                         let mut s_inputs: Vec<ColumnInput> = Vec::with_capacity(sl.cols.len());
                         for spec in &sl.cols {
                             let parts = per_col_parts.remove(&spec.name).ok_or_else(|| {
@@ -3368,10 +3664,9 @@ pub fn execute_compact(
                         sopts.file_kind = FILE_KIND_SIDECAR_CHUNK;
                         sopts.encryption = enc_opt;
                         sopts.sync_file = false;
-                        if let Some(m) = sc_blob_mergers.remove(&sl.layer_id) {
-                            if !m.is_empty() {
-                                sopts.blob_ref_tables = Some(m.tables);
-                            }
+                        let sc_merger = sc_blob_mergers.remove(&sl.layer_id);
+                        if has_sc_blob_cols || sc_merger.as_ref().is_some_and(|m| !m.is_empty()) {
+                            sopts.blob_ref_tables = Some(sc_merger.unwrap_or_default().tables);
                         }
                         sopts.sidecar_provenance = Some(SidecarProvenance {
                             base_chunk_uuid: new_base_uuid,
@@ -3392,11 +3687,15 @@ pub fn execute_compact(
 
                 let mut view_outs: HashMap<String, Option<CompactViewChunkOut>> = HashMap::new();
                 for pv in &plan.preserved_views {
+                    let view_has_w = preserved_view_has_weights
+                        .get(&pv.view_name)
+                        .copied()
+                        .unwrap_or(pv.has_weights);
                     let rows = out_view_rows.remove(&pv.view_name).unwrap_or_default();
                     if rows.is_empty() {
                         view_outs.insert(pv.view_name.clone(), None);
                     } else {
-                        let weights = if pv.has_weights {
+                        let weights = if view_has_w {
                             let mut wv = out_view_weights.remove(&pv.view_name).unwrap_or_default();
                             if wv.len() < rows.len() {
                                 wv.resize(rows.len(), 1.0f32);
@@ -3461,13 +3760,17 @@ pub fn execute_compact(
         }
     }
 
-    // Optional native `.lds` page encoding in Rust (Wave 2E H2): avoids serializing millions
+    // Optional native `.lds` page encoding in Rust: avoids serializing millions
     // of preserved-view row IDs & weights to JSON across the PyO3 boundary!
     let mut preserved_view_pages: HashMap<String, Vec<CompactViewPageOut>> = HashMap::new();
     let preserved_view_chunks = if plan.chunks_per_page > 0 && !plan.preserved_views.is_empty() {
         let cpp = plan.chunks_per_page;
         let num_pages = base_entries.len().div_ceil(cpp);
         for pv in &plan.preserved_views {
+            let view_has_w = preserved_view_has_weights
+                .get(&pv.view_name)
+                .copied()
+                .unwrap_or(pv.has_weights);
             let chunk_list = raw_view_chunks.remove(&pv.view_name).unwrap_or_default();
             let mut page_outs: Vec<CompactViewPageOut> = Vec::with_capacity(num_pages);
             for p_idx in 0..num_pages {
@@ -3484,7 +3787,7 @@ pub fn execute_compact(
                     let cuuid = hex_to_uuid(&vc.chunk_uuid_hex)?;
                     let bm: RoaringBitmap = vc.rows.iter().copied().collect();
                     page_sel += bm.len();
-                    let w_opt = if pv.has_weights {
+                    let w_opt = if view_has_w {
                         let wv = vc
                             .weights
                             .clone()
@@ -3509,9 +3812,9 @@ pub fn execute_compact(
                         page_weight_sum: 0.0,
                     });
                 } else {
-                    let wcodec = choose_ldsv_weight_codec(&page_inputs, pv.has_weights);
+                    let wcodec = choose_ldsv_weight_codec(&page_inputs, view_has_w);
                     let (vbytes, vhash) =
-                        encode_ldsv_page_with_codec(&page_inputs, pv.has_weights, wcodec)?;
+                        encode_ldsv_page_with_codec(&page_inputs, view_has_w, wcodec)?;
                     let vhash_hex = hex_hash32(&vhash);
                     let vrel = format!("selections/{}/{vhash_hex}.lds", pv.view_name);
                     total_bytes_written += vbytes.len() as u64;

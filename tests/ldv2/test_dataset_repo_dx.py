@@ -10,7 +10,6 @@ import json
 from pathlib import Path
 
 import numpy as np
-import pyarrow as pa
 import pytest
 import torch
 from PIL import Image
@@ -57,6 +56,7 @@ def test_default_fused_jpeg_decoder_native_full_res_and_serializers() -> None:
 
 def test_create_open_universal_ingest_and_auto_init_append(tmp_path: Path) -> None:
     """create_dataset / open_dataset / universal ingest (Arrow, Pandas, columnar dict, tuples, PIL, torch)."""
+    pa = pytest.importorskip("pyarrow")
     # 1. create_dataset from Arrow Table + compression shorthand + chunk_bytes string
     tbl = pa.table({"id": [0, 1, 2, 3], "score": [0.1, 0.5, 0.8, 0.9], "label": ["a", "b", "c", "d"]})
     ds = create_dataset(str(tmp_path / "arrow"), tbl, chunk_bytes="1MB", compression="zstd")

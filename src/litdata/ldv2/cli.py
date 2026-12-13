@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_vw = sub.add_parser("views", help="List selection views and their row counts for a ref")
     s_vw.add_argument("uri")
     s_vw.add_argument("--ref", default="main")
+    s_vw.add_argument("--table", action="store_true", help="Print formatted ASCII table instead of JSON")
 
     # log
     s_log = sub.add_parser("log", help="Show commit log for a ref")
@@ -148,7 +149,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(snap.schema.to_dict(), indent=2))
     elif args.command == "views":
         snap = repo.ref(args.ref)
-        print(json.dumps([snap.view_info(v) for v in snap.views], indent=2))
+        infos = [snap.view_info(v) for v in snap.views]
+        if getattr(args, "table", False):
+            if not infos:
+                print("(no views)")
+            else:
+                headers = ["name", "rows", "has_weights", "total_weight", "description"]
+                str_rows = [
+                    [
+                        str(inf["name"]),
+                        str(inf["rows"]),
+                        str(inf["has_weights"]),
+                        f"{float(inf['total_weight']):.4g}",
+                        " ".join(str(inf.get("description", "")).split())[:60],
+                    ]
+                    for inf in infos
+                ]
+                widths = [max([len(h)] + [len(r[j]) for r in str_rows]) for j, h in enumerate(headers)]
+                print("  ".join(h.ljust(w) for h, w in zip(headers, widths)))
+                print("  ".join("-" * w for w in widths))
+                for r in str_rows:
+                    print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
+        else:
+            print(json.dumps(infos, indent=2))
     elif args.command == "log":
         for s in repo.log(args.ref, limit=args.limit):
             print(f"{s.id}  seq={s.seq}  rows={s.total_rows}  chunks={s.total_chunks}  {s.message}")
@@ -211,14 +234,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         if getattr(args, "table", False):
             col_names = list(head.keys())
             n_rows = len(head[col_names[0]]) if col_names else 0
-            str_rows = [[str(head[c][i])[:40] for c in col_names] for i in range(n_rows)]
-            widths = [max([len(c)] + [len(r[j]) for r in str_rows]) for j, c in enumerate(col_names)]
-            header = "  ".join(c.ljust(w) for c, w in zip(col_names, widths))
-            sep = "  ".join("-" * w for w in widths)
-            print(header)
-            print(sep)
-            for r in str_rows:
-                print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
+            if not col_names or n_rows == 0:
+                print("(empty)")
+            else:
+                import numpy as np
+
+                def _fmt_cell(v: object) -> str:
+                    if isinstance(v, np.ndarray):
+                        return f"ndarray{tuple(v.shape)}[{v.dtype}]"
+                    if isinstance(v, (bytes, bytearray, memoryview)):
+                        return f"<{len(v)} bytes>"
+                    return " ".join(str(v).split())[:40]
+
+                str_rows = [[_fmt_cell(head[c][i]) for c in col_names] for i in range(n_rows)]
+                widths = [max([len(c)] + [len(r[j]) for r in str_rows]) for j, c in enumerate(col_names)]
+                header = "  ".join(c.ljust(w) for c, w in zip(col_names, widths))
+                sep = "  ".join("-" * w for w in widths)
+                print(header)
+                print(sep)
+                for r in str_rows:
+                    print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
         else:
             print(json.dumps({k: [str(v)[:80] for v in vs] for k, vs in head.items()}, indent=2))
     elif args.command == "compact":

@@ -155,7 +155,7 @@ def _evaluate_reader_leases(
     if not valid_entries:
         return pinned, expired
 
-    # Batch reader lease GETs via `get_many` on remote stores when >1 lease exists (Wave 2E H6).
+    # Batch reader lease GETs via `get_many` on remote stores when >1 lease exists.
     prefetched: dict[str, bytes] = {}
     if len(valid_entries) > 1 and hasattr(store, "get_many") and not store.is_local():
         try:

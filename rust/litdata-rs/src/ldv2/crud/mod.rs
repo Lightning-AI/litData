@@ -50,15 +50,44 @@ pub fn extract_group_layouts(written: &WrittenChunk) -> GroupLayoutsMap {
     out
 }
 
-/// Runs `f` on `ldv2_rayon_pool()` (or sequentially / bounded pool when `max_workers` is explicit).
+/// Fork-safe cached bounded Rayon pools keyed by `(pid, threads)`.
+/// Ensures `max_workers=Some(1)` NEVER falls through to Rayon's non-fork-safe global pool
+/// (which would spawn `num_cpus` threads and deadlock after `os.fork()`) AND avoids
+/// creating/destroying OS threads on every bounded CRUD call.
+fn bounded_crud_pool(threads: usize) -> Ldv2Result<std::sync::Arc<rayon::ThreadPool>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type PoolCache = (u32, HashMap<usize, Arc<rayon::ThreadPool>>);
+    static POOLS: OnceLock<Mutex<PoolCache>> = OnceLock::new();
+    let cache = POOLS.get_or_init(|| Mutex::new((0, HashMap::new())));
+    let pid = std::process::id();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != pid {
+        // Post-fork child: drop stale parent pool handles without joining dead threads.
+        guard.0 = pid;
+        guard.1.clear();
+    }
+    if let Some(p) = guard.1.get(&threads) {
+        return Ok(Arc::clone(p));
+    }
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(move |i| format!("ldv2-crud-{threads}-{i}"))
+            .build()
+            .map_err(|e| Ldv2Error::Io(format!("crud rayon pool init failed: {e}")))?,
+    );
+    guard.1.insert(threads, Arc::clone(&pool));
+    Ok(pool)
+}
+
+/// Runs `f` on `ldv2_rayon_pool()` (or a cached fork-safe bounded pool when `max_workers` is explicit).
 pub(crate) fn run_in_pool<R: Send>(
     max_workers: Option<usize>,
     f: impl FnOnce() -> R + Send,
 ) -> Ldv2Result<R> {
     let default_pool = ldv2_rayon_pool();
     match max_workers {
-        Some(1) => Ok(f()),
-        Some(n) if n > 1 => {
+        Some(n) if n >= 1 => {
             let clamped = n.clamp(1, 64);
             if clamped >= default_pool.current_num_threads() {
                 if rayon::current_thread_index().is_some() {
@@ -67,11 +96,7 @@ pub(crate) fn run_in_pool<R: Send>(
                     Ok(default_pool.install(f))
                 }
             } else {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(clamped)
-                    .thread_name(|i| format!("ldv2-crud-{i}"))
-                    .build()
-                    .map_err(|e| Ldv2Error::Io(format!("crud rayon pool init failed: {e}")))?;
+                let pool = bounded_crud_pool(clamped)?;
                 Ok(pool.install(f))
             }
         }

@@ -285,6 +285,9 @@ class _Ldv2StreamingDatasetBase:
         clone._chunk_row_selection = getattr(self, "_chunk_row_selection", None)
         clone._item_loader = getattr(self, "_item_loader", None)
         clone._allow_pickle = getattr(self, "_allow_pickle", False)
+        clone._transform = getattr(self, "_transform", None)
+        s = getattr(self, "_serializers", None)
+        clone._serializers = dict(s) if s is not None else None
         clone._epoch = self._epoch
         clone._rows_yielded = self._rows_yielded
         clone._resume_skip = self._resume_skip
@@ -831,7 +834,7 @@ class _Ldv2StreamingDatasetBase:
 
         eff_item_loader = item_loader if item_loader is not None else getattr(self, "_item_loader", None)
         # Detect specialized payload shapes matching StreamingDataset fast-path conventions.
-        # Guard against nullable columns (Wave 2C P0 #4 / P1 #6): raw fixed-byte / image_label
+        # Guard against nullable columns: raw fixed-byte / image_label
         # fast paths cannot represent NULL values and must fall back to the general decoder!
         is_tokens = (
             len(col_names) == 1
@@ -930,8 +933,13 @@ class _Ldv2StreamingDatasetBase:
                     dec = serializers.get("jpeg") or serializers.get("jpg")
                     assert dec is not None
                     is_passthrough = _is_passthrough_bytes_decoder(dec)
+                    wants_bytes = not (
+                        type(dec).__name__ == "FusedJPEGDecoder" or getattr(dec, "accepts_memoryview", False)
+                    )
                     if hasattr(reader, "take_bytes_views_and_i64"):
-                        pair = reader.take_bytes_views_and_i64("image", "label", [local_row], is_passthrough, None)
+                        pair = reader.take_bytes_views_and_i64(
+                            "image", "label", [local_row], is_passthrough or wants_bytes, None
+                        )
                         if pair is not None:
                             views, labels = pair
                             return (views[0] if is_passthrough else dec.deserialize(views[0]), labels[0])
@@ -939,7 +947,10 @@ class _Ldv2StreamingDatasetBase:
                         pair = reader.take_bytes_slices_and_i32("image", "label", [local_row])
                         if pair is not None:
                             slices, labels = pair
-                            val = slices[0].tobytes() if is_passthrough else dec.deserialize(memoryview(slices[0]))
+                            raw_in: Any = (
+                                slices[0].tobytes() if (is_passthrough or wants_bytes) else memoryview(slices[0])
+                            )
+                            val = raw_in if is_passthrough else dec.deserialize(raw_in)
                             return (val, int(labels[0]))
             elif is_vlm and _phys_matches(["id", "text", "images"]):
                 batch = reader.take_vlm_batch_fast("id", "text", "images", [local_row])
@@ -955,7 +966,11 @@ class _Ldv2StreamingDatasetBase:
             dec = serializers.get("jpeg") or serializers.get("jpg")
             assert dec is not None
             raw_val = cols["image"][local_row]
-            val = bytes(raw_val) if _is_passthrough_bytes_decoder(dec) else dec.deserialize(memoryview(raw_val))
+            wants_bytes = not (type(dec).__name__ == "FusedJPEGDecoder" or getattr(dec, "accepts_memoryview", False))
+            if _is_passthrough_bytes_decoder(dec):
+                val = bytes(raw_val)
+            else:
+                val = dec.deserialize(bytes(raw_val) if wants_bytes else memoryview(raw_val))
             return (val, int(cols["label"][local_row]))
         row_d = {c: _unwrap_scalar(cols[c][local_row]) for c in col_names}
         if has_pytree:
@@ -979,8 +994,13 @@ class _Ldv2StreamingDatasetBase:
         chunk_index = bisect.bisect_right(meta["begins"], index) - 1
         return self.read_chunk_row(chunk_index, index, is_global=True, serializers=serializers, item_loader=item_loader)
 
-    def __getitem__(self, index: int) -> Any:
-        return self._apply_user_transform(self.read_global_index(index))
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self))
+            return [self[i] for i in range(start, stop, step)]
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
+            raise TypeError(f"Index must be int or slice, got {type(index).__name__}")
+        return self._apply_user_transform(self.read_global_index(int(index)))
 
     def __len__(self) -> int:
         il = getattr(self, "_item_loader", None)
@@ -1178,13 +1198,17 @@ class _Ldv2StreamingDatasetBase:
                     name_by_uuid = {u: n for n, u in col_uuid_by_name.items()}
                     leaf_cols = [name_by_uuid.get(u, c) for u, c in zip(pytree_meta["leaf_col_uuids"], leaf_cols)]
                 ts = pytree_meta.get("_parsed_tree_spec")
-                if (
-                    len(leaf_cols) == 2
-                    and set(col_names) == set(leaf_cols)
-                    and ts is not None
+                children_specs = getattr(ts, "children_specs", None) if ts is not None else None
+                is_flat_2tuple = (
+                    ts is not None
                     and getattr(ts, "type", None) is tuple
                     and getattr(ts, "num_leaves", 0) == 2
-                ):
+                    and (
+                        children_specs is None
+                        or (len(children_specs) == 2 and all(c.is_leaf() for c in children_specs))
+                    )
+                )
+                if len(leaf_cols) == 2 and list(col_names) == leaf_cols and is_flat_2tuple:
                     c_img, c_lbl = leaf_cols[0], leaf_cols[1]
                     mfmt = col_media_formats.get(c_img, "")
                     ci = schema_by_name.get(c_img)
@@ -1355,14 +1379,33 @@ class _Ldv2StreamingDatasetBase:
         except ImportError:
             pass
 
+        non_pytree_img_dec: Any = None
+        if pytree_dec is None and eff_serializers and set(col_names) == {"image", "label"}:
+            non_pytree_img_dec = eff_serializers.get("jpeg") or eff_serializers.get("jpg")
+
+        def _decode_row_item(row_d: dict[str, Any]) -> Any:
+            if pytree_dec is not None:
+                return pytree_dec.decode_row(row_d, projected_columns=self._columns)
+            if non_pytree_img_dec is not None and isinstance(row_d.get("image"), (bytes, bytearray, memoryview)):
+                raw_img = row_d["image"]
+                if _is_passthrough_bytes_decoder(non_pytree_img_dec):
+                    img_v: Any = bytes(raw_img)
+                else:
+                    wants_b = not (
+                        type(non_pytree_img_dec).__name__ == "FusedJPEGDecoder"
+                        or getattr(non_pytree_img_dec, "accepts_memoryview", False)
+                    )
+                    img_v = non_pytree_img_dec.deserialize(bytes(raw_img) if wants_b else memoryview(raw_img))
+                return (img_v, int(row_d["label"]))
+            return row_d
+
         skip_remaining = self._resume_skip
         self._resume_skip = 0
         if num_workers > 1 and skip_remaining > 0:
             # Distribute total rows already yielded evenly across DataLoader workers instead of
-            # letting every worker skip all `skip_remaining` rows (Wave 2C P1 #10).
+            # letting every worker skip all `skip_remaining` rows.
             base_skip, rem_skip = divmod(skip_remaining, num_workers)
             skip_remaining = base_skip + (1 if worker_id < rem_skip else 0)
-        self._rows_yielded = skip_remaining
         epoch_seed = self._seed + self._epoch * 0x9E37_79B9
 
         chunk_lengths = list(meta["entry_eff_lens"])
@@ -1375,6 +1418,9 @@ class _Ldv2StreamingDatasetBase:
             num_workers=num_workers,
             worker_id=worker_id,
         )
+        worker_total_rows = sum(max(0, e - s) for _, s, e in slices)
+        skip_remaining = min(skip_remaining, worker_total_rows)
+        self._rows_yielded = skip_remaining
         sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
 
         for s_idx, slice_start, slice_end in slices:
@@ -1421,23 +1467,13 @@ class _Ldv2StreamingDatasetBase:
                 for i in range(len(order)):
                     self._rows_yielded += 1
                     row_d = {c: _unwrap_scalar(cols[c][i]) for c in col_names}
-                    item = (
-                        pytree_dec.decode_row(row_d, projected_columns=self._columns)
-                        if pytree_dec is not None
-                        else row_d
-                    )
-                    yield self._apply_user_transform(item)
+                    yield self._apply_user_transform(_decode_row_item(row_d))
             else:
                 cols = snap._read_chunk_columns(p_idx, slot_idx, ent, col_names, sidecar_page_cache=sidecar_cache)
                 for r in order:
                     self._rows_yielded += 1
                     row_d = {c: _unwrap_scalar(cols[c][r]) for c in col_names}
-                    item = (
-                        pytree_dec.decode_row(row_d, projected_columns=self._columns)
-                        if pytree_dec is not None
-                        else row_d
-                    )
-                    yield self._apply_user_transform(item)
+                    yield self._apply_user_transform(_decode_row_item(row_d))
 
 
 def _unwrap_scalar(v: Any) -> Any:
@@ -1667,13 +1703,15 @@ def _ldv2_compute_worker_slices(
     global_rank: int,
     num_workers: int,
     worker_id: int,
+    drop_last: bool = False,
 ) -> list[tuple[int, int, int]]:
     """Assign ``[(chunk_idx, start_in_chunk, end_in_chunk), ...]`` to a worker.
 
     Single-rank with ``n_chunks >= num_workers`` uses zero-overlap chunk-granularity sharding
     for maximum locality. Multi-rank DDP (``world_size > 1``) or ``n_chunks < total_workers``
-    uses balanced row-interval slicing so every DDP rank receives identical row and batch
-    counts (preventing DDP ``all_reduce`` hangs even on skewed or single-chunk datasets).
+    uses balanced row-interval slicing; when ``drop_last=True``, every rank receives identical
+    row counts (`total_rows // ws`), and when ``drop_last=False``, any remainder `total_rows % ws`
+    is distributed across the first `rem_r` ranks so zero samples are lost.
     """
     n_chunks = len(chunk_lengths)
     if n_chunks == 0:
@@ -1691,8 +1729,17 @@ def _ldv2_compute_worker_slices(
     total_rows = sum(chunk_lengths[s_idx] for s_idx in shard_order)
     if total_rows == 0:
         return []
-    per_rank = total_rows // ws if ws > 1 else total_rows
-    rank_start = gr * per_rank
+    if ws > 1:
+        if drop_last:
+            per_rank = total_rows // ws
+            rank_start = gr * per_rank
+        else:
+            base_r, rem_r = divmod(total_rows, ws)
+            per_rank = base_r + (1 if gr < rem_r else 0)
+            rank_start = gr * base_r + min(gr, rem_r)
+    else:
+        per_rank = total_rows
+        rank_start = 0
     base_w = per_rank // nw
     rem_w = per_rank % nw
     w_offset = wid * base_w + min(wid, rem_w)

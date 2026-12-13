@@ -771,8 +771,8 @@ def test_single_commit_crud_transaction_and_rollback(tmp_path: Path) -> None:
     repo.verify("main", deep=True)
 
 
-def test_wave1_adversarial_regressions_views_widening_float32_and_transactions(tmp_path: Path) -> None:
-    """Comprehensive Wave 1 adversarial regressions covering views+DV/sparse, cast widening, float32, fallback DV."""
+def test_views_widening_float32_and_transactions_edge_cases(tmp_path: Path) -> None:
+    """End-to-end regressions covering views+DV/sparse, cast widening, float32, and fallback DV."""
     from unittest.mock import patch
 
     from litdata.ldv2.exceptions import SchemaEvolutionError

@@ -16,6 +16,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
+import numpy as np
+
 from litdata.ldv2._helpers import (
     _ZERO_HASH_HEX,
     DiffReport,
@@ -414,7 +416,7 @@ class DatasetRepo:
             ) from exc
 
     def _resolve_write_encryption(self, key_id: int | None) -> tuple[int | None, bytes | None]:
-        """Validates write encryption policy & resolves `(enc_key_id, dek)` BEFORE any I/O (Wave 2B #1)."""
+        """Validates write encryption policy & resolves `(enc_key_id, dek)` BEFORE any I/O."""
         eff_kid = key_id if key_id is not None else self._default_key_id
         if eff_kid is None:
             if self._require_encryption:
@@ -517,17 +519,27 @@ class DatasetRepo:
         doc, _ = self._read_tag_ref(name)
         return Tag(self, name, doc)
 
-    def snapshot(self, snapshot_id: str | None = None) -> Snapshot:
+    def snapshot(self, snapshot_id: RefLike | None = None) -> Snapshot:
         if snapshot_id is None:
             return self.branch(self._active_branch_name).snapshot()
-        if "/" in snapshot_id or ".." in snapshot_id:
-            raise SnapshotNotFoundError(f"Invalid snapshot_id {snapshot_id!r}")
+        if isinstance(snapshot_id, Snapshot):
+            return snapshot_id
+        if isinstance(snapshot_id, (Branch, Tag)):
+            return snapshot_id.snapshot()
+        sid = str(snapshot_id)
+        if "/" in sid or ".." in sid:
+            raise SnapshotNotFoundError(f"Invalid snapshot_id {sid!r}")
         try:
-            raw = self._get_immutable(f"snapshots/{snapshot_id}.ldm", f"ldsm:{snapshot_id}")
+            raw = self._get_immutable(f"snapshots/{sid}.ldm", f"ldsm:{sid}")
         except FileNotFoundError as exc:
-            raise SnapshotNotFoundError(f"Snapshot {snapshot_id!r} not found") from exc
+            raise SnapshotNotFoundError(f"Snapshot {sid!r} not found") from exc
         snap_json = rs.ldv2_decode_ldsm(raw, self._dek_map, self._require_encryption)
-        return Snapshot(self, json.loads(snap_json))
+        snap = Snapshot(self, json.loads(snap_json))
+        if snap.id != sid:
+            raise VerificationError(
+                f"Snapshot file snapshots/{sid}.ldm declares mismatched meta.snapshot_id={snap.id!r}"
+            )
+        return snap
 
     def ref(self, expr: RefLike) -> Snapshot:
         """Resolve a ``Snapshot``, ``Branch``, ``Tag``, or ref expression (e.g. ``main~2``)."""
@@ -714,6 +726,10 @@ class DatasetRepo:
             pass
         if bname == default_branch or bname == "main":
             raise ValueError(f"Cannot delete default branch {bname!r} referenced by HEAD")
+        if bname == self._active_branch_name:
+            raise ValueError(
+                f"Cannot delete currently checked-out active branch {bname!r}; call checkout() to another branch first"
+            )
         self._read_branch_ref(bname)
         self._get_store().delete(f"refs/branches/{bname}")
 
@@ -786,6 +802,7 @@ class DatasetRepo:
         key_id: int | None = None,
         columnar_batches: bool = False,
         column_types: dict[str, Any] | None = None,
+        pytree_spec_json: str = "{}",
     ) -> Snapshot:
         """Ingests data into `.ld2` chunks & commits onto `branch`.
 
@@ -812,11 +829,13 @@ class DatasetRepo:
         chunk_bytes_int = parse_byte_size(chunk_bytes)
         default_codec = parse_compression(compression)
 
-        pytree_spec_json = "{}"
+        eff_pytree_spec = pytree_spec_json or "{}"
         if column_types:
-            from litdata.ldv2.pytree_codec import make_column_types_pytree_spec
+            from litdata.ldv2.pytree_codec import make_column_types_pytree_spec, merge_pytree_specs
 
-            pytree_spec_json = make_column_types_pytree_spec(column_types)
+            ct_spec = make_column_types_pytree_spec(column_types)
+            eff_pytree_spec = merge_pytree_specs(eff_pytree_spec, ct_spec) if eff_pytree_spec != "{}" else ct_spec
+        pytree_spec_json = eff_pytree_spec
 
         if mode == "append":
             eff_data: Any = data
@@ -899,6 +918,23 @@ class DatasetRepo:
                 pytree_spec_json=pytree_spec_json,
             )
 
+    def _validate_prewritten_entries_encryption(self, dir_entries: list[dict[str, Any]]) -> None:
+        """Reject plaintext or unknown-key prewritten chunk entries when ``require_encryption=True``."""
+        if not self._require_encryption:
+            return
+        for ent in dir_entries:
+            ekid = int(ent.get("key_id", 0) or 0)
+            if ekid <= 0 or not self._dek_map or ekid not in self._dek_map:
+                raise ValueError(
+                    f"Prewritten chunk {ent.get('chunk_uuid_hex')!r} has key_id={ekid}, "
+                    "which is disallowed when require_encryption=True"
+                )
+            if not (ent.get("footer_auth_or_blake3_hex") or ""):
+                raise ValueError(
+                    f"Prewritten chunk {ent.get('chunk_uuid_hex')!r} missing footer_auth_or_blake3_hex "
+                    "when require_encryption=True"
+                )
+
     def commit_prewritten_chunks(
         self,
         dir_entries: list[dict[str, Any]],
@@ -914,6 +950,8 @@ class DatasetRepo:
     ) -> Snapshot:
         """Commits `.ld2` shards already written to `chunks/{uuid[:2]}/{uuid}.ld2` into a Snapshot."""
         self._ensure_cas_verified()
+        self._resolve_write_encryption(key_id)
+        self._validate_prewritten_entries_encryption(dir_entries)
         if mode not in ("create", "overwrite"):
             raise ValueError(f"mode must be 'create' or 'overwrite'; got {mode!r}")
         bname = validate_ref_name(branch, kind="branch")
@@ -1044,8 +1082,7 @@ class DatasetRepo:
             },
         }
 
-        enc_key_id = key_id if key_id is not None else self._default_key_id
-        dek = self._dek_map[enc_key_id] if (enc_key_id and self._dek_map) else None
+        enc_key_id, dek = self._resolve_write_encryption(key_id)
         ldsm_bytes = rs.ldv2_encode_ldsm(json.dumps(root_dict), enc_key_id, dek)
         store = self._get_store()
         store.put(f"snapshots/{snap_id}.ldm", ldsm_bytes, False)
@@ -1070,13 +1107,10 @@ class DatasetRepo:
                 store.put_if_not_exists(f"refs/branches/{bname}", ref_bytes, True)
             except rs.Ldv2CasConflictError as exc:
                 raise BranchExistsError(f"Branch {bname!r} was created concurrently") from exc
-            # Write HEAD marker AFTER refs/branches/main so main is the atomic activation marker
-            if bname == "main":
-                head_bytes = json.dumps({"format": "ldv2", "format_version": 1, "default_branch": "main"}).encode(
-                    "utf-8"
-                )
-                with contextlib.suppress(rs.Ldv2CasConflictError):
-                    store.put_if_not_exists("HEAD", head_bytes, False)
+            # Write HEAD marker AFTER the first branch ref activates (no-op if HEAD already exists)
+            head_bytes = json.dumps({"format": "ldv2", "format_version": 1, "default_branch": bname}).encode("utf-8")
+            with contextlib.suppress(rs.Ldv2CasConflictError):
+                store.put_if_not_exists("HEAD", head_bytes, False)
         else:
             try:
                 store.put_if_match(
@@ -1211,6 +1245,7 @@ class DatasetRepo:
         qualifier, base, steps = parse_ref_expr(ref_str)
         store = self._get_store()
         expected_crc32c: int | None = None
+        verified_ref_doc: dict[str, Any] | None = None
         snap_id: str
 
         if steps == 0:
@@ -1220,6 +1255,7 @@ class DatasetRepo:
                     ref_doc, _ = self._read_branch_ref(base)
                     if not isinstance(ref_doc, dict) or "snapshot_id" not in ref_doc:
                         raise VerificationError(f"Corrupt branch ref refs/branches/{base}: missing snapshot_id")
+                    verified_ref_doc = ref_doc
                     snap_id = str(ref_doc["snapshot_id"])
                     expected_crc32c = ref_doc.get("snapshot_crc32c")
                 except (BranchNotFoundError, VerificationError):
@@ -1232,6 +1268,7 @@ class DatasetRepo:
                     ref_doc, _ = self._read_tag_ref(base)
                     if not isinstance(ref_doc, dict) or "snapshot_id" not in ref_doc:
                         raise VerificationError(f"Corrupt tag ref refs/tags/{base}: missing snapshot_id")
+                    verified_ref_doc = ref_doc
                     snap_id = str(ref_doc["snapshot_id"])
                     expected_crc32c = ref_doc.get("snapshot_crc32c")
                 except (TagNotFoundError, VerificationError):
@@ -1267,6 +1304,7 @@ class DatasetRepo:
                         raise
                     except Exception as exc:
                         raise VerificationError(f"Corrupt branch ref refs/branches/{base}: {exc}") from exc
+                    verified_ref_doc = ref_doc
                     snap_id = str(ref_doc["snapshot_id"])
                     expected_crc32c = ref_doc.get("snapshot_crc32c")
                 elif t_raw is not None:
@@ -1276,6 +1314,7 @@ class DatasetRepo:
                         raise
                     except Exception as exc:
                         raise VerificationError(f"Corrupt tag ref refs/tags/{base}: {exc}") from exc
+                    verified_ref_doc = ref_doc
                     snap_id = str(ref_doc["snapshot_id"])
                     expected_crc32c = ref_doc.get("snapshot_crc32c")
                 else:
@@ -1330,9 +1369,23 @@ class DatasetRepo:
             raise VerificationError(f"Corrupt snapshot manifest snapshots/{snap_id}.ldm: {exc}") from exc
 
         snap = Snapshot(self, snap_root)
+        if snap.id != snap_id:
+            raise VerificationError(
+                f"Snapshot file snapshots/{snap_id}.ldm declares mismatched meta.snapshot_id={snap.id!r}"
+            )
+        if verified_ref_doc is not None:
+            if int(snap.seq) != int(verified_ref_doc["seq"]):
+                raise VerificationError(
+                    f"Ref {ref!r} seq ({verified_ref_doc['seq']}) != snapshot meta.seq ({snap.seq})"
+                )
+            if list(snap.parent_ids) != list(verified_ref_doc.get("parent_snapshot_ids", [])):
+                raise VerificationError(
+                    f"Ref {ref!r} parent_snapshot_ids ({verified_ref_doc.get('parent_snapshot_ids')}) != "
+                    f"snapshot meta.parent_snapshot_ids ({snap.parent_ids})"
+                )
         rep = VerifyReport(snapshot_id=snap.id, deep=deep)
 
-        # Verify LDSM schema/resolution structural invariants (Wave 2B #6).
+        # Verify LDSM schema/resolution structural invariants.
         seen_lcids: set[int] = set()
         seen_active_names: set[str] = set()
         res_by_lcid = {int(r["logical_column_id"]): r for r in snap._root.get("resolution", [])}
@@ -1505,6 +1558,17 @@ class DatasetRepo:
                                     f"Sidecar {s_path} FLAG_SPARSE_PATCH ({slot_is_sparse}) "
                                     f"disagrees with chunk header ({s_reader.is_sparse_patch()})"
                                 )
+                            s_num_rows = int(s_reader.num_rows())
+                            if not slot_is_sparse and s_num_rows != int(b_ent["num_rows"]):
+                                raise VerificationError(
+                                    f"Dense sidecar {s_path} header num_rows {s_num_rows} != "
+                                    f"base chunk {b_ent['num_rows']}"
+                                )
+                            if slot_is_sparse and s_num_rows > int(b_ent["num_rows"]):
+                                raise VerificationError(
+                                    f"Sparse sidecar {s_path} header num_rows {s_num_rows} > "
+                                    f"base chunk {b_ent['num_rows']}"
+                                )
                             if hasattr(s_reader, "sidecar_provenance_json"):
                                 prov_raw = s_reader.sidecar_provenance_json()
                                 if prov_raw is None:
@@ -1541,7 +1605,7 @@ class DatasetRepo:
                     raise VerificationError(f"Column resolution references missing fallback_layer_id {fb_lid}")
 
         dv = snap._root.get("deletion_vector")
-        dv_rows_by_page: dict[int, dict[str, set[int]]] = {}
+        dv_pages_by_idx: dict[int, Any] = {}
         if dv:
             dv_hashes = dv.get("del_page_hashes", [])
             dv_prefix = [int(x) for x in (dv.get("del_page_row_prefix") or [])]
@@ -1571,23 +1635,17 @@ class DatasetRepo:
                     raise VerificationError(f"BLAKE3-256 mismatch on deletions/{h_hex}.ldsv")
                 base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in base_entries_by_page[p_idx]}
                 try:
-                    dec_dv = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
+                    dv_page = rs.Ldv2LdsvPage.decode(raw, base_rows)
                 except VerificationError:
                     raise
                 except Exception as exc:
                     raise VerificationError(f"Corrupt deletion vector page deletions/{h_hex}.ldsv: {exc}") from exc
-                page_map: dict[str, set[int]] = {}
-                actual_del = 0
-                for ch in dec_dv:
-                    c_rows = {int(r) for r in ch.get("rows", [])}
-                    actual_del += len(c_rows)
-                    if c_rows:
-                        page_map[str(ch["chunk_uuid_hex"])] = c_rows
+                actual_del = int(dv_page.total_rows)
                 if actual_del != expected_del:
                     raise VerificationError(
                         f"Deletion vector page {p_idx} decoded {actual_del} deleted rows != prefix {expected_del}"
                     )
-                dv_rows_by_page[p_idx] = page_map
+                dv_pages_by_idx[p_idx] = dv_page
                 rep.deletion_pages_checked += 1
             if int(dv.get("total_deleted_rows", 0)) != dv_prefix[-1]:
                 raise VerificationError(
@@ -1641,21 +1699,17 @@ class DatasetRepo:
                     raise VerificationError(f"BLAKE3-256 mismatch on selections/{vname}/{h_hex}.lds")
                 base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in base_entries_by_page[p_idx]}
                 try:
-                    dec_v = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
+                    v_page = rs.Ldv2LdsvPage.decode(raw, base_rows)
                 except VerificationError:
                     raise
                 except Exception as exc:
                     raise VerificationError(f"Corrupt view page selections/{vname}/{h_hex}.lds: {exc}") from exc
-                actual_vrows = 0
-                actual_vweight = 0.0
-                for ch in dec_v:
-                    c_rows = ch.get("rows") or []
-                    actual_vrows += len(c_rows)
-                    c_weights = ch.get("weights")
-                    if c_weights is not None:
-                        actual_vweight += sum(float(w) for w in c_weights)
-                    else:
-                        actual_vweight += float(len(c_rows))
+                actual_vrows = int(v_page.total_rows)
+                actual_vweight = (
+                    sum(float(v_page.chunk_weight_sum(cu)) for cu in v_page.chunk_uuids())
+                    if v_page.has_weights
+                    else float(actual_vrows)
+                )
                 if actual_vrows != expected_vrows:
                     raise VerificationError(
                         f"Selection view {vname!r} page {p_idx} decoded {actual_vrows} rows != prefix {expected_vrows}"
@@ -1667,15 +1721,24 @@ class DatasetRepo:
                         raise VerificationError(
                             f"Selection view {vname!r} page {p_idx} weight sum {actual_vweight} != prefix {expected_vw}"
                         )
-                if p_idx in dv_rows_by_page:
-                    page_dvs = dv_rows_by_page[p_idx]
-                    for ch in dec_v:
-                        del_set = page_dvs.get(str(ch["chunk_uuid_hex"]))
-                        if del_set and any(int(r) in del_set for r in ch.get("rows", [])):
-                            raise VerificationError(
-                                f"Selection view {vname!r} page {p_idx} selects DV-deleted row(s) "
-                                f"in chunk {ch['chunk_uuid_hex']}"
-                            )
+                if p_idx in dv_pages_by_idx:
+                    dv_page = dv_pages_by_idx[p_idx]
+                    for cu in v_page.chunk_uuids():
+                        if not dv_page.contains_chunk(cu):
+                            continue
+                        dv_buf = dv_page.chunk_bitmap_rows_u32(cu)
+                        v_buf = v_page.chunk_bitmap_rows_u32(cu)
+                        if dv_buf is not None and v_buf is not None:
+                            dv_arr = np.frombuffer(dv_buf, dtype=np.uint32)
+                            v_arr = np.frombuffer(v_buf, dtype=np.uint32)
+                            if (
+                                dv_arr.size > 0
+                                and v_arr.size > 0
+                                and np.intersect1d(dv_arr, v_arr, assume_unique=True).size > 0
+                            ):
+                                raise VerificationError(
+                                    f"Selection view {vname!r} page {p_idx} selects DV-deleted row(s) in chunk {cu}"
+                                )
                 rep.view_pages_checked += 1
             if int(view.get("total_selected_rows", 0)) != vrp[-1]:
                 raise VerificationError(
@@ -1776,7 +1839,7 @@ class DatasetRepo:
                             raise SchemaEvolutionError(
                                 f"Appended records are missing required base column(s): {sorted(missing_required)}"
                             )
-                    # Pad missing optional/nullable/defaulted columns (honoring HAS_DEFAULT — Wave 2D #12!).
+                    # Pad missing optional/nullable/defaulted columns (honoring HAS_DEFAULT).
                     if is_dict:
                         nrows_b = len(batch_or_rows[batch_keys[0]]) if batch_keys else 0
                         padded_dict = dict(batch_or_rows)
@@ -1810,6 +1873,10 @@ class DatasetRepo:
             nrows, rust_cols, sdescs = infer_and_pack_columns(batch_or_rows, col_ids_snap, codecs=eff_codecs)
             if nrows == 0:
                 return 0, [], {}
+            if default_codec is not None:
+                from litdata.ldv2.crud import _sanitize_bitpack_codecs
+
+                _sanitize_bitpack_codecs(rust_cols)
             chunk_uuid = uuid.uuid4().hex
             w_opts: dict[str, Any] = {"num_rows": nrows, "chunk_uuid_hex": chunk_uuid}
             if enc_key_id is not None:
@@ -1875,7 +1942,15 @@ class DatasetRepo:
         try:
             if columnar_batches:
                 for batch in records:
-                    _submit_batch(batch)
+                    if not batch:
+                        continue
+                    n_b = len(next(iter(batch.values())))
+                    if chunk_size is not None and n_b > max_rows:
+                        for start in range(0, n_b, max_rows):
+                            end = min(n_b, start + max_rows)
+                            _submit_batch({k: v[start:end] for k, v in batch.items()})
+                    else:
+                        _submit_batch(batch)
             else:
                 for rec in records:
                     buf.append(rec)
@@ -2359,6 +2434,7 @@ class DatasetRepo:
                 metadata=metadata,
                 key_id=key_id,
                 columnar_batches=columnar_batches,
+                pytree_spec_json=pytree_spec_json,
             )
         return br.append(
             records,

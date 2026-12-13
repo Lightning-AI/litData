@@ -43,6 +43,7 @@ from litdata.ldv2.types import (
     LDSV_WEIGHTS_UNIFORM_F32,
     SAFE_WIDENINGS,
     TYPE_FIXED_TENSOR,
+    TYPE_ID_TO_NP_DTYPE,
     TYPE_ID_TO_TORCH_DTYPE,
     TYPE_LIST,
     TYPE_NAME_TO_ID,
@@ -319,7 +320,18 @@ def _apply_metadata_op_to_root(
                                 f"Unsafe/narrowing cast on tensor column {col_name!r}: {cur_ed} -> {target_tid}"
                             )
                         if cur_ed != target_tid:
-                            c["elem_dtype_id"] = target_tid
+                            if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and c.get(
+                                "default_value_bytes"
+                            ):
+                                from litdata.ldv2.types import decode_default_value_bytes
+
+                                old_dv = decode_default_value_bytes(c, 1)[0]
+                                c["elem_dtype_id"] = target_tid
+                                new_dt = TYPE_ID_TO_NP_DTYPE.get(target_tid)
+                                if new_dt is not None:
+                                    c["default_value_bytes"] = list(np.asarray(old_dv, dtype=new_dt).tobytes())
+                            else:
+                                c["elem_dtype_id"] = target_tid
                             changed = True
                     else:
                         if target_tid != cur_tid and target_tid not in SAFE_WIDENINGS.get(cur_tid, set()):
@@ -327,7 +339,18 @@ def _apply_metadata_op_to_root(
                                 f"Unsafe/narrowing cast on column {col_name!r}: {cur_tid} -> {target_tid}"
                             )
                         if cur_tid != target_tid:
-                            c["logical_type_id"] = target_tid
+                            if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and c.get(
+                                "default_value_bytes"
+                            ):
+                                from litdata.ldv2.types import decode_default_value_bytes
+
+                                old_dv = decode_default_value_bytes(c, 1)[0]
+                                c["logical_type_id"] = target_tid
+                                new_dt = TYPE_ID_TO_NP_DTYPE.get(target_tid)
+                                if new_dt is not None:
+                                    c["default_value_bytes"] = list(np.asarray(old_dv, dtype=new_dt).tobytes())
+                            else:
+                                c["logical_type_id"] = target_tid
                             changed = True
                     cu_hex = _uuid_list_to_hex(c["column_uuid"]) if "column_uuid" in c else ""
                     orig_cname = orig_name_by_uuid.get(cu_hex, col_name)
@@ -901,7 +924,7 @@ class Branch:
         }
         default_base_vals: dict[str, Any] = {}
         for name, c in base_schema_by_name.items():
-            if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and c.get("default_value_bytes"):
+            if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
                 dv0 = decode_default_value_bytes(c, 1)[0]
                 if isinstance(dv0, np.generic):
                     dv0 = dv0.item()
@@ -965,6 +988,8 @@ class Branch:
     ) -> Snapshot:
         """Atomically append pre-written `.ld2` shards onto this branch with schema validation & CAS rebase."""
         self._repo._ensure_cas_verified()
+        self._repo._resolve_write_encryption(key_id)
+        self._repo._validate_prewritten_entries_encryption(dir_entries)
         ref_doc, ref_meta = self.head_ref()
         base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
         if not dir_entries:
@@ -1020,65 +1045,21 @@ class Branch:
         # Validate appended schema against active base columns of base_snap
         app_by_name = {sd["name"]: sd for sd in appended_schemas}
         missing_cols = set(base_schema_by_name.keys()) - set(app_by_name.keys())
-        if missing_cols:
-            raise SchemaEvolutionError(f"Appended records are missing required base column(s): {sorted(missing_cols)}")
-        extra_cols = set(app_by_name.keys()) - set(base_schema_by_name.keys())
-        if extra_cols:
-            raise SchemaEvolutionError(f"Appended records contain unknown column(s): {sorted(extra_cols)}")
-        promote_to_var_tensor: set[str] = set()
-        for cname, base_c in base_schema_by_name.items():
-            inc = app_by_name[cname]
-            if inc.get("_all_null"):
-                continue
-            b_tid = int(base_c["logical_type_id"])
-            i_tid = int(inc["logical_type_id"])
-            if inc.get("_empty_list"):
-                if b_tid != TYPE_LIST or int(base_c.get("list_depth", 0)) != int(inc.get("list_depth", 0)):
-                    raise SchemaEvolutionError(
-                        f"Incompatible dtype for appended column {cname!r}: "
-                        f"empty list (list_depth={int(inc.get('list_depth', 0))}) vs "
-                        f"(type_id={b_tid}, list_depth={int(base_c.get('list_depth', 0))})"
-                    )
-                continue
-            if b_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) and i_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR):
-                b_ed = int(base_c.get("elem_dtype_id", 0))
-                i_ed = int(inc.get("elem_dtype_id", 0))
-                if b_ed != i_ed and b_ed not in SAFE_WIDENINGS.get(i_ed, set()):
-                    raise SchemaEvolutionError(
-                        f"Incompatible tensor element dtype for appended column {cname!r}: {i_ed} vs {b_ed}"
-                    )
-                b_shape = list(base_c.get("shape", []))
-                i_shape = list(inc.get("shape", []))
-                if b_tid == TYPE_FIXED_TENSOR and i_tid == TYPE_FIXED_TENSOR and b_shape != i_shape:
-                    if len(b_shape) == len(i_shape) and len(b_shape) > 0:
-                        promote_to_var_tensor.add(cname)
-                    else:
-                        raise SchemaEvolutionError(
-                            f"Incompatible tensor shape for appended column {cname!r}: {i_shape} vs {b_shape}"
-                        )
-                elif len(b_shape) != len(i_shape):
-                    raise SchemaEvolutionError(
-                        f"Incompatible tensor rank for appended column {cname!r}: {i_shape} vs {b_shape}"
-                    )
-                elif b_tid == TYPE_FIXED_TENSOR and i_tid == TYPE_VAR_TENSOR:
-                    promote_to_var_tensor.add(cname)
-            elif b_tid == TYPE_LIST and i_tid == TYPE_LIST:
-                b_ed = int(base_c.get("elem_dtype_id", 0))
-                i_ed = int(inc.get("elem_dtype_id", 0))
-                b_ld = int(base_c.get("list_depth", 0))
-                i_ld = int(inc.get("list_depth", 0))
-                if b_ld != i_ld:
-                    raise SchemaEvolutionError(
-                        f"Incompatible list_depth for appended column {cname!r}: {i_ld} vs {b_ld}"
-                    )
-                if b_ed != i_ed and b_ed not in SAFE_WIDENINGS.get(i_ed, set()):
-                    raise SchemaEvolutionError(
-                        f"Incompatible list element dtype for appended column {cname!r}: {i_ed} vs {b_ed}"
-                    )
-            elif b_tid != i_tid and b_tid not in SAFE_WIDENINGS.get(i_tid, set()):
+        from litdata.ldv2.crud import _validate_and_widen_schema
+
+        is_empty_initial_schema = len(base_schema_by_name) == 0
+        if not is_empty_initial_schema:
+            missing_cols = set(base_schema_by_name.keys()) - set(app_by_name.keys())
+            if missing_cols:
                 raise SchemaEvolutionError(
-                    f"Incompatible dtype for appended column {cname!r}: got type_id={i_tid}, expected {b_tid}"
+                    f"Appended records are missing required base column(s): {sorted(missing_cols)}"
                 )
+            extra_cols = set(app_by_name.keys()) - set(base_schema_by_name.keys())
+            if extra_cols:
+                raise SchemaEvolutionError(f"Appended records contain unknown column(s): {sorted(extra_cols)}")
+            # Dry-run validate & widen against a scratch copy of base_snap's schema before writing pages
+            _probe_root = {"schema": {"columns": json.loads(json.dumps(base_snap._root["schema"]["columns"]))}}
+            _validate_and_widen_schema(_probe_root, appended_schemas, base_schema_by_name)
 
         # Pack fresh LDPG page(s) (NEVER mutating prior pages -> zero-copy 3-way merge!)
         new_page_hashes, new_page_rows, new_page_chunks, page_ca_keys = self._repo._pack_and_upload_base_pages(
@@ -1097,6 +1078,42 @@ class Branch:
             new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
                 new_root["schema"].get("group_layouts_json", "{}"), dir_entries
             )
+            if is_empty_initial_schema and not new_root["schema"]["columns"]:
+                next_cid = int(new_root["meta"].get("next_column_id", 0))
+                for sd in appended_schemas:
+                    lcid = int(sd["logical_column_id"])
+                    next_cid = max(next_cid, lcid + 1)
+                    new_root["schema"]["columns"].append(
+                        {
+                            "column_uuid": list(uuid.uuid4().bytes),
+                            "logical_column_id": lcid,
+                            "name": sd["name"],
+                            "logical_type_id": int(sd["logical_type_id"]),
+                            "elem_dtype_id": int(sd.get("elem_dtype_id", 0)),
+                            "flags": int(sd.get("flags", 0)),
+                            "list_depth": int(sd.get("list_depth", 0)),
+                            "shape": list(sd.get("shape", [])),
+                            "default_value_bytes": [],
+                        }
+                    )
+                    new_root.setdefault("resolution", []).append(
+                        {
+                            "logical_column_id": lcid,
+                            "layer_id": 0,
+                            "file_local_column_id": lcid,
+                            "flags": 0,
+                            "fallback_layer_id": 0,
+                            "fallback_file_local_column_id": 0,
+                        }
+                    )
+                new_root["meta"]["next_column_id"] = next_cid
+            else:
+                cur_active = {
+                    c["name"]: c
+                    for c in new_root["schema"]["columns"]
+                    if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+                }
+                _validate_and_widen_schema(new_root, appended_schemas, cur_active)
             # Reconcile pytree_spec_json across existing + appended chunks and bind column_uuids
             existing_pt = new_root["schema"].get("pytree_spec_json", "{}") or "{}"
             incoming_pt = pytree_spec_json or "{}"
@@ -1107,12 +1124,6 @@ class Branch:
                 new_root["schema"]["pytree_spec_json"] = bind_pytree_spec_column_uuids(
                     merged_spec, new_root["schema"]["columns"]
                 )
-            # Promote FIXED_TENSOR -> VAR_TENSOR if appended chunks had different shapes of same rank+dtype
-            if promote_to_var_tensor:
-                for c in new_root["schema"]["columns"]:
-                    if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] in promote_to_var_tensor:
-                        c["logical_type_id"] = TYPE_VAR_TENSOR
-                        c["shape"] = [0] * len(c.get("shape", []))
             # Append new pages to BASE_PAGE_TABLE
             prefix = [int(x) for x in new_root["base_pages"]["page_row_prefix"]]
             acc = prefix[-1]
@@ -1131,8 +1142,23 @@ class Branch:
 
             # Pad [0;32] sentinel in existing sidecar_layers and selection_views (plus view prefixes!)
             n_new_pages = len(new_page_hashes)
+            res_by_lcid = {int(r["logical_column_id"]): r for r in new_root.get("resolution", [])}
+            padded_sc_lids: set[int] = set()
             for layer in new_root.get("sidecar_layers", []):
                 layer["sidecar_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
+                padded_sc_lids.add(int(layer["layer_id"]))
+            # Appended chunks have no sidecar slots; active non-overlay sidecar cols without default read as None!
+            if padded_sc_lids and added_rows > 0:
+                for c in new_root["schema"]["columns"]:
+                    c_flags = int(c.get("flags", 0))
+                    if (c_flags & COL_SCHEMA_FLAG_TOMBSTONED) != 0:
+                        continue
+                    r = res_by_lcid.get(int(c["logical_column_id"]))
+                    if r is not None and int(r["layer_id"]) in padded_sc_lids:
+                        has_fb = (int(r.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0
+                        has_def = (c_flags & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0
+                        if not has_fb and not has_def:
+                            c["flags"] = c_flags | COL_SCHEMA_FLAG_NULLABLE
             for view in new_root.get("selection_views", []):
                 view["view_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
                 vrp = view.get("view_page_row_prefix")
@@ -1147,13 +1173,6 @@ class Branch:
                 drp = dv.get("del_page_row_prefix")
                 if drp:
                     drp.extend([int(drp[-1])] * n_new_pages)
-
-            # Propagate COL_SCHEMA_FLAG_NULLABLE if appended rows introduced nulls on any base column
-            for c in new_root["schema"]["columns"]:
-                if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
-                    inc_c = app_by_name.get(c["name"])
-                    if inc_c is not None and (int(inc_c["flags"]) & COL_SCHEMA_FLAG_NULLABLE) != 0:
-                        c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_NULLABLE
 
             new_root["meta"]["total_rows"] = int(new_root["meta"]["total_rows"]) + added_rows
             new_root["meta"]["total_chunks"] = int(new_root["meta"]["total_chunks"]) + added_chunks
@@ -1251,16 +1270,28 @@ class Branch:
             raise ConcurrentCommitConflictError(f"Sidecar layer {layer_name!r} already exists (pass replace=True)")
 
         precomputed_cols: dict[str, Any] | None = None
+        mixed_precomputed_cols: dict[str, Any] = {}
         eff_input_columns: list[str]
         if isinstance(fn_or_cls, Mapping):
             if not fn_or_cls:
                 return base_snap
             spec_map = dict(fn_or_cls)
+            expected_n = base_snap.total_rows
             if any(isinstance(v, ColumnExpr) for v in spec_map.values()):
                 ref_cols: set[str] = set()
-                for v in spec_map.values():
+                expr_only_map: dict[str, Any] = {}
+                for k_col, v in spec_map.items():
                     if isinstance(v, ColumnExpr):
                         ref_cols |= v.referenced_columns()
+                        expr_only_map[k_col] = v
+                    elif (
+                        not isinstance(v, (str, bytes, bytearray, memoryview))
+                        and hasattr(v, "__len__")
+                        and len(v) == expected_n
+                    ):
+                        mixed_precomputed_cols[k_col] = v
+                    else:
+                        expr_only_map[k_col] = v
                 if input_columns is not None:
                     ref_cols |= set(input_columns)
                 eff_input_columns = (
@@ -1270,7 +1301,7 @@ class Branch:
                 def _expr_enricher(sub_batch: dict[str, Any]) -> dict[str, Any]:
                     n_b = len(next(iter(sub_batch.values()))) if sub_batch else 0
                     out_d: dict[str, Any] = {}
-                    for out_k, expr_or_val in spec_map.items():
+                    for out_k, expr_or_val in expr_only_map.items():
                         if isinstance(expr_or_val, ColumnExpr):
                             out_d[out_k] = expr_or_val.evaluate(sub_batch)
                         else:
@@ -1279,9 +1310,8 @@ class Branch:
 
                 fn_or_cls_callable: Callable[[dict[str, Any]], dict[str, Any]] | type = _expr_enricher
             else:
-                expected_n = base_snap.total_rows
                 for col_k, col_v in spec_map.items():
-                    if not hasattr(col_v, "__len__"):
+                    if not hasattr(col_v, "__len__") or isinstance(col_v, (str, bytes, bytearray, memoryview)):
                         raise TypeError(
                             f"Precomputed column {col_k!r} must be a sequence/array or ColumnExpr, "
                             f"got {type(col_v).__name__!r}"
@@ -1382,6 +1412,7 @@ class Branch:
                     base_rows_map = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
                     del_rows_by_page[p_idx] = base_snap._load_deletion_page(p_idx, base_rows_map)
 
+            total_live_chunks = 0
             tasks: list[tuple[int, int, dict[str, Any], int, int]] = []
             g_idx = 0
             live_cursor = 0
@@ -1392,9 +1423,16 @@ class Branch:
                     n_live_ent = nrows_ent - len(del_set) if del_set else nrows_ent
                     live_start = live_cursor
                     live_cursor += max(0, n_live_ent)
-                    if nrows_ent > 0 and n_live_ent > 0 and (target_chunks is None or g_idx in target_chunks):
-                        tasks.append((p_idx, slot_idx, ent, live_start, live_cursor))
+                    if nrows_ent > 0 and n_live_ent > 0:
+                        total_live_chunks += 1
+                        if target_chunks is None or g_idx in target_chunks:
+                            tasks.append((p_idx, slot_idx, ent, live_start, live_cursor))
                     g_idx += 1
+            is_partial_new_layer = (
+                target_chunks is not None and existing_layer_meta is None and len(tasks) < total_live_chunks
+            )
+            add_cols_pytree_updates: dict[str, dict[str, Any]] = {}
+            ser_map_cache: list[dict[str, Any] | None] = [None]
 
             if not tasks:
                 return base_snap
@@ -1429,6 +1467,27 @@ class Branch:
                         for out_k, out_v in res_batch.items():
                             acc_parts.setdefault(out_k, []).append(out_v)
                     acc_out = _merge_batches(acc_parts)
+                    if mixed_precomputed_cols:
+                        for mk, mv in mixed_precomputed_cols.items():
+                            acc_out[mk] = mv[live_start:live_end]
+                # Normalize non-native column values (e.g. torch.Tensor, PIL.Image, ld.Image)
+                from litdata.ldv2.crud import _normalize_column_for_v2
+
+                for out_k in list(acc_out.keys()):
+                    ov = acc_out[out_k]
+                    if not isinstance(ov, np.ndarray) and hasattr(ov, "detach") and hasattr(ov, "cpu"):
+                        # torch.Tensor column -> convert cleanly via _normalize_column_for_v2
+                        ov = [ov[i] for i in range(len(ov))]
+                    local_pt_updates: dict[str, dict[str, Any]] = {}
+                    acc_out[out_k] = _normalize_column_for_v2(
+                        out_k,
+                        ov,
+                        ser_map_cache=ser_map_cache,
+                        pytree_codecs_out=local_pt_updates,
+                    )
+                    if local_pt_updates:
+                        with schema_lock:
+                            add_cols_pytree_updates.update(local_pt_updates)
                 # Re-expand to physical chunk length `nrows` when DV tombstones exist (deleted slots are never read).
                 if surviving_rows is not None:
                     n_surv = len(surviving_rows)
@@ -1445,7 +1504,7 @@ class Branch:
                             full_arr[surviving_rows] = out_v
                             expanded_out[out_k] = full_arr
                         else:
-                            # Safe for Python lists AND object-dtype ndarrays holding nested arrays/lists (Wave 2D #7)!
+                            # Safe for Python lists AND object-dtype ndarrays holding nested arrays/lists!
                             seq = list(out_v)
                             fill_v = seq[0]
                             full_list = [fill_v] * nrows
@@ -1673,8 +1732,30 @@ class Branch:
                 if cur_num_pages > len(padded_hashes):
                     padded_hashes.extend([_ZERO_HASH] * (cur_num_pages - len(padded_hashes)))
 
+                # Reject replace=True if any active non-replaced column still depends on the
+                # replaced layer as its fallback_layer_id (would silently turn live rows into None!).
+                if replace and replaced_layer_ids:
+                    active_lcids = {
+                        int(c["logical_column_id"]): str(c["name"])
+                        for c in new_root["schema"]["columns"]
+                        if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+                    }
+                    dependent_cols = [
+                        active_lcids[int(r_doc["logical_column_id"])]
+                        for r_doc in new_root.get("resolution", [])
+                        if int(r_doc["logical_column_id"]) in active_lcids
+                        and int(r_doc["logical_column_id"]) not in replaced_lcids
+                        and (int(r_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0
+                        and int(r_doc.get("fallback_layer_id", 0)) in replaced_layer_ids
+                    ]
+                    if dependent_cols:
+                        raise ValueError(
+                            f"Cannot replace sidecar layer {layer_name!r}: active column(s) {dependent_cols} "
+                            "depend on it via overlay fallback; run compact() first."
+                        )
+
                 # Remove old layer, tombstone ONLY columns that resolved to the replaced layer,
-                # and clear dangling resolution references to replaced_layer_ids (Wave 2D #5)!
+                # and clear dangling resolution references to replaced_layer_ids!
                 if replace and replaced_layer_ids:
                     for c in new_root["schema"]["columns"]:
                         if int(c["logical_column_id"]) in replaced_lcids:
@@ -1710,6 +1791,8 @@ class Branch:
                     cname = sd["name"]
                     target_uuid = sidecar_col_uuids[cname]
                     preserved_flags = int(sd["flags"])
+                    if is_partial_new_layer:
+                        preserved_flags |= COL_SCHEMA_FLAG_NULLABLE
                     if replace and replaced_lcids:
                         # Remove superseded entries from the replaced layer sharing this column_uuid
                         # (keeps column_uuid unique + stable without touching base or other sidecar layers).
@@ -1756,6 +1839,13 @@ class Branch:
                         }
                     )
                 new_root["meta"]["next_column_id"] = next_cid
+                if add_cols_pytree_updates:
+                    from litdata.ldv2.crud import _merge_pytree_updates
+
+                    existing_pt = str(new_root["schema"].get("pytree_spec_json", "{}") or "{}")
+                    new_root["schema"]["pytree_spec_json"] = _merge_pytree_updates(
+                        existing_pt, add_cols_pytree_updates, new_root["schema"]["columns"]
+                    )
 
                 try:
                     return self._repo._commit_new_snapshot(
@@ -2340,6 +2430,8 @@ class Branch:
         reclaim tombstoned rows and ``repo.gc(...)`` to reclaim unreferenced storage.
         Pass ``strategy="rewrite"`` to physically rewrite touched chunks immediately.
         """
+        if isinstance(where, (list, tuple, set, range, np.ndarray)):
+            raise TypeError("Pass row indices via `delete(indices=[...])`, not positionally.")
         from litdata.ldv2.crud import branch_delete
 
         return branch_delete(

@@ -559,14 +559,21 @@ def _reset_native_cache_for_testing() -> None:
         _DEFAULT_JPEG_DECODER = None
 
 
+def _is_native_disabled() -> bool:
+    disabled = os.environ.get("LITDATA_FUSED_JPEG_DISABLE", "").strip().lower()
+    return disabled in ("1", "true", "yes", "on")
+
+
 def _get_default_jpeg_decoder() -> FusedJPEGDecoder:
     """Return the process-shared default native-resolution ``FusedJPEGDecoder()`` (CHW RGB)."""
     global _DEFAULT_JPEG_DECODER
+    want_native = not _is_native_disabled()
     dec = _DEFAULT_JPEG_DECODER
-    if dec is not None:
+    if dec is not None and (not want_native and not dec.is_native_available or want_native and dec.is_native_available):
         return dec
     with _DEFAULT_JPEG_DECODER_LOCK:
-        if _DEFAULT_JPEG_DECODER is None:
+        dec = _DEFAULT_JPEG_DECODER
+        if dec is None or (want_native != dec.is_native_available):
             _DEFAULT_JPEG_DECODER = FusedJPEGDecoder()
         return _DEFAULT_JPEG_DECODER
 
@@ -974,7 +981,7 @@ class FusedJPEGDecoder(Serializer):
             _LIVE_DECODERS.add(self)
 
         self._lib = _load_native_lib()
-        if self._lib is None:
+        if self._lib is None and not _is_native_disabled():
             self._warn_fallback_once()
 
     @staticmethod
@@ -1257,7 +1264,7 @@ class FusedJPEGDecoder(Serializer):
                     continue
                 ln = int(lens[i])
                 p = int(ptrs[i])
-                if rc == -99 and p != 0 and ln > 0:
+                if rc in (-99, -10) and p != 0 and ln > 0:
                     decoded = _decode_fallback(
                         ctypes.string_at(p, ln),
                         self.out_h,
@@ -1271,6 +1278,23 @@ class FusedJPEGDecoder(Serializer):
                         seed=int(seeds[i]),
                     )
                     dst[i].copy_(decoded)
+                elif rc == -8 and p != 0 and ln > 0:
+                    try:
+                        decoded = _decode_fallback(
+                            ctypes.string_at(p, ln),
+                            self.out_h,
+                            self.out_w,
+                            layout=self.layout,
+                            mode=self.mode,
+                            scale=self.scale,
+                            ratio=self.ratio,
+                            crop_ratio=self.crop_ratio,
+                            crop_box=self.crop_box,
+                            seed=int(seeds[i]),
+                        )
+                        dst[i].copy_(decoded)
+                    except Exception as exc:
+                        raise ValueError(f"Failed to decode JPEG image (native error code {rc}).") from exc
                 else:
                     if ln == 0:
                         raise ValueError("Failed to decode JPEG: empty buffer.")
@@ -1329,7 +1353,7 @@ class FusedJPEGDecoder(Serializer):
                 rc = int(rc_out[i])
                 if rc == 0:
                     continue
-                if rc == -99:
+                if rc in (-99, -10) and lens[i] > 0:
                     decoded = _decode_fallback(
                         buffers[i],
                         self.out_h,
@@ -1343,6 +1367,23 @@ class FusedJPEGDecoder(Serializer):
                         seed=int(seeds[i]),
                     )
                     dst[i].copy_(decoded)
+                elif rc == -8 and lens[i] > 0:
+                    try:
+                        decoded = _decode_fallback(
+                            buffers[i],
+                            self.out_h,
+                            self.out_w,
+                            layout=self.layout,
+                            mode=self.mode,
+                            scale=self.scale,
+                            ratio=self.ratio,
+                            crop_ratio=self.crop_ratio,
+                            crop_box=self.crop_box,
+                            seed=int(seeds[i]),
+                        )
+                        dst[i].copy_(decoded)
+                    except Exception as exc:
+                        raise ValueError(f"Failed to decode JPEG image (native error code {rc}).") from exc
                 else:
                     if lens[i] == 0:
                         raise ValueError("Failed to decode JPEG: empty buffer.")
@@ -1382,11 +1423,12 @@ class FusedJPEGDecoder(Serializer):
 
         eff_seed = self._next_seed(seed)
         lib = self._lib
-        if lib is not None and _jpeg_exif_orientation(data) == 1:
-            arr = np.frombuffer(data, dtype=np.uint8)
-            nbytes = int(arr.size)
-            if nbytes == 0:
-                raise ValueError("Failed to decode JPEG: empty buffer.")
+        arr = np.frombuffer(data, dtype=np.uint8)
+        nbytes = int(arr.size)
+        if nbytes == 0:
+            raise ValueError("Failed to decode JPEG: empty buffer.")
+        is_jpeg_soi = nbytes >= 2 and int(arr[0]) == 0xFF and int(arr[1]) == 0xD8
+        if lib is not None and is_jpeg_soi and _jpeg_exif_orientation(data) == 1:
             ex, ey, ew, eh = self.crop_box if self.crop_box is not None else (0, 0, 0, 0)
             scale_min = self.crop_ratio if self._mode_id == 1 else self.scale[0]
             rc = lib.decode_jpeg_one(
@@ -1409,9 +1451,28 @@ class FusedJPEGDecoder(Serializer):
                 1 if self.use_roi_accel else 0,
                 1 if self.fast_mode else 0,
             )
-            if rc != 0:
+            if rc == 0:
+                return dst
+            if rc == -8:
+                try:
+                    decoded = _decode_fallback(
+                        data,
+                        self.out_h,
+                        self.out_w,
+                        layout=self.layout,
+                        mode=self.mode,
+                        scale=self.scale,
+                        ratio=self.ratio,
+                        crop_ratio=self.crop_ratio,
+                        crop_box=self.crop_box,
+                        seed=eff_seed,
+                    )
+                    dst.copy_(decoded)
+                    return dst
+                except Exception as exc:
+                    raise ValueError(f"Failed to decode JPEG image (native error code {rc}).") from exc
+            if rc not in (-99, -10):
                 raise ValueError(f"Failed to decode JPEG image (native error code {rc}).")
-            return dst
 
         decoded = _decode_fallback(
             data,
@@ -1480,8 +1541,19 @@ class FusedJPEGDecoder(Serializer):
                 )
                 if rc == 0:
                     return out
-                raise ValueError(f"Failed to decode JPEG image (native error code {rc}).")
-            if hdr_rc not in (-99, -10):
+                if rc == -8:
+                    try:
+                        return _decode_native_fallback(data, layout=self.layout)
+                    except Exception as exc:
+                        raise ValueError(f"Failed to decode JPEG image (native error code {rc}).") from exc
+                if rc not in (-99, -10):
+                    raise ValueError(f"Failed to decode JPEG image (native error code {rc}).")
+            elif hdr_rc == -8:
+                try:
+                    return _decode_native_fallback(data, layout=self.layout)
+                except Exception as exc:
+                    raise ValueError(f"Failed to decode JPEG header (native error code {hdr_rc}).") from exc
+            elif hdr_rc not in (-99, -10):
                 raise ValueError(f"Failed to decode JPEG header (native error code {hdr_rc}).")
         return _decode_native_fallback(data, layout=self.layout)
 

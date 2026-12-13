@@ -228,7 +228,7 @@ class JPEGSerializer(Serializer):
         from litdata.streaming.decoders import _get_default_jpeg_decoder
 
         dec = _get_default_jpeg_decoder()
-        if dec.is_native_available and len(data) >= 2 and data[0] == 0xFF and data[1] == 0xD8:
+        if dec.is_native_available and _is_jpeg_soi(data):
             try:
                 return dec(data)
             except Exception:  # noqa: S110
@@ -243,6 +243,29 @@ class JPEGSerializer(Serializer):
         from PIL.JpegImagePlugin import JpegImageFile
 
         return isinstance(item, JpegImageFile)
+
+
+def _is_jpeg_soi(data: bytes | bytearray | memoryview) -> bool:
+    if isinstance(data, memoryview) and (data.ndim != 1 or data.format != "B"):
+        data = data.cast("B")
+    return len(data) >= 2 and data[0] == 0xFF and data[1] == 0xD8
+
+
+def _sniff_image_ext(data: bytes | bytearray | memoryview, default: str = "jpg") -> str:
+    if isinstance(data, memoryview) and (data.ndim != 1 or data.format != "B"):
+        data = data.cast("B")
+    head = bytes(data[:12])
+    if len(head) >= 8 and head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if len(head) >= 2 and head[:2] == b"\xff\xd8":
+        return "jpg"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if len(head) >= 6 and head[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if len(head) >= 2 and head[:2] == b"BM":
+        return "bmp"
+    return default
 
 
 class ImageSerializer(Serializer):
@@ -262,13 +285,13 @@ class ImageSerializer(Serializer):
             data, ext = _encode_image_ref(item, default_format=item.format or "PNG", default_quality=item.quality)
             return data, f"image:{ext}"
         data, ext = _read_media_bytes(item, self._EXTENSIONS)
-        return data, f"image:{ext or 'jpg'}"
+        return data, f"image:{ext or _sniff_image_ext(data, 'jpg')}"
 
     def deserialize(self, data: bytes) -> torch.Tensor:
         from litdata.streaming.decoders import _get_default_jpeg_decoder
 
         dec = _get_default_jpeg_decoder()
-        if dec.is_native_available and len(data) >= 2 and data[0] == 0xFF and data[1] == 0xD8:
+        if dec.is_native_available and _is_jpeg_soi(data):
             try:
                 return dec(data)
             except Exception:  # noqa: S110
@@ -1013,15 +1036,17 @@ def _enc_recs(rows: list[dict[str, Any]]) -> bytes | None:
 def _read_utf8(raw: bytes | bytearray, offset: int) -> tuple[str, int]:
     length = _U32.unpack_from(raw, offset)[0]
     offset += 4
+    if length > len(raw) - offset:
+        raise ValueError("Truncated nested UTF-8 payload")
     return raw[offset : offset + length].decode("utf-8"), offset + length
 
 
 def _nested_loads(data: bytes | bytearray | memoryview) -> Any:
+    raw = data if isinstance(data, (bytes, bytearray)) else _as_bytes(data)
     rs = _get_rust_module()
     if rs is not None and hasattr(rs, "nested_loads"):
         with suppress(ValueError, TypeError):
             return rs.nested_loads(data)
-    raw = data if isinstance(data, (bytes, bytearray)) else _as_bytes(data)
     if not raw:
         return _json_loads(raw)
     tag = raw[0]
@@ -1041,34 +1066,47 @@ def _nested_loads(data: bytes | bytearray | memoryview) -> Any:
 
 
 def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
+    raw_len = len(raw)
     tag = raw[offset]
     if tag == _NEST_JSON:
         n = _U32.unpack_from(raw, offset + 1)[0]
         start = offset + 5
+        if n > raw_len - start:
+            raise ValueError("Truncated nested JSON payload")
         return _json_loads(raw[start : start + n]), start + n
     if tag == _NEST_STRS:
         n = _U32.unpack_from(raw, offset + 1)[0]
         offset += 5
+        if n > (raw_len - offset) // 4:
+            raise ValueError("Truncated nested string list")
         out = [""] * n
         for i in range(n):
             length = _U32.unpack_from(raw, offset)[0]
             offset += 4
+            if length > raw_len - offset:
+                raise ValueError("Truncated nested string element")
             out[i] = raw[offset : offset + length].decode("utf-8")
             offset += length
         return out, offset
     if tag == _NEST_I64S:
         n = _U32.unpack_from(raw, offset + 1)[0]
         start = offset + 5
+        if n > (raw_len - start) // 8:
+            raise ValueError("Truncated nested int64 list")
         payload = raw[start : start + 8 * n]
         return np.frombuffer(payload, dtype="<i8").tolist(), start + 8 * n
     if tag == _NEST_F64S:
         n = _U32.unpack_from(raw, offset + 1)[0]
         start = offset + 5
+        if n > (raw_len - start) // 8:
+            raise ValueError("Truncated nested float64 list")
         payload = raw[start : start + 8 * n]
         return np.frombuffer(payload, dtype="<f8").tolist(), start + 8 * n
     if tag == _NEST_BOOLS:
         n = _U32.unpack_from(raw, offset + 1)[0]
         start = offset + 5
+        if n > raw_len - start:
+            raise ValueError("Truncated nested bool list")
         return [bool(b) for b in raw[start : start + n]], start + n
     if tag == _NEST_STR:
         text, end = _read_utf8(raw, offset + 1)
@@ -1087,6 +1125,8 @@ def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
     if tag == _NEST_DICT:
         n = _U32.unpack_from(raw, offset + 1)[0]
         offset += 5
+        if n > (raw_len - offset) // 5:
+            raise ValueError("Truncated nested dict")
         mapping: dict[str, Any] = {}
         for _ in range(n):
             key, offset = _read_utf8(raw, offset)
@@ -1096,9 +1136,15 @@ def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
         n = _U32.unpack_from(raw, offset + 1)[0]
         n_keys = _U32.unpack_from(raw, offset + 5)[0]
         offset += 9
+        if n_keys == 0 and n > 0:
+            raise ValueError("Invalid nested records with 0 keys and non-zero rows")
+        if n_keys > (raw_len - offset) // 4:
+            raise ValueError("Truncated nested record keys")
         keys = [""] * n_keys
         for i in range(n_keys):
             keys[i], offset = _read_utf8(raw, offset)
+        if n > 0 and n * n_keys > raw_len - offset:
+            raise ValueError("Truncated nested record rows")
         rows: list[dict[str, Any]] = [{} for _ in range(n)]
         for row in rows:
             for key in keys:
@@ -1596,7 +1642,16 @@ def _decode_image_tensor(data: bytes) -> torch.Tensor:
         with suppress(ValueError, TypeError):
             buf, h, w = rs.decode_jpeg_chw(data)
             return torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w)
-    return decode_image(array, mode=ImageReadMode.RGB)
+    try:
+        return decode_image(array, mode=ImageReadMode.RGB)
+    except RuntimeError:
+        if _PIL_AVAILABLE:
+            from PIL import Image as PILImage
+
+            image = PILImage.open(io.BytesIO(data))
+            image.load()
+            return torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
+        raise
 
 
 class _LitAudioDecoder:
@@ -1674,9 +1729,9 @@ def _encode_image_ref(item: Any, default_format: str = "PNG", default_quality: i
         return _save(pil, fmt)
     data, ext = _read_media_bytes(item)
     if quality is None and max_quality is None and mode is None and explicit_format is None:
-        return data, ext or default_format.lower()
+        return data, ext or _sniff_image_ext(data, default_format.lower())
     if max_quality is not None and _keep_jpeg_under_max_quality(data, int(max_quality)):
-        return data, ext or "jpg"
+        return data, ext or _sniff_image_ext(data, "jpg")
     if not _PIL_AVAILABLE:
         raise ModuleNotFoundError("PIL is required. Run `pip install pillow`")
     from PIL import Image as PILImage

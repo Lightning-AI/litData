@@ -880,7 +880,7 @@ pub fn decode_ldsm(
         )));
     }
 
-    // Structural integrity invariants (Wave 2B):
+    // Structural integrity invariants:
     // 1. Unique logical_column_id, column_uuid, and active (non-tombstoned) column name.
     let mut seen_lcids = HashSet::with_capacity(schema.columns.len());
     let mut seen_col_uuids = HashSet::with_capacity(schema.columns.len());

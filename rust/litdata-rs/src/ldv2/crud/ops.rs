@@ -66,7 +66,8 @@ fn cmp_ord<T: PartialOrd>(a: T, b: T, op: CmpOp) -> bool {
 /// Exact comparison between an `i128` integer (`i64`/`u64` range) and an IEEE-754 `f64`
 /// with zero precision loss above `2^53`.
 #[inline]
-fn cmp_i128_f64(x: i128, rhs_f: f64, op: CmpOp) -> bool {
+/// Exact comparison of an `i128` integer against an `f64` without precision loss above `2^53`.
+pub(crate) fn cmp_i128_f64(x: i128, rhs_f: f64, op: CmpOp) -> bool {
     if rhs_f.is_nan() {
         return matches!(op, CmpOp::Ne);
     }
@@ -118,6 +119,28 @@ fn scalar_as_i128(v: &ScalarValue) -> Option<i128> {
     }
 }
 
+fn fill_cross_type_cmp(
+    out: &mut [bool],
+    validity: Option<&[u8]>,
+    op: CmpOp,
+    col_name: &str,
+) -> Ldv2Result<()> {
+    match op {
+        CmpOp::Eq => Ok(()),
+        CmpOp::Ne => {
+            for (i, slot) in out.iter_mut().enumerate() {
+                if validity.is_none_or(|v| v[i] != 0) {
+                    *slot = true;
+                }
+            }
+            Ok(())
+        }
+        _ => Err(Ldv2Error::UnsupportedFeature(format!(
+            "cannot order-compare column '{col_name}' against incompatible type"
+        ))),
+    }
+}
+
 /// Evaluates a single-column comparison predicate directly on raw `DecodedColumn` bytes.
 fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Result<Vec<bool>> {
     let n = col.num_rows;
@@ -151,6 +174,8 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                             ) as i128;
                             out[i] = cmp_i128_f64(x, rhs_f, op);
                         }
+                    } else {
+                        fill_cross_type_cmp(&mut out, validity, op, &col.name)?;
                     }
                 }};
             }
@@ -173,6 +198,8 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                             let x = if data[i] != 0 { 1i128 } else { 0i128 };
                             out[i] = cmp_i128_f64(x, rhs_f, op);
                         }
+                    } else {
+                        fill_cross_type_cmp(&mut out, validity, op, &col.name)?;
                     }
                 }
                 TYPE_I8 => cmp_int_loop!(i8, 1),
@@ -201,6 +228,8 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                                 cmp_ord(x as f64, rhs_f64, op)
                             };
                         }
+                    } else {
+                        fill_cross_type_cmp(&mut out, validity, op, &col.name)?;
                     }
                 }
                 TYPE_BF16 => {
@@ -221,6 +250,8 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                                 cmp_ord(x as f64, rhs_f64, op)
                             };
                         }
+                    } else {
+                        fill_cross_type_cmp(&mut out, validity, op, &col.name)?;
                     }
                 }
                 TYPE_F32 => {
@@ -239,6 +270,8 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                                 cmp_ord(x as f64, rhs_f64, op)
                             };
                         }
+                    } else {
+                        fill_cross_type_cmp(&mut out, validity, op, &col.name)?;
                     }
                 }
                 TYPE_F64 => {
@@ -259,6 +292,8 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                             let x = f64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
                             out[i] = cmp_ord(x, rhs_f64, op);
                         }
+                    } else {
+                        fill_cross_type_cmp(&mut out, validity, op, &col.name)?;
                     }
                 }
                 other => {
@@ -286,6 +321,8 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                     let slice = &data[offsets[i] as usize..offsets[i + 1] as usize];
                     out[i] = cmp_ord(slice, rhs, op);
                 }
+            } else {
+                fill_cross_type_cmp(&mut out, validity, op, &col.name)?;
             }
         }
         _ => {
@@ -303,26 +340,46 @@ fn fixed_tensor_rows_eq(elem_dtype_id: u16, a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     match elem_dtype_id {
-        TYPE_F16 => a.chunks_exact(2).zip(b.chunks_exact(2)).all(|(x, y)| {
-            let fx = f16_to_f32(u16::from_le_bytes([x[0], x[1]]));
-            let fy = f16_to_f32(u16::from_le_bytes([y[0], y[1]]));
-            fx == fy
-        }),
-        TYPE_BF16 => a.chunks_exact(2).zip(b.chunks_exact(2)).all(|(x, y)| {
-            let fx = bf16_to_f32(u16::from_le_bytes([x[0], x[1]]));
-            let fy = bf16_to_f32(u16::from_le_bytes([y[0], y[1]]));
-            fx == fy
-        }),
-        TYPE_F32 => a.chunks_exact(4).zip(b.chunks_exact(4)).all(|(x, y)| {
-            let fx = f32::from_le_bytes(x.try_into().unwrap());
-            let fy = f32::from_le_bytes(y.try_into().unwrap());
-            fx == fy
-        }),
-        TYPE_F64 => a.chunks_exact(8).zip(b.chunks_exact(8)).all(|(x, y)| {
-            let fx = f64::from_le_bytes(x.try_into().unwrap());
-            let fy = f64::from_le_bytes(y.try_into().unwrap());
-            fx == fy
-        }),
+        TYPE_F16 => a
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<2>().0.iter())
+            .all(|(x, y)| {
+                let fx = f16_to_f32(u16::from_le_bytes(*x));
+                let fy = f16_to_f32(u16::from_le_bytes(*y));
+                fx == fy
+            }),
+        TYPE_BF16 => a
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<2>().0.iter())
+            .all(|(x, y)| {
+                let fx = bf16_to_f32(u16::from_le_bytes(*x));
+                let fy = bf16_to_f32(u16::from_le_bytes(*y));
+                fx == fy
+            }),
+        TYPE_F32 => a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0.iter())
+            .all(|(x, y)| {
+                let fx = f32::from_le_bytes(*x);
+                let fy = f32::from_le_bytes(*y);
+                fx == fy
+            }),
+        TYPE_F64 => a
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<8>().0.iter())
+            .all(|(x, y)| {
+                let fx = f64::from_le_bytes(*x);
+                let fy = f64::from_le_bytes(*y);
+                fx == fy
+            }),
         _ => a == b,
     }
 }
@@ -516,7 +573,16 @@ fn eval_cmp_cols(left: &DecodedColumn, op: CmpOp, right: &DecodedColumn) -> Ldv2
                 } else if let (Some(fa), Some(fb)) = (scalar_as_f64(&a), scalar_as_f64(&b)) {
                     cmp_ord(fa, fb, op)
                 } else {
-                    false
+                    match op {
+                        CmpOp::Eq => false,
+                        CmpOp::Ne => true,
+                        _ => {
+                            return Err(Ldv2Error::UnsupportedFeature(format!(
+                                "cannot order-compare columns '{}' and '{}' with incompatible types",
+                                left.name, right.name
+                            )));
+                        }
+                    }
                 }
             }
         };
@@ -1646,8 +1712,30 @@ pub fn widen_decoded_column(
     } else {
         true
     };
-    if same_tid && same_elem && same_shape {
+    let same_list_depth = if target_spec.logical_type_id == TYPE_LIST && target_spec.list_depth > 0
+    {
+        match &col.values {
+            DecodedValues::ListVarLen { list_depth, .. } => *list_depth == target_spec.list_depth,
+            _ => false,
+        }
+    } else {
+        true
+    };
+    if same_tid && same_elem && same_shape && same_list_depth {
         return Ok(col);
+    }
+
+    // 0-row chunks: retype cleanly to target_spec while preserving nullable validity metadata.
+    if col.num_rows == 0 {
+        let mut empty = synthesize_all_null_column(target_spec, 0)?;
+        empty.column_id = col.column_id;
+        empty.name = col.name;
+        empty.validity = if col.validity.is_some() {
+            Some(Vec::new())
+        } else {
+            None
+        };
+        return Ok(empty);
     }
 
     // All-null placeholder chunks (e.g. written as empty UTF8 before schema widened to int/tensor)
@@ -1820,9 +1908,10 @@ pub fn widen_decoded_column(
                 },
             })
         }
-        // TYPE_LIST -> TYPE_LIST (empty-list placeholder retagging + primitive element widening)
+        // TYPE_LIST -> TYPE_LIST (empty-list placeholder retagging, depth promotion, + primitive widening)
         (TYPE_LIST, TYPE_LIST)
-            if col.elem_dtype_id != target_spec.elem_dtype_id && target_spec.elem_dtype_id != 0 =>
+            if target_spec.elem_dtype_id != 0
+                && (col.elem_dtype_id != target_spec.elem_dtype_id || !same_list_depth) =>
         {
             let DecodedValues::ListVarLen {
                 elem_dtype_id: src_elem,
@@ -1862,6 +1951,12 @@ pub fn widen_decoded_column(
                     },
                 });
             }
+            if !same_list_depth {
+                return Err(Ldv2Error::UnsupportedFeature(format!(
+                    "cannot widen non-empty TYPE_LIST depth {list_depth} -> {}",
+                    target_spec.list_depth
+                )));
+            }
             let sw = primitive_byte_width(src_elem).ok_or_else(|| {
                 Ldv2Error::UnsupportedFeature(format!(
                     "cannot widen TYPE_LIST elem {src_elem} -> {}",
@@ -1892,7 +1987,10 @@ pub fn widen_decoded_column(
                 },
             })
         }
-        _ => Ok(col),
+        (src_tid, dst_tid) => Err(Ldv2Error::UnsupportedFeature(format!(
+            "unsupported column widening for '{}': type {} (elem {}) -> type {} (elem {})",
+            col.name, src_tid, col.elem_dtype_id, dst_tid, target_spec.elem_dtype_id
+        ))),
     }
 }
 
@@ -2260,6 +2358,13 @@ pub fn take_merged_sparse_overlay(
             }
         }
         (DecodedValues::BlobRef(brows), DecodedValues::BlobRef(prows)) => {
+            if !patch_req.is_empty() && base_reader.blob_ref_tables != sparse_reader.blob_ref_tables
+            {
+                return Err(Ldv2Error::UnsupportedFeature(
+                    "sparse overlay read on BLOB_REF with distinct blob_ref_tables is unsupported"
+                        .into(),
+                ));
+            }
             let mut out = Vec::with_capacity(n);
             let (mut bi, mut pi) = (0usize, 0usize);
             for &is_p in &from_patch {
@@ -2274,6 +2379,13 @@ pub fn take_merged_sparse_overlay(
             DecodedValues::BlobRef(out)
         }
         (DecodedValues::VideoSegment(brows), DecodedValues::VideoSegment(prows)) => {
+            if !patch_req.is_empty() && base_reader.blob_ref_tables != sparse_reader.blob_ref_tables
+            {
+                return Err(Ldv2Error::UnsupportedFeature(
+                    "sparse overlay read on VIDEO_SEGMENT with distinct blob_ref_tables is unsupported"
+                        .into(),
+                ));
+            }
             let mut out = Vec::with_capacity(n);
             let (mut bi, mut pi) = (0usize, 0usize);
             for &is_p in &from_patch {

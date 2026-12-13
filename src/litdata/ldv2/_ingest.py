@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -60,6 +61,8 @@ def parse_byte_size(val: int | str) -> int:
     if not m:
         raise ValueError(f"Invalid byte size string {val!r}; expected e.g. '64MB', '128MiB', '1GB'")
     num = float(m.group(1))
+    if not math.isfinite(num):
+        raise ValueError(f"Invalid byte size string {val!r}: non-finite number")
     unit = m.group(2).lower()
     if unit not in _BYTE_UNITS:
         raise ValueError(f"Unknown byte size unit {m.group(2)!r} in {val!r}")
@@ -69,12 +72,28 @@ def parse_byte_size(val: int | str) -> int:
     return out
 
 
+_VALID_CODEC_IDS = frozenset({CODEC_NONE, CODEC_LZ4, CODEC_ZSTD, CODEC_BITPACK, CODEC_ADAPTIVE})
+
+
 def parse_compression(compression: str | tuple[int, int] | None) -> tuple[int, int] | None:
     """Parse ``compression`` shorthand (``'lz4'``, ``'zstd'``, ``'zstd:6'``, ``'none'``, ``'bitpack'``)."""
     if compression is None:
         return None
     if isinstance(compression, tuple) and len(compression) == 2:
-        return (int(compression[0]), int(compression[1]))
+        c0, c1 = compression
+        if (
+            isinstance(c0, bool)
+            or isinstance(c1, bool)
+            or not isinstance(c0, (int, np.integer))
+            or not isinstance(c1, (int, np.integer))
+        ):
+            raise TypeError(f"compression tuple elements must be ints, got ({type(c0).__name__}, {type(c1).__name__})")
+        cid, cparam = int(c0), int(c1)
+        if cid not in _VALID_CODEC_IDS:
+            raise ValueError(f"Unknown codec_id {cid} in compression tuple {compression!r}")
+        if cid == CODEC_ZSTD and not (1 <= cparam <= 22):
+            raise ValueError(f"zstd compression level must be in [1, 22], got {cparam}")
+        return (cid, cparam)
     if not isinstance(compression, str):
         raise TypeError(f"compression must be str, (codec_id, param), or None; got {type(compression).__name__}")
     spec = compression.strip().lower()
@@ -124,7 +143,8 @@ def _encode_pil_image(img: Any) -> tuple[bytes, dict[str, Any]]:
     has_alpha = mode in ("RGBA", "LA", "PA") or (mode == "P" and "transparency" in getattr(img, "info", {}))
     buf = io.BytesIO()
     if has_alpha:
-        img.save(buf, format="PNG")
+        out_img = img.convert("RGBA") if mode == "PA" else img
+        out_img.save(buf, format="PNG")
         return buf.getvalue(), {"kind": "media", "format": "image:png"}
     rgb = img if mode in ("RGB", "L") else img.convert("RGB")
     rgb.save(buf, format="JPEG", quality=95)
@@ -156,9 +176,18 @@ def _encode_torch_tensor(t: Any) -> tuple[Any, dict[str, Any]]:
     return tc.numpy(), codec
 
 
-def _encode_litdata_media(val: Any) -> tuple[bytes, dict[str, Any]]:
-    """Serialize a ``litdata.types`` media wrapper (e.g. ``Jpeg``, ``Image``, ``Pil``) + media codec tag."""
+def _encode_litdata_media(val: Any) -> tuple[Any, dict[str, Any]]:
+    """Serialize a ``litdata.types`` media wrapper (e.g. ``Jpeg``, ``Image``, ``Pil``, ``Tensor``) + codec tag."""
     cls_name = type(val).__name__.lower()
+    if cls_name == "tensor":
+        inner = getattr(val, "data", None)
+        if inner is None:
+            inner = getattr(val, "tensor", None)
+        if inner is not None:
+            if _is_torch_tensor(inner):
+                return _encode_torch_tensor(inner)
+            if isinstance(inner, np.ndarray):
+                return inner, {"kind": "torch", "dtype": str(inner.dtype)}
     if cls_name == "jpeg":
         raw = bytes(val) if isinstance(val, (bytes, bytearray, memoryview)) else getattr(val, "data", None)
         if raw is None and hasattr(val, "to_bytes"):
@@ -197,15 +226,25 @@ def _needs_row_normalization(row: Mapping[str, Any]) -> bool:
 
 
 def _arrow_batch_to_dict(rb: Any) -> dict[str, Any]:
-    """Convert a ``pyarrow.RecordBatch`` or ``pyarrow.Table`` to a columnar dict preserving numeric dtypes."""
+    """Convert a ``pyarrow.RecordBatch`` or ``pyarrow.Table`` to a columnar dict preserving numeric/timestamp dtypes."""
     import pyarrow.types as pat
 
     out: dict[str, Any] = {}
     for name in rb.column_names:
         col_arr = rb[name]
         t = col_arr.type
-        if col_arr.null_count == 0 and (pat.is_integer(t) or pat.is_floating(t) or pat.is_boolean(t)):
+        if col_arr.null_count == 0 and (
+            pat.is_integer(t)
+            or pat.is_floating(t)
+            or pat.is_boolean(t)
+            or (pat.is_timestamp(t) and t.unit in ("us", "ns") and t.tz is None)
+        ):
             out[name] = col_arr.to_numpy(zero_copy_only=False)
+        elif pat.is_integer(t) or pat.is_floating(t):
+            # Preserve narrow nullable Arrow dtypes (int8..uint64, float16, float32) via typed NumPy scalars!
+            np_dt = t.to_pandas_dtype()
+            scalar_cls = np.dtype(np_dt).type
+            out[name] = [None if v is None else scalar_cls(v) for v in col_arr.to_pylist()]
         else:
             out[name] = col_arr.to_pylist()
     return out
@@ -284,8 +323,16 @@ class _IngestState:
         self.tuple_arity: int | None = None
 
     def record_codec(self, col_name: str, codec: dict[str, Any]) -> None:
-        if col_name not in self.col_codecs:
+        existing = self.col_codecs.get(col_name)
+        if existing is None:
             self.col_codecs[col_name] = codec
+        elif (
+            existing.get("kind") == "media"
+            and codec.get("kind") == "media"
+            and existing.get("format") != codec.get("format")
+        ):
+            # Mixed image formats (e.g. RGB JPEG + RGBA PNG) -> widen to auto-sniffing "image" codec!
+            self.col_codecs[col_name] = {"kind": "media", "format": "image"}
 
     def build_pytree_spec_json(self, base_spec_json: str = "{}") -> str:
         base_doc = dict(self._base)
@@ -416,7 +463,13 @@ def normalize_ingest_source(
             norm_dict: dict[str, Any] = {}
             for k, v in data.items():
                 ks = str(k)
+                if isinstance(v, (str, bytes, bytearray, memoryview)):
+                    raise TypeError(
+                        f"Columnar dict value for {ks!r} must be a sequence or array, got scalar {type(v).__name__!r}"
+                    )
                 if _is_torch_tensor(v):
+                    if v.ndim == 0:
+                        raise ValueError(f"Columnar tensor for {ks!r} must be at least 1-D (got 0-D scalar)")
                     arr_or_raw, codec = _encode_torch_tensor(v)
                     state.record_codec(ks, codec)
                     if isinstance(arr_or_raw, RawTypedTensor):
