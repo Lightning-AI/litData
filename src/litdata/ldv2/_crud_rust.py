@@ -116,11 +116,23 @@ def is_base_overlay_layer(
     )
 
 
+_RUST_PATCH_TYPES = frozenset(
+    {
+        TYPE_BOOL,
+        *_INT_BOUNDS.keys(),
+        *_FLOAT_TYPES,
+        TYPE_UTF8,
+        TYPE_BINARY,
+        TYPE_FIXED_TENSOR,
+    }
+)
+
+
 def encode_patch_value_for_col(cmeta: dict[str, Any], val: Any) -> dict[str, Any] | None:
     """Encodes a patch value strictly matching `cmeta`'s existing dtype (returns `None` if widening/Python needed)."""
-    if val is None:
-        return {"kind": "Null"}
     tid = int(cmeta["logical_type_id"])
+    if val is None:
+        return {"kind": "Null"} if tid in _RUST_PATCH_TYPES else None
     if tid == TYPE_BOOL:
         if isinstance(val, (bool, np.bool_)):
             return {"kind": "Bool", "val": bool(val)}
@@ -792,10 +804,16 @@ def _apply_delete_dv_to_root(
                 v_doc["view_page_row_prefix"] = nrp
                 v_doc["total_selected_rows"] = nrp[-1]
             else:
-                v_doc["total_selected_rows"] = max(
-                    0,
-                    int(v_doc.get("total_selected_rows", 0)) - sum(0 for _ in ()),
-                )
+                total_sel = 0
+                for p_i in range(num_pages):
+                    if p_i in pmap:
+                        total_sel += int(pmap[p_i]["page_selected_rows"])
+                    else:
+                        ents_i = base_snap._load_base_page(p_i)
+                        bmap_i = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in ents_i}
+                        vc_i = base_snap._load_view_page(v_doc, p_i, bmap_i)
+                        total_sel += sum(len(c.get("rows") or ()) for c in vc_i.values())
+                v_doc["total_selected_rows"] = total_sel
             if has_wp:
                 nwp = [0.0]
                 for d in wp_deltas:
@@ -987,7 +1005,7 @@ def _plan_overlay_update_inputs(
         missing_wc = where_cols - set(active_cols.keys())
         if missing_wc:
             raise KeyError(f"Column(s) {sorted(missing_wc)!r} not found in snapshot {base_snap.id!r}")
-        compiled = try_compile_pred_to_rust(where)
+        compiled = try_compile_pred_to_rust(where, active_cols)
         if compiled is None:
             return None
         rust_pred = compiled
@@ -1151,7 +1169,7 @@ def _plan_delete_dv_inputs(
     missing_wc = where_cols - set(active_cols.keys())
     if missing_wc:
         raise KeyError(f"Column(s) {sorted(missing_wc)!r} not found in snapshot {base_snap.id!r}")
-    rust_pred = try_compile_pred_to_rust(pred_expr)
+    rust_pred = try_compile_pred_to_rust(pred_expr, active_cols)
     if rust_pred is None:
         return None
 
@@ -1638,6 +1656,19 @@ def try_rust_transform_rewrite(
             if has_rp:
                 v_doc["view_page_row_prefix"] = n_rp
                 v_doc["total_selected_rows"] = n_rp[-1]
+            else:
+                total_sel = 0
+                for p_i in range(num_pages):
+                    if p_i in dropped_pages:
+                        continue
+                    if p_i in pmap:
+                        total_sel += int(pmap[p_i]["page_selected_rows"])
+                    else:
+                        ents_i = base_snap._load_base_page(p_i)
+                        bmap_i = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in ents_i}
+                        vc_i = base_snap._load_view_page(v_doc, p_i, bmap_i)
+                        total_sel += sum(len(c.get("rows") or ()) for c in vc_i.values())
+                v_doc["total_selected_rows"] = total_sel
             if has_wp:
                 v_doc["view_page_weight_prefix"] = n_wp
 
@@ -1680,7 +1711,12 @@ def _append_records_to_root(
 ) -> int:
     """Appends `records` as fresh base page(s) directly onto `new_root` (padding layers, views, DV)."""
     from litdata.ldv2.branch import _base_column_layout
-    from litdata.ldv2.crud import _validate_and_widen_schema
+    from litdata.ldv2.crud import (
+        _merge_pytree_updates,
+        _normalize_column_for_v2,
+        _validate_and_widen_schema,
+    )
+    from litdata.ldv2.exceptions import SchemaEvolutionError
 
     if not records:
         return 0
@@ -1691,10 +1727,71 @@ def _append_records_to_root(
     }
     res_map = {int(r["logical_column_id"]): r for r in new_root["resolution"]}
     base_schema_by_name, base_col_ids = _base_column_layout(active_cols, res_map)
+
+    unknown_keys = {k for r in records for k in r} - set(active_cols.keys())
+    if unknown_keys:
+        raise SchemaEvolutionError(f"Appended/upserted records contain unknown column(s): {sorted(unknown_keys)}")
+
+    required_base = [
+        name
+        for name, c in base_schema_by_name.items()
+        if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
+        and (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0
+    ]
+    for rec in records:
+        missing_req = [c for c in required_base if c not in rec or rec[c] is None]
+        if missing_req:
+            raise SchemaEvolutionError(
+                f"Appended/upserted record missing required non-nullable column(s): {sorted(missing_req)}"
+            )
+
+    base_defaults: dict[str, Any] = {}
+    for name, c in base_schema_by_name.items():
+        if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
+            dv0 = decode_default_value_bytes(c, 1)[0]
+            base_defaults[name] = dv0.item() if isinstance(dv0, np.generic) else dv0
+
     nullable_base = {
         name for name, c in base_schema_by_name.items() if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) != 0
     }
-    base_only_recs = [{k: v for k, v in rec.items() if k in base_col_ids} for rec in records]
+    ser_map_cache: list[dict[str, Any] | None] = [None]
+    pytree_codecs_updates: dict[str, dict[str, Any]] = {}
+    _NATIVE_TYPES = (
+        int,
+        float,
+        bool,
+        str,
+        bytes,
+        bytearray,
+        memoryview,
+        np.ndarray,
+        np.generic,
+        list,
+        tuple,
+        type(None),
+    )
+    has_non_native = any(not isinstance(v, _NATIVE_TYPES) for rec in records for v in rec.values())
+
+    if has_non_native:
+        norm_base_cols: dict[str, Any] = {}
+        for cname in base_col_ids:
+            col_vals = [rec.get(cname, base_defaults.get(cname)) for rec in records]
+            norm_base_cols[cname] = _normalize_column_for_v2(
+                cname,
+                col_vals,
+                ser_map_cache=ser_map_cache,
+                pytree_codecs_out=pytree_codecs_updates,
+            )
+        base_only_recs = [{cname: norm_base_cols[cname][i] for cname in base_col_ids} for i in range(len(records))]
+    else:
+        base_only_recs = [
+            {
+                cname: rec[cname] if cname in rec else base_defaults[cname]
+                for cname in base_col_ids
+                if cname in rec or cname in base_defaults
+            }
+            for rec in records
+        ]
     # Preserve sidecar column values if provided on appended records
     non_overlay_layers: dict[int, tuple[str, dict[str, int]]] = {}
     for layer in new_root.get("sidecar_layers", []):
@@ -1767,12 +1864,13 @@ def _append_records_to_root(
         lname, l_cids = info
         rec_cursor = 0
         new_slots_all: list[dict[str, Any] | None] = []
+        layer_added_bytes = 0
         for ent in dir_entries:
             nr = int(ent["num_rows"])
             chunk_recs = records[rec_cursor : rec_cursor + nr]
             rec_cursor += nr
             if any(any(cn in r for cn in l_cids) for r in chunk_recs):
-                sc_batch: dict[str, list[Any]] = {}
+                sc_batch: dict[str, Any] = {}
                 for cn in l_cids:
                     cmeta = active_cols[cn]
                     if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
@@ -1781,7 +1879,17 @@ def _append_records_to_root(
                             dval = dval.item()
                     else:
                         dval = None
-                    sc_batch[cn] = [r.get(cn, dval) for r in chunk_recs]
+                    raw_vals = [r.get(cn, dval) for r in chunk_recs]
+                    sc_batch[cn] = (
+                        _normalize_column_for_v2(
+                            cn,
+                            raw_vals,
+                            ser_map_cache=ser_map_cache,
+                            pytree_codecs_out=pytree_codecs_updates,
+                        )
+                        if has_non_native
+                        else raw_vals
+                    )
                 sc_codecs = {c: v for c, v in (user_codecs or {}).items() if c in l_cids}
                 n_sc, sc_rust, sc_sdescs = infer_and_pack_columns(sc_batch, l_cids, codecs=sc_codecs or None)
                 _sanitize_bitpack_codecs(sc_rust)
@@ -1797,7 +1905,9 @@ def _append_records_to_root(
                     written_local_rels=written_local_rels,
                 )
                 extra_layout_entries.append(slot)
-                sidecar_added_bytes += int(slot.get("chunk_bytes", 0))
+                slot_bytes = int(slot.get("chunk_bytes", 0))
+                layer_added_bytes += slot_bytes
+                sidecar_added_bytes += slot_bytes
                 new_slots_all.append(slot)
             else:
                 new_slots_all.append(None)
@@ -1807,6 +1917,13 @@ def _append_records_to_root(
             p_slots = new_slots_all[slot_cursor : slot_cursor + p_count]
             slot_cursor += p_count
             layer["sidecar_page_hashes"].append(_encode_and_put_sidecar_page(store, lname, p_slots, new_ca_keys))
+        layer["total_bytes"] = int(layer.get("total_bytes", 0)) + layer_added_bytes
+
+    if pytree_codecs_updates:
+        existing_pt = str(new_root["schema"].get("pytree_spec_json", "") or "")
+        new_root["schema"]["pytree_spec_json"] = _merge_pytree_updates(
+            existing_pt, pytree_codecs_updates, new_root["schema"]["columns"]
+        )
 
     _sync_local_paths(store, written_local_rels)
 
@@ -2237,6 +2354,9 @@ def try_rust_compact(
         for layer in kept_layer_docs:
             lid = int(layer["layer_id"])
             layer["sidecar_page_hashes"] = new_sc_hashes[lid]
+            layer["total_bytes"] = sum(
+                int(s.get("chunk_bytes", 0)) for s in sc_entries_raw.get(str(lid), []) if s is not None
+            )
         new_root["sidecar_layers"] = kept_layer_docs
 
         if view is not None:
@@ -2322,7 +2442,16 @@ def execute_transaction(
     tx_id = uuid.uuid4().hex
 
     with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=initial_snap.id) as lease:
+        from litdata.ldv2.branch import _apply_metadata_op_to_root, _apply_pytree_cast_updates
+
         working_root = json.loads(json.dumps(initial_snap._root))
+        orig_name_by_uuid = {
+            _uuid_list_to_hex(c["column_uuid"]): str(c["name"])
+            for c in initial_snap._root["schema"]["columns"]
+            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and "column_uuid" in c
+        }
+        orig_active_names = set(orig_name_by_uuid.values())
+        cast_updates: list[tuple[str, str, str, int]] = []
         new_ca_keys: list[str] = []
         any_change = False
         summary_parts: list[str] = []
@@ -2335,41 +2464,43 @@ def execute_transaction(
                 p_strat = payload.get("strategy") or strategy
                 if p_strat not in ("auto", "overlay", "rewrite"):
                     raise ValueError(f"Unknown update strategy {p_strat!r}; expected 'auto', 'overlay', or 'rewrite'")
-                planned = (
-                    _plan_overlay_update_inputs(
-                        cur_snap,
-                        payload["updates"],
-                        where=payload.get("where"),
-                        on=payload.get("on"),
-                        max_workers=max_workers,
-                        sidecar_cache=sidecar_cache,
+                if p_strat == "rewrite":
+                    raise NotImplementedError(
+                        "Transaction update does not support strategy='rewrite'; "
+                        "use strategy='overlay'/'auto' or run branch.update(..., strategy='rewrite') standalone."
                     )
-                    if p_strat in ("auto", "overlay")
-                    else None
+                planned = _plan_overlay_update_inputs(
+                    cur_snap,
+                    payload["updates"],
+                    where=payload.get("where"),
+                    on=payload.get("on"),
+                    max_workers=max_workers,
+                    sidecar_cache=sidecar_cache,
                 )
                 if planned is not None:
                     mod_cols, cand_chunks, g_ops, c_ops, p_cols, null_cols = planned
-                    if mod_cols and cand_chunks:
-                        n_u = _apply_overlay_update_to_root(
-                            cur_snap,
-                            working_root,
-                            modified_cols=mod_cols,
-                            candidate_chunks=cand_chunks,
-                            global_ops=g_ops,
-                            chunk_sparse_ops=c_ops,
-                            pred_cols=p_cols,
-                            null_written_cols=null_cols,
-                            user_codecs=payload.get("codecs"),
-                            enc_key_id=enc_key_id,
-                            max_workers=max_workers,
-                            sidecar_cache=sidecar_cache,
-                            new_ca_keys=new_ca_keys,
-                        )
-                        if n_u is not None:
-                            if n_u > 0:
-                                any_change = True
-                                summary_parts.append(f"update {n_u}")
-                            continue
+                    if not mod_cols or not cand_chunks:
+                        continue
+                    n_u = _apply_overlay_update_to_root(
+                        cur_snap,
+                        working_root,
+                        modified_cols=mod_cols,
+                        candidate_chunks=cand_chunks,
+                        global_ops=g_ops,
+                        chunk_sparse_ops=c_ops,
+                        pred_cols=p_cols,
+                        null_written_cols=null_cols,
+                        user_codecs=payload.get("codecs"),
+                        enc_key_id=enc_key_id,
+                        max_workers=max_workers,
+                        sidecar_cache=sidecar_cache,
+                        new_ca_keys=new_ca_keys,
+                    )
+                    if n_u is not None:
+                        if n_u > 0:
+                            any_change = True
+                            summary_parts.append(f"update {n_u}")
+                        continue
                 raise NotImplementedError(
                     "Transaction update currently supports declarative/index/key native updates; "
                     "run Python callable updates as standalone branch.update() calls."
@@ -2379,6 +2510,11 @@ def execute_transaction(
                 p_strat = payload.get("strategy") or strategy
                 if p_strat not in ("auto", "dv", "rewrite"):
                     raise ValueError(f"Unknown delete strategy {p_strat!r}; expected 'auto', 'dv', or 'rewrite'")
+                if p_strat == "rewrite":
+                    raise NotImplementedError(
+                        "Transaction delete does not support strategy='rewrite'; "
+                        "use strategy='dv'/'auto' or run branch.delete(..., strategy='rewrite') standalone."
+                    )
                 planned_del = _plan_delete_dv_inputs(
                     cur_snap,
                     indices=payload.get("indices"),
@@ -2452,49 +2588,16 @@ def execute_transaction(
                     summary_parts.append(f"append {n_a}")
 
             elif op_kind in ("rename", "drop", "cast"):
-                # Apply metadata mutation directly to working_root
-                from litdata.ldv2.exceptions import SchemaEvolutionError
-                from litdata.ldv2.types import SAFE_WIDENINGS, TYPE_NAME_TO_ID
-
-                cols = working_root["schema"]["columns"]
-                if op_kind == "rename":
-                    for old_n, new_n in payload.items():
-                        active_names = {c["name"] for c in cols if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0}
-                        if old_n not in active_names:
-                            raise KeyError(f"Column {old_n!r} not found")
-                        if new_n in active_names and new_n != old_n:
-                            raise SchemaEvolutionError(f"Column {new_n!r} already exists")
-                        for c in cols:
-                            if c["name"] == old_n and (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
-                                c["name"] = new_n
-                                any_change = True
-                elif op_kind == "drop":
-                    for dn in payload:
-                        found = False
-                        for c in cols:
-                            if c["name"] == dn and (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
-                                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
-                                found = True
-                                any_change = True
-                        if not found:
-                            raise KeyError(f"Column {dn!r} not found")
-                elif op_kind == "cast":
-                    for cn, target in payload.items():
-                        tid = TYPE_NAME_TO_ID[target] if isinstance(target, str) else int(target)
-                        for c in cols:
-                            if c["name"] == cn and (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
-                                cur_tid = int(c["logical_type_id"])
-                                if cur_tid != tid:
-                                    if tid not in SAFE_WIDENINGS.get(cur_tid, set()):
-                                        raise SchemaEvolutionError(f"Unsafe cast on {cn!r}: {cur_tid} -> {tid}")
-                                    c["logical_type_id"] = tid
-                                    any_change = True
+                if _apply_metadata_op_to_root(working_root, op_kind, payload, orig_name_by_uuid, cast_updates):
+                    any_change = True
                 summary_parts.append(op_kind)
             else:
                 raise ValueError(f"Unknown transaction operation {op_kind!r}")
 
         if not any_change:
             return initial_snap
+
+        _apply_pytree_cast_updates(working_root, cast_updates, orig_active_names)
 
         return repo._commit_new_snapshot(
             branch_name=branch.name,

@@ -23,6 +23,7 @@ import numpy as np
 import pytest
 
 import litdata as ld
+from litdata.constants import _PYARROW_AVAILABLE
 from litdata.ldv2 import DatasetRepo, col
 from litdata.ldv2.cli import main as cli_main
 from litdata.ldv2.exceptions import MergeConflictError, SchemaEvolutionError
@@ -619,10 +620,13 @@ def test_sparse_overlay_merge_promotion_append_and_arrow(tmp_path: Path) -> None
     assert s5.take([40])["tag"] == ["appended"]
 
     # 6. `to_arrow()`, `Ldv2StreamingDataset`, and `compact()` all match exactly
-    tbl = s5.to_arrow(columns=["id", "label", "tag"])
-    assert tbl.num_rows == 41
-    assert tbl["label"].to_pylist()[3] == 5
-    assert tbl["label"].to_pylist()[40] == 12
+    from litdata.constants import _PYARROW_AVAILABLE
+
+    if _PYARROW_AVAILABLE:
+        tbl = s5.to_arrow(columns=["id", "label", "tag"])
+        assert tbl.num_rows == 41
+        assert tbl["label"].to_pylist()[3] == 5
+        assert tbl["label"].to_pylist()[40] == 12
 
     ds = s5.stream(columns=["id", "label", "tag"], shuffle=False)
     streamed = list(ds)
@@ -654,9 +658,12 @@ def test_deletion_vector_streaming_arrow_append_merge_gc_and_rewrite(tmp_path: P
     assert s1._root["deletion_vector"]["total_deleted_rows"] == 7
 
     # Check take(), to_arrow(), iter_batches(), and Ldv2StreamingDataset all skip tombstones identically
+    from litdata.constants import _PYARROW_AVAILABLE
+
     expected_ids = [i for i in range(30) if not (5 <= i < 12)]
     assert s1.take(list(range(len(expected_ids))), columns=["id"])["id"] == expected_ids
-    assert s1.to_arrow(columns=["id"])["id"].to_pylist() == expected_ids
+    if _PYARROW_AVAILABLE:
+        assert s1.to_arrow(columns=["id"])["id"].to_pylist() == expected_ids
     assert [r["id"] for r in s1.stream(columns=["id"], shuffle=False)] == expected_ids
 
     # Chained index update & index delete use LOGICAL indices (post-DV!)
@@ -676,8 +683,12 @@ def test_deletion_vector_streaming_arrow_append_merge_gc_and_rewrite(tmp_path: P
     b_del.delete(indices=[0, 1])
     merged = b_clean.merge("del_branch")
     assert merged.total_rows == 30 + 1 - 2
-    assert 0 not in merged.to_arrow(columns=["id"])["id"].to_pylist()
-    assert 99 in merged.to_arrow(columns=["id"])["id"].to_pylist()
+    merged_ids = merged.take(list(range(merged.total_rows)), columns=["id"])["id"]
+    assert 0 not in merged_ids
+    assert 99 in merged_ids
+    if _PYARROW_AVAILABLE:
+        assert 0 not in merged.to_arrow(columns=["id"])["id"].to_pylist()
+        assert 99 in merged.to_arrow(columns=["id"])["id"].to_pylist()
     repo.verify("clean_base", deep=True)
 
     b_c1 = repo.create_branch("dv_c1", source=s1.parent_ids[0])
@@ -758,3 +769,161 @@ def test_single_commit_crud_transaction_and_rollback(tmp_path: Path) -> None:
     assert b.snapshot().id == head_before
     assert b.snapshot().total_rows == s1.total_rows
     repo.verify("main", deep=True)
+
+
+def test_wave1_adversarial_regressions_views_widening_float32_and_transactions(tmp_path: Path) -> None:
+    """Comprehensive Wave 1 adversarial regressions covering views+DV/sparse, cast widening, float32, fallback DV."""
+    from unittest.mock import patch
+
+    from litdata.ldv2.exceptions import SchemaEvolutionError
+
+    # 1. Branch.create_view() must NEVER resurrect DV-deleted rows or falsely prune sparse-patched chunks
+    repo1 = DatasetRepo(str(tmp_path / "repo_views"))
+    repo1.optimize(None, [{"id": i, "score": 10} for i in range(50)], chunk_size=50)
+    b1 = repo1.branch("main")
+    b1.delete(where=col("id") < 5)
+    b1.update({0: {"score": 999}})  # sparse patch on logical row 0 (physical row 5)
+    s_v1 = b1.create_view("tens", where=col("score") == 10)
+    v_rows = s_v1.head(100, view="tens")["id"]
+    assert len(v_rows) == 44
+    assert all(i >= 6 for i in v_rows)
+    repo1.verify("main", deep=True)
+
+    # 2. cast_columns() widening + sparse overlay + dense overlay + compact()
+    repo2 = DatasetRepo(str(tmp_path / "repo_widen"))
+    repo2.optimize(
+        None,
+        [{"id": i, "x": np.int32(i), "t": np.array([1.0, 2.0], dtype=np.float32)} for i in range(20)],
+        chunk_size=10,
+    )
+    b2 = repo2.branch("main")
+    b2.cast_columns({"x": "int64"})
+    b2.update({0: {"x": 1 << 40}})  # sparse overlay after widening int32 -> int64
+    got = b2.snapshot().take([0, 1], columns=["x"])["x"]
+    assert list(got) == [1 << 40, 1]
+    b2.update({"x": (1 << 41) + 7}, where=col("id") >= 10)  # dense overlay after widening
+    got2 = b2.snapshot().take([0, 1, 10, 19], columns=["x"])["x"]
+    assert list(got2) == [1 << 40, 1, (1 << 41) + 7, (1 << 41) + 7]
+    b2.append([{"id": 20, "x": np.int64(1 << 42), "t": np.array([3.0, 4.0], dtype=np.float32)}])
+    s_c2 = b2.compact(chunk_size=50)
+    assert s_c2.total_rows == 21
+    assert list(s_c2.take([0, 1, 10, 20], columns=["x"])["x"]) == [1 << 40, 1, (1 << 41) + 7, 1 << 42]
+    repo2.verify("main", deep=True)
+
+    # 3. float32 ZoneMap NEP-50 pruning + `on=` float32 key lookup + f16/bf16 isin
+    repo3 = DatasetRepo(str(tmp_path / "repo_f32"))
+    repo3.optimize(
+        None,
+        [
+            {"k": np.float32(0.1 if i < 5 else 0.2), "f16": np.float16(1.5 if i % 2 == 0 else 2.5), "v": i}
+            for i in range(10)
+        ],
+        chunk_size=10,
+    )
+    b3 = repo3.branch("main")
+    b3.update({"v": 999}, where=col("k") == 0.1)
+    assert list(b3.snapshot().take(list(range(10)), columns=["v"])["v"]) == [999] * 5 + [5, 6, 7, 8, 9]
+    b3.update({0.2: {"v": 777}}, on="k")
+    assert list(b3.snapshot().take(list(range(10)), columns=["v"])["v"]) == [999] * 5 + [777] * 5
+    s_f16 = b3.delete(where=col("f16").isin([1.5]))
+    assert s_f16.total_rows == 5
+    repo3.verify("main", deep=True)
+
+    # 4. Transactions: no-op ZoneMap-pruned tx.update, simultaneous rename swap, tensor cast, unknown col rejection
+    repo4 = DatasetRepo(str(tmp_path / "repo_tx"))
+    repo4.optimize(
+        None,
+        [{"id": i, "a": i, "b": i * 10, "t": np.array([1.0, 2.0], dtype=np.float32)} for i in range(10)],
+        chunk_size=5,
+    )
+    b4 = repo4.branch("main")
+    with b4.transaction() as tx:
+        tx.update({"a": 999}, where=col("id") == 99999)  # ZoneMap pruned -> no-op, must NOT raise!
+        tx.append([{"id": 10, "a": 10, "b": 100, "t": np.array([3.0, 4.0], dtype=np.float32)}])
+        tx.rename_columns({"a": "b", "b": "a"})  # simultaneous swap inside mixed tx
+        tx.cast_columns({"t": "float64"})  # tensor elem_dtype cast inside mixed tx
+    s4 = b4.snapshot()
+    assert s4.total_rows == 11
+    row0 = s4.take([0], columns=["a", "b"])
+    assert row0["a"] == [0]
+    assert row0["b"] == [0]
+    row1 = s4.take([1], columns=["a", "b"])
+    assert row1["a"] == [10]
+    assert row1["b"] == [1]
+    with pytest.raises(SchemaEvolutionError):
+        b4.upsert([{"id": 99, "a": 1, "b": 2, "t": np.array([0.0, 0.0]), "typo_col": 123}], on="id")
+    repo4.verify("main", deep=True)
+
+    # 5. Python fallback paths + DV awareness (compact, upsert, update, delete, overlaid base cols)
+    repo5 = DatasetRepo(str(tmp_path / "repo_py_fallback"))
+    repo5.optimize(
+        None,
+        [{"id": i, "label": i, "u": np.uint64(i), "val": f"v{i}", "tags": [i, i + 1]} for i in range(10)],
+        chunk_size=5,
+    )
+    b5 = repo5.branch("main")
+    b5.delete(on="id", keys=[2])  # DV delete id=2
+    b5.update({0: {"label": 99}})  # create overlay on base col `label`
+    # Upsert reinserting previously DV-deleted key `id=2` via strategy="rewrite" must NOT lose the row!
+    s_up = b5.upsert(
+        [{"id": 2, "label": 22, "u": np.uint64(22), "val": "reinserted", "tags": [2, 3]}],
+        on="id",
+        strategy="rewrite",
+    )
+    assert s_up.total_rows == 10
+    all_rows5 = _read_all_rows(s_up)
+    by_id5 = {r["id"]: r for r in all_rows5}
+    assert by_id5[2]["val"] == "reinserted"
+    assert by_id5[2]["label"] == 22
+    # Callable update preserves uint64 dtype and skips DV-deleted rows
+    b5.delete(indices=[0])
+    seen_ids: list[int] = []
+
+    def _bump_u(row: dict[str, Any]) -> dict[str, Any]:
+        seen_ids.append(row["id"])
+        return {"u": row["u"] + 1}
+
+    b5.update(_bump_u, input_columns=["id", "u"])
+    assert 0 not in seen_ids
+    # Nullable list patch via None falls back to Python cleanly (no UnsupportedFeature)
+    b5.update({0: {"tags": None}})
+    assert b5.snapshot().take([0], columns=["tags"])["tags"][0] is None
+    # Incompatible list element type rejected by _validate_and_widen_schema
+    with pytest.raises(SchemaEvolutionError):
+        b5.update(lambda _r: {"tags": ["bad", "type"]}, where=col("id") == 2)
+    # Python fallback compact clears DV and excludes deleted rows
+    with patch("litdata.ldv2.crud.try_rust_compact", return_value=None):
+        s_py_comp = b5.compact(chunk_size=20)
+    assert s_py_comp._root.get("deletion_vector") is None
+    assert s_py_comp.total_rows == 9
+    repo5.verify("main", deep=True)
+
+    # 6. Merge conflicts: concurrent view vs DV on same page, and concurrent drop vs overlay update
+    repo6 = DatasetRepo(str(tmp_path / "repo_merge_conflicts"))
+    repo6.optimize(None, [{"id": i, "score": i} for i in range(10)], chunk_size=10)
+    b_base = repo6.branch("main")
+    b_view = repo6.create_branch("add_view", source=b_base.snapshot().id)
+    b_dv = repo6.create_branch("del_dv", source=b_base.snapshot().id)
+    b_view.create_view("high", where=col("score") >= 5)
+    b_dv.delete(indices=[7])
+    with pytest.raises(MergeConflictError):
+        b_view.merge("del_dv")
+
+    b_drop = repo6.create_branch("drop_score", source=b_base.snapshot().id)
+    b_ov = repo6.create_branch("upd_score", source=b_base.snapshot().id)
+    b_drop.drop_columns(["score"])
+    b_ov.update({0: {"score": 999}})
+    with pytest.raises(MergeConflictError):
+        b_drop.merge("upd_score")
+    with pytest.raises(MergeConflictError):
+        b_ov.merge("drop_score")
+
+    # 7. Empty / 100%-DV-deleted snapshot to_arrow() preserves typed schema
+    if _PYARROW_AVAILABLE:
+        b_empty = repo6.create_branch("empty_dv", source=b_base.snapshot().id)
+        s_empty = b_empty.delete(where=col("id") >= 0)
+        assert s_empty.total_rows == 0
+        tbl = s_empty.to_arrow()
+        assert tbl.num_rows == 0
+        assert tbl.column_names == ["id", "score"]
+        assert str(tbl.schema.field("id").type) == "int64"

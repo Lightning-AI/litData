@@ -23,9 +23,22 @@ from litdata.ldv2.types import (
     COL_SCHEMA_FLAG_TOMBSTONED,
     FLAG_SPARSE_PATCH,
     PRIM_BYTE_WIDTH,
+    TYPE_BINARY,
     TYPE_BOOL,
+    TYPE_F16,
+    TYPE_F32,
+    TYPE_F64,
     TYPE_FIXED_TENSOR,
+    TYPE_I8,
+    TYPE_I16,
+    TYPE_I32,
+    TYPE_I64,
     TYPE_LIST,
+    TYPE_U8,
+    TYPE_U16,
+    TYPE_U32,
+    TYPE_U64,
+    TYPE_UTF8,
     TYPE_VAR_TENSOR,
     decode_default_value_bytes,
     decode_rust_column,
@@ -784,9 +797,119 @@ class Snapshot:
                     expected_uuid_hex=su,
                     expected_footer_auth_hex=slot.get("footer_auth_or_blake3_hex") or None,
                 )
+                sparse_rows_set: set[int] | None = None
+                sparse_rank_map: dict[int, int] | None = None
+                if not store.is_local() and s_reader.is_sparse_patch():
+                    s_idxs = s_reader.sparse_row_indices() or []
+                    sparse_rows_set = set(s_idxs)
+                    sparse_rank_map = {int(r): pos for pos, r in enumerate(s_idxs)}
+
                 for logical_name, c_meta, flid, res in col_specs_with_res:
                     fb_layer = int(res.get("fallback_layer_id", 0))
                     fb_flid = int(res.get("fallback_file_local_column_id", 0))
+                    target_tid = int(c_meta["logical_type_id"])
+                    target_ed = (
+                        int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
+                    )
+                    # Remote zero-amplification fast path: inspect sparse_row_map FIRST!
+                    # - If all requested rows are patched -> 0 base HTTP requests!
+                    # - Otherwise range-fetch ONLY the single fallback column via `_read_remote_entry_columns`
+                    #   instead of downloading the entire 64 MB base chunk!
+                    if not store.is_local() and sparse_rows_set is not None and sparse_rank_map is not None:
+                        req_rows = (
+                            list(range(int(base_entry["num_rows"])))
+                            if local_row_indices is None
+                            else [int(r) for r in local_row_indices]
+                        )
+                        if not req_rows:
+                            col_file_name = s_reader.column_id_to_name().get(flid, logical_name)
+                            out[logical_name] = decode_rust_column(
+                                s_reader.take_column_rows(col_file_name, [], fast_py=True),
+                                target_tid,
+                                target_ed,
+                            )
+                            continue
+                        patch_pos_req: list[int] = []
+                        base_row_req: list[int] = []
+                        from_patch: list[bool] = []
+                        for r in req_rows:
+                            ppos = sparse_rank_map.get(r)
+                            if ppos is not None:
+                                patch_pos_req.append(ppos)
+                                from_patch.append(True)
+                            else:
+                                base_row_req.append(r)
+                                from_patch.append(False)
+                        s_cname = s_reader.column_id_to_name().get(flid, logical_name)
+                        if not base_row_req:
+                            raw_col = s_reader.take_column_rows(s_cname, patch_pos_req, fast_py=True)
+                            out[logical_name] = decode_rust_column(raw_col, target_tid, target_ed)
+                            continue
+                        # Fetch only the unpatched rows from the fallback column via remote range projection!
+                        fb_entry: dict[str, Any] | None = None
+                        fb_rel = base_rel
+                        fb_ckey = f"chunk:{cu}"
+                        fb_is_sc = False
+                        if fb_layer == 0:
+                            fb_entry = base_entry
+                        elif fb_layer in layers_by_id:
+                            fbl = layers_by_id[fb_layer]
+                            fb_ck = (fb_layer, page_idx)
+                            if fb_ck not in sidecar_page_cache:
+                                sidecar_page_cache[fb_ck] = self._load_sidecar_page(fbl, page_idx)
+                            fb_slots = sidecar_page_cache[fb_ck]
+                            fb_slot = fb_slots[chunk_slot] if chunk_slot < len(fb_slots) else None
+                            if fb_slot is not None:
+                                fsu = fb_slot["sidecar_uuid_hex"]
+                                fb_entry = fb_slot
+                                fb_rel = f"sidecars/{fsu[:2]}/{fsu}.col.ld2"
+                                fb_ckey = f"sidecar:{fsu}"
+                                fb_is_sc = True
+                        if fb_entry is None:
+                            _fill_missing_col(logical_name, c_meta)
+                            continue
+                        need_row_subset = local_row_indices is not None or len(base_row_req) < int(
+                            base_entry["num_rows"]
+                        )
+                        fb_raw_cols = self._read_remote_entry_columns(
+                            store,
+                            fb_rel,
+                            fb_ckey,
+                            fb_entry,
+                            [(logical_name, c_meta, fb_flid)],
+                            base_row_req if need_row_subset else None,
+                            is_sidecar=fb_is_sc,
+                        )
+                        fb_dec = decode_rust_column(fb_raw_cols[0], target_tid, target_ed)
+                        if not patch_pos_req:
+                            out[logical_name] = fb_dec
+                            continue
+                        p_raw = s_reader.take_column_rows(s_cname, patch_pos_req, fast_py=True)
+                        p_dec = decode_rust_column(p_raw, target_tid, target_ed)
+                        if (
+                            isinstance(fb_dec, np.ndarray)
+                            and isinstance(p_dec, np.ndarray)
+                            and fb_dec.dtype == p_dec.dtype
+                            and fb_dec.shape[1:] == p_dec.shape[1:]
+                        ):
+                            merged_arr = np.empty((len(req_rows), *fb_dec.shape[1:]), dtype=fb_dec.dtype)
+                            mask_p = np.asarray(from_patch, dtype=np.bool_)
+                            merged_arr[mask_p] = p_dec
+                            merged_arr[~mask_p] = fb_dec
+                            out[logical_name] = merged_arr
+                        else:
+                            bi = pi = 0
+                            merged_list: list[Any] = []
+                            for is_p in from_patch:
+                                if is_p:
+                                    merged_list.append(p_dec[pi])
+                                    pi += 1
+                                else:
+                                    merged_list.append(fb_dec[bi])
+                                    bi += 1
+                            out[logical_name] = merged_list
+                        continue
+
                     if fb_layer == 0:
                         if base_reader_cached is None:
                             base_reader_cached = self._open_chunk_reader(
@@ -826,10 +949,6 @@ class Snapshot:
                         flid,
                         local_row_indices,
                         fast_py=True,
-                    )
-                    target_tid = int(c_meta["logical_type_id"])
-                    target_ed = (
-                        int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
                     )
                     out[logical_name] = decode_rust_column(raw_col, target_tid, target_ed)
 
@@ -1267,17 +1386,66 @@ class Snapshot:
                 }
             )
 
-        # Fallback for remote / sidecar / view snapshots via concurrent iter_batches
+        # Fallback for remote / sidecar / view / DV snapshots via concurrent iter_batches
+        def _pa_type_for_col(c_meta: dict[str, Any]) -> Any:
+            tid = int(c_meta["logical_type_id"])
+            if tid == TYPE_BOOL:
+                return pa.bool_()
+            if tid == TYPE_I8:
+                return pa.int8()
+            if tid == TYPE_I16:
+                return pa.int16()
+            if tid == TYPE_I32:
+                return pa.int32()
+            if tid == TYPE_I64:
+                return pa.int64()
+            if tid == TYPE_U8:
+                return pa.uint8()
+            if tid == TYPE_U16:
+                return pa.uint16()
+            if tid == TYPE_U32:
+                return pa.uint32()
+            if tid == TYPE_U64:
+                return pa.uint64()
+            if tid == TYPE_F16:
+                return pa.float16()
+            if tid == TYPE_F32:
+                return pa.float32()
+            if tid == TYPE_F64:
+                return pa.float64()
+            if tid == TYPE_UTF8:
+                return pa.string()
+            if tid == TYPE_BINARY:
+                return pa.binary()
+            return None
+
+        col_pa_types = {c: _pa_type_for_col(active[c]) for c in col_names}
         col_chunks: dict[str, list[Any]] = {c: [] for c in col_names}
         for batch in self.iter_batches(columns=col_names, view=view, prefetch=prefetch):
             for c in col_names:
                 val = batch[c]
+                pt = col_pa_types[c]
                 if isinstance(val, np.ndarray) and val.ndim > 1:
                     flat = pa.array(val.reshape(-1))
                     col_chunks[c].append(pa.FixedSizeListArray.from_arrays(flat, int(np.prod(val.shape[1:]))))
+                elif pt is not None:
+                    try:
+                        col_chunks[c].append(pa.array(val, type=pt))
+                    except Exception:
+                        col_chunks[c].append(pa.array(val))
                 else:
                     col_chunks[c].append(pa.array(val))
-        return pa.table({c: pa.chunked_array(col_chunks[c]) for c in col_names})
+        return pa.table(
+            {
+                c: pa.chunked_array(
+                    col_chunks[c],
+                    type=col_pa_types[c] if not col_chunks[c] and col_pa_types[c] is not None else None,
+                )
+                if col_chunks[c] or col_pa_types[c] is not None
+                else pa.array([])
+                for c in col_names
+            }
+        )
 
     def stream(
         self,

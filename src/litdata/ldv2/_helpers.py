@@ -240,6 +240,7 @@ class VerifyReport:
     pages_checked: int = 0
     sidecar_pages_checked: int = 0
     view_pages_checked: int = 0
+    deletion_pages_checked: int = 0
     chunks_checked: int = 0
     sidecar_chunks_checked: int = 0
     ok: bool = True

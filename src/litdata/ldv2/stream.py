@@ -23,6 +23,7 @@ from litdata.ldv2._helpers import _ZERO_HASH_HEX, _uuid_list_to_hex, rs
 from litdata.ldv2.leases import ReaderLease
 from litdata.ldv2.pytree_codec import PyTreeRowDecoder, parse_pytree_spec, resolve_column_codecs
 from litdata.ldv2.types import (
+    COL_SCHEMA_FLAG_NULLABLE,
     COL_SCHEMA_FLAG_TOMBSTONED,
     DLPACK_SUPPORTED_TYPE_IDS,
     TYPE_BINARY,
@@ -1233,12 +1234,14 @@ class _Ldv2StreamingDatasetBase:
 
         col_types: dict[str, tuple[int, int | None]] = {}
         col_shapes: dict[str, tuple[int, ...]] = {}
+        col_nullable: dict[str, bool] = {}
         for cname in col_names:
             cd = schema_by_name.get(cname)
             if cd is not None:
                 tid = int(cd["logical_type_id"])
                 ed = int(cd["elem_dtype_id"]) if tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
                 col_types[cname] = (tid, ed)
+                col_nullable[cname] = bool(int(cd.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE)
                 raw_shape = cd.get("shape")
                 if tid == TYPE_FIXED_TENSOR and raw_shape:
                     col_shapes[cname] = tuple(int(d) for d in raw_shape)
@@ -1257,6 +1260,7 @@ class _Ldv2StreamingDatasetBase:
             col_names=list(col_names),
             col_types=col_types,
             col_shapes=col_shapes,
+            col_nullable=col_nullable,
             mode=mode,
             shuffle=self._shuffle,
             seed=self._seed,
@@ -1584,6 +1588,7 @@ class Ldv2SharedPlan:
     allow_pickle: bool = False
     projected_columns: list[str] | None = None
     col_shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    col_nullable: dict[str, bool] = field(default_factory=dict)
     reader_pool: _SharedReaderPool = field(default_factory=_SharedReaderPool, compare=False, repr=False)
     chunk_identities: list[tuple[str, str]] | None = None
 
@@ -2063,6 +2068,9 @@ class Ldv2FastWorkerIter:
                 elif tid in (TYPE_BINARY, TYPE_UTF8):
                     varlen_cols.append(cname)
                 else:
+                    if plan.col_nullable.get(cname, False):
+                        # Direct dense tensor buffer cannot represent Python None values!
+                        return
                     eff_tid = ed if tid == TYPE_FIXED_TENSOR else tid
                     np_type = _LDV2_ELEM_DTYPE_TO_NP.get(eff_tid) if eff_tid is not None else None
                     if np_type is None:

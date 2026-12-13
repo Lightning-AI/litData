@@ -32,7 +32,8 @@ use crate::ldv2::format::{
     FrameDescriptor, Ldv2Error, Ldv2Result, SchemaFingerprintInput, SidecarProvenance,
     TlvRecordHeader, VideoSegmentRow, BLOB_REF_ROW_SIZE, CODEC_ADAPTIVE, CODEC_BITPACK, CODEC_NONE,
     COLUMN_DESC_SIZE, COLUMN_GROUP_DESC_SIZE, COL_FLAG_ALIGN_4K, COL_FLAG_ENCRYPTED,
-    COL_FLAG_HAS_STRIPE_CRCS, COL_FLAG_NULLABLE, DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES,
+    COL_FLAG_HAS_STRIPE_CRCS, COL_FLAG_HAS_ZONE_MAP, COL_FLAG_NULLABLE, COL_FLAG_ZONE_ALL_NULL,
+    COL_FLAG_ZONE_HAS_NAN, COL_FLAG_ZONE_HAS_NULLS, DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES,
     ENC_ARROW_PASSTHROUGH, ENC_BLOB_REF, ENC_FIXED_WIDTH, ENC_LIST_VARLEN, ENC_PACKED_GROUP_MEMBER,
     ENC_TEMPORAL_ARRAY, ENC_VARLEN, ENC_VAR_TENSOR, ENC_VIDEO_SEGMENT, FILE_HEADER_INCOMPAT_MASK,
     FILE_HEADER_KNOWN_FLAGS, FILE_HEADER_MAGIC, FILE_HEADER_SIZE, FILE_KIND_BASE_CHUNK,
@@ -526,6 +527,12 @@ impl ChunkReaderV2 {
                 "unknown DirChunkMeta incompat file_flags: {:#06x}",
                 meta.file_flags
             )));
+        }
+        if (meta.file_flags & FLAG_SPARSE_PATCH) != 0 {
+            return Err(Ldv2Error::InvalidFormat(
+                "FLAG_SPARSE_PATCH sidecars require footer read (unsupported via open_from_dir_spans)"
+                    .into(),
+            ));
         }
         let is_encrypted = (meta.file_flags & FLAG_ENCRYPTED_AES_256_GCM) != 0;
         if is_encrypted != (meta.key_id != 0) {
@@ -1931,11 +1938,18 @@ impl ChunkReaderV2 {
                     blob_ref_tables = Some(BlobRefTables::decode(payload)?);
                 }
                 TLV_SPARSE_ROW_MAP => {
-                    let bm = RoaringBitmap::deserialize_from(payload).map_err(|e| {
+                    let mut cur = std::io::Cursor::new(payload);
+                    let bm = RoaringBitmap::deserialize_from(&mut cur).map_err(|e| {
                         Ldv2Error::InvalidFormat(format!(
                             "invalid SPARSE_ROW_MAP RoaringBitmap: {e}"
                         ))
                     })?;
+                    if (cur.position() as usize) != payload.len() {
+                        return Err(Ldv2Error::InvalidFormat(format!(
+                            "trailing {} bytes in TLV 0x0009 SPARSE_ROW_MAP",
+                            payload.len() - cur.position() as usize
+                        )));
+                    }
                     sparse_row_map = Some(bm);
                 }
                 unknown => {
@@ -1994,6 +2008,14 @@ impl ChunkReaderV2 {
                         prov.base_num_rows
                     )));
                 }
+            }
+            // Strip any legacy K-row ZoneMaps on sparse patches so readers never falsely prune
+            // unpatched base rows using partial patch min/max bounds.
+            for c in &mut columns {
+                c.flags &= !(COL_FLAG_HAS_ZONE_MAP
+                    | COL_FLAG_ZONE_HAS_NULLS
+                    | COL_FLAG_ZONE_ALL_NULL
+                    | COL_FLAG_ZONE_HAS_NAN);
             }
         } else if sparse_row_map.is_some() {
             return Err(Ldv2Error::InvalidFormat(
@@ -7136,6 +7158,14 @@ pub(crate) fn slice_decoded_column(
     full: &DecodedColumn,
     row_indices: &[u32],
 ) -> Ldv2Result<DecodedColumn> {
+    for &r in row_indices {
+        if (r as usize) >= full.num_rows {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "slice_decoded_column row index {r} >= num_rows {}",
+                full.num_rows
+            )));
+        }
+    }
     if row_indices.len() == full.num_rows
         && row_indices
             .iter()
@@ -7147,7 +7177,7 @@ pub(crate) fn slice_decoded_column(
     let is_contiguous = !row_indices.is_empty()
         && row_indices
             .windows(2)
-            .all(|w| w[1] == w[0].saturating_add(1));
+            .all(|w| w[0].checked_add(1) == Some(w[1]));
 
     let validity = full.validity.as_ref().map(|v| {
         if is_contiguous {
@@ -7167,9 +7197,21 @@ pub(crate) fn slice_decoded_column(
             data,
         } => {
             let out = if is_contiguous {
-                let s = (row_indices[0] as usize) * row_byte_width;
-                let len = row_indices.len() * row_byte_width;
-                data[s..s + len].to_vec()
+                let s = (row_indices[0] as usize)
+                    .checked_mul(*row_byte_width)
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("sliced column start offset overflow".into())
+                    })?;
+                let len = row_indices
+                    .len()
+                    .checked_mul(*row_byte_width)
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("sliced column length overflow".into())
+                    })?;
+                let end = s.checked_add(len).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("sliced column end offset overflow".into())
+                })?;
+                data[s..end].to_vec()
             } else {
                 let out_cap = row_indices
                     .len()
@@ -7213,14 +7255,20 @@ pub(crate) fn slice_decoded_column(
             } else {
                 let total_bytes: usize = row_indices
                     .iter()
-                    .map(|&r| {
+                    .try_fold(0usize, |acc, &r| {
                         let ri = r as usize;
-                        (offsets[ri + 1] - offsets[ri]) as usize
+                        let span = (offsets[ri + 1] - offsets[ri]) as usize;
+                        acc.checked_add(span)
                     })
-                    .sum();
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("sliced varlen column size overflow".into())
+                    })?;
                 let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
                 out_offs.push(0u64);
-                let mut out_data = Vec::with_capacity(total_bytes);
+                let mut out_data = Vec::new();
+                out_data.try_reserve_exact(total_bytes).map_err(|_| {
+                    Ldv2Error::InvalidFormat("sliced varlen column allocation overflow".into())
+                })?;
                 for &r in row_indices {
                     let ri = r as usize;
                     out_data

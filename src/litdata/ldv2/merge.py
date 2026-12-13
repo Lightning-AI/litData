@@ -271,6 +271,39 @@ def _compute_three_way_merge(
                 "del_page_hashes": merged_dh,
                 "del_page_row_prefix": merged_dp,
             }
+            # Guard against view-vs-DV resurrection: if one branch modified DV on page `p`
+            # while the other branch created or modified a selection view selecting rows on `p`
+            # (or kept a view that never subtracted the other branch's new deletes), raise conflict!
+            for mv in merged.get("selection_views", []):
+                vname = str(mv["view_name"])
+                mvh = mv.get("view_page_hashes") or []
+                lvh = lca_views[vname]["view_page_hashes"] if vname in lca_views else []
+                dvh = dst_views_orig.get(vname, [])
+                svh = _align_src_page_hashes(src_views[vname]["view_page_hashes"]) if vname in src_views else []
+                for p in range(total_pages):
+                    if p >= len(mvh) or mvh[p] == _ZERO_HASH:
+                        continue
+                    lh = lca_dh[p]
+                    dh = dst_dh[p]
+                    sh = aligned_src_dh[p]
+                    dv_changed_dst = dh != lh
+                    dv_changed_src = sh != lh
+                    if not (dv_changed_dst or dv_changed_src):
+                        continue
+                    # Determine which side supplied this view page hash:
+                    # - if dst changed DV on `p`, view must not come from src/unchanged-src!
+                    # - if src changed DV on `p`, view must not come from dst/unchanged-dst!
+                    dst_h = dvh[p] if p < len(dvh) else _ZERO_HASH
+                    src_h = svh[p] if p < len(svh) else _ZERO_HASH
+                    lca_h = lvh[p] if p < len(lvh) else _ZERO_HASH
+                    if dv_changed_dst and (mvh[p] != dst_h or dst_h == lca_h and src_h != _ZERO_HASH):
+                        raise MergeConflictError(
+                            f"Selection view {vname!r} conflicts with concurrent deletion vector on base page {p}"
+                        )
+                    if dv_changed_src and (mvh[p] != src_h or (src_h == lca_h and dst_h != _ZERO_HASH)):
+                        raise MergeConflictError(
+                            f"Selection view {vname!r} conflicts with concurrent deletion vector on base page {p}"
+                        )
         else:
             merged["deletion_vector"] = None
         merged["meta"]["total_rows"] = int(merged["base_pages"]["page_row_prefix"][-1]) - total_del
@@ -385,14 +418,40 @@ def _compute_three_way_merge(
                 )
 
                 if src_tomb != dst_tomb:
+                    lres_chk = lca_res_by_id.get(int(lc["logical_column_id"]))
+                    dres_chk = dst_res_by_id.get(int(dc["logical_column_id"]))
+                    sres_chk = src_res_by_id.get(int(sc["logical_column_id"]))
                     if dst_tomb == lca_tomb:
-                        # Only src changed tombstone state
-                        if dc["name"] != lc["name"] or dst_type != lca_type:
+                        # Only src changed tombstone state -> check if dst modified column name/type/data/overlay!
+                        dst_layer_changed = False
+                        if lres_chk is not None and dres_chk is not None:
+                            l_ln = lca_layer_id_to_name.get(int(lres_chk["layer_id"]), "")
+                            d_ln = dst_layer_id_to_name.get(int(dres_chk["layer_id"]), "")
+                            if d_ln != l_ln or (
+                                d_ln
+                                and d_ln in dst_layers_orig
+                                and d_ln in lca_layers
+                                and dst_layers_orig[d_ln]["sidecar_page_hashes"]
+                                != lca_layers[d_ln]["sidecar_page_hashes"]
+                            ):
+                                dst_layer_changed = True
+                        if dc["name"] != lc["name"] or dst_type != lca_type or dst_layer_changed:
                             raise MergeConflictError(f"Concurrent drop vs modify on column {dc['name']!r}")
                         dc["flags"] = sc["flags"]
                     elif src_tomb == lca_tomb:
-                        # Only dst changed tombstone state
-                        if sc["name"] != lc["name"] or src_type != lca_type:
+                        # Only dst changed tombstone state -> check if src modified column name/type/data/overlay!
+                        src_layer_changed = False
+                        if lres_chk is not None and sres_chk is not None:
+                            l_ln = lca_layer_id_to_name.get(int(lres_chk["layer_id"]), "")
+                            s_ln = src_layer_id_to_name.get(int(sres_chk["layer_id"]), "")
+                            if s_ln != l_ln or (
+                                s_ln
+                                and s_ln in src_layers
+                                and s_ln in lca_layers
+                                and src_layers[s_ln]["sidecar_page_hashes"] != lca_layers[s_ln]["sidecar_page_hashes"]
+                            ):
+                                src_layer_changed = True
+                        if sc["name"] != lc["name"] or src_type != lca_type or src_layer_changed:
                             raise MergeConflictError(f"Concurrent drop vs modify on column {dc['name']!r}")
                     else:
                         raise MergeConflictError(f"Concurrent drop conflict on column {dc['name']!r}")

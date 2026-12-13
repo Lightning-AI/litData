@@ -413,8 +413,28 @@ impl LocalPosixStore {
     }
 
     fn fsync_dir(dir: &Path) -> Ldv2Result<()> {
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
+        #[cfg(unix)]
+        {
+            let d = File::open(dir).map_err(|e| {
+                Ldv2Error::Io(format!(
+                    "open dir '{}' for fsync failed: {e}",
+                    dir.display()
+                ))
+            })?;
+            if let Err(e) = d.sync_all() {
+                // Some virtual/network filesystems return EINVAL/EBADF on directory fsync.
+                let raw = e.raw_os_error();
+                if raw != Some(libc::EINVAL) && raw != Some(libc::EROFS) {
+                    return Err(Ldv2Error::Io(format!(
+                        "fsync dir '{}' failed: {e}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
         }
         Ok(())
     }
@@ -527,26 +547,13 @@ impl LocalPosixStore {
         })
     }
 
-    /// Batched parallel durability barrier for files written with `sync=false`: fsyncs every
-    /// file and every unique parent directory across threads before manifest/ref publication.
+    /// Batched parallel durability barrier for files written with `sync=false`:
+    /// on Linux kicks off parallel async DMA writeback (`sync_file_range`) across all written
+    /// files first, then runs `sync_all()` + `fsync_dir()` across threads so NVMe batches all
+    /// dirty extents without blocking on unrelated filesystem mounts or losing writeback errors.
     fn sync_local_paths(&self, rels: &[String]) -> Ldv2Result<()> {
         if rels.is_empty() {
             return Ok(());
-        }
-        // On Linux, when flushing many newly written chunk/overlay files in a single commit,
-        // calling fsync() + fsync_dir() per file triggers hundreds of serialized ext4/xfs
-        // journal commits. A single `syncfs(root_fd)` durably flushes every dirty data block,
-        // inode, and parent directory entry on the store's filesystem in one journal barrier.
-        // Fall back transparently to per-file fsync if syncfs is unavailable/denied (e.g. seccomp).
-        #[cfg(target_os = "linux")]
-        if rels.len() >= 16 {
-            use std::os::unix::io::AsRawFd;
-            if let Ok(dir) = File::open(&self.root) {
-                let rc = unsafe { libc::syncfs(dir.as_raw_fd()) };
-                if rc == 0 {
-                    return Ok(());
-                }
-            }
         }
         let mut paths = Vec::with_capacity(rels.len());
         let mut dirs = std::collections::HashSet::<PathBuf>::new();
@@ -556,6 +563,21 @@ impl LocalPosixStore {
                 dirs.insert(p.to_path_buf());
             }
             paths.push(dest);
+        }
+        // Phase 1 (Linux): initiate non-blocking async writeback on every file before calling
+        // sync_all() so the block layer merges I/O across all files in parallel rather than
+        // stalling behind individual sequential journal commits.
+        #[cfg(target_os = "linux")]
+        if paths.len() >= 4 {
+            use std::os::unix::io::AsRawFd;
+            for p in &paths {
+                if let Ok(f) = File::open(p) {
+                    unsafe {
+                        let _ =
+                            libc::sync_file_range(f.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+                    }
+                }
+            }
         }
         let dir_list: Vec<PathBuf> = dirs.into_iter().collect();
         let workers = std::thread::available_parallelism()
@@ -1497,6 +1519,11 @@ impl CloudObjectStore {
                 futures::stream::iter(prepared.into_iter().map(|(idx, path, data, no_cache)| {
                     let s = Arc::clone(&store);
                     async move {
+                        let sem = Self::global_inflight_sem();
+                        let _permit = sem
+                            .acquire()
+                            .await
+                            .map_err(|_| Ldv2Error::Io("cloud inflight semaphore closed".into()))?;
                         let opts = PutOptions {
                             mode: PutMode::Overwrite,
                             attributes: Self::make_attrs(no_cache),
@@ -1605,6 +1632,11 @@ impl CloudObjectStore {
             ..Default::default()
         };
         rt.block_on(async move {
+            let sem = Self::global_inflight_sem();
+            let _permit = sem
+                .acquire()
+                .await
+                .map_err(|_| Ldv2Error::Io("cloud inflight semaphore closed".into()))?;
             let res = store
                 .put_opts(&path, PutPayload::from(Bytes::from(data)), opts)
                 .await
@@ -1631,6 +1663,11 @@ impl CloudObjectStore {
             ..Default::default()
         };
         rt.block_on(async move {
+            let sem = Self::global_inflight_sem();
+            let _permit = sem
+                .acquire()
+                .await
+                .map_err(|_| Ldv2Error::Io("cloud inflight semaphore closed".into()))?;
             let res = store
                 .put_opts(&path, PutPayload::from(Bytes::from(data)), opts)
                 .await
@@ -1667,6 +1704,11 @@ impl CloudObjectStore {
             ..Default::default()
         };
         rt.block_on(async move {
+            let sem = Self::global_inflight_sem();
+            let _permit = sem
+                .acquire()
+                .await
+                .map_err(|_| Ldv2Error::Io("cloud inflight semaphore closed".into()))?;
             let res = store
                 .put_opts(&path, PutPayload::from(Bytes::from(data)), opts)
                 .await

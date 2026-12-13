@@ -320,6 +320,11 @@ pub fn write_chunk_to_vec(
         let prov = opts.sidecar_provenance.as_ref().ok_or_else(|| {
             Ldv2Error::InvalidArgument("sparse_row_indices requires sidecar_provenance".into())
         })?;
+        if prov.base_num_rows == u32::MAX {
+            return Err(Ldv2Error::InvalidArgument(
+                "sidecar_provenance.base_num_rows == u32::MAX violates contract invariant".into(),
+            ));
+        }
         if srows.len() != num_rows as usize {
             return Err(Ldv2Error::InvalidArgument(format!(
                 "sparse_row_indices len {} != num_rows {num_rows}",
@@ -971,9 +976,12 @@ pub fn write_chunk_to_vec(
             Ldv2Error::InvalidArgument("packed group member_count exceeds u32".into())
         })?;
 
-        // Populate member ZoneMaps (when num_rows > 0 and (!encrypted || allow_plaintext_zone_maps)).
+        // Populate member ZoneMaps (when num_rows > 0, not a sparse partial patch, and (!encrypted || allow_plaintext_zone_maps)).
         for &(col_idx, _, _) in &member_layouts {
-            if num_rows > 0 && (!encrypted || opts.allow_plaintext_zone_maps) {
+            if num_rows > 0
+                && sparse_row_map_bytes.is_none()
+                && (!encrypted || opts.allow_plaintext_zone_maps)
+            {
                 if let ColumnPayload::Scalar {
                     logical_type_id,
                     data,
@@ -1240,8 +1248,9 @@ pub fn write_chunk_to_vec(
             d.validity_crc32c = val_crc;
         }
 
-        // Compute scalar ZoneMap for standalone scalar columns
-        if !encrypted || opts.allow_plaintext_zone_maps {
+        // Compute scalar ZoneMap for standalone scalar columns (omit on sparse partial patches
+        // since K-row min/max cannot soundly bound all N logical rows in the base chunk).
+        if sparse_row_map_bytes.is_none() && (!encrypted || opts.allow_plaintext_zone_maps) {
             if let ColumnPayload::Scalar {
                 logical_type_id,
                 data,

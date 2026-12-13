@@ -1520,11 +1520,17 @@ impl SidecarProvenance {
                 "non-zero reserved bytes in SIDECAR_PROVENANCE v1.0".into(),
             ));
         }
+        let base_num_rows = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+        if base_num_rows == u32::MAX {
+            return Err(Ldv2Error::InvalidFormat(
+                "SIDECAR_PROVENANCE base_num_rows == u32::MAX violates contract invariant".into(),
+            ));
+        }
         Ok(Self {
             base_chunk_uuid: buf[0..16].try_into().unwrap(),
             base_snapshot_hash: buf[16..32].try_into().unwrap(),
             base_schema_fp: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
-            base_num_rows: u32::from_le_bytes(buf[40..44].try_into().unwrap()),
+            base_num_rows,
             reserved,
         })
     }

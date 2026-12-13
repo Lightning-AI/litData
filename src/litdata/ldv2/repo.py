@@ -63,7 +63,9 @@ from litdata.ldv2.stream import (
     build_ldv2_canonical_visits,
 )
 from litdata.ldv2.types import (
+    COL_RES_FLAG_FALLBACK_TO_BASE,
     COL_SCHEMA_FLAG_TOMBSTONED,
+    FLAG_SPARSE_PATCH,
     SNAPSHOT_ID_RE,
     TYPE_FIXED_TENSOR,
     TYPE_VAR_TENSOR,
@@ -1139,6 +1141,7 @@ class DatasetRepo:
                     store = self._get_store()
                     su = slot["sidecar_uuid_hex"]
                     s_path = f"sidecars/{su[:2]}/{su}.col.ld2"
+                    slot_is_sparse = (int(slot.get("file_flags", 0)) & FLAG_SPARSE_PATCH) != 0
                     try:
                         if deep:
                             s_bytes, _ = store.get(s_path)
@@ -1146,6 +1149,11 @@ class DatasetRepo:
                             s_fa_hex = slot.get("footer_auth_or_blake3_hex") or ""
                             if s_fa_hex:
                                 s_reader.verify_manifest_identity(su, s_fa_hex)
+                            if slot_is_sparse != bool(s_reader.is_sparse_patch()):
+                                raise VerificationError(
+                                    f"Sidecar {s_path} FLAG_SPARSE_PATCH ({slot_is_sparse}) "
+                                    f"disagrees with chunk header ({s_reader.is_sparse_patch()})"
+                                )
                             s_reader.verify(True)
                         else:
                             store.head(s_path)
@@ -1156,6 +1164,63 @@ class DatasetRepo:
                     except Exception as exc:
                         raise VerificationError(f"Corrupt sidecar chunk {s_path}: {exc}") from exc
                     rep.sidecar_chunks_checked += 1
+
+        # Validate column resolution layer_id and fallback_layer_id integrity!
+        valid_layer_ids = {0} | {int(layer["layer_id"]) for layer in snap._root.get("sidecar_layers", [])}
+        for res_doc in snap._root.get("resolution", []):
+            lid = int(res_doc.get("layer_id", 0))
+            if lid not in valid_layer_ids:
+                raise VerificationError(f"Column resolution references missing layer_id {lid}")
+            if (int(res_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0:
+                fb_lid = int(res_doc.get("fallback_layer_id", 0))
+                if fb_lid not in valid_layer_ids:
+                    raise VerificationError(f"Column resolution references missing fallback_layer_id {fb_lid}")
+
+        dv = snap._root.get("deletion_vector")
+        dv_rows_by_page: dict[int, dict[str, set[int]]] = {}
+        if dv:
+            dv_hashes = dv.get("del_page_hashes", [])
+            dv_prefix = [int(x) for x in (dv.get("del_page_row_prefix") or [])]
+            if len(dv_hashes) != num_pages:
+                raise VerificationError(f"Deletion vector has {len(dv_hashes)} page hashes, expected {num_pages}")
+            if len(dv_prefix) != num_pages + 1:
+                raise VerificationError(f"Deletion vector del_page_row_prefix len {len(dv_prefix)} != {num_pages + 1}")
+            for p_idx, h_bytes in enumerate(dv_hashes):
+                store = self._get_store()
+                h_hex = _uuid_list_to_hex(h_bytes)
+                expected_del = dv_prefix[p_idx + 1] - dv_prefix[p_idx]
+                if h_hex == _ZERO_HASH_HEX:
+                    if expected_del != 0:
+                        raise VerificationError(
+                            f"Deletion vector page {p_idx} has zero hash but prefix count {expected_del}"
+                        )
+                    continue
+                try:
+                    raw, _ = store.get(f"deletions/{h_hex}.ldsv")
+                except FileNotFoundError as exc:
+                    raise VerificationError(f"Missing deletion vector page deletions/{h_hex}.ldsv") from exc
+                if rs.ldv2_blake3_256_hex(raw) != h_hex:
+                    raise VerificationError(f"BLAKE3-256 mismatch on deletions/{h_hex}.ldsv")
+                base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in base_entries_by_page[p_idx]}
+                try:
+                    dec_dv = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
+                except VerificationError:
+                    raise
+                except Exception as exc:
+                    raise VerificationError(f"Corrupt deletion vector page deletions/{h_hex}.ldsv: {exc}") from exc
+                page_map: dict[str, set[int]] = {}
+                actual_del = 0
+                for ch in dec_dv:
+                    c_rows = {int(r) for r in ch.get("rows", [])}
+                    actual_del += len(c_rows)
+                    if c_rows:
+                        page_map[str(ch["chunk_uuid_hex"])] = c_rows
+                if actual_del != expected_del:
+                    raise VerificationError(
+                        f"Deletion vector page {p_idx} decoded {actual_del} deleted rows != prefix {expected_del}"
+                    )
+                dv_rows_by_page[p_idx] = page_map
+                rep.deletion_pages_checked += 1
 
         for view in snap._root.get("selection_views", []):
             vname = view["view_name"]
@@ -1177,36 +1242,20 @@ class DatasetRepo:
                     raise VerificationError(f"BLAKE3-256 mismatch on selections/{vname}/{h_hex}.lds")
                 base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in base_entries_by_page[p_idx]}
                 try:
-                    rs.ldv2_decode_ldsv_page(raw, base_rows)
+                    dec_v = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
                 except VerificationError:
                     raise
                 except Exception as exc:
                     raise VerificationError(f"Corrupt view page selections/{vname}/{h_hex}.lds: {exc}") from exc
-                rep.view_pages_checked += 1
-
-        dv = snap._root.get("deletion_vector")
-        if dv:
-            dv_hashes = dv.get("del_page_hashes", [])
-            if len(dv_hashes) != num_pages:
-                raise VerificationError(f"Deletion vector has {len(dv_hashes)} page hashes, expected {num_pages}")
-            for p_idx, h_bytes in enumerate(dv_hashes):
-                store = self._get_store()
-                h_hex = _uuid_list_to_hex(h_bytes)
-                if h_hex == _ZERO_HASH_HEX:
-                    continue
-                try:
-                    raw, _ = store.get(f"deletions/{h_hex}.ldsv")
-                except FileNotFoundError as exc:
-                    raise VerificationError(f"Missing deletion vector page deletions/{h_hex}.ldsv") from exc
-                if rs.ldv2_blake3_256_hex(raw) != h_hex:
-                    raise VerificationError(f"BLAKE3-256 mismatch on deletions/{h_hex}.ldsv")
-                base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in base_entries_by_page[p_idx]}
-                try:
-                    rs.ldv2_decode_ldsv_page(raw, base_rows)
-                except VerificationError:
-                    raise
-                except Exception as exc:
-                    raise VerificationError(f"Corrupt deletion vector page deletions/{h_hex}.ldsv: {exc}") from exc
+                if p_idx in dv_rows_by_page:
+                    page_dvs = dv_rows_by_page[p_idx]
+                    for ch in dec_v:
+                        del_set = page_dvs.get(str(ch["chunk_uuid_hex"]))
+                        if del_set and any(int(r) in del_set for r in ch.get("rows", [])):
+                            raise VerificationError(
+                                f"Selection view {vname!r} page {p_idx} selects DV-deleted row(s) "
+                                f"in chunk {ch['chunk_uuid_hex']}"
+                            )
                 rep.view_pages_checked += 1
 
         return rep

@@ -2164,7 +2164,74 @@ pub fn zone_map_can_prune(logical_type_id: u16, stats: &ZoneMapStats, pred: Zone
                     v as f64
                 }
             };
-            prune_f64(mn, mx, fv, has_nan, pred)
+            // Narrow floats (f32/f16/bf16) may be compared under either exact f64 promotion or
+            // NEP-50 narrowed scalar precision (e.g. float32(0.1) == 0.1_f64): pruning is sound
+            // across both semantics only if BOTH the raw f64 literal and the precision-quantized
+            // literal independently allow pruning.
+            let raw_prune = prune_f64(mn, mx, fv, has_nan, pred);
+            if !raw_prune {
+                return false;
+            }
+            let quantized = match logical_type_id {
+                TYPE_F32 => Some((fv as f32) as f64),
+                TYPE_F16 => {
+                    let b = f32_to_f16_rne(fv as f32);
+                    Some(decode_float_to_f64(TYPE_F16, &b.to_le_bytes()))
+                }
+                TYPE_BF16 => {
+                    let b = f32_to_bf16_rne(fv as f32);
+                    Some(decode_float_to_f64(TYPE_BF16, &b.to_le_bytes()))
+                }
+                _ => None,
+            };
+            if let Some(qv) = quantized {
+                if qv.to_bits() != fv.to_bits() {
+                    return prune_f64(mn, mx, qv, has_nan, pred);
+                }
+            }
+            true
         }
     }
+}
+
+/// Round-to-nearest-even IEEE-754 binary32 -> binary16 bits (handles NaN/Inf/subnormals).
+pub(crate) fn f32_to_f16_rne(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let half_m = (m >> shift) as u16;
+        let round_bit = (m >> (shift - 1)) & 1;
+        let sticky = m & ((1u32 << (shift - 1)) - 1);
+        let inc = u16::from(round_bit != 0 && (sticky != 0 || (half_m & 1) != 0));
+        return sign | half_m.wrapping_add(inc);
+    }
+    let round = (mant >> 12) & 1;
+    let sticky = mant & 0x0FFF;
+    let half_m = (mant >> 13) as u16;
+    let inc = u16::from(round != 0 && (sticky != 0 || (half_m & 1) != 0));
+    sign | (((new_exp as u16) << 10) | half_m).wrapping_add(inc)
+}
+
+/// Round-to-nearest-even IEEE-754 binary32 -> bfloat16 bits (quiets NaN payloads instead of turning into Inf).
+pub(crate) fn f32_to_bf16_rne(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if v.is_nan() {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
 }

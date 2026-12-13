@@ -13,10 +13,12 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
+use crate::ldv2::codecs::{f16_to_f32, f32_to_bf16_rne, f32_to_f16_rne};
 use crate::ldv2::crud::ops::{
-    build_sparse_patch_column, concat_decoded_columns, decoded_column_to_input, evaluate_pred,
-    merge_sparse_overlay_column, patch_decoded_column_broadcast, patch_decoded_column_sparse,
-    read_cell_as_scalar, synthesize_default_column,
+    bf16_to_f32, build_sparse_patch_column, concat_decoded_columns, decoded_column_to_input,
+    evaluate_pred, merge_sparse_overlay_column, patch_decoded_column_broadcast,
+    patch_decoded_column_sparse, read_cell_as_scalar, synthesize_default_column,
+    widen_decoded_column,
 };
 use crate::ldv2::crud::{
     parse_snap_hash16, run_in_pool, ColReadSource, ColSchemaSpec, CrudBaseDirEntryJson, CrudPred,
@@ -24,18 +26,221 @@ use crate::ldv2::crud::{
 };
 use crate::ldv2::crypto::KeyRing;
 use crate::ldv2::format::{
-    generate_uuid_v4, hex_to_uuid, uuid_to_hex, Ldv2Error, Ldv2Result, SidecarProvenance,
-    CODEC_NONE, COL_FLAG_ALIGN_4K, ENC_PACKED_GROUP_MEMBER, FILE_KIND_BASE_CHUNK,
-    FILE_KIND_SIDECAR_CHUNK, TYPE_BINARY, TYPE_UTF8,
+    generate_uuid_v4, hex_to_uuid, uuid_to_hex, BlobRefTables, InitSegmentEntry, Ldv2Error,
+    Ldv2Result, SidecarProvenance, CODEC_NONE, COL_FLAG_ALIGN_4K, ENC_PACKED_GROUP_MEMBER,
+    FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_BF16, TYPE_BINARY, TYPE_F16, TYPE_F32,
+    TYPE_F64, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_US,
+    TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8, TYPE_UTF8,
 };
 use crate::ldv2::manifest::{
     build_base_chunk_dir_entry, build_sidecar_chunk_dir_entry, decode_ldsv_page,
     encode_ldsv_page_with_codec, hex_hash32, ChunkSelectionInput, LDSV_FLAG_HAS_WEIGHTS,
     LDSV_WEIGHTS_F32, LDSV_WEIGHTS_UNIFORM_F32,
 };
-use crate::ldv2::reader::{slice_decoded_column, ChunkReaderV2, DecodedColumn};
+use crate::ldv2::reader::{slice_decoded_column, ChunkReaderV2, DecodedColumn, DecodedValues};
+use crate::ldv2::resources::ResourceBudget;
 use crate::ldv2::store::Ldv2Store;
 use crate::ldv2::writer::{write_chunk_to_vec, ChunkWriteOptions, ColumnInput};
+
+type TransformChunkResult = (TransformChunkOutcome, Option<(Vec<u32>, [u8; 16])>);
+type PageChunkRemap = HashMap<usize, HashMap<[u8; 16], (Option<[u8; 16]>, Vec<u32>)>>;
+type ViewChunkSelectionMap = HashMap<[u8; 16], (RoaringBitmap, Option<Vec<f32>>)>;
+
+/// Canonical NodeCache key for sidecars (`sidecar:{uuid_hex}` matching `snapshot.py`).
+fn sidecar_cache_key(rel_path: &str) -> String {
+    if let Some(fname) = rel_path.rsplit('/').next() {
+        if let Some(stem) = fname.strip_suffix(".col.ld2") {
+            return format!("sidecar:{stem}");
+        }
+    }
+    format!("sidecar:{rel_path}")
+}
+
+/// Computes RAM-safe worker cap for memory-heavy full-chunk rewrite / compaction ops.
+fn ram_capped_workers(requested: Option<usize>, target_chunk_bytes: u64) -> Option<usize> {
+    let budget = ResourceBudget::detect();
+    let ram = budget.node_ram_bytes.unwrap_or(4 * 1024 * 1024 * 1024);
+    let per_worker = target_chunk_bytes.max(32 * 1024 * 1024).saturating_mul(3);
+    let safe_max = ((ram / 2) / per_worker).clamp(1, budget.node_cpus as u64) as usize;
+    match requested {
+        Some(n) => Some(n.clamp(1, safe_max.max(1))),
+        None => Some(safe_max.max(1)),
+    }
+}
+
+/// Batch-loads a set of unique `.ldsv` deletion pages concurrently via `store.get_many`.
+fn load_deletion_pages_batch(
+    store: &Ldv2Store,
+    rels: &HashSet<String>,
+) -> Ldv2Result<HashMap<String, HashMap<[u8; 16], RoaringBitmap>>> {
+    if rels.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rel_vec: Vec<String> = rels.iter().cloned().collect();
+    let bufs = store.get_many(&rel_vec, 32)?;
+    let mut out = HashMap::with_capacity(rel_vec.len());
+    for (rel, bytes) in rel_vec.into_iter().zip(bufs) {
+        let decoded = decode_ldsv_page(&bytes, None)?;
+        let mut map = HashMap::with_capacity(decoded.chunks.len());
+        for ch in decoded.chunks {
+            map.insert(ch.chunk_uuid, ch.bitmap);
+        }
+        out.insert(rel, map);
+    }
+    Ok(out)
+}
+
+type InitSegKey = (u32, u32, u64, u64, u32, u64, u32);
+
+/// Deduplicating merger for `BlobRefTables` across compacted chunks (remaps `uri_id`,
+/// `version_id_idx`, and `init_segment_id` cleanly on `BlobRefRow` / `VideoSegmentRow`).
+#[derive(Default)]
+struct BlobRefTableMerger {
+    tables: BlobRefTables,
+    ns_map: HashMap<String, u32>,
+    uri_map: HashMap<(u32, String), u32>,
+    ver_map: HashMap<String, u32>,
+    init_map: HashMap<InitSegKey, u32>,
+}
+
+impl BlobRefTableMerger {
+    fn is_empty(&self) -> bool {
+        self.tables.ns_table.is_empty()
+            && self.tables.uri_table.is_empty()
+            && self.tables.version_id_table.is_empty()
+            && self.tables.init_segment_table.is_empty()
+    }
+
+    fn merge_table(&mut self, src: &BlobRefTables) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        let mut ns_remap: HashMap<u32, u32> = HashMap::with_capacity(src.ns_table.len());
+        for (old_ns, prefix) in &src.ns_table {
+            let new_ns = if let Some(&id) = self.ns_map.get(prefix) {
+                id
+            } else {
+                let id = self.tables.ns_table.len() as u32;
+                self.tables.ns_table.push((id, prefix.clone()));
+                self.ns_map.insert(prefix.clone(), id);
+                id
+            };
+            ns_remap.insert(*old_ns, new_ns);
+        }
+
+        let mut uri_remap = Vec::with_capacity(src.uri_table.len());
+        for (old_ns, path) in &src.uri_table {
+            let new_ns = ns_remap.get(old_ns).copied().unwrap_or(*old_ns);
+            let key = (new_ns, path.clone());
+            let new_uid = if let Some(&id) = self.uri_map.get(&key) {
+                id
+            } else {
+                let id = self.tables.uri_table.len() as u32;
+                self.tables.uri_table.push((new_ns, path.clone()));
+                self.uri_map.insert(key, id);
+                id
+            };
+            uri_remap.push(new_uid);
+        }
+
+        let mut ver_remap = Vec::with_capacity(src.version_id_table.len());
+        for vid in &src.version_id_table {
+            let new_vid = if let Some(&id) = self.ver_map.get(vid) {
+                id
+            } else {
+                let id = self.tables.version_id_table.len() as u32;
+                self.tables.version_id_table.push(vid.clone());
+                self.ver_map.insert(vid.clone(), id);
+                id
+            };
+            ver_remap.push(new_vid);
+        }
+
+        let mut init_remap = Vec::with_capacity(src.init_segment_table.len());
+        for e in &src.init_segment_table {
+            let new_uri = uri_remap
+                .get(e.uri_id as usize)
+                .copied()
+                .unwrap_or(e.uri_id);
+            let new_ver = if e.version_id_idx == u32::MAX {
+                u32::MAX
+            } else {
+                ver_remap
+                    .get(e.version_id_idx as usize)
+                    .copied()
+                    .unwrap_or(e.version_id_idx)
+            };
+            let key = (
+                new_uri,
+                new_ver,
+                e.etag_hint64,
+                e.ftyp_off,
+                e.ftyp_len,
+                e.moov_off,
+                e.moov_len,
+            );
+            let new_id = if let Some(&id) = self.init_map.get(&key) {
+                id
+            } else {
+                let id = self.tables.init_segment_table.len() as u32;
+                self.tables.init_segment_table.push(InitSegmentEntry {
+                    uri_id: new_uri,
+                    version_id_idx: new_ver,
+                    etag_hint64: e.etag_hint64,
+                    ftyp_off: e.ftyp_off,
+                    ftyp_len: e.ftyp_len,
+                    moov_off: e.moov_off,
+                    moov_len: e.moov_len,
+                    width: e.width,
+                    height: e.height,
+                    timescale: e.timescale,
+                    track_id: e.track_id,
+                    extradata: e.extradata.clone(),
+                });
+                self.init_map.insert(key, id);
+                id
+            };
+            init_remap.push(new_id);
+        }
+
+        (uri_remap, ver_remap, init_remap)
+    }
+
+    fn remap_column(&mut self, col: &mut DecodedColumn, src_tables: Option<&BlobRefTables>) {
+        let Some(src) = src_tables else {
+            return;
+        };
+        match &mut col.values {
+            DecodedValues::BlobRef(rows) => {
+                let (uri_remap, ver_remap, _) = self.merge_table(src);
+                for r in rows.iter_mut() {
+                    if let Some(&u) = uri_remap.get(r.uri_id as usize) {
+                        r.uri_id = u;
+                    }
+                    if r.version_id_idx != u32::MAX {
+                        if let Some(&v) = ver_remap.get(r.version_id_idx as usize) {
+                            r.version_id_idx = v;
+                        }
+                    }
+                }
+            }
+            DecodedValues::VideoSegment(rows) => {
+                let (uri_remap, ver_remap, init_remap) = self.merge_table(src);
+                for r in rows.iter_mut() {
+                    if let Some(&u) = uri_remap.get(r.uri_id as usize) {
+                        r.uri_id = u;
+                    }
+                    if let Some(&init_id) = init_remap.get(r.init_segment_id as usize) {
+                        r.init_segment_id = init_id;
+                    }
+                    if r.version_id_idx != u32::MAX {
+                        if let Some(&v) = ver_remap.get(r.version_id_idx as usize) {
+                            r.version_id_idx = v;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 fn reader_codec_for_col(reader: &ChunkReaderV2, col_idx: usize) -> (u8, u8, bool) {
     let desc = &reader.columns[col_idx];
@@ -68,7 +273,78 @@ fn ensure_base_reader<'a>(
     Ok(slot.as_ref().unwrap())
 }
 
-/// Resolves a logical column for a chunk across base, dense overlay, sparse overlay, or schema default.
+/// Reads a single column from a base chunk, using remote HTTP range projection when on a cloud
+/// store and no full-chunk `ChunkReaderV2` is already open (avoids 64 MB full-chunk download!).
+#[allow(clippy::too_many_arguments)]
+fn read_base_col_projected(
+    store: &Ldv2Store,
+    base_reader_slot: &mut Option<ChunkReaderV2>,
+    base_rel: &str,
+    base_uuid_hex: &str,
+    flid: u32,
+    spec: Option<&ColSchemaSpec>,
+    num_rows: usize,
+    key_ring: Option<&KeyRing>,
+    require_encryption: bool,
+) -> Ldv2Result<DecodedColumn> {
+    if let Some(br) = base_reader_slot.as_ref() {
+        if let Some(&idx) = br.id_to_index.get(&flid) {
+            return br.read_column_by_index(idx);
+        } else if let Some(sp) = spec {
+            return synthesize_default_column(sp, num_rows);
+        } else {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "base column_id {flid} missing from {base_rel}"
+            )));
+        }
+    }
+    if !store.is_local() {
+        let fallback_names = spec
+            .map(|s| vec![s.name.clone()])
+            .unwrap_or_else(|| vec![String::new()]);
+        match store.read_chunk_columns_remote_with_spans(
+            base_rel,
+            &format!("chunk:{base_uuid_hex}"),
+            0,
+            &[flid as usize],
+            &fallback_names,
+            None,
+            None,
+            0,
+            0,
+            key_ring,
+            require_encryption,
+        ) {
+            Ok((mut cols, _, _)) if !cols.is_empty() => return Ok(cols.remove(0)),
+            Err(Ldv2Error::InvalidArgument(_)) if spec.is_some() => {
+                return synthesize_default_column(spec.unwrap(), num_rows);
+            }
+            Err(e) => return Err(e),
+            _ => {}
+        }
+    }
+    let br = ensure_base_reader(
+        store,
+        base_reader_slot,
+        base_rel,
+        base_uuid_hex,
+        key_ring,
+        require_encryption,
+    )?;
+    if let Some(&idx) = br.id_to_index.get(&flid) {
+        br.read_column_by_index(idx)
+    } else if let Some(sp) = spec {
+        synthesize_default_column(sp, num_rows)
+    } else {
+        Err(Ldv2Error::InvalidArgument(format!(
+            "base column_id {flid} missing from {base_rel}"
+        )))
+    }
+}
+
+/// Resolves a logical column for a chunk across base, dense overlay, sparse overlay, or schema default,
+/// and widens it to `spec` (if provided) so post-`cast_columns` / widened chunks stay consistent.
+#[allow(clippy::too_many_arguments)]
 fn read_resolved_col(
     store: &Ldv2Store,
     base_reader_slot: &mut Option<ChunkReaderV2>,
@@ -81,28 +357,20 @@ fn read_resolved_col(
     key_ring: Option<&KeyRing>,
     require_encryption: bool,
 ) -> Ldv2Result<DecodedColumn> {
-    match src {
+    let raw_col = match src {
         ColReadSource::Base {
             file_local_column_id,
-        } => {
-            let br = ensure_base_reader(
-                store,
-                base_reader_slot,
-                base_rel,
-                base_uuid_hex,
-                key_ring,
-                require_encryption,
-            )?;
-            if let Some(&idx) = br.id_to_index.get(file_local_column_id) {
-                br.read_column_by_index(idx)
-            } else if let Some(sp) = spec {
-                synthesize_default_column(sp, num_rows)
-            } else {
-                Err(Ldv2Error::InvalidArgument(format!(
-                    "base column_id {file_local_column_id} missing from {base_rel}"
-                )))
-            }
-        }
+        } => read_base_col_projected(
+            store,
+            base_reader_slot,
+            base_rel,
+            base_uuid_hex,
+            *file_local_column_id,
+            spec,
+            num_rows,
+            key_ring,
+            require_encryption,
+        )?,
         ColReadSource::Sidecar {
             rel_path,
             file_local_column_id,
@@ -112,7 +380,7 @@ fn read_resolved_col(
             if !sidecar_readers.contains_key(rel_path) {
                 let r = store.open_chunk_reader(
                     rel_path,
-                    &format!("sidecar:{rel_path}"),
+                    &sidecar_cache_key(rel_path),
                     key_ring,
                     require_encryption,
                 )?;
@@ -121,17 +389,21 @@ fn read_resolved_col(
             let sr = &sidecar_readers[rel_path];
             let Some(&s_idx) = sr.id_to_index.get(file_local_column_id) else {
                 if let Some(fb) = fallback_base_flid {
-                    let br = ensure_base_reader(
+                    let c = read_base_col_projected(
                         store,
                         base_reader_slot,
                         base_rel,
                         base_uuid_hex,
+                        *fb,
+                        spec,
+                        num_rows,
                         key_ring,
                         require_encryption,
                     )?;
-                    if let Some(&b_idx) = br.id_to_index.get(fb) {
-                        return br.read_column_by_index(b_idx);
-                    }
+                    return match spec {
+                        Some(sp) => widen_decoded_column(c, sp),
+                        None => Ok(c),
+                    };
                 }
                 if let Some(sp) = spec {
                     return synthesize_default_column(sp, num_rows);
@@ -147,52 +419,33 @@ fn read_resolved_col(
                         "sparse sidecar {rel_path} requires fallback_base_flid"
                     ))
                 })?;
-                let br = ensure_base_reader(
+                let base_col = read_base_col_projected(
                     store,
                     base_reader_slot,
                     base_rel,
                     base_uuid_hex,
+                    fb,
+                    spec,
+                    num_rows,
                     key_ring,
                     require_encryption,
                 )?;
-                let base_col = if let Some(&b_idx) = br.id_to_index.get(&fb) {
-                    br.read_column_by_index(b_idx)?
-                } else if let Some(sp) = spec {
-                    synthesize_default_column(sp, num_rows)?
-                } else {
-                    return Err(Ldv2Error::InvalidArgument(format!(
-                        "fallback base column_id {fb} missing from {base_rel}"
-                    )));
-                };
-                merge_sparse_overlay_column(&base_col, &patch_col, smap)
+                merge_sparse_overlay_column(&base_col, &patch_col, smap)?
             } else {
-                Ok(patch_col)
+                patch_col
             }
         }
         ColReadSource::Default => {
             let sp = spec.ok_or_else(|| {
                 Ldv2Error::InvalidArgument("ColReadSource::Default requires ColSchemaSpec".into())
             })?;
-            synthesize_default_column(sp, num_rows)
+            return synthesize_default_column(sp, num_rows);
         }
-    }
-}
-
-/// Loads per-chunk RoaringBitmaps from an existing `.ldsv` page (`deletions/<hash>.ldsv`).
-fn load_deletion_bitmaps_for_page(
-    store: &Ldv2Store,
-    del_page_rel: Option<&str>,
-) -> Ldv2Result<HashMap<[u8; 16], RoaringBitmap>> {
-    let Some(rel) = del_page_rel else {
-        return Ok(HashMap::new());
     };
-    let res = store.get(rel)?;
-    let decoded = decode_ldsv_page(&res.data, None)?;
-    let mut map = HashMap::with_capacity(decoded.chunks.len());
-    for ch in decoded.chunks {
-        map.insert(ch.chunk_uuid, ch.bitmap);
+    match spec {
+        Some(sp) => widen_decoded_column(raw_col, sp),
+        None => Ok(raw_col),
     }
-    Ok(map)
 }
 
 fn should_use_sparse_overlay(k: usize, num_rows: usize, logical_type_id: u16) -> bool {
@@ -339,27 +592,13 @@ pub fn execute_overlay_update(
     };
     let snap_hash16 = parse_snap_hash16(&plan.base_snap_hash_hex)?;
 
-    // Pre-load unique deletion pages once to avoid re-reading per chunk.
+    // Pre-load unique deletion pages concurrently once to avoid re-reading per chunk.
     let unique_del_rels: HashSet<String> = plan
         .chunks
         .iter()
         .filter_map(|c| c.del_page_rel.clone())
         .collect();
-    let mut del_pages_cache: HashMap<String, HashMap<[u8; 16], RoaringBitmap>> = HashMap::new();
-    for rel in unique_del_rels {
-        del_pages_cache.insert(
-            rel.clone(),
-            load_deletion_bitmaps_for_page(store, Some(&rel))?,
-        );
-    }
-
-    // Collect predicate columns referenced by global ops.
-    let mut global_pred_cols: Vec<String> = Vec::new();
-    for op in &plan.ops {
-        if let OverlayOp::UpdateBroadcast { pred, .. } = op {
-            pred.referenced_columns(&mut global_pred_cols);
-        }
-    }
+    let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels)?;
 
     let written_rels = Mutex::new(Vec::<String>::new());
 
@@ -378,6 +617,8 @@ pub fn execute_overlay_update(
                 let mut base_reader: Option<ChunkReaderV2> = None;
                 let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
                 let mut loaded_cols: HashMap<String, DecodedColumn> = HashMap::new();
+                let target_names: HashSet<&str> =
+                    task.targets.iter().map(|t| t.spec.name.as_str()).collect();
 
                 // Map: col_name -> BTreeMap<local_row, ScalarValue> (ordered for sparse RoaringBitmap!)
                 let mut pending_patches: HashMap<String, BTreeMap<u32, ScalarValue>> =
@@ -397,7 +638,7 @@ pub fn execute_overlay_update(
                                             "missing col_source for predicate col '{pc}'"
                                         ))
                                     })?;
-                                    let col = read_resolved_col(
+                                    let mut col = read_resolved_col(
                                         store,
                                         &mut base_reader,
                                         &task.base_rel,
@@ -409,6 +650,12 @@ pub fn execute_overlay_update(
                                         key_ring,
                                         require_encryption,
                                     )?;
+                                    // Replay any prior op patches on `pc` so sequential ops see fresh state!
+                                    if let Some(prior) = pending_patches.get(pc) {
+                                        let pairs: Vec<(u32, ScalarValue)> =
+                                            prior.iter().map(|(&r, v)| (r, v.clone())).collect();
+                                        patch_decoded_column_sparse(&mut col, &pairs)?;
+                                    }
                                     loaded_cols.insert(pc.clone(), col);
                                 }
                             }
@@ -417,7 +664,7 @@ pub fn execute_overlay_update(
                             for (i, &m) in mask.iter().enumerate() {
                                 if m {
                                     let r = i as u32;
-                                    if del_bm.map_or(true, |bm| !bm.contains(r)) {
+                                    if del_bm.is_none_or(|bm| !bm.contains(r)) {
                                         matched_indices.push(r);
                                     }
                                 }
@@ -425,8 +672,12 @@ pub fn execute_overlay_update(
                             if matched_indices.is_empty() {
                                 return Ok(());
                             }
-                            for &r in &matched_indices {
-                                touched_rows_union.insert(r);
+                            let touches_any_target =
+                                patches.keys().any(|k| target_names.contains(k.as_str()));
+                            if touches_any_target {
+                                for &r in &matched_indices {
+                                    touched_rows_union.insert(r);
+                                }
                             }
                             for (cname, val) in patches {
                                 let entry = pending_patches.entry(cname.clone()).or_default();
@@ -446,9 +697,18 @@ pub fn execute_overlay_update(
                         OverlayOp::UpdateSparse { patches_by_col } => {
                             for (cname, pairs) in patches_by_col {
                                 let mut filtered: Vec<(u32, ScalarValue)> = Vec::new();
+                                let is_target = target_names.contains(cname.as_str());
                                 for (r, val) in pairs {
-                                    if del_bm.map_or(true, |bm| !bm.contains(*r)) {
-                                        touched_rows_union.insert(*r);
+                                    if *r >= task.num_rows {
+                                        return Err(Ldv2Error::InvalidArgument(format!(
+                                            "UpdateSparse row {} >= num_rows {}",
+                                            *r, task.num_rows
+                                        )));
+                                    }
+                                    if del_bm.is_none_or(|bm| !bm.contains(*r)) {
+                                        if is_target {
+                                            touched_rows_union.insert(*r);
+                                        }
                                         pending_patches
                                             .entry(cname.clone())
                                             .or_default()
@@ -496,7 +756,7 @@ pub fn execute_overlay_update(
                         if !sidecar_readers.contains_key(ov_rel) {
                             let r = store.open_chunk_reader(
                                 ov_rel,
-                                &format!("sidecar:{ov_rel}"),
+                                &sidecar_cache_key(ov_rel),
                                 key_ring,
                                 require_encryption,
                             )?;
@@ -577,9 +837,26 @@ pub fn execute_overlay_update(
                                 false,
                             )?;
                             (ci, k as u32, Some(srows), true, k)
+                        } else if new_map.len() == n {
+                            // 100% dense overwrite fast path: ZERO base read needed!
+                            let vals: Vec<ScalarValue> = new_map.into_values().collect();
+                            let full_col = build_sparse_patch_column(&tgt.spec, &vals)?;
+                            let codec_id = tgt.spec.codec_id.unwrap_or(CODEC_NONE);
+                            let codec_param = tgt.spec.codec_param.unwrap_or(0);
+                            let ci = decoded_column_to_input(
+                                full_col,
+                                tgt.spec.file_local_column_id,
+                                tgt.spec.name.clone(),
+                                codec_id,
+                                codec_param,
+                                false,
+                            )?;
+                            (ci, task.num_rows, None, false, n)
                         } else {
-                            // Dense column overlay (reads base/existing overlay once, patches in-place).
-                            let mut full_col = if let Some(c) = loaded_cols.remove(&tgt.spec.name) {
+                            // Dense column overlay: if already in `loaded_cols`, all ops were
+                            // already applied in-place (no redundant re-patch!).
+                            let pc = new_map.len();
+                            let full_col = if let Some(c) = loaded_cols.remove(&tgt.spec.name) {
                                 c
                             } else {
                                 let src =
@@ -589,7 +866,7 @@ pub fn execute_overlay_update(
                                             tgt.spec.name
                                         ))
                                     })?;
-                                read_resolved_col(
+                                let mut c = read_resolved_col(
                                     store,
                                     &mut base_reader,
                                     &task.base_rel,
@@ -600,11 +877,11 @@ pub fn execute_overlay_update(
                                     n,
                                     key_ring,
                                     require_encryption,
-                                )?
+                                )?;
+                                let pairs: Vec<(u32, ScalarValue)> = new_map.into_iter().collect();
+                                patch_decoded_column_sparse(&mut c, &pairs)?;
+                                c
                             };
-                            let pairs: Vec<(u32, ScalarValue)> = new_map.into_iter().collect();
-                            let pc = pairs.len();
-                            patch_decoded_column_sparse(&mut full_col, &pairs)?;
                             let codec_id = tgt.spec.codec_id.unwrap_or(CODEC_NONE);
                             let codec_param = tgt.spec.codec_param.unwrap_or(0);
                             let ci = decoded_column_to_input(
@@ -667,14 +944,12 @@ pub fn execute_overlay_update(
     let mut chunk_outcomes = Vec::new();
     let mut total_rows_updated = 0usize;
     let mut total_bytes_written = 0u64;
-    for opt in chunk_results {
-        if let Some(co) = opt {
-            total_rows_updated += co.rows_updated;
-            for c in &co.col_outcomes {
-                total_bytes_written += c.bytes_written;
-            }
-            chunk_outcomes.push(co);
+    for co in chunk_results.into_iter().flatten() {
+        total_rows_updated += co.rows_updated;
+        for c in &co.col_outcomes {
+            total_bytes_written += c.bytes_written;
         }
+        chunk_outcomes.push(co);
     }
 
     Ok(OverlayUpdateResult {
@@ -765,10 +1040,15 @@ pub fn execute_delete_dv(
         });
     }
 
-    // Load existing deletion bitmaps for all candidate pages.
-    let mut existing_del_by_page: HashMap<usize, HashMap<[u8; 16], RoaringBitmap>> = HashMap::new();
+    // Batch-load existing deletion bitmaps for all candidate pages.
+    let del_rel_set: HashSet<String> = plan.existing_del_pages.values().cloned().collect();
+    let del_by_rel = load_deletion_pages_batch(store, &del_rel_set)?;
+    let mut existing_del_by_page: HashMap<usize, HashMap<[u8; 16], RoaringBitmap>> =
+        HashMap::with_capacity(plan.existing_del_pages.len());
     for (&p_idx, rel) in &plan.existing_del_pages {
-        existing_del_by_page.insert(p_idx, load_deletion_bitmaps_for_page(store, Some(rel))?);
+        if let Some(m) = del_by_rel.get(rel) {
+            existing_del_by_page.insert(p_idx, m.clone());
+        }
     }
 
     let mut pred_cols: Vec<String> = Vec::new();
@@ -790,7 +1070,7 @@ pub fn execute_delete_dv(
 
                     let mut newly_del = RoaringBitmap::new();
                     for &r in &task.explicit_local_rows {
-                        if r < task.num_rows && existing_bm.map_or(true, |bm| !bm.contains(r)) {
+                        if r < task.num_rows && existing_bm.is_none_or(|bm| !bm.contains(r)) {
                             newly_del.insert(r);
                         }
                     }
@@ -824,7 +1104,7 @@ pub fn execute_delete_dv(
                         for (i, &m) in mask.iter().enumerate() {
                             if m {
                                 let r = i as u32;
-                                if existing_bm.map_or(true, |bm| !bm.contains(r)) {
+                                if existing_bm.is_none_or(|bm| !bm.contains(r)) {
                                     newly_del.insert(r);
                                 }
                             }
@@ -1151,384 +1431,380 @@ pub fn execute_transform_chunks(
         .iter()
         .filter_map(|c| c.del_page_rel.clone())
         .collect();
-    let mut del_pages_cache: HashMap<String, HashMap<[u8; 16], RoaringBitmap>> = HashMap::new();
-    for rel in unique_del_rels {
-        del_pages_cache.insert(
-            rel.clone(),
-            load_deletion_bitmaps_for_page(store, Some(&rel))?,
-        );
-    }
+    let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels)?;
+    let effective_workers = ram_capped_workers(plan.max_workers, 64 * 1024 * 1024);
 
     let written_rels = Mutex::new(Vec::<String>::new());
 
     // Returns (outcome, keep_indices_for_view_remap)
-    let results: Vec<(TransformChunkOutcome, Option<(Vec<u32>, [u8; 16])>)> =
-        run_in_pool(plan.max_workers, || {
-            plan.chunks
-                .par_iter()
-                .map(
-                    |task| -> Ldv2Result<(TransformChunkOutcome, Option<(Vec<u32>, [u8; 16])>)> {
-                        let n = task.num_rows as usize;
-                        let old_uuid = hex_to_uuid(&task.base_uuid_hex)?;
-                        let existing_del = task
-                            .del_page_rel
-                            .as_ref()
-                            .and_then(|rel| del_pages_cache.get(rel))
-                            .and_then(|m| m.get(&old_uuid));
+    let results: Vec<TransformChunkResult> = run_in_pool(effective_workers, || {
+        plan.chunks
+            .par_iter()
+            .map(|task| -> Ldv2Result<TransformChunkResult> {
+                let n = task.num_rows as usize;
+                let old_uuid = hex_to_uuid(&task.base_uuid_hex)?;
+                let existing_del = task
+                    .del_page_rel
+                    .as_ref()
+                    .and_then(|rel| del_pages_cache.get(rel))
+                    .and_then(|m| m.get(&old_uuid));
 
-                        let mut live_mask = vec![true; n];
-                        if let Some(dbm) = existing_del {
-                            for r in dbm.iter() {
-                                if (r as usize) < n {
-                                    live_mask[r as usize] = false;
-                                }
-                            }
+                let mut live_mask = vec![true; n];
+                if let Some(dbm) = existing_del {
+                    for r in dbm.iter() {
+                        if (r as usize) < n {
+                            live_mask[r as usize] = false;
                         }
-                        let initial_live_count = live_mask.iter().filter(|&&b| b).count();
+                    }
+                }
+                let initial_live_count = live_mask.iter().filter(|&&b| b).count();
 
-                        let mut base_reader: Option<ChunkReaderV2> = None;
-                        let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
-                        let mut loaded_cols: HashMap<String, DecodedColumn> = HashMap::new();
-                        let mut mutated_cols: HashSet<String> = HashSet::new();
-                        let mut rows_updated = 0usize;
-                        let mut newly_deleted = 0usize;
+                let mut base_reader: Option<ChunkReaderV2> = None;
+                let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
+                let mut loaded_cols: HashMap<String, DecodedColumn> = HashMap::new();
+                let mut mutated_cols: HashSet<String> = HashSet::new();
+                let mut updated_rows_bm = RoaringBitmap::new();
+                let mut newly_deleted = 0usize;
 
-                        let load_col = |cname: &str,
-                                        loaded: &mut HashMap<String, DecodedColumn>,
-                                        br: &mut Option<ChunkReaderV2>,
-                                        sr: &mut HashMap<String, ChunkReaderV2>|
-                         -> Ldv2Result<()> {
-                            if loaded.contains_key(cname) {
-                                return Ok(());
-                            }
-                            let src = task.col_sources.get(cname).ok_or_else(|| {
-                                Ldv2Error::InvalidArgument(format!(
-                                    "missing col_source for '{cname}'"
-                                ))
-                            })?;
-                            let col = read_resolved_col(
-                                store,
-                                br,
-                                &task.base_rel,
-                                &task.base_uuid_hex,
-                                sr,
-                                src,
-                                all_specs.get(cname).copied(),
-                                n,
-                                key_ring,
-                                require_encryption,
-                            )?;
-                            loaded.insert(cname.to_string(), col);
-                            Ok(())
-                        };
+                let load_col = |cname: &str,
+                                loaded: &mut HashMap<String, DecodedColumn>,
+                                br: &mut Option<ChunkReaderV2>,
+                                sr: &mut HashMap<String, ChunkReaderV2>|
+                 -> Ldv2Result<()> {
+                    if loaded.contains_key(cname) {
+                        return Ok(());
+                    }
+                    let src = task.col_sources.get(cname).ok_or_else(|| {
+                        Ldv2Error::InvalidArgument(format!("missing col_source for '{cname}'"))
+                    })?;
+                    let col = read_resolved_col(
+                        store,
+                        br,
+                        &task.base_rel,
+                        &task.base_uuid_hex,
+                        sr,
+                        src,
+                        all_specs.get(cname).copied(),
+                        n,
+                        key_ring,
+                        require_encryption,
+                    )?;
+                    loaded.insert(cname.to_string(), col);
+                    Ok(())
+                };
 
-                        let all_ops = plan.ops.iter().chain(task.chunk_ops.iter());
-                        for op in all_ops {
-                            match op {
-                                TransformOp::UpdateBroadcast { pred, patches } => {
-                                    let mut pcols = Vec::new();
-                                    pred.referenced_columns(&mut pcols);
-                                    for pc in &pcols {
-                                        load_col(
-                                            pc,
-                                            &mut loaded_cols,
-                                            &mut base_reader,
-                                            &mut sidecar_readers,
-                                        )?;
-                                    }
-                                    let mut mask = evaluate_pred(pred, &loaded_cols, n)?;
-                                    let mut matched = 0usize;
-                                    for i in 0..n {
-                                        mask[i] = mask[i] && live_mask[i];
-                                        if mask[i] {
-                                            matched += 1;
-                                        }
-                                    }
-                                    if matched == 0 {
-                                        continue;
-                                    }
-                                    rows_updated += matched;
-                                    for (cname, val) in patches {
-                                        load_col(
-                                            cname,
-                                            &mut loaded_cols,
-                                            &mut base_reader,
-                                            &mut sidecar_readers,
-                                        )?;
-                                        patch_decoded_column_broadcast(
-                                            loaded_cols.get_mut(cname).unwrap(),
-                                            &mask,
-                                            val,
-                                        )?;
-                                        mutated_cols.insert(cname.clone());
-                                    }
-                                }
-                                TransformOp::UpdateSparse { patches_by_col } => {
-                                    let mut any_live = false;
-                                    for (cname, pairs) in patches_by_col {
-                                        let filtered: Vec<(u32, ScalarValue)> = pairs
-                                            .iter()
-                                            .filter(|(r, _)| {
-                                                (*r as usize) < n && live_mask[*r as usize]
-                                            })
-                                            .cloned()
-                                            .collect();
-                                        if filtered.is_empty() {
-                                            continue;
-                                        }
-                                        any_live = true;
-                                        load_col(
-                                            cname,
-                                            &mut loaded_cols,
-                                            &mut base_reader,
-                                            &mut sidecar_readers,
-                                        )?;
-                                        patch_decoded_column_sparse(
-                                            loaded_cols.get_mut(cname).unwrap(),
-                                            &filtered,
-                                        )?;
-                                        mutated_cols.insert(cname.clone());
-                                    }
-                                    if any_live {
-                                        rows_updated += 1;
-                                    }
-                                }
-                                TransformOp::DeletePred { pred } => {
-                                    let mut pcols = Vec::new();
-                                    pred.referenced_columns(&mut pcols);
-                                    for pc in &pcols {
-                                        load_col(
-                                            pc,
-                                            &mut loaded_cols,
-                                            &mut base_reader,
-                                            &mut sidecar_readers,
-                                        )?;
-                                    }
-                                    let mask = evaluate_pred(pred, &loaded_cols, n)?;
-                                    for i in 0..n {
-                                        if mask[i] && live_mask[i] {
-                                            live_mask[i] = false;
-                                            newly_deleted += 1;
-                                        }
-                                    }
-                                }
-                                TransformOp::DeleteRows { local_rows } => {
-                                    for &r in local_rows {
-                                        let ri = r as usize;
-                                        if ri < n && live_mask[ri] {
-                                            live_mask[ri] = false;
-                                            newly_deleted += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let had_prior_dels = initial_live_count < n;
-                        if newly_deleted == 0 && mutated_cols.is_empty() {
-                            return Ok((
-                                TransformChunkOutcome {
-                                    page_idx: task.page_idx,
-                                    slot_idx: task.slot_idx,
-                                    old_uuid_hex: task.base_uuid_hex.clone(),
-                                    status: "unchanged".into(),
-                                    new_base_entry: None,
-                                    new_sidecar_entries: HashMap::new(),
-                                    rows_deleted: 0,
-                                    rows_updated: 0,
-                                    bytes_written: 0,
-                                },
-                                None,
-                            ));
-                        }
-
-                        let keep_indices: Vec<u32> = live_mask
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, &keep)| if keep { Some(i as u32) } else { None })
-                            .collect();
-
-                        if keep_indices.is_empty() {
-                            return Ok((
-                                TransformChunkOutcome {
-                                    page_idx: task.page_idx,
-                                    slot_idx: task.slot_idx,
-                                    old_uuid_hex: task.base_uuid_hex.clone(),
-                                    status: "dropped".into(),
-                                    new_base_entry: None,
-                                    new_sidecar_entries: HashMap::new(),
-                                    rows_deleted: newly_deleted,
-                                    rows_updated,
-                                    bytes_written: 0,
-                                },
-                                Some((Vec::new(), old_uuid)),
-                            ));
-                        }
-
-                        // Ensure base_reader is open so we can preserve codecs/user_metadata/blob_ref_tables.
-                        if base_reader.is_none() {
-                            let r = store.open_chunk_reader(
-                                &task.base_rel,
-                                &format!("chunk:{}", task.base_uuid_hex),
-                                key_ring,
-                                require_encryption,
-                            )?;
-                            base_reader = Some(r);
-                        }
-
-                        // Load remaining base columns & build ColumnInputs for new base chunk!
-                        let mut base_inputs: Vec<ColumnInput> =
-                            Vec::with_capacity(plan.base_cols.len());
-                        for spec in &plan.base_cols {
-                            load_col(
-                                &spec.name,
-                                &mut loaded_cols,
-                                &mut base_reader,
-                                &mut sidecar_readers,
-                            )?;
-                            let col = loaded_cols.get(&spec.name).unwrap();
-                            let sliced = if keep_indices.len() == n && !had_prior_dels {
-                                col.clone()
-                            } else {
-                                slice_decoded_column(col, &keep_indices)?
-                            };
-                            let (cid, cparam, align_4k) = match (spec.codec_id, spec.codec_param) {
-                                (Some(c), p) => (c, p.unwrap_or(0), false),
-                                _ => base_reader
-                                    .as_ref()
-                                    .and_then(|br| {
-                                        br.id_to_index
-                                            .get(&spec.file_local_column_id)
-                                            .map(|&idx| reader_codec_for_col(br, idx))
-                                    })
-                                    .unwrap_or((CODEC_NONE, 0, false)),
-                            };
-                            base_inputs.push(decoded_column_to_input(
-                                sliced,
-                                spec.file_local_column_id,
-                                spec.name.clone(),
-                                cid,
-                                cparam,
-                                align_4k,
-                            )?);
-                        }
-
-                        let new_base_uuid = generate_uuid_v4()?;
-                        let new_base_hex = uuid_to_hex(&new_base_uuid);
-                        let new_base_rel =
-                            format!("chunks/{}/{new_base_hex}.ld2", &new_base_hex[0..2]);
-
-                        let mut bopts = ChunkWriteOptions::default();
-                        bopts.chunk_uuid = Some(new_base_uuid);
-                        bopts.file_kind = FILE_KIND_BASE_CHUNK;
-                        bopts.encryption = enc_opt;
-                        bopts.sync_file = false;
-                        bopts.pytree_spec = plan
-                            .pytree_spec
-                            .clone()
-                            .or_else(|| base_reader.as_ref().and_then(|br| br.pytree_spec.clone()));
-                        if let Some(ref br) = base_reader {
-                            bopts.user_metadata = br.user_metadata.clone();
-                            bopts.blob_ref_tables = br.blob_ref_tables.clone();
-                        }
-
-                        let b_written =
-                            write_chunk_to_vec(keep_indices.len() as u32, base_inputs, &bopts)?;
-                        let mut bytes_written = b_written.bytes.len() as u64;
-                        let b_dir = build_base_chunk_dir_entry(&b_written)?;
-                        let b_json = CrudBaseDirEntryJson::from_written(&b_dir, &b_written);
-                        store.put_nosync(&new_base_rel, b_written.bytes, false)?;
-                        written_rels.lock().unwrap().push(new_base_rel);
-
-                        // Update sidecar layers:
-                        // - Base overlay layers: values were just folded into new base -> set slot to None!
-                        // - Non-overlay sidecar layers: rewrite surviving rows bound to new_base_uuid!
-                        let present_set: HashSet<u32> =
-                            task.present_sidecar_layers.iter().copied().collect();
-                        let mut new_sidecars: HashMap<u32, Option<CrudSidecarDirEntryJson>> =
-                            HashMap::new();
-                        for sl in &plan.sidecar_layers {
-                            if sl.is_base_overlay {
-                                new_sidecars.insert(sl.layer_id, None);
-                                continue;
-                            }
-                            let layer_mutated =
-                                sl.cols.iter().any(|c| mutated_cols.contains(&c.name));
-                            if !present_set.contains(&sl.layer_id) && !layer_mutated {
-                                continue;
-                            }
-                            let mut s_inputs: Vec<ColumnInput> = Vec::with_capacity(sl.cols.len());
-                            for spec in &sl.cols {
+                let all_ops = plan.ops.iter().chain(task.chunk_ops.iter());
+                for op in all_ops {
+                    match op {
+                        TransformOp::UpdateBroadcast { pred, patches } => {
+                            let mut pcols = Vec::new();
+                            pred.referenced_columns(&mut pcols);
+                            for pc in &pcols {
                                 load_col(
-                                    &spec.name,
+                                    pc,
                                     &mut loaded_cols,
                                     &mut base_reader,
                                     &mut sidecar_readers,
                                 )?;
-                                let col = loaded_cols.get(&spec.name).unwrap();
-                                let sliced = if keep_indices.len() == n && !had_prior_dels {
-                                    col.clone()
-                                } else {
-                                    slice_decoded_column(col, &keep_indices)?
-                                };
-                                let cid = spec.codec_id.unwrap_or(CODEC_NONE);
-                                let cparam = spec.codec_param.unwrap_or(0);
-                                s_inputs.push(decoded_column_to_input(
-                                    sliced,
-                                    spec.file_local_column_id,
-                                    spec.name.clone(),
-                                    cid,
-                                    cparam,
-                                    false,
-                                )?);
                             }
-                            let s_uuid = generate_uuid_v4()?;
-                            let s_hex = uuid_to_hex(&s_uuid);
-                            let s_rel = format!("sidecars/{}/{s_hex}.col.ld2", &s_hex[0..2]);
-                            let mut sopts = ChunkWriteOptions::default();
-                            sopts.chunk_uuid = Some(s_uuid);
-                            sopts.file_kind = FILE_KIND_SIDECAR_CHUNK;
-                            sopts.encryption = enc_opt;
-                            sopts.sync_file = false;
-                            sopts.sidecar_provenance = Some(SidecarProvenance {
-                                base_chunk_uuid: new_base_uuid,
-                                base_snapshot_hash: snap_hash16,
-                                base_schema_fp: b_dir.header.schema_fingerprint,
-                                base_num_rows: keep_indices.len() as u32,
-                                reserved: 0,
-                            });
-                            let s_written =
-                                write_chunk_to_vec(keep_indices.len() as u32, s_inputs, &sopts)?;
-                            bytes_written += s_written.bytes.len() as u64;
-                            let s_dir = build_sidecar_chunk_dir_entry(&s_written, new_base_uuid)?;
-                            let s_json = CrudSidecarDirEntryJson::from_written(&s_dir, &s_written);
-                            store.put_nosync(&s_rel, s_written.bytes, false)?;
-                            written_rels.lock().unwrap().push(s_rel);
-                            new_sidecars.insert(sl.layer_id, Some(s_json));
+                            let mut mask = evaluate_pred(pred, &loaded_cols, n)?;
+                            let mut matched = 0usize;
+                            for i in 0..n {
+                                mask[i] = mask[i] && live_mask[i];
+                                if mask[i] {
+                                    matched += 1;
+                                    updated_rows_bm.insert(i as u32);
+                                }
+                            }
+                            if matched == 0 {
+                                continue;
+                            }
+                            for (cname, val) in patches {
+                                load_col(
+                                    cname,
+                                    &mut loaded_cols,
+                                    &mut base_reader,
+                                    &mut sidecar_readers,
+                                )?;
+                                patch_decoded_column_broadcast(
+                                    loaded_cols.get_mut(cname).unwrap(),
+                                    &mask,
+                                    val,
+                                )?;
+                                mutated_cols.insert(cname.clone());
+                            }
                         }
+                        TransformOp::UpdateSparse { patches_by_col } => {
+                            for (cname, pairs) in patches_by_col {
+                                let filtered: Vec<(u32, ScalarValue)> = pairs
+                                    .iter()
+                                    .filter(|(r, _)| (*r as usize) < n && live_mask[*r as usize])
+                                    .cloned()
+                                    .collect();
+                                if filtered.is_empty() {
+                                    continue;
+                                }
+                                for &(r, _) in &filtered {
+                                    updated_rows_bm.insert(r);
+                                }
+                                load_col(
+                                    cname,
+                                    &mut loaded_cols,
+                                    &mut base_reader,
+                                    &mut sidecar_readers,
+                                )?;
+                                patch_decoded_column_sparse(
+                                    loaded_cols.get_mut(cname).unwrap(),
+                                    &filtered,
+                                )?;
+                                mutated_cols.insert(cname.clone());
+                            }
+                        }
+                        TransformOp::DeletePred { pred } => {
+                            let mut pcols = Vec::new();
+                            pred.referenced_columns(&mut pcols);
+                            for pc in &pcols {
+                                load_col(
+                                    pc,
+                                    &mut loaded_cols,
+                                    &mut base_reader,
+                                    &mut sidecar_readers,
+                                )?;
+                            }
+                            let mask = evaluate_pred(pred, &loaded_cols, n)?;
+                            for i in 0..n {
+                                if mask[i] && live_mask[i] {
+                                    live_mask[i] = false;
+                                    newly_deleted += 1;
+                                }
+                            }
+                        }
+                        TransformOp::DeleteRows { local_rows } => {
+                            for &r in local_rows {
+                                let ri = r as usize;
+                                if ri < n && live_mask[ri] {
+                                    live_mask[ri] = false;
+                                    newly_deleted += 1;
+                                }
+                            }
+                        }
+                    }
+                }
 
-                        Ok((
-                            TransformChunkOutcome {
-                                page_idx: task.page_idx,
-                                slot_idx: task.slot_idx,
-                                old_uuid_hex: task.base_uuid_hex.clone(),
-                                status: "rewritten".into(),
-                                new_base_entry: Some(b_json),
-                                new_sidecar_entries: new_sidecars,
-                                rows_deleted: newly_deleted,
-                                rows_updated,
-                                bytes_written,
-                            },
-                            Some((keep_indices, new_base_uuid)),
-                        ))
+                let rows_updated = updated_rows_bm.len() as usize;
+                let had_prior_dels = initial_live_count < n;
+                if newly_deleted == 0 && mutated_cols.is_empty() {
+                    return Ok((
+                        TransformChunkOutcome {
+                            page_idx: task.page_idx,
+                            slot_idx: task.slot_idx,
+                            old_uuid_hex: task.base_uuid_hex.clone(),
+                            status: "unchanged".into(),
+                            new_base_entry: None,
+                            new_sidecar_entries: HashMap::new(),
+                            rows_deleted: 0,
+                            rows_updated: 0,
+                            bytes_written: 0,
+                        },
+                        None,
+                    ));
+                }
+
+                let keep_indices: Vec<u32> = live_mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &keep)| if keep { Some(i as u32) } else { None })
+                    .collect();
+
+                if keep_indices.is_empty() {
+                    return Ok((
+                        TransformChunkOutcome {
+                            page_idx: task.page_idx,
+                            slot_idx: task.slot_idx,
+                            old_uuid_hex: task.base_uuid_hex.clone(),
+                            status: "dropped".into(),
+                            new_base_entry: None,
+                            new_sidecar_entries: HashMap::new(),
+                            rows_deleted: newly_deleted,
+                            rows_updated,
+                            bytes_written: 0,
+                        },
+                        Some((Vec::new(), old_uuid)),
+                    ));
+                }
+
+                // Ensure base_reader is open so we can preserve codecs/user_metadata/blob_ref_tables.
+                if base_reader.is_none() {
+                    let r = store.open_chunk_reader(
+                        &task.base_rel,
+                        &format!("chunk:{}", task.base_uuid_hex),
+                        key_ring,
+                        require_encryption,
+                    )?;
+                    base_reader = Some(r);
+                }
+
+                // Load remaining base columns & build ColumnInputs for new base chunk!
+                let mut base_inputs: Vec<ColumnInput> = Vec::with_capacity(plan.base_cols.len());
+                for spec in &plan.base_cols {
+                    load_col(
+                        &spec.name,
+                        &mut loaded_cols,
+                        &mut base_reader,
+                        &mut sidecar_readers,
+                    )?;
+                    let sliced = if keep_indices.len() == n && !had_prior_dels {
+                        loaded_cols.remove(&spec.name).unwrap()
+                    } else {
+                        let col = loaded_cols.remove(&spec.name).unwrap();
+                        slice_decoded_column(&col, &keep_indices)?
+                    };
+                    let (cid, cparam, align_4k) = match (spec.codec_id, spec.codec_param) {
+                        (Some(c), p) => (c, p.unwrap_or(0), false),
+                        _ => base_reader
+                            .as_ref()
+                            .and_then(|br| {
+                                br.id_to_index
+                                    .get(&spec.file_local_column_id)
+                                    .map(|&idx| reader_codec_for_col(br, idx))
+                            })
+                            .unwrap_or((CODEC_NONE, 0, false)),
+                    };
+                    base_inputs.push(decoded_column_to_input(
+                        sliced,
+                        spec.file_local_column_id,
+                        spec.name.clone(),
+                        cid,
+                        cparam,
+                        align_4k,
+                    )?);
+                }
+
+                let new_base_uuid = generate_uuid_v4()?;
+                let new_base_hex = uuid_to_hex(&new_base_uuid);
+                let new_base_rel = format!("chunks/{}/{new_base_hex}.ld2", &new_base_hex[0..2]);
+
+                let mut bopts = ChunkWriteOptions::default();
+                bopts.chunk_uuid = Some(new_base_uuid);
+                bopts.file_kind = FILE_KIND_BASE_CHUNK;
+                bopts.encryption = enc_opt;
+                bopts.sync_file = false;
+                bopts.pytree_spec = plan
+                    .pytree_spec
+                    .clone()
+                    .or_else(|| base_reader.as_ref().and_then(|br| br.pytree_spec.clone()));
+                if let Some(ref br) = base_reader {
+                    bopts.user_metadata = br.user_metadata.clone();
+                    bopts.blob_ref_tables = br.blob_ref_tables.clone();
+                }
+
+                let b_written = write_chunk_to_vec(keep_indices.len() as u32, base_inputs, &bopts)?;
+                let mut bytes_written = b_written.bytes.len() as u64;
+                let b_dir = build_base_chunk_dir_entry(&b_written)?;
+                let b_json = CrudBaseDirEntryJson::from_written(&b_dir, &b_written);
+                store.put_nosync(&new_base_rel, b_written.bytes, false)?;
+                written_rels.lock().unwrap().push(new_base_rel);
+
+                // Update sidecar layers:
+                // - Base overlay layers: values were just folded into new base -> set slot to None!
+                // - Empty tombstoned sidecar layers: set slot to None (never write 0-column file!).
+                // - Non-overlay sidecar layers: rewrite surviving rows bound to new_base_uuid!
+                let present_set: HashSet<u32> =
+                    task.present_sidecar_layers.iter().copied().collect();
+                let mut new_sidecars: HashMap<u32, Option<CrudSidecarDirEntryJson>> =
+                    HashMap::new();
+                for sl in &plan.sidecar_layers {
+                    if sl.is_base_overlay || sl.cols.is_empty() {
+                        new_sidecars.insert(sl.layer_id, None);
+                        continue;
+                    }
+                    let layer_mutated = sl.cols.iter().any(|c| mutated_cols.contains(&c.name));
+                    if !present_set.contains(&sl.layer_id) && !layer_mutated {
+                        continue;
+                    }
+                    let mut s_inputs: Vec<ColumnInput> = Vec::with_capacity(sl.cols.len());
+                    let mut sc_blob_tables: Option<BlobRefTables> = None;
+                    for spec in &sl.cols {
+                        load_col(
+                            &spec.name,
+                            &mut loaded_cols,
+                            &mut base_reader,
+                            &mut sidecar_readers,
+                        )?;
+                        if sc_blob_tables.is_none() {
+                            if let Some(ColReadSource::Sidecar { rel_path, .. }) =
+                                task.col_sources.get(&spec.name)
+                            {
+                                if let Some(sr) = sidecar_readers.get(rel_path) {
+                                    if let Some(ref bt) = sr.blob_ref_tables {
+                                        sc_blob_tables = Some(bt.clone());
+                                    }
+                                }
+                            }
+                        }
+                        let sliced = if keep_indices.len() == n && !had_prior_dels {
+                            loaded_cols.remove(&spec.name).unwrap()
+                        } else {
+                            let col = loaded_cols.remove(&spec.name).unwrap();
+                            slice_decoded_column(&col, &keep_indices)?
+                        };
+                        let cid = spec.codec_id.unwrap_or(CODEC_NONE);
+                        let cparam = spec.codec_param.unwrap_or(0);
+                        s_inputs.push(decoded_column_to_input(
+                            sliced,
+                            spec.file_local_column_id,
+                            spec.name.clone(),
+                            cid,
+                            cparam,
+                            false,
+                        )?);
+                    }
+                    let s_uuid = generate_uuid_v4()?;
+                    let s_hex = uuid_to_hex(&s_uuid);
+                    let s_rel = format!("sidecars/{}/{s_hex}.col.ld2", &s_hex[0..2]);
+                    let mut sopts = ChunkWriteOptions::default();
+                    sopts.chunk_uuid = Some(s_uuid);
+                    sopts.file_kind = FILE_KIND_SIDECAR_CHUNK;
+                    sopts.encryption = enc_opt;
+                    sopts.sync_file = false;
+                    sopts.blob_ref_tables = sc_blob_tables;
+                    sopts.sidecar_provenance = Some(SidecarProvenance {
+                        base_chunk_uuid: new_base_uuid,
+                        base_snapshot_hash: snap_hash16,
+                        base_schema_fp: b_dir.header.schema_fingerprint,
+                        base_num_rows: keep_indices.len() as u32,
+                        reserved: 0,
+                    });
+                    let s_written =
+                        write_chunk_to_vec(keep_indices.len() as u32, s_inputs, &sopts)?;
+                    bytes_written += s_written.bytes.len() as u64;
+                    let s_dir = build_sidecar_chunk_dir_entry(&s_written, new_base_uuid)?;
+                    let s_json = CrudSidecarDirEntryJson::from_written(&s_dir, &s_written);
+                    store.put_nosync(&s_rel, s_written.bytes, false)?;
+                    written_rels.lock().unwrap().push(s_rel);
+                    new_sidecars.insert(sl.layer_id, Some(s_json));
+                }
+
+                Ok((
+                    TransformChunkOutcome {
+                        page_idx: task.page_idx,
+                        slot_idx: task.slot_idx,
+                        old_uuid_hex: task.base_uuid_hex.clone(),
+                        status: "rewritten".into(),
+                        new_base_entry: Some(b_json),
+                        new_sidecar_entries: new_sidecars,
+                        rows_deleted: newly_deleted,
+                        rows_updated,
+                        bytes_written,
                     },
-                )
-                .collect::<Ldv2Result<Vec<_>>>()
-        })??;
+                    Some((keep_indices, new_base_uuid)),
+                ))
+            })
+            .collect::<Ldv2Result<Vec<_>>>()
+    })??;
 
-    // Build per-page view remap tables: page_idx -> old_uuid -> (Option<new_uuid>, Option<keep_indices>)
-    let mut remap_by_page: HashMap<usize, HashMap<[u8; 16], (Option<[u8; 16]>, Vec<u32>)>> =
-        HashMap::new();
+    // Build per-page view remap tables: page_idx -> old_uuid -> (Option<new_uuid>, keep_indices)
+    let mut remap_by_page: PageChunkRemap = HashMap::new();
     let mut chunk_outcomes = Vec::with_capacity(results.len());
     let mut total_rows_deleted = 0usize;
     let mut total_rows_updated = 0usize;
@@ -1678,19 +1954,75 @@ enum HashableKey {
     Binary(Vec<u8>),
 }
 
-fn scalar_to_hashable(v: &ScalarValue) -> Option<HashableKey> {
+fn canonical_float_bits(f: f64, logical_type_id: u16) -> Option<u64> {
+    if f.is_nan() {
+        return None;
+    }
+    let quantized = match logical_type_id {
+        TYPE_F32 => {
+            if f.is_finite() && f.abs() > f32::MAX as f64 {
+                return None;
+            }
+            (f as f32) as f64
+        }
+        TYPE_F16 => {
+            if f.is_finite() && f.abs() > 65504.0 {
+                return None;
+            }
+            f16_to_f32(f32_to_f16_rne(f as f32)) as f64
+        }
+        TYPE_BF16 => {
+            if f.is_finite() && f.abs() > f32::MAX as f64 {
+                return None;
+            }
+            bf16_to_f32(f32_to_bf16_rne(f as f32)) as f64
+        }
+        _ => f,
+    };
+    Some(if quantized == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        quantized.to_bits()
+    })
+}
+
+fn scalar_to_hashable_for_type(v: &ScalarValue, logical_type_id: u16) -> Option<HashableKey> {
+    let is_float_col = matches!(logical_type_id, TYPE_F16 | TYPE_BF16 | TYPE_F32 | TYPE_F64);
     match v {
         ScalarValue::Null => None,
-        ScalarValue::Bool(b) => Some(HashableKey::Int(if *b { 1 } else { 0 })),
-        ScalarValue::I64(x) => Some(HashableKey::Int(*x as i128)),
-        ScalarValue::U64(x) => Some(HashableKey::Int(*x as i128)),
-        ScalarValue::F64(f) => {
-            if f.is_nan() {
-                None
-            } else if *f == 0.0 {
-                Some(HashableKey::F64Bits(0.0f64.to_bits()))
+        ScalarValue::Bool(b) => {
+            if is_float_col {
+                canonical_float_bits(if *b { 1.0 } else { 0.0 }, logical_type_id)
+                    .map(HashableKey::F64Bits)
             } else {
-                Some(HashableKey::F64Bits(f.to_bits()))
+                Some(HashableKey::Int(if *b { 1 } else { 0 }))
+            }
+        }
+        ScalarValue::I64(x) => {
+            if is_float_col {
+                canonical_float_bits(*x as f64, logical_type_id).map(HashableKey::F64Bits)
+            } else {
+                Some(HashableKey::Int(*x as i128))
+            }
+        }
+        ScalarValue::U64(x) => {
+            if is_float_col {
+                canonical_float_bits(*x as f64, logical_type_id).map(HashableKey::F64Bits)
+            } else {
+                Some(HashableKey::Int(*x as i128))
+            }
+        }
+        ScalarValue::F64(f) => {
+            if is_float_col {
+                canonical_float_bits(*f, logical_type_id).map(HashableKey::F64Bits)
+            } else if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= (i128::MIN as f64)
+                && *f < 170_141_183_460_469_231_731_687_303_715_884_105_728.0
+            {
+                Some(HashableKey::Int(*f as i128))
+            } else {
+                canonical_float_bits(*f, TYPE_F64).map(HashableKey::F64Bits)
             }
         }
         ScalarValue::Utf8(s) => Some(HashableKey::Utf8(s.clone())),
@@ -1739,11 +2071,26 @@ pub fn execute_find_keys(
         return Ok(Vec::new());
     }
 
+    let key_tid = plan.key_spec.logical_type_id;
     let mut target_map: HashMap<HashableKey, usize> =
         HashMap::with_capacity(plan.target_keys.len());
+    let mut int_targets: HashMap<i128, usize> = HashMap::new();
+    let mut bytes_targets: HashMap<&[u8], usize> = HashMap::new();
     for (idx, k) in plan.target_keys.iter().enumerate() {
-        if let Some(hk) = scalar_to_hashable(k) {
+        if let Some(hk) = scalar_to_hashable_for_type(k, key_tid) {
+            if let HashableKey::Int(iv) = hk {
+                int_targets.insert(iv, idx);
+            }
             target_map.insert(hk, idx); // last-wins matching Python upsert semantics
+        }
+        match k {
+            ScalarValue::Utf8(s) if key_tid == TYPE_UTF8 => {
+                bytes_targets.insert(s.as_bytes(), idx);
+            }
+            ScalarValue::Binary(b) if key_tid == TYPE_BINARY => {
+                bytes_targets.insert(b.as_slice(), idx);
+            }
+            _ => {}
         }
     }
     if target_map.is_empty() {
@@ -1755,13 +2102,7 @@ pub fn execute_find_keys(
         .iter()
         .filter_map(|c| c.del_page_rel.clone())
         .collect();
-    let mut del_pages_cache: HashMap<String, HashMap<[u8; 16], RoaringBitmap>> = HashMap::new();
-    for rel in unique_del_rels {
-        del_pages_cache.insert(
-            rel.clone(),
-            load_deletion_bitmaps_for_page(store, Some(&rel))?,
-        );
-    }
+    let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels)?;
 
     let nested: Vec<Vec<KeyMatch>> = run_in_pool(plan.max_workers, || {
         plan.chunks
@@ -1791,13 +2132,99 @@ pub fn execute_find_keys(
                 )?;
 
                 let mut hits = Vec::new();
+                let validity = col.validity.as_deref();
+
+                // Zero-allocation fast paths for UTF8/Binary and integer key columns!
+                match &col.values {
+                    DecodedValues::VarLen {
+                        is_utf8,
+                        offsets,
+                        data,
+                    } if (*is_utf8 && key_tid == TYPE_UTF8)
+                        || (!*is_utf8 && key_tid == TYPE_BINARY) =>
+                    {
+                        for i in 0..n {
+                            let r = i as u32;
+                            if validity.is_some_and(|v| v[i] == 0)
+                                || del_bm.is_some_and(|bm| bm.contains(r))
+                            {
+                                continue;
+                            }
+                            let slice = &data[offsets[i] as usize..offsets[i + 1] as usize];
+                            if let Some(&t_idx) = bytes_targets.get(slice) {
+                                hits.push(KeyMatch {
+                                    page_idx: task.page_idx,
+                                    slot_idx: task.slot_idx,
+                                    local_row: r,
+                                    target_idx: t_idx,
+                                });
+                            }
+                        }
+                        return Ok(hits);
+                    }
+                    DecodedValues::Fixed { data, .. }
+                        if matches!(
+                            col.logical_type_id,
+                            TYPE_I8
+                                | TYPE_I16
+                                | TYPE_I32
+                                | TYPE_I64
+                                | TYPE_TIMESTAMP_US
+                                | TYPE_TIMESTAMP_NS
+                                | TYPE_U8
+                                | TYPE_U16
+                                | TYPE_U32
+                                | TYPE_U64
+                        ) && !matches!(key_tid, TYPE_F16 | TYPE_BF16 | TYPE_F32 | TYPE_F64) =>
+                    {
+                        macro_rules! scan_int_keys {
+                            ($ty:ty, $w:expr) => {{
+                                for i in 0..n {
+                                    let r = i as u32;
+                                    if validity.is_some_and(|v| v[i] == 0)
+                                        || del_bm.is_some_and(|bm| bm.contains(r))
+                                    {
+                                        continue;
+                                    }
+                                    let iv = <$ty>::from_le_bytes(
+                                        data[i * $w..(i + 1) * $w].try_into().unwrap(),
+                                    ) as i128;
+                                    if let Some(&t_idx) = int_targets.get(&iv) {
+                                        hits.push(KeyMatch {
+                                            page_idx: task.page_idx,
+                                            slot_idx: task.slot_idx,
+                                            local_row: r,
+                                            target_idx: t_idx,
+                                        });
+                                    }
+                                }
+                            }};
+                        }
+                        match col.logical_type_id {
+                            TYPE_I8 => scan_int_keys!(i8, 1),
+                            TYPE_I16 => scan_int_keys!(i16, 2),
+                            TYPE_I32 => scan_int_keys!(i32, 4),
+                            TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
+                                scan_int_keys!(i64, 8)
+                            }
+                            TYPE_U8 => scan_int_keys!(u8, 1),
+                            TYPE_U16 => scan_int_keys!(u16, 2),
+                            TYPE_U32 => scan_int_keys!(u32, 4),
+                            TYPE_U64 => scan_int_keys!(u64, 8),
+                            _ => unreachable!(),
+                        }
+                        return Ok(hits);
+                    }
+                    _ => {}
+                }
+
                 for i in 0..n {
                     let r = i as u32;
-                    if del_bm.map_or(false, |bm| bm.contains(r)) {
+                    if del_bm.is_some_and(|bm| bm.contains(r)) {
                         continue;
                     }
                     let sv = read_cell_as_scalar(&col, i)?;
-                    if let Some(hk) = scalar_to_hashable(&sv) {
+                    if let Some(hk) = scalar_to_hashable_for_type(&sv, key_tid) {
                         if let Some(&t_idx) = target_map.get(&hk) {
                             hits.push(KeyMatch {
                                 page_idx: task.page_idx,
@@ -1897,6 +2324,16 @@ pub fn execute_compact(
     key_ring: Option<&KeyRing>,
     require_encryption: bool,
 ) -> Ldv2Result<CompactResult> {
+    if plan.target_chunk_size == Some(0) {
+        return Err(Ldv2Error::InvalidArgument(
+            "compact target_chunk_size must be >= 1".into(),
+        ));
+    }
+    if plan.target_chunk_bytes == 0 {
+        return Err(Ldv2Error::InvalidArgument(
+            "compact target_chunk_bytes must be >= 1".into(),
+        ));
+    }
     if plan.input_chunks.is_empty() {
         return Ok(CompactResult {
             base_entries: Vec::new(),
@@ -1913,43 +2350,35 @@ pub fn execute_compact(
     };
     let snap_hash16 = parse_snap_hash16(&plan.base_snap_hash_hex)?;
 
-    // Load all unique deletion pages & filter/preserved view pages up front.
+    // Batch-load all unique deletion pages & filter/preserved view pages up front.
     let unique_del_rels: HashSet<String> = plan
         .input_chunks
         .iter()
         .filter_map(|c| c.del_page_rel.clone())
         .collect();
-    let mut del_cache: HashMap<String, HashMap<[u8; 16], RoaringBitmap>> = HashMap::new();
-    for rel in unique_del_rels {
-        del_cache.insert(
-            rel.clone(),
-            load_deletion_bitmaps_for_page(store, Some(&rel))?,
-        );
-    }
+    let del_cache = load_deletion_pages_batch(store, &unique_del_rels)?;
 
-    let load_view_pages =
-        |vspec: &CompactViewSpec| -> Ldv2Result<HashMap<[u8; 16], (RoaringBitmap, Option<Vec<f32>>)>> {
-            let mut out = HashMap::new();
-            for rel_opt in &vspec.page_rels {
-                if let Some(ref rel) = rel_opt {
-                    let raw = store.get(rel)?.data;
-                    let dec = decode_ldsv_page(&raw, None)?;
-                    for ch in dec.chunks {
-                        out.insert(ch.chunk_uuid, (ch.bitmap, ch.weights));
-                    }
-                }
+    let load_view_pages = |vspec: &CompactViewSpec| -> Ldv2Result<ViewChunkSelectionMap> {
+        let rels: Vec<String> = vspec.page_rels.iter().flatten().cloned().collect();
+        if rels.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let bufs = store.get_many(&rels, 32)?;
+        let mut out = HashMap::new();
+        for raw in bufs {
+            let dec = decode_ldsv_page(&raw, None)?;
+            for ch in dec.chunks {
+                out.insert(ch.chunk_uuid, (ch.bitmap, ch.weights));
             }
-            Ok(out)
-        };
+        }
+        Ok(out)
+    };
 
     let filter_view_map = match &plan.filter_view {
         Some(fv) => Some(load_view_pages(fv)?),
         None => None,
     };
-    let mut preserved_view_maps: HashMap<
-        String,
-        HashMap<[u8; 16], (RoaringBitmap, Option<Vec<f32>>)>,
-    > = HashMap::new();
+    let mut preserved_view_maps: HashMap<String, ViewChunkSelectionMap> = HashMap::new();
     for pv in &plan.preserved_views {
         preserved_view_maps.insert(pv.view_name.clone(), load_view_pages(pv)?);
     }
@@ -1993,7 +2422,7 @@ pub fn execute_compact(
             };
             let rows: Vec<u32> = fbm
                 .iter()
-                .filter(|&r| del_bm.map_or(true, |db| !db.contains(r)))
+                .filter(|&r| del_bm.is_none_or(|db| !db.contains(r)))
                 .collect();
             let lc = rows.len();
             live_infos.push(LiveInputInfo {
@@ -2040,25 +2469,16 @@ pub fn execute_compact(
         while offset < info.live_count {
             let rem = info.live_count - offset;
             let room_rows = max_rows.saturating_sub(cur_rows);
-            let room_bytes_rows =
-                if info.est_bytes_per_row > 0.0 && plan.target_chunk_size.is_none() {
-                    let rb = ((max_bytes - cur_bytes) / info.est_bytes_per_row).floor() as usize;
-                    if rb == 0 && cur_rows == 0 {
-                        1
-                    } else {
-                        rb
-                    }
-                } else if info.est_bytes_per_row > 0.0 {
-                    // Both chunk_size and chunk_bytes specified: honor whichever hits first!
-                    let rb = ((max_bytes - cur_bytes) / info.est_bytes_per_row).floor() as usize;
-                    if rb == 0 && cur_rows == 0 {
-                        1
-                    } else {
-                        rb
-                    }
+            let room_bytes_rows = if info.est_bytes_per_row > 0.0 {
+                let rb = ((max_bytes - cur_bytes) / info.est_bytes_per_row).floor() as usize;
+                if rb == 0 && cur_rows == 0 {
+                    1
                 } else {
-                    usize::MAX
-                };
+                    rb
+                }
+            } else {
+                usize::MAX
+            };
             let take = rem.min(room_rows).min(room_bytes_rows);
             if take == 0 {
                 if !cur_bin.is_empty() {
@@ -2099,6 +2519,7 @@ pub fn execute_compact(
     }
 
     // Phase 2: Materialize, concatenate & write every output chunk IN PARALLEL on Rayon!
+    let effective_workers = ram_capped_workers(plan.max_workers, plan.target_chunk_bytes);
     let written_rels = Mutex::new(Vec::<String>::new());
 
     struct BinOutput {
@@ -2109,12 +2530,25 @@ pub fn execute_compact(
         bytes_written: u64,
     }
 
-    let bin_outputs: Vec<BinOutput> = run_in_pool(plan.max_workers, || {
+    let base_col_set: HashSet<&str> = plan.base_cols.iter().map(|c| c.name.as_str()).collect();
+    let mut col_to_sc_layer: HashMap<&str, u32> = HashMap::new();
+    if !plan.fold_sidecars {
+        for sl in &plan.sidecar_layers {
+            for c in &sl.cols {
+                col_to_sc_layer.insert(c.name.as_str(), sl.layer_id);
+            }
+        }
+    }
+
+    let bin_outputs: Vec<BinOutput> = run_in_pool(effective_workers, || {
         bins.par_iter()
             .map(|slices| -> Ldv2Result<BinOutput> {
                 let mut per_col_parts: HashMap<String, Vec<DecodedColumn>> = HashMap::new();
                 let mut out_view_rows: HashMap<String, Vec<u32>> = HashMap::new();
                 let mut out_view_weights: HashMap<String, Vec<f32>> = HashMap::new();
+                let mut out_view_saw_weights: HashMap<String, bool> = HashMap::new();
+                let mut base_blob_merger = BlobRefTableMerger::default();
+                let mut sc_blob_mergers: HashMap<u32, BlobRefTableMerger> = HashMap::new();
                 let mut out_row_offset = 0u32;
 
                 // Collect all specs needed for this output chunk.
@@ -2143,7 +2577,18 @@ pub fn execute_compact(
                         Some((sl.live_start as u32..sl.live_end as u32).collect())
                     };
 
+                    // Pre-open full base reader once per input slice (compact reads all base cols!).
                     let mut base_reader: Option<ChunkReaderV2> = None;
+                    if !plan.base_cols.is_empty() {
+                        let _ = ensure_base_reader(
+                            store,
+                            &mut base_reader,
+                            &ic.base_rel,
+                            &ic.base_uuid_hex,
+                            key_ring,
+                            require_encryption,
+                        )?;
+                    }
                     let mut sidecar_readers: HashMap<String, ChunkReaderV2> = HashMap::new();
 
                     for spec in &all_write_specs {
@@ -2163,10 +2608,37 @@ pub fn execute_compact(
                             key_ring,
                             require_encryption,
                         )?;
-                        let part = match &phys_indices {
+                        let mut part = match &phys_indices {
                             None => col,
                             Some(idxs) => slice_decoded_column(&col, idxs)?,
                         };
+                        // Remap BlobRef / VideoSegment table indices into this output bin's merged BlobRefTables!
+                        if matches!(
+                            part.values,
+                            DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
+                        ) {
+                            let src_tables: Option<&BlobRefTables> = match src {
+                                ColReadSource::Sidecar { rel_path, .. } => sidecar_readers
+                                    .get(rel_path)
+                                    .and_then(|sr| sr.blob_ref_tables.as_ref())
+                                    .or_else(|| {
+                                        base_reader
+                                            .as_ref()
+                                            .and_then(|br| br.blob_ref_tables.as_ref())
+                                    }),
+                                _ => base_reader
+                                    .as_ref()
+                                    .and_then(|br| br.blob_ref_tables.as_ref()),
+                            };
+                            if base_col_set.contains(spec.name.as_str()) {
+                                base_blob_merger.remap_column(&mut part, src_tables);
+                            } else if let Some(&lid) = col_to_sc_layer.get(spec.name.as_str()) {
+                                sc_blob_mergers
+                                    .entry(lid)
+                                    .or_default()
+                                    .remap_column(&mut part, src_tables);
+                            }
+                        }
                         per_col_parts
                             .entry(spec.name.clone())
                             .or_default()
@@ -2184,26 +2656,58 @@ pub fn execute_compact(
                                 continue;
                             };
                             let out_r = out_view_rows.entry(pv.view_name.clone()).or_default();
-                            let mut out_w = if pv.has_weights {
-                                Some(out_view_weights.entry(pv.view_name.clone()).or_default())
-                            } else {
-                                None
-                            };
+                            let prev_len = out_r.len();
                             if full_chunk_unfiltered {
                                 for r in vbm.iter() {
                                     out_r.push(out_row_offset + r);
                                 }
-                                if let (Some(ow), Some(vw)) = (out_w, vweights) {
-                                    ow.extend_from_slice(vw);
+                                let added = out_r.len() - prev_len;
+                                if pv.has_weights && added > 0 {
+                                    let ow =
+                                        out_view_weights.entry(pv.view_name.clone()).or_default();
+                                    if let Some(vw) = vweights {
+                                        *out_view_saw_weights
+                                            .entry(pv.view_name.clone())
+                                            .or_insert(false) = true;
+                                        if ow.len() < prev_len {
+                                            ow.resize(prev_len, 1.0f32);
+                                        }
+                                        ow.extend_from_slice(vw);
+                                    } else if *out_view_saw_weights
+                                        .get(&pv.view_name)
+                                        .unwrap_or(&false)
+                                    {
+                                        ow.resize(prev_len + added, 1.0f32);
+                                    }
                                 }
                             } else if let Some(ref idxs) = phys_indices {
                                 if let Some(ref vw) = vweights {
-                                    for (local_out, &phys_r) in idxs.iter().enumerate() {
-                                        if vbm.contains(phys_r) {
-                                            let rank = (vbm.rank(phys_r) - 1) as usize;
-                                            out_r.push(out_row_offset + local_out as u32);
-                                            if let Some(ref mut ow) = out_w {
+                                    let ow = if pv.has_weights {
+                                        *out_view_saw_weights
+                                            .entry(pv.view_name.clone())
+                                            .or_insert(false) = true;
+                                        let wv = out_view_weights
+                                            .entry(pv.view_name.clone())
+                                            .or_default();
+                                        if wv.len() < prev_len {
+                                            wv.resize(prev_len, 1.0f32);
+                                        }
+                                        Some(wv)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(ow) = ow {
+                                        for (local_out, &phys_r) in idxs.iter().enumerate() {
+                                            if vbm.contains(phys_r) {
+                                                let rank = (vbm.rank(phys_r) - 1) as usize;
+                                                out_r.push(out_row_offset + local_out as u32);
                                                 ow.push(vw[rank]);
+                                            }
+                                        }
+                                    } else {
+                                        for (local_out, &phys_r) in idxs.iter().enumerate() {
+                                            if vbm.contains(phys_r) {
+                                                out_r.push(out_row_offset + local_out as u32);
                                             }
                                         }
                                     }
@@ -2212,6 +2716,18 @@ pub fn execute_compact(
                                         if vbm.contains(phys_r) {
                                             out_r.push(out_row_offset + local_out as u32);
                                         }
+                                    }
+                                    let added = out_r.len() - prev_len;
+                                    if pv.has_weights
+                                        && added > 0
+                                        && *out_view_saw_weights
+                                            .get(&pv.view_name)
+                                            .unwrap_or(&false)
+                                    {
+                                        out_view_weights
+                                            .entry(pv.view_name.clone())
+                                            .or_default()
+                                            .resize(prev_len + added, 1.0f32);
                                     }
                                 }
                             }
@@ -2229,7 +2745,7 @@ pub fn execute_compact(
                     let parts = per_col_parts.remove(&spec.name).ok_or_else(|| {
                         Ldv2Error::InvalidFormat(format!("missing parts for '{}'", spec.name))
                     })?;
-                    let merged = concat_decoded_columns(&parts)?;
+                    let merged = concat_decoded_columns(parts)?;
                     base_inputs.push(decoded_column_to_input(
                         merged,
                         spec.file_local_column_id,
@@ -2249,6 +2765,9 @@ pub fn execute_compact(
                 bopts.encryption = enc_opt;
                 bopts.sync_file = false;
                 bopts.pytree_spec = plan.pytree_spec.clone();
+                if !base_blob_merger.is_empty() {
+                    bopts.blob_ref_tables = Some(base_blob_merger.tables);
+                }
 
                 let b_written = write_chunk_to_vec(out_n, base_inputs, &bopts)?;
                 let mut bytes_written = b_written.bytes.len() as u64;
@@ -2273,7 +2792,7 @@ pub fn execute_compact(
                                     spec.name
                                 ))
                             })?;
-                            let merged = concat_decoded_columns(&parts)?;
+                            let merged = concat_decoded_columns(parts)?;
                             s_inputs.push(decoded_column_to_input(
                                 merged,
                                 spec.file_local_column_id,
@@ -2291,6 +2810,11 @@ pub fn execute_compact(
                         sopts.file_kind = FILE_KIND_SIDECAR_CHUNK;
                         sopts.encryption = enc_opt;
                         sopts.sync_file = false;
+                        if let Some(m) = sc_blob_mergers.remove(&sl.layer_id) {
+                            if !m.is_empty() {
+                                sopts.blob_ref_tables = Some(m.tables);
+                            }
+                        }
                         sopts.sidecar_provenance = Some(SidecarProvenance {
                             base_chunk_uuid: new_base_uuid,
                             base_snapshot_hash: snap_hash16,
@@ -2314,8 +2838,14 @@ pub fn execute_compact(
                     if rows.is_empty() {
                         view_outs.insert(pv.view_name.clone(), None);
                     } else {
-                        let weights = if pv.has_weights {
-                            Some(out_view_weights.remove(&pv.view_name).unwrap_or_default())
+                        let weights = if pv.has_weights
+                            && *out_view_saw_weights.get(&pv.view_name).unwrap_or(&false)
+                        {
+                            let mut wv = out_view_weights.remove(&pv.view_name).unwrap_or_default();
+                            if wv.len() < rows.len() {
+                                wv.resize(rows.len(), 1.0f32);
+                            }
+                            Some(wv)
                         } else {
                             None
                         };

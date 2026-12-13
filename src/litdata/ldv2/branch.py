@@ -37,6 +37,7 @@ from litdata.ldv2.types import (
     COL_SCHEMA_FLAG_HAS_DEFAULT,
     COL_SCHEMA_FLAG_NULLABLE,
     COL_SCHEMA_FLAG_TOMBSTONED,
+    FLAG_SPARSE_PATCH,
     LDSV_WEIGHTS_F32,
     LDSV_WEIGHTS_UNIFORM_F32,
     SAFE_WIDENINGS,
@@ -113,6 +114,11 @@ class Transaction:
         codecs: dict[str, tuple[int, int]] | None = None,
         strategy: str | None = None,
     ) -> Transaction:
+        if on is not None and where is not None:
+            raise ValueError("Cannot specify both `on=` and `where=` in transaction.update()")
+        eff_strategy = strategy or self._strategy
+        if eff_strategy not in ("auto", "overlay", "rewrite"):
+            raise ValueError(f"Unknown update strategy {eff_strategy!r}; expected 'auto', 'overlay', or 'rewrite'")
         self._has_data_ops = True
         self._ops.append(
             (
@@ -123,7 +129,7 @@ class Transaction:
                     "on": on,
                     "input_columns": input_columns,
                     "codecs": codecs,
-                    "strategy": strategy or self._strategy,
+                    "strategy": eff_strategy,
                 },
             )
         )
@@ -140,6 +146,16 @@ class Transaction:
         codecs: dict[str, tuple[int, int]] | None = None,
         strategy: str | None = None,
     ) -> Transaction:
+        modes = sum(x is not None for x in (indices, where, on))
+        if modes != 1:
+            raise ValueError("transaction.delete() requires exactly one of `indices=`, `where=`, or `on=`")
+        if on is not None and keys is None:
+            raise ValueError("transaction.delete(on=...) requires `keys=...`")
+        if on is None and keys is not None:
+            raise ValueError("transaction.delete(keys=...) requires `on=...`")
+        eff_strategy = strategy or self._strategy
+        if eff_strategy not in ("auto", "dv", "rewrite"):
+            raise ValueError(f"Unknown delete strategy {eff_strategy!r}; expected 'auto', 'dv', or 'rewrite'")
         self._has_data_ops = True
         self._ops.append(
             (
@@ -151,7 +167,7 @@ class Transaction:
                     "keys": list(keys) if keys is not None else None,
                     "input_columns": input_columns,
                     "codecs": codecs,
-                    "strategy": strategy or self._strategy,
+                    "strategy": eff_strategy,
                 },
             )
         )
@@ -228,6 +244,124 @@ class Transaction:
             strategy=self._strategy,
             max_workers=self._max_workers,
         )
+
+
+def _apply_metadata_op_to_root(
+    new_root: dict[str, Any],
+    op_kind: str,
+    arg: Any,
+    orig_name_by_uuid: dict[str, str],
+    cast_updates: list[tuple[str, str, str, int]],
+) -> bool:
+    """Applies a single metadata op (`rename`, `drop`, `cast`) directly to `new_root`.
+
+    Shared by both `Branch._apply_metadata_ops` and mixed data+metadata `Transaction`s so
+    simultaneous rename swaps, tensor `elem_dtype_id` casts, missing-column checks, and
+    `pytree_spec_json` torch dtype updates behave identically everywhere.
+    """
+    cols = new_root["schema"]["columns"]
+    changed = False
+    if op_kind == "rename":
+        active_names = {c["name"] for c in cols if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0}
+        if len(set(arg.values())) != len(arg):
+            raise SchemaEvolutionError(f"Duplicate rename target column names in {arg!r}")
+        remaining_active = active_names - set(arg.keys())
+        for old_n, new_n in arg.items():
+            if old_n not in active_names:
+                raise SchemaEvolutionError(f"Cannot rename missing column {old_n!r}")
+            if new_n in remaining_active:
+                raise SchemaEvolutionError(f"Rename target {new_n!r} already exists")
+        for c in cols:
+            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] in arg and c["name"] != arg[c["name"]]:
+                c["name"] = arg[c["name"]]
+                changed = True
+    elif op_kind == "drop":
+        for target in arg:
+            found = False
+            for c in cols:
+                if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == target:
+                    c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
+                    found = True
+                    changed = True
+                    break
+            if not found:
+                raise SchemaEvolutionError(f"Cannot drop missing column {target!r}")
+    elif op_kind == "cast":
+        for col_name, target_spec in arg.items():
+            if isinstance(target_spec, str):
+                key = target_spec.lower()
+                if key not in TYPE_NAME_TO_ID:
+                    raise SchemaEvolutionError(f"Unknown target type {target_spec!r} for column {col_name!r}")
+                target_tid = TYPE_NAME_TO_ID[key]
+            else:
+                target_tid = int(target_spec)
+            found = False
+            for c in cols:
+                if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == col_name:
+                    found = True
+                    cur_tid = int(c["logical_type_id"])
+                    if cur_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR):
+                        cur_ed = int(c["elem_dtype_id"])
+                        if target_tid != cur_ed and target_tid not in SAFE_WIDENINGS.get(cur_ed, set()):
+                            raise SchemaEvolutionError(
+                                f"Unsafe/narrowing cast on tensor column {col_name!r}: {cur_ed} -> {target_tid}"
+                            )
+                        if cur_ed != target_tid:
+                            c["elem_dtype_id"] = target_tid
+                            changed = True
+                    else:
+                        if target_tid != cur_tid and target_tid not in SAFE_WIDENINGS.get(cur_tid, set()):
+                            raise SchemaEvolutionError(
+                                f"Unsafe/narrowing cast on column {col_name!r}: {cur_tid} -> {target_tid}"
+                            )
+                        if cur_tid != target_tid:
+                            c["logical_type_id"] = target_tid
+                            changed = True
+                    cu_hex = _uuid_list_to_hex(c["column_uuid"]) if "column_uuid" in c else ""
+                    orig_cname = orig_name_by_uuid.get(cu_hex, col_name)
+                    cast_updates.append((col_name, orig_cname, cu_hex, target_tid))
+                    break
+            if not found:
+                raise SchemaEvolutionError(f"Cannot cast missing column {col_name!r}")
+    return changed
+
+
+def _apply_pytree_cast_updates(
+    new_root: dict[str, Any],
+    cast_updates: list[tuple[str, str, str, int]],
+    orig_active_names: set[str],
+) -> None:
+    pt_raw = new_root["schema"].get("pytree_spec_json", "") or ""
+    if not (cast_updates and pt_raw and pt_raw != "{}"):
+        return
+    pt_doc = json.loads(pt_raw)
+    if not isinstance(pt_doc, dict):
+        return
+    pt_changed = False
+    col_codecs = pt_doc.get("col_codecs")
+    col_codecs_by_uuid = pt_doc.get("col_codecs_by_uuid")
+    for cname, orig_cname, cu_hex, new_tid in cast_updates:
+        torch_dt = TYPE_ID_TO_TORCH_DTYPE.get(new_tid)
+        if torch_dt is None:
+            continue
+        if isinstance(col_codecs_by_uuid, dict) and cu_hex and cu_hex in col_codecs_by_uuid:
+            c_ent = col_codecs_by_uuid[cu_hex]
+            if isinstance(c_ent, dict) and c_ent.get("kind") == "torch" and c_ent.get("dtype") != torch_dt:
+                col_codecs_by_uuid[cu_hex] = {**c_ent, "dtype": torch_dt}
+                pt_changed = True
+        if isinstance(col_codecs, dict):
+            if orig_cname in col_codecs:
+                c_ent = col_codecs[orig_cname]
+                if isinstance(c_ent, dict) and c_ent.get("kind") == "torch" and c_ent.get("dtype") != torch_dt:
+                    col_codecs[orig_cname] = {**c_ent, "dtype": torch_dt}
+                    pt_changed = True
+            elif cname != orig_cname and cname in col_codecs and cname not in orig_active_names:
+                c_ent = col_codecs[cname]
+                if isinstance(c_ent, dict) and c_ent.get("kind") == "torch" and c_ent.get("dtype") != torch_dt:
+                    col_codecs[cname] = {**c_ent, "dtype": torch_dt}
+                    pt_changed = True
+    if pt_changed:
+        new_root["schema"]["pytree_spec_json"] = json.dumps(pt_doc, separators=(",", ":"), sort_keys=True)
 
 
 def _base_column_layout(
@@ -387,109 +521,9 @@ class Branch:
             cast_updates: list[tuple[str, str, str, int]] = []
 
             for op_kind, arg in ops:
-                if op_kind == "rename":
-                    active_names = {c["name"] for c in cols if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0}
-                    if len(set(arg.values())) != len(arg):
-                        raise SchemaEvolutionError(f"Duplicate rename target column names in {arg!r}")
-                    remaining_active = active_names - set(arg.keys())
-                    for old_n, new_n in arg.items():
-                        if old_n not in active_names:
-                            raise SchemaEvolutionError(f"Cannot rename missing column {old_n!r}")
-                        if new_n in remaining_active:
-                            raise SchemaEvolutionError(f"Rename target {new_n!r} already exists")
-                    for c in cols:
-                        if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] in arg:
-                            c["name"] = arg[c["name"]]
-                elif op_kind == "drop":
-                    for target in arg:
-                        found = False
-                        for c in cols:
-                            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == target:
-                                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_TOMBSTONED
-                                found = True
-                                break
-                        if not found:
-                            raise SchemaEvolutionError(f"Cannot drop missing column {target!r}")
-                elif op_kind == "cast":
-                    for col_name, target_spec in arg.items():
-                        if isinstance(target_spec, str):
-                            key = target_spec.lower()
-                            if key not in TYPE_NAME_TO_ID:
-                                raise SchemaEvolutionError(
-                                    f"Unknown target type {target_spec!r} for column {col_name!r}"
-                                )
-                            target_tid = TYPE_NAME_TO_ID[key]
-                        else:
-                            target_tid = int(target_spec)
-                        found = False
-                        for c in cols:
-                            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] == col_name:
-                                found = True
-                                cur_tid = int(c["logical_type_id"])
-                                if cur_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR):
-                                    cur_ed = int(c["elem_dtype_id"])
-                                    if target_tid != cur_ed and target_tid not in SAFE_WIDENINGS.get(cur_ed, set()):
-                                        raise SchemaEvolutionError(
-                                            f"Unsafe/narrowing cast on tensor column {col_name!r}: "
-                                            f"{cur_ed} -> {target_tid}"
-                                        )
-                                    c["elem_dtype_id"] = target_tid
-                                else:
-                                    if target_tid != cur_tid and target_tid not in SAFE_WIDENINGS.get(cur_tid, set()):
-                                        raise SchemaEvolutionError(
-                                            f"Unsafe/narrowing cast on column {col_name!r}: {cur_tid} -> {target_tid}"
-                                        )
-                                    c["logical_type_id"] = target_tid
-                                cu_hex = _uuid_list_to_hex(c["column_uuid"]) if "column_uuid" in c else ""
-                                orig_cname = orig_name_by_uuid.get(cu_hex, col_name)
-                                cast_updates.append((col_name, orig_cname, cu_hex, target_tid))
-                                break
-                        if not found:
-                            raise SchemaEvolutionError(f"Cannot cast missing column {col_name!r}")
+                _apply_metadata_op_to_root(new_root, op_kind, arg, orig_name_by_uuid, cast_updates)
 
-            pt_raw = new_root["schema"].get("pytree_spec_json", "") or ""
-            if cast_updates and pt_raw and pt_raw != "{}":
-                pt_doc = json.loads(pt_raw)
-                if isinstance(pt_doc, dict):
-                    pt_changed = False
-                    col_codecs = pt_doc.get("col_codecs")
-                    col_codecs_by_uuid = pt_doc.get("col_codecs_by_uuid")
-                    for cname, orig_cname, cu_hex, new_tid in cast_updates:
-                        torch_dt = TYPE_ID_TO_TORCH_DTYPE.get(new_tid)
-                        if torch_dt is None:
-                            continue
-                        if isinstance(col_codecs_by_uuid, dict) and cu_hex and cu_hex in col_codecs_by_uuid:
-                            c_ent = col_codecs_by_uuid[cu_hex]
-                            if (
-                                isinstance(c_ent, dict)
-                                and c_ent.get("kind") == "torch"
-                                and c_ent.get("dtype") != torch_dt
-                            ):
-                                col_codecs_by_uuid[cu_hex] = {**c_ent, "dtype": torch_dt}
-                                pt_changed = True
-                        if isinstance(col_codecs, dict):
-                            if orig_cname in col_codecs:
-                                c_ent = col_codecs[orig_cname]
-                                if (
-                                    isinstance(c_ent, dict)
-                                    and c_ent.get("kind") == "torch"
-                                    and c_ent.get("dtype") != torch_dt
-                                ):
-                                    col_codecs[orig_cname] = {**c_ent, "dtype": torch_dt}
-                                    pt_changed = True
-                            elif cname != orig_cname and cname in col_codecs and cname not in orig_active_names:
-                                c_ent = col_codecs[cname]
-                                if (
-                                    isinstance(c_ent, dict)
-                                    and c_ent.get("kind") == "torch"
-                                    and c_ent.get("dtype") != torch_dt
-                                ):
-                                    col_codecs[cname] = {**c_ent, "dtype": torch_dt}
-                                    pt_changed = True
-                    if pt_changed:
-                        new_root["schema"]["pytree_spec_json"] = json.dumps(
-                            pt_doc, separators=(",", ":"), sort_keys=True
-                        )
+            _apply_pytree_cast_updates(new_root, cast_updates, orig_active_names)
 
             return self._repo._commit_new_snapshot(
                 branch_name=self.name,
@@ -1017,12 +1051,22 @@ class Branch:
                 existing_slots_by_page = [[None] * len(all_page_entries[p_idx]) for p_idx in range(num_pages)]
 
             # Build flat task list of (p_idx, slot_idx, ent)
+            has_dels = base_snap._has_active_deletions()
+            del_rows_by_page: dict[int, dict[str, set[int]]] = {}
+            if has_dels:
+                for p_idx, entries in enumerate(all_page_entries):
+                    base_rows_map = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
+                    del_rows_by_page[p_idx] = base_snap._load_deletion_page(p_idx, base_rows_map)
+
             tasks: list[tuple[int, int, dict[str, Any]]] = []
             g_idx = 0
             for p_idx, entries in enumerate(all_page_entries):
                 for slot_idx, ent in enumerate(entries):
-                    if int(ent["num_rows"]) > 0 and (target_chunks is None or g_idx in target_chunks):
-                        tasks.append((p_idx, slot_idx, ent))
+                    nrows_ent = int(ent["num_rows"])
+                    if nrows_ent > 0 and (target_chunks is None or g_idx in target_chunks):
+                        del_set = del_rows_by_page.get(p_idx, {}).get(str(ent["chunk_uuid_hex"]))
+                        if not del_set or len(del_set) < nrows_ent:
+                            tasks.append((p_idx, slot_idx, ent))
                     g_idx += 1
 
             if not tasks:
@@ -1034,19 +1078,43 @@ class Branch:
                 nonlocal new_col_schemas, sidecar_col_ids
                 p_idx, slot_idx, ent = task
                 nrows = int(ent["num_rows"])
+                del_set = del_rows_by_page.get(p_idx, {}).get(str(ent["chunk_uuid_hex"]))
+                surviving_rows = [r for r in range(nrows) if r not in del_set] if del_set else None
                 local_sc_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
                 in_cols = base_snap._read_chunk_columns(
-                    p_idx, slot_idx, ent, input_columns, sidecar_page_cache=local_sc_cache
+                    p_idx,
+                    slot_idx,
+                    ent,
+                    input_columns,
+                    local_row_indices=surviving_rows,
+                    sidecar_page_cache=local_sc_cache,
                 )
+                n_live = len(surviving_rows) if surviving_rows is not None else nrows
                 fn = _get_callable()
                 acc_parts: dict[str, list[Any]] = {}
-                for b_start in range(0, nrows, max(1, batch_size)):
-                    b_end = min(nrows, b_start + max(1, batch_size))
+                for b_start in range(0, n_live, max(1, batch_size)):
+                    b_end = min(n_live, b_start + max(1, batch_size))
                     sub_batch = {k: v[b_start:b_end] for k, v in in_cols.items()}
                     res_batch = fn(sub_batch)
                     for out_k, out_v in res_batch.items():
                         acc_parts.setdefault(out_k, []).append(out_v)
                 acc_out = _merge_batches(acc_parts)
+                # Re-expand to physical chunk length `nrows` when DV tombstones exist (deleted slots are never read).
+                if surviving_rows is not None:
+                    expanded_out: dict[str, Any] = {}
+                    for out_k, out_v in acc_out.items():
+                        if isinstance(out_v, np.ndarray):
+                            full_arr = np.empty((nrows, *out_v.shape[1:]), dtype=out_v.dtype)
+                            full_arr[:] = out_v[0]
+                            full_arr[surviving_rows] = out_v
+                            expanded_out[out_k] = full_arr
+                        else:
+                            fill_v = out_v[0]
+                            full_list = [fill_v] * nrows
+                            for pos, phys_r in enumerate(surviving_rows):
+                                full_list[phys_r] = out_v[pos]
+                            expanded_out[out_k] = full_list
+                    acc_out = expanded_out
 
                 with schema_lock:
                     if sidecar_col_ids is None:
@@ -1448,10 +1516,13 @@ class Branch:
                     view_page_weight_prefix.append(view_page_weight_prefix[-1])
                     continue
                 entries = base_snap._load_base_page(p_idx)
+                base_rows_map = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
                 parent_v_chunks: dict[str, dict[str, Any]] | None = None
                 if parent_v_entry is not None:
-                    base_rows_map = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
                     parent_v_chunks = base_snap._load_view_page(parent_v_entry, p_idx, base_rows_map)
+                del_rows_by_chunk: dict[str, set[int]] = (
+                    base_snap._load_deletion_page(p_idx, base_rows_map) if base_snap._has_active_deletions() else {}
+                )
                 sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
                 surviving_chunks: list[dict[str, Any]] = []
                 page_selected = 0
@@ -1460,6 +1531,9 @@ class Branch:
                 for slot_idx, ent in enumerate(entries):
                     nrows = int(ent["num_rows"])
                     if nrows == 0:
+                        continue
+                    del_rows_set = del_rows_by_chunk.get(ent["chunk_uuid_hex"])
+                    if del_rows_set is not None and len(del_rows_set) >= nrows:
                         continue
                     parent_rows_set: set[int] | None = None
                     if parent_v_chunks is not None:
@@ -1485,6 +1559,10 @@ class Branch:
                             slots = sidecar_cache[ck]
                             slot = slots[slot_idx] if slot_idx < len(slots) else None
                             if slot is not None:
+                                # Sparse row patches only bound patched rows, NOT unpatched base rows!
+                                # Never populate zm_by_name from a sparse patch (avoids false pruning).
+                                if (int(slot.get("file_flags", 0)) & FLAG_SPARSE_PATCH) != 0:
+                                    continue
                                 s_map = sidecar_flid_to_name.get(lid, {})
                                 for zm in slot.get("zone_maps", []):
                                     sname = s_map.get(int(zm["column_id"]))
@@ -1526,6 +1604,8 @@ class Branch:
                             f"create_view `where` mask must be 1-D with length {nrows}, got shape {mask.shape}"
                         )
                     surv_idx = np.flatnonzero(mask).astype(np.uint32).tolist()
+                    if del_rows_set:
+                        surv_idx = [r for r in surv_idx if r not in del_rows_set]
                     if parent_rows_set is not None:
                         surv_idx = [r for r in surv_idx if r in parent_rows_set]
                     if not surv_idx:
@@ -1649,6 +1729,10 @@ class Branch:
                     cur_snap = self._repo.snapshot(cur_ref_doc["snapshot_id"])
                     if not self._is_append_only_descendant(base_snap, cur_snap):
                         raise ConcurrentCommitConflictError("Branch rewritten; cannot rebase create_view")
+                    if cur_snap._root.get("deletion_vector") != base_snap._root.get("deletion_vector"):
+                        raise ConcurrentCommitConflictError(
+                            "Deletion vector changed concurrently; cannot rebase create_view"
+                        )
                     if not self._referenced_columns_unchanged(base_snap, cur_snap, req_col_list):
                         raise ConcurrentCommitConflictError(
                             "Referenced columns changed concurrently; cannot rebase create_view"

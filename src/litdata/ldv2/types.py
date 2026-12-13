@@ -638,26 +638,89 @@ class IsInExpr(ColumnExpr):
     ) -> bool:
         if negated:
             return False
-        non_null = [v for v in self.values if v is not None]
-        if not non_null:
-            return True
         if not isinstance(self.inner, ColRef):
             return False
         zm = zone_maps_by_col_name.get(self.inner.name)
         if zm is None:
             return False
-        if len(non_null) > 4096:
-            # Fast O(N) range-bound ZoneMap check: if chunk [min, max] lies strictly outside
-            # [min(non_null), max(non_null)], guaranteed 0 matches!
-            if all(isinstance(v, (bool, int, float, np.number, np.bool_)) for v in non_null):
-                lo = min(non_null)
-                hi = max(non_null)
-                if BinaryExpr(">=", self.inner, LiteralExpr(lo)).zone_map_can_prune(
-                    zone_maps_by_col_name, rust_prune_fn, False
-                ) or BinaryExpr("<=", self.inner, LiteralExpr(hi)).zone_map_can_prune(
-                    zone_maps_by_col_name, rust_prune_fn, False
+        # Memoize parsed non-null bounds & sorted values per IsInExpr instance (eliminates
+        # O(|chunks| * |values|) = 900k+ PyO3 calls on large upsert/delete batches!).
+        cache = self.__dict__.get("_zm_cache")
+        if cache is None:
+            non_null = [v for v in self.values if v is not None]
+            is_numeric = bool(non_null) and all(
+                isinstance(v, (bool, int, float, np.number, np.bool_)) for v in non_null
+            )
+            num_sorted: list[Any] | None = None
+            lo: Any = None
+            hi: Any = None
+            if is_numeric:
+                try:
+                    num_sorted = sorted(set(non_null))
+                    lo = num_sorted[0]
+                    hi = num_sorted[-1]
+                except TypeError:
+                    is_numeric = False
+                    num_sorted = None
+            cache = (non_null, is_numeric, lo, hi, num_sorted)
+            object.__setattr__(self, "_zm_cache", cache)
+        non_null, is_numeric, lo, hi, num_sorted = cache
+        if not non_null:
+            return True
+        if is_numeric and num_sorted is not None:
+            # 1. O(1) range-bound check: if chunk max < lo or chunk min > hi -> guaranteed 0 matches!
+            if BinaryExpr(">=", self.inner, LiteralExpr(lo)).zone_map_can_prune(
+                zone_maps_by_col_name, rust_prune_fn, False
+            ) or BinaryExpr("<=", self.inner, LiteralExpr(hi)).zone_map_can_prune(
+                zone_maps_by_col_name, rust_prune_fn, False
+            ):
+                return True
+            # 2. For small sets (<= 64), exact per-value check catches interior gaps cheaply.
+            if len(num_sorted) <= 64:
+                return all(
+                    BinaryExpr("==", self.inner, LiteralExpr(v)).zone_map_can_prune(
+                        zone_maps_by_col_name, rust_prune_fn, False
+                    )
+                    for v in num_sorted
+                )
+            # 3. For larger sorted numeric sets, O(log K) binary search using decoded chunk [min, max]!
+            # Check via bisect if the chunk's [min, max] falls strictly inside a gap between consecutive keys.
+            import bisect
+
+            c_tid = int(zm.get("logical_type_id", 0))
+            min_b = bytes(zm.get("min_bytes", ()))
+            max_b = bytes(zm.get("max_bytes", ()))
+            if min_b and max_b and (int(zm.get("flags", 0)) & 2) == 0:
+                c_min = _decode_zone_scalar(c_tid, min_b)
+                c_max = _decode_zone_scalar(c_tid, max_b)
+                if (
+                    c_min is not None
+                    and c_max is not None
+                    and not (
+                        (isinstance(c_min, float) and np.isnan(c_min)) or (isinstance(c_max, float) and np.isnan(c_max))
+                    )
                 ):
-                    return True
+                    # First key >= c_min; if it is strictly > c_max (and also checked via rust_prune_fn
+                    # for exact float32/f16/bf16 rounding safety), the entire chunk lies in a gap!
+                    idx = bisect.bisect_left(num_sorted, c_min)
+                    if idx >= len(num_sorted):
+                        return BinaryExpr(">=", self.inner, LiteralExpr(num_sorted[-1])).zone_map_can_prune(
+                            zone_maps_by_col_name, rust_prune_fn, False
+                        )
+                    cand_hi = num_sorted[idx]
+                    if cand_hi > c_max:
+                        hi_pruned = BinaryExpr(">=", self.inner, LiteralExpr(cand_hi)).zone_map_can_prune(
+                            zone_maps_by_col_name, rust_prune_fn, False
+                        )
+                        if hi_pruned and (
+                            idx == 0
+                            or BinaryExpr("<=", self.inner, LiteralExpr(num_sorted[idx - 1])).zone_map_can_prune(
+                                zone_maps_by_col_name, rust_prune_fn, False
+                            )
+                        ):
+                            return True
+            return False
+        if len(non_null) > 64:
             return False
         return all(
             BinaryExpr("==", self.inner, LiteralExpr(v)).zone_map_can_prune(zone_maps_by_col_name, rust_prune_fn, False)
@@ -700,6 +763,37 @@ class NullCheckExpr(ColumnExpr):
         if want_null:
             return (flags & 1) == 0  # HAS_NULLS == 0 -> guaranteed no nulls
         return (flags & 2) != 0  # ALL_NULL != 0 -> guaranteed no non-nulls
+
+
+def _decode_zone_scalar(logical_type_id: int, raw: bytes) -> int | float | None:
+    """Decodes 8-byte little-endian ZoneMap min/max slot into a Python scalar for O(log K) bisect."""
+    import struct
+
+    if len(raw) < 8:
+        return None
+    if logical_type_id == TYPE_BOOL:
+        return int(raw[0] != 0)
+    if logical_type_id == TYPE_I8:
+        return struct.unpack_from("<b", raw, 0)[0]
+    if logical_type_id == TYPE_I16:
+        return struct.unpack_from("<h", raw, 0)[0]
+    if logical_type_id == TYPE_I32:
+        return struct.unpack_from("<i", raw, 0)[0]
+    if logical_type_id in (TYPE_I64, TYPE_TIMESTAMP_US, TYPE_TIMESTAMP_NS):
+        return struct.unpack_from("<q", raw, 0)[0]
+    if logical_type_id == TYPE_U8:
+        return raw[0]
+    if logical_type_id == TYPE_U16:
+        return struct.unpack_from("<H", raw, 0)[0]
+    if logical_type_id == TYPE_U32:
+        return struct.unpack_from("<I", raw, 0)[0]
+    if logical_type_id == TYPE_U64:
+        return struct.unpack_from("<Q", raw, 0)[0]
+    if logical_type_id == TYPE_F32:
+        return float(struct.unpack_from("<f", raw, 0)[0])
+    if logical_type_id == TYPE_F64:
+        return float(struct.unpack_from("<d", raw, 0)[0])
+    return None
 
 
 def _wrap_expr(v: Any) -> ColumnExpr:
@@ -764,15 +858,40 @@ _CMP_FLIP = {
 }
 
 
-def try_compile_pred_to_rust(expr: ColumnExpr) -> dict[str, Any] | None:
+_RUST_SCALAR_CMP_TYPES = frozenset(
+    {
+        TYPE_BOOL,
+        TYPE_I8,
+        TYPE_I16,
+        TYPE_I32,
+        TYPE_I64,
+        TYPE_U8,
+        TYPE_U16,
+        TYPE_U32,
+        TYPE_U64,
+        TYPE_F16,
+        TYPE_BF16,
+        TYPE_F32,
+        TYPE_F64,
+        TYPE_UTF8,
+        TYPE_BINARY,
+    }
+)
+_RUST_CMP_COLS_TYPES = _RUST_SCALAR_CMP_TYPES | {TYPE_FIXED_TENSOR}
+
+
+def try_compile_pred_to_rust(
+    expr: ColumnExpr,
+    active_cols: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     """Compiles a declarative `ColumnExpr` AST into Rust `CrudPred` JSON.
 
-    Returns ``None`` if `expr` contains arithmetic ops or non-scalar literals so callers can
-    seamlessly fall back to Python evaluation.
+    Returns ``None`` if `expr` contains arithmetic ops, non-scalar literals, or column types
+    unsupported by the Rust CRUD predicate evaluator so callers seamlessly fall back to Python.
     """
     if isinstance(expr, UnaryExpr):
         if expr.op == "~":
-            inner = try_compile_pred_to_rust(expr.inner)
+            inner = try_compile_pred_to_rust(expr.inner, active_cols)
             if inner is None:
                 return None
             return {"op": "Not", "inner": inner}
@@ -784,6 +903,10 @@ def try_compile_pred_to_rust(expr: ColumnExpr) -> dict[str, Any] | None:
     if isinstance(expr, IsInExpr):
         if not isinstance(expr.inner, ColRef):
             return None
+        if active_cols is not None:
+            cmeta = active_cols.get(expr.inner.name)
+            if cmeta is not None and int(cmeta["logical_type_id"]) not in _RUST_SCALAR_CMP_TYPES:
+                return None
         enc_vals: list[dict[str, Any]] = []
         for v in expr.values:
             if v is None:
@@ -795,29 +918,44 @@ def try_compile_pred_to_rust(expr: ColumnExpr) -> dict[str, Any] | None:
         return {"op": "IsIn", "col": expr.inner.name, "vals": enc_vals}
     if isinstance(expr, BinaryExpr):
         if expr.op == "&":
-            l_rust = try_compile_pred_to_rust(expr.left)
-            r_rust = try_compile_pred_to_rust(expr.right)
+            l_rust = try_compile_pred_to_rust(expr.left, active_cols)
+            r_rust = try_compile_pred_to_rust(expr.right, active_cols)
             if l_rust is None or r_rust is None:
                 return None
             return {"op": "And", "left": l_rust, "right": r_rust}
         if expr.op == "|":
-            l_rust = try_compile_pred_to_rust(expr.left)
-            r_rust = try_compile_pred_to_rust(expr.right)
+            l_rust = try_compile_pred_to_rust(expr.left, active_cols)
+            r_rust = try_compile_pred_to_rust(expr.right, active_cols)
             if l_rust is None or r_rust is None:
                 return None
             return {"op": "Or", "left": l_rust, "right": r_rust}
         if expr.op in _CMP_TO_RUST:
             if isinstance(expr.left, ColRef) and isinstance(expr.right, LiteralExpr):
+                if active_cols is not None:
+                    cmeta = active_cols.get(expr.left.name)
+                    if cmeta is not None and int(cmeta["logical_type_id"]) not in _RUST_SCALAR_CMP_TYPES:
+                        return None
                 ev = encode_scalar_for_rust(expr.right.value)
                 if ev is None:
                     return None
                 return {"op": "Cmp", "col": expr.left.name, "cmp": _CMP_TO_RUST[expr.op], "val": ev}
             if isinstance(expr.left, LiteralExpr) and isinstance(expr.right, ColRef):
+                if active_cols is not None:
+                    cmeta = active_cols.get(expr.right.name)
+                    if cmeta is not None and int(cmeta["logical_type_id"]) not in _RUST_SCALAR_CMP_TYPES:
+                        return None
                 ev = encode_scalar_for_rust(expr.left.value)
                 if ev is None:
                     return None
                 return {"op": "Cmp", "col": expr.right.name, "cmp": _CMP_TO_RUST[_CMP_FLIP[expr.op]], "val": ev}
             if isinstance(expr.left, ColRef) and isinstance(expr.right, ColRef):
+                if active_cols is not None:
+                    lm = active_cols.get(expr.left.name)
+                    rm = active_cols.get(expr.right.name)
+                    if lm is not None and int(lm["logical_type_id"]) not in _RUST_CMP_COLS_TYPES:
+                        return None
+                    if rm is not None and int(rm["logical_type_id"]) not in _RUST_CMP_COLS_TYPES:
+                        return None
                 return {"op": "CmpCols", "left": expr.left.name, "cmp": _CMP_TO_RUST[expr.op], "right": expr.right.name}
         return None
     if isinstance(expr, LiteralExpr) and isinstance(expr.value, (bool, np.bool_)):
