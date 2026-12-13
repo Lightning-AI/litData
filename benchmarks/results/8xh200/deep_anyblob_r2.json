@@ -4,7 +4,7 @@
   "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
   "cpu_count": 192,
   "anyblob_r2_deep": {
-    "prefix": "s3://lai-da0bfa2c-7ce606f9-litdata/tmp-bench-anyblob-c0c4411676",
+    "prefix": "s3://<r2-bucket>/bench-anyblob",
     "experiments": {
       "exp_a_split_64m": {
         "ldv2_single_64m_get": {

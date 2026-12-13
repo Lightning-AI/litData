@@ -1,7 +1,7 @@
 {
   "hardware": {
     "sku": "4xh200",
-    "hostname": "vm-1797113567689813594",
+    "hostname": "4xh200",
     "gpu_count": 4,
     "gpu_model": "NVIDIA H200",
     "vcpus": 96,

@@ -49,7 +49,7 @@ python benchmarks/suites/bench_r2_image_streaming.py --workers 32 --batch-size 2
 # 5. HuggingFace Hub v2 Throughput
 python benchmarks/suites/bench_hf_hub.py --out-json /tmp/bench-results/hf_hub_v2.json
 
-# 6. Regenerate All 16 Standalone SVG Charts (1 chart per .svg)
+# 6. Regenerate All 12 Standalone SVG Charts (1 chart per .svg)
 python benchmarks/charts/generate_svgs.py \
   --results-dir benchmarks/results/8xh200 \
   --sku-dir benchmarks/results \

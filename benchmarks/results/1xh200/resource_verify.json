@@ -1,7 +1,7 @@
 {
   "hardware": {
     "sku": "1xh200",
-    "hostname": "vm-1797113506599808981",
+    "hostname": "1xh200",
     "gpu_count": 1,
     "gpu_model": "NVIDIA H200",
     "vcpus": 24,

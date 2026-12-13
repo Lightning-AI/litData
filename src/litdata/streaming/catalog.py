@@ -341,13 +341,14 @@ def _write_catalog_atomic(catalog_path: str, payload: bytes) -> None:
                 os.replace(tmp_path, catalog_path)
             tmp_path = None
         except OSError:
-            if os.name == "nt":
+            if os.name == "nt" and tmp_path is not None:
+                src_tmp = tmp_path
                 for attempt in range(10):
                     if _has_valid_catalog_magic(catalog_path):
                         return
                     time.sleep(0.02 * (attempt + 1))
                     try:
-                        os.rename(tmp_path, catalog_path)
+                        os.rename(src_tmp, catalog_path)
                         tmp_path = None
                         return
                     except OSError:

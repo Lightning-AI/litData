@@ -28,7 +28,7 @@
       "n_rows": 200000,
       "chunk_size": 10000,
       "raw_mib": 61.8,
-      "endpoint": "https://8f5305a7e035f33b4737aeed1594f5ff.r2.cloudflarestorage.com",
+      "endpoint": "https://<r2-account>.r2.cloudflarestorage.com",
       "full_scan_cold": {
         "LDV2 (NodeCache cold)": {
           "mib_s": 33.7,

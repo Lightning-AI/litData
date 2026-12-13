@@ -3013,58 +3013,61 @@ Env overrides: `LITDATA_LOG_FILE`, `LITDATA_TRACE_LEVEL`, `LITDATA_TRACE_CATEGOR
 
 # Benchmarks
 
-Every chart below was measured on real **ext4 NVMe** and **live Cloudflare R2** (`s3://lai-da0bfa2c-7ce606f9-litdata/imagenet-1m/formats/`, `1,281,167` bit-identical real ImageNet-1K JPEGs = `136.83 GiB`, `2,320` shards) across four dedicated NVIDIA H200 hardware tiers (**`1×` / `2×` / `4×` / `8× H200`**) on Python 3.13 (GIL) and free-threaded Python 3.14t (`PYTHON_GIL=0`), with **zero manual tuning flags**.
+All benchmarks below were measured on real **ext4 NVMe** and **live Cloudflare R2** (`1,281,167` bit-identical ImageNet-1K JPEGs = `136.83 GiB`, `2,320` shards) across four NVIDIA H200 hardware tiers (**`1×` / `2×` / `4×` / `8× H200`**) on Python 3.13 and free-threaded Python 3.14t (`PYTHON_GIL=0`), out of the box with **zero manual tuning flags**.
 
-**For complete numerical tables, per-SKU raw JSON artifacts (`benchmarks/results/{1xh200,2xh200,4xh200,8xh200}/`), and one-command reproduction scripts** — see [**`benchmarks/RESULTS.md`**](benchmarks/RESULTS.md) and [**`benchmarks/README.md`**](benchmarks/README.md).
+For complete numerical tables, raw per-SKU JSON results (`benchmarks/results/{1xh200,2xh200,4xh200,8xh200}/`), and reproduction commands, see [**`benchmarks/RESULTS.md`**](benchmarks/RESULTS.md) and [**`benchmarks/README.md`**](benchmarks/README.md).
 
-### 1. What to expect on your GPU node — Zero-Flag AutoTuner (`1×` / `2×` / `4×` / `8× H200`)
+### 1. ML DataLoaders: LLM Tokens, Multimodal VLM &amp; Elastic Checkpointing
 
-Out of the box (no `LITDATA_*` env vars, no `image_col`, no custom collate — bare `StreamingDataLoader` + optimization-time `types.Jpeg`), LitData's cgroup- &amp; topology-aware AutoTuner scales smoothly from `1×H200` to `8×H200` multi-GPU DDP CUDA H2D while cutting OS threads up to **3.7×**, halving peak RSS, and accelerating Cold R2 throughput up to **+71% (`6.2×` on Py3.14t DDP)**:
+LitData v2 leads every dataloader category on both free-threaded Python 3.14t and standard Python 3.13 (`8×H200`):
 
-| Hardware SKU | Snapshot Cold R2 | Snapshot Warm NVMe | DDP H2D Py3.13 Cold R2 | DDP H2D Py3.13 Warm NVMe | DDP H2D Py3.14t Warm NVMe | NVMe Cold Scan (v2 vs Vortex / Parquet) |
+- **LLM token pretraining (`100k × uint16[2048]`):** **3,055k samp/s (`6.26 BTok/s`)** on Py3.14t and **1,197k samp/s** on Py3.13 (**1.6×** LitData v1, **6×** Lance native Rust, **10×** WebDataset &amp; HF Datasets, **48×** Zephon 0.3 best, **1,975×** Zephon Parquet).
+- **Multimodal VLM JPEGs (`20k × 256²` + captions):** **647k samp/s (`26.2 GiB/s`)** on Py3.14t and **139k samp/s** on Py3.13 (**#1** vs Lance Rust, HF Datasets, Zephon, Grain, WebDataset &amp; MDS).
+- **Mid-epoch elastic checkpoint resume:** **1.46 ms / 660 B** exact sample-level resume (**2.8×** LitData v1, **40×–87×** faster than MDS &amp; Grain, **205×–2,752×** faster than Zephon).
+
+![LLM Token Pretraining DataLoaders](docs/source/_static/images/benchmarks/svg/01_llm_dataloaders.svg)
+
+![Multimodal VLM JPEG DataLoaders](docs/source/_static/images/benchmarks/svg/02_vlm_dataloaders.svg)
+
+![Elastic Checkpoint Resume Latency](docs/source/_static/images/benchmarks/svg/03_elastic_checkpoint_resume.svg)
+
+### 2. Cloud ImageNet-1K Streaming (`1.28M` real JPEGs = `136.83 GiB` on Cloudflare R2)
+
+Streaming the exact same 2,320-shard ImageNet-1K dataset from live Cloudflare R2 (`8×H200`):
+
+- **Raw JPEG streaming:** **7,537 img/s** Cold R2 on Py3.13 (**1.74×** Vortex, **2.25×** MosaicML MDS, **2.70×** WebDataset, **14.6×** Zephon) and **269,466 img/s (`29.5 GiB/s`, 4.8 s/epoch)** Warm NVMe on Py3.14t (**41,120 img/s** on Py3.13).
+- **Decoded `224×224` RGB vision training:** **6,707 img/s** Cold R2 and **20,812 img/s** (`61.6 s`/epoch) Warm NVMe with `FusedJPEGDecoder` (**1.41×** LitData v1, **8.4×** PIL).
+
+![ImageNet-1K Cloud Streaming on Live Cloudflare R2](docs/source/_static/images/benchmarks/svg/04_r2_imagenet1m_raw_streaming.svg)
+
+![ImageNet-1K Decoded 224x224 RGB Training on Live R2](docs/source/_static/images/benchmarks/svg/05_r2_imagenet1m_decoded224.svg)
+
+### 3. Storage Engine, Cloud Random Access &amp; H200 GPU Tensor Loading
+
+- **Cold real NVMe full scan (`500k` rows × `10` cols):** **1,674 MiB/s** (**#1 overall** across 14 engines; even **AES-256-GCM encrypted at 1,466 MiB/s** beats plaintext Polars, Vortex, Lance, and Parquet).
+- **Live Cloudflare R2 random access:** **615 ms** (`take(1)`) and **650 ms** (`take(10)`) via 1-RTT range reads — faster than Lance v2, Vortex 0.97, and Parquet.
+- **NVIDIA H200 GPU tensor loading (H2D):** **#1 across all 4 ML dtypes** (`fp32`, `uint16`, `bf16`, `fp8_e4m3`) — up to **6.36 GiB/s** on `4×H200` (**1.9×–3.7×** faster than Vortex, **1.5×–3.0×** faster than Safetensors, **1.8×–4.4×** faster than Lance, and **10×–24×** faster than Parquet).
+
+![Cold Real NVMe Full-Table Scan Leaderboard](docs/source/_static/images/benchmarks/svg/06_nvme_cold_scan.svg)
+
+![Live Cloudflare R2 Random Access Latency](docs/source/_static/images/benchmarks/svg/07_r2_random_access.svg)
+
+![NVIDIA H200 GPU Tensor Loading Host-to-Device Throughput](docs/source/_static/images/benchmarks/svg/08_h200_gpu_tensor_h2d.svg)
+
+### 4. Out-of-the-Box GPU Node Scaling (`1×` / `2×` / `4×` / `8× H200`)
+
+LitData auto-tunes worker pools, concurrency, and prefetch depth from Linux cgroup CPU/RAM limits and GPU topology with **zero manual flags** (bare `StreamingDataLoader` + `types.Jpeg`):
+
+| Hardware SKU | Snapshot Cold R2 | Snapshot Warm NVMe | DDP H2D Py3.13 Cold R2 | DDP H2D Py3.13 Warm NVMe | DDP H2D Py3.14t Warm NVMe | NVMe Cold Scan (`v2` vs Vortex / Parquet) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`1× H200`** (`24 vCPU · 108 GiB`) | **4,130 img/s** (`1.79 GiB` RSS) | **11,493 img/s** | **1,826 img/s** (`156` thr) | **3,419 img/s** (`148` thr) | **4,691 img/s** (`3.7 GiB` RSS) | **2,957** vs 1,672 / 945 MiB/s |
 | **`2× H200`** (`48 vCPU · 216 GiB`) | **4,679 img/s** (`2.06 GiB` RSS) | **14,678 img/s** | **3,286 img/s** (`292` thr) | **6,689 img/s** (`276` thr) | **8,441 img/s** (`6.3 GiB` RSS) | **5,408** vs 2,632 / 1,478 MiB/s |
 | **`4× H200`** (`96 vCPU · 433 GiB`) | **3,588 img/s** (`2.01 GiB` RSS) | **13,250 img/s** | **4,703 img/s** (`549` thr) | **8,647 img/s** (`516` thr) | **12,312 img/s** (`11.9 GiB` RSS) | **5,976** vs 2,204 / 1,178 MiB/s |
 | **`8× H200`** (`192 vCPU · 866 GiB`) | **3,435 img/s** (`2.91 GiB` RSS) | **12,144 img/s** | **6,537 img/s** (`1,027` thr) | **12,517 img/s** (`966` thr) | **23,383 img/s** (`22.3 GiB` RSS) | **1,674** vs 1,211 / 840 MiB/s (`500k` 17-col) |
 
-![LitData v2 Expected Performance by Hardware SKU (Zero Manual Flags)](docs/source/_static/images/benchmarks/svg/13_sku_h200_scaling.svg)
+![Out-of-the-Box GPU Node Scaling from 1x to 8x H200](docs/source/_static/images/benchmarks/svg/09_gpu_node_scaling.svg)
 
-![LitData v2 Zero-Flag AutoTuner Impact (Before to After)](docs/source/_static/images/benchmarks/svg/14_autotuner_before_after.svg)
-
-### 2. Full ImageNet-1K (`1.28M` real JPEGs = `136.83 GiB`) on Live Cloudflare R2
-
-*On the exact same 2,320-shard R2 bucket (`8×H200`), LitData streams **7,537–7,716 img/s Cold R2** (**1.74×–1.78×** faster than Vortex 0.97, **2.2×–2.8×** faster than MosaicML MDS &amp; WebDataset, **15×** faster than Zephon 0.3), and reaches **269,466 img/s (`29.47 GiB/s`, 4.8 s/epoch)** on LitData v2 Py3.14t (**41,120 img/s** on Py3.13, beating LitData v1) Warm NVMe. With `FusedJPEGDecoder`, decoded `224×224` RGB training hits **6,707 img/s Cold R2** (**#1 overall**) and **20,812 img/s Warm** (`61.6 s`/epoch — **1.41× faster** than LitData v1 and **8.4× faster** than PIL).*
-
-![Full ImageNet-1K Live Cloudflare R2 Raw JPEG Streaming](docs/source/_static/images/benchmarks/svg/04_r2_imagenet1m_raw_streaming.svg)
-
-![Full ImageNet-1K Decoded 224x224 RGB Vision Training on Live R2](docs/source/_static/images/benchmarks/svg/05_r2_imagenet1m_decoded224.svg)
-
-### 3. 15-Engine Real NVMe Storage &amp; Live R2 AnyBlob Transport
-
-***#1 overall** on cold real ext4 NVMe full scan (**1,674 MiB/s**, even **AES-256-GCM encrypted at 1,466 MiB/s** beats plaintext Polars, Vortex, Lance, and Parquet), **10.8 GiB/s** hot scan, **611.9 MiB/s (`4.89 Gbps`)** live R2 `get_many`, and **1-RTT stripe-granular remote `take()`** cutting R2 egress **187×** (`50.3 MiB → 269 KiB`, **#1 fastest** on both `take(1)` and `take(10)` vs Lance, Vortex, and Parquet).*
-
-![Cold Real NVMe Full-Table Scan Leaderboard across 15 Engines](docs/source/_static/images/benchmarks/svg/01_nvme_cold_scan_leaderboard.svg)
-
-![Live Cloudflare R2 Random Access: LitData v2 vs Lance, Vortex and Parquet](docs/source/_static/images/benchmarks/svg/16_r2_storage_engines_vs_world.svg)
-
-![Live Cloudflare R2 AnyBlob Concurrency Scaling Before vs After](docs/source/_static/images/benchmarks/svg/06_r2_anyblob_concurrency_scaling.svg)
-
-![Live Cloudflare R2 1-RTT Stripe-Granular Sparse take() Latency and Egress](docs/source/_static/images/benchmarks/svg/07_r2_sparse_take_latency_egress.svg)
-
-### 4. LitData v2 vs the World: LLM &amp; VLM Loaders, Elastic Checkpointing &amp; H200 GPU H2D
-
-*LitData v2 sweeps every dataloader category on both free-threaded Python 3.14t and standard Python 3.13: **3,055k samp/s (`6.26 BTok/s`)** LLM pretraining on Py3.14t and **1,197k samp/s** on Py3.13 (**1.6×** LitData v1 peak, **6×** Lance native Rust, **10×** WebDataset &amp; HF Datasets, **48×** DatologyAI Zephon 0.3.0 best, **1,975×** Zephon Parquet); **647k samp/s (`26.2 GiB/s`)** VLM multimodal JPEGs on Py3.14t (**139k samp/s** on Py3.13, #1 vs Lance, HF, Zephon, Grain, WDS &amp; MDS); **1.46 ms / 660 B** exact mid-epoch elastic checkpoint resume (**40×–87×** faster than MDS &amp; Grain, **205×–2,752×** faster than Zephon); and up to **6.78 GiB/s** direct tensor H2D into NVIDIA H200 HBM3e.*
-
-![LLM Token Pretraining DataLoader Leaderboard: LitData v2 vs the World](docs/source/_static/images/benchmarks/svg/08_llm_loaders_incl_zephon.svg)
-
-![Multimodal VLM JPEG DataLoader Leaderboard: LitData v2 vs the World](docs/source/_static/images/benchmarks/svg/15_vlm_multimodal_loaders_vs_world.svg)
-
-![Mid-Epoch Elastic Checkpoint Resume Latency](docs/source/_static/images/benchmarks/svg/09_elastic_checkpoint_resume.svg)
-
-![Zero-Copy Tensor H2D Transfer to NVIDIA H200 GPU](docs/source/_static/images/benchmarks/svg/11_dlpack_h200_gpu_h2d.svg)
-
-> See [**`benchmarks/RESULTS.md`**](benchmarks/RESULTS.md) for all 16 standalone charts, full numerical tables (including Hugging Face Hub v2, 8-distribution Vortex codec arena, Remote S3 Range projection, Time to optimize, and bundled Rust serializers), per-SKU JSON results, and reproduction commands.
+> See [**`benchmarks/RESULTS.md`**](benchmarks/RESULTS.md) for all 12 standalone charts, full numerical tables (including warm NVMe scan, 8-distribution random `take(256)`, Hugging Face Hub streaming, remote S3 range projection, time to optimize, and bundled Rust serializers), raw JSON results, and reproduction commands.
 
 ---
 

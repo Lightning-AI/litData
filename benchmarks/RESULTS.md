@@ -190,27 +190,13 @@ All raw artifacts are checked in under [`benchmarks/results/`](results/) (`index
 | **`1× H200`** (`24 vCPU · 108 GiB`)  | **4,130 img/s** (`1.79 GiB` RSS) |   **11,493 img/s** |   **1,826 img/s** (`156` thr) |  **3,419 img/s** (`148` thr) | **3,315 img/s** (`3.9 GiB` RSS) |   **4,691 img/s** (`3.7 GiB` RSS) |                 **2,957** vs 1,672 / 1,219 / 945 MiB/s |                        **4.24** vs 1.52 / 1.13 / 0.36 GiB/s |        **2.54 ms** vs 73.1 / 109.7 / 691.8 ms |
 | **`2× H200`** (`48 vCPU · 216 GiB`)  | **4,679 img/s** (`2.06 GiB` RSS) |   **14,678 img/s** |   **3,286 img/s** (`292` thr) |  **6,689 img/s** (`276` thr) | **4,144 img/s** (`6.7 GiB` RSS) |   **8,441 img/s** (`6.3 GiB` RSS) |               **5,408** vs 2,632 / 1,852 / 1,478 MiB/s |                        **6.78** vs 2.30 / 1.79 / 0.68 GiB/s |         **1.50 ms** vs 67.8 / 93.3 / 214.1 ms |
 | **`4× H200`** (`96 vCPU · 433 GiB`)  | **3,588 img/s** (`2.01 GiB` RSS) |   **13,250 img/s** |   **4,703 img/s** (`549` thr) |  **8,647 img/s** (`516` thr) | **3,447 img/s** (`12.6 GiB` RSS) | **12,312 img/s** (`11.9 GiB` RSS) |               **5,976** vs 2,204 / 1,540 / 1,178 MiB/s |                        **5.54** vs 1.96 / 1.51 / 0.56 GiB/s |        **1.99 ms** vs 77.4 / 125.3 / 269.2 ms |
-| **`8× H200`** (`192 vCPU · 866 GiB`) | **3,435 img/s** (`2.91 GiB` RSS) |   **12,144 img/s** | **6,537 img/s** (`1,027` thr) | **12,517 img/s** (`966` thr) | **6,206 img/s** (`384` thr)     | **23,383 img/s** (`22.3 GiB` RSS) | **1,674** vs 1,211 / 1,062 / 840 MiB/s (`500k` 17-col) |             **2.45** (`bf16` 2.15) vs — / 1.69 / 0.34 GiB/s |        **1.46 ms** vs 59.0 / 127.5 / 299.6 ms |
-
-### AutoTuner Impact (Before → After, Zero Manual Flags)
-
-Measured against pre-tuning hardcoded defaults (`benchmarks/results/pre_tuning/sweep_{1,2,4}xh200.json` vs `benchmarks/results/{1,2,4}xh200/resource_verify.json`):
-
-| SKU & Workload                         |    Before (Hardcoded Defaults) |      After (Zero-Flag AutoTuner) | Impact                                 |
-| -------------------------------------- | -----------------------------: | -------------------------------: | -------------------------------------- |
-| `1× H200` Cold R2 Snapshot             |     2,709 img/s · 3.75 GiB RSS |   **4,130 img/s · 1.79 GiB RSS** | **+52% throughput · 2.1× less RAM**    |
-| `2× H200` Cold R2 Snapshot             |     2,743 img/s · 3.47 GiB RSS |   **4,679 img/s · 2.06 GiB RSS** | **+71% throughput · 1.7× less RAM**    |
-| `4× H200` Cold R2 Snapshot             |     2,765 img/s · 3.41 GiB RSS |   **3,588 img/s · 2.01 GiB RSS** | **+30% throughput · 1.7× less RAM**    |
-| `1× H200` DDP Py3.13 Warm NVMe (`w=8`) |   2,925 img/s · 432 OS threads | **3,419 img/s · 148 OS threads** | **+17% speed · 2.9× fewer OS threads** |
-| `2× H200` DDP Py3.13 Warm NVMe (`w=8`) |   6,099 img/s · 972 OS threads | **6,689 img/s · 276 OS threads** | **+10% speed · 3.5× fewer OS threads** |
-| `4× H200` DDP Py3.13 Warm NVMe (`w=8`) | 7,761 img/s · 1,908 OS threads | **8,647 img/s · 516 OS threads** | **+11% speed · 3.7× fewer OS threads** |
-| `2× H200` DDP Py3.14t Cold R2 (`w=8`)  |                      664 img/s |                  **4,144 img/s** | **6.2× faster Cold R2 DDP on Py3.14t** |
+| **`8× H200`** (`192 vCPU · 866 GiB`) | **3,435 img/s** (`2.91 GiB` RSS) |   **12,144 img/s** | **6,537 img/s** (`1,027` thr) | **12,517 img/s** (`966` thr) | **6,206 img/s** (`384` thr)     | **23,383 img/s** (`22.3 GiB` RSS) | **1,674** vs 1,211 / 1,062 / 840 MiB/s (`500k` 17-col) |                                                          — |        **1.46 ms** vs 59.0 / 127.5 / 299.6 ms |
 
 ______________________________________________________________________
 
 ## 10. Full ImageNet-1K (`1.28M` real JPEGs = `136.83 GiB`) Live Cloudflare R2 Leaderboard
 
-All formats staged bit-identically (`1,281,167` JPEGs, `2,320` shards) on the exact same Cloudflare R2 bucket (`s3://lai-da0bfa2c-7ce606f9-litdata/imagenet-1m/formats/`) and benchmarked on `8×H200` (`benchmarks/results/8xh200/r2_imagenet1m_full.json`):
+All formats staged bit-identically (`1,281,167` JPEGs, `2,320` shards) on the same Cloudflare R2 bucket and benchmarked on `8×H200` (`benchmarks/results/8xh200/r2_imagenet1m_full.json`):
 
 ### Part A: Raw JPEG Streaming (`w=32`, `bs=256`)
 
@@ -265,23 +251,24 @@ Measured on real ext4 NVMe (`/dev/vda1`) with `posix_fadvise(POSIX_FADV_DONTNEED
 
 ______________________________________________________________________
 
-## 12. Live Cloudflare R2 AnyBlob Concurrency & 1-RTT Sparse `take()`
+## 12. Live Cloudflare R2 Random Access &amp; Cloud Transport
 
-Measured against live Cloudflare R2 (`benchmarks/suites/bench_vortex_anyblob_deep.py` & `bench_litdata_vs_world.py --suites cloud`):
+Measured against live Cloudflare R2 (`benchmarks/suites/bench_vortex_anyblob_deep.py` &amp; `bench_litdata_vs_world.py --suites cloud`):
 
-| Benchmark (Live Cloudflare R2)        |                            Before |                                                     After | vs Competitors                                                                         |
-| ------------------------------------- | --------------------------------: | --------------------------------------------------------: | -------------------------------------------------------------------------------------- |
-| 50 MiB Emb `take(1)` (cold, 1-RTT)    |            477.0 ms / 50.3 MiB RX |            **236.5 ms / 268.7 KiB RX** (**-187× egress**) | **1.92× faster** than Vortex cold (`454.6 ms`), **3.6× less RX** (`976 KiB`)           |
-| 50 MiB Emb `take(10)` (cold, 1-RTT)   |            436.0 ms / 50.3 MiB RX |            **382.1 ms / 2.60 MiB RX** (**-18.9× egress**) | **1.51× faster** than Vortex (`575.4 ms`), **4.7× faster** than Parquet (`1,800.6 ms`) |
-| 16-Thread Concurrent `take(1)` QPS    |                       8.5 takes/s |                             **30.3 takes/s** (**+3.56×**) | —                                                                                      |
-| AnyBlob `get_many` (512 MiB, `c=64`)  | 305.1 MiB/s (peak 432.6 @ `c=32`) |   **611.9 MiB/s (`4.89 Gbps`)** (**+41% peak, -27% P99**) | Split 4 MiB range GETs + 400 ms TTFB hedging                                           |
-| Suite 4 Cold Full Scan (`200k` rows)  |                         8.6 MiB/s |                               **33.7 MiB/s** (**+3.92×**) | Beats Lance (`24.0`), matches Parquet (`33.6`) & Vortex (`37.4`)                       |
-| Suite 4 2-Col Proj `['id', 'score']`  |           3,916 ms / 13.89 MiB RX | **1,329.5 ms / 4.07 MiB RX** (**2.95× faster, -3.4× RX**) | —                                                                                      |
-| Suite 4 Sparse `take(1)` / `take(10)` |                      — / 1,474 ms |   **614.9 ms** (#1) / **649.7 ms** (#1, **2.27× faster**) | Beats Lance (`678 / 793 ms`), Vortex (`702 / 754 ms`), Parquet (`913 / 1,991 ms`)      |
+| Benchmark (Live Cloudflare R2)         |                                  LitData v2 | Competitors                                                                            |
+| -------------------------------------- | ------------------------------------------: | -------------------------------------------------------------------------------------- |
+| Suite 4 Sparse `take(1)` (cold, 1-RTT) |                   **614.9 ms** (`0.35 MiB`) | Lance v2 `678.0 ms` · Vortex 0.97 `702.2 ms` · Parquet `913.2 ms`                      |
+| Suite 4 Sparse `take(10)` (cold, 1-RTT)|                   **649.7 ms** (`3.14 MiB`) | Vortex 0.97 `754.4 ms` · Lance v2 `793.0 ms` · Parquet `1,991.4 ms`                    |
+| 50 MiB Emb `take(1)` (cold, 1-RTT)     |              **236.5 ms** (`268.7 KiB` RX)  | **1.92× faster** than Vortex cold (`454.6 ms`, `976 KiB` RX)                           |
+| 50 MiB Emb `take(10)` (cold, 1-RTT)    |              **382.1 ms** (`2.60 MiB` RX)   | **1.51× faster** than Vortex (`575.4 ms`), **4.7× faster** than Parquet (`1,800.6 ms`) |
+| 16-Thread Concurrent `take(1)` QPS     |                            **30.3 takes/s** | —                                                                                      |
+| AnyBlob `get_many` (512 MiB, `c=64`)   |             **611.9 MiB/s (`4.89 Gbps`)**   | Split 4 MiB range GETs + 400 ms TTFB hedging                                           |
+| Suite 4 Cold Full Scan (`200k` rows)   |                              **33.7 MiB/s** | Beats Lance (`24.0`), matches Parquet (`33.6`) &amp; Vortex (`37.4`)                       |
+| Suite 4 2-Col Proj `['id', 'score']`   |              **1,329.5 ms** (`4.07 MiB` RX) | —                                                                                      |
 
 ______________________________________________________________________
 
-## 13. ML DataLoaders Head-to-Head (incl. DatologyAI Zephon 0.3.0, Lance, HF, Grain, WDS & MDS)
+## 13. ML DataLoaders Head-to-Head (incl. DatologyAI Zephon 0.3.0, Lance, HF, Grain, WDS &amp; MDS)
 
 Identical workloads on `8×H200` baremetal (`100k × u16[2048]` LLM tokens, `20k × 256²` VLM JPEGs, mid-epoch elastic checkpointing; `benchmarks/results/8xh200/{suite3_loaders_py313,suite3_loaders_py314t,zephon,zephon_threads}.json`):
 
@@ -293,20 +280,29 @@ Identical workloads on `8×H200` baremetal (`100k × u16[2048]` LLM tokens, `20k
 
 ______________________________________________________________________
 
-## 14. NVIDIA H200 GPU DLPack H2D & Zero-Copy Strings (`to_arrow()`)
+## 14. NVIDIA H200 GPU Tensor H2D &amp; Zero-Copy Strings (`to_arrow()`)
 
-- **H200 GPU H2D (`benchmarks/suites/bench_litdata_vs_world.py --suites dlpack`):** LitData v2 DLPack delivers `2.45 GiB/s` (`fp32`), `2.35 GiB/s` (`u16`), `2.15 GiB/s` (`bf16`), and `2.09 GiB/s` (`fp8_e4m3`) end-to-end into H200 HBM3e — **7.2×–23.2× faster than Parquet** (`0.09–0.34 GiB/s`) and **1.4×–2.7× faster than Lance v2** (`0.87–1.48 GiB/s`). Across our multi-SKU nodes (`1× / 2× / 4× H200`), LitData v2 NumPy/PEP 3118 `f32_emb` H2D hits **`4.24` / `6.78` / `5.54 GiB/s`** (**2.8×–3.0× faster** than sharded Safetensors and **10×–11.8× faster** than Parquet).
-- **Zero-Copy Arrow String Export (`Snapshot.to_arrow()`):** `D6` structured URLs `700 → 3,055.9 MiB/s` (**+4.4×**); `D7` NLP captions `605 → 1,983.1 MiB/s` (**+3.3×**).
+Measured end-to-end into NVIDIA H200 HBM3e (`benchmarks/results/{1xh200,2xh200,4xh200}/litdata_vs_world.json`, CUDA 13.2):
+
+| ML Dtype (4×H200, 96 vCPU)   | LitData v2 | Safetensors (sharded) | Vortex (mmap) | Lance v2 | Parquet (Snappy) |
+| ---------------------------- | ---------: | --------------------: | ------------: | -------: | ---------------: |
+| `fp32 [256]` Embeddings      | **5.54 GiB/s** | 1.96 GiB/s (**2.8×**) | 1.51 GiB/s (**3.7×**) | 1.30 GiB/s (**4.3×**) | 0.56 GiB/s (**9.9×**) |
+| `uint16 [2048]` LLM Tokens   | **6.36 GiB/s** | 2.09 GiB/s (**3.0×**) | 1.97 GiB/s (**3.2×**) | 1.45 GiB/s (**4.4×**) | 0.26 GiB/s (**24.5×**) |
+| `bf16 [256]` Weights/Emb     | **2.94 GiB/s** | 1.93 GiB/s (**1.5×**) | 1.39 GiB/s (**2.1×**) | 1.30 GiB/s (**2.3×**) | 0.30 GiB/s (**9.8×**) |
+| `fp8_e4m3 [256]` Quantized   | **3.71 GiB/s** | 1.75 GiB/s (**2.1×**) | 1.92 GiB/s (**1.9×**) | 2.04 GiB/s (**1.8×**) | 0.16 GiB/s (**23.2×**) |
+
+- On `2×H200` (`48 vCPU`), LitData v2 reaches **`6.78` (`fp32`) / `7.19` (`uint16`) / `2.83` (`bf16`) / `3.90 GiB/s` (`fp8_e4m3`)** — **1.8×–3.8×** faster than Vortex, **1.2×–2.9×** faster than Safetensors, and **7.9×–24.0×** faster than Parquet.
+- **Zero-Copy Arrow String Export (`Snapshot.to_arrow()`):** `D6` structured URLs **`3,055.9 MiB/s`** (**4.4×** faster than Python list decode); `D7` NLP captions **`1,983.1 MiB/s`** (**3.3×** faster).
 
 ______________________________________________________________________
 
 ## Reproducing
 
-- **Zero-flag AutoTuner & multi-GPU DDP scaling (`1×`/`2×`/`4×`/`8×` H200):** `python benchmarks/suites/bench_resource_scaling.py --mode verify`
-- **All competitive suites (NVMe, H200 DLPack, Dataloaders, Live R2):** `python benchmarks/suites/bench_litdata_vs_world.py --help`
-- **Deep Vortex 0.97 Arena & AnyBlob R2:** `python benchmarks/suites/bench_vortex_anyblob_deep.py`
+- **Zero-flag AutoTuner &amp; multi-GPU DDP scaling (`1×`/`2×`/`4×`/`8×` H200):** `python benchmarks/suites/bench_resource_scaling.py --mode verify`
+- **All competitive suites (NVMe, H200 Tensor H2D, Dataloaders, Live R2):** `python benchmarks/suites/bench_litdata_vs_world.py --help`
+- **Deep Vortex 0.97 Arena &amp; AnyBlob R2:** `python benchmarks/suites/bench_vortex_anyblob_deep.py`
 - **DatologyAI Zephon 0.3.0 head-to-head:** `python benchmarks/suites/bench_zephon.py`
 - **Full ImageNet-1K (1.28M imgs, 136.83 GiB) Live R2 across 8 libraries:** `python benchmarks/suites/stage_imagenet1m_r2.py` then `python benchmarks/suites/bench_r2_image_streaming.py`
 - **HuggingFace Hub v2 throughput:** `python benchmarks/suites/bench_hf_hub.py`
-- **Regenerate all 16 standalone SVG charts (1 chart per `.svg`):** `python benchmarks/charts/generate_svgs.py --results-dir benchmarks/results/8xh200 --sku-dir benchmarks/results --out-dir docs/source/_static/images/benchmarks/svg`
-- **Legacy v2/v1 E2E & Rust A/B suites:** `python scripts/bench/bench_ldv2_e2e.py` and `python benchmarks/bench_rust_accel.py`
+- **Regenerate all 12 standalone SVG charts (1 chart per `.svg`):** `python benchmarks/charts/generate_svgs.py --results-dir benchmarks/results/8xh200 --sku-dir benchmarks/results --out-dir docs/source/_static/images/benchmarks/svg`
+- **Legacy v2/v1 E2E &amp; Rust A/B suites:** `python scripts/bench/bench_ldv2_e2e.py` and `python benchmarks/bench_rust_accel.py`

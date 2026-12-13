@@ -1,7 +1,7 @@
 {
   "description": "Structured per-hardware-SKU benchmark results for LitData v2 (zero manual flags, cgroup- & topology-aware AutoTuner).",
   "dataset_r2": {
-    "bucket": "s3://lai-da0bfa2c-7ce606f9-litdata/imagenet-1m/formats/",
+    "bucket": "s3://<r2-bucket>/imagenet-1m/formats/",
     "images": 1281167,
     "raw_gib": 136.83,
     "shards": 2320
@@ -28,7 +28,11 @@
         "ddp_h2d_py314t_warm_nvme_rss_gib": 3.68,
         "ddp_h2d_py314t_warm_nvme_threads": 169
       },
-      "files": ["litdata_vs_world.json", "resource_verify.json", "zephon.json"],
+      "files": [
+        "litdata_vs_world.json",
+        "resource_verify.json",
+        "zephon.json"
+      ],
       "competitive_highlights": {
         "nvme_cold_scan_v2_none_mib_s": 2957.0,
         "nvme_cold_scan_v2_aes_mib_s": 2960.6,
@@ -65,7 +69,11 @@
         "ddp_h2d_py314t_warm_nvme_rss_gib": 6.28,
         "ddp_h2d_py314t_warm_nvme_threads": 132
       },
-      "files": ["litdata_vs_world.json", "resource_verify.json", "zephon.json"],
+      "files": [
+        "litdata_vs_world.json",
+        "resource_verify.json",
+        "zephon.json"
+      ],
       "competitive_highlights": {
         "nvme_cold_scan_v2_none_mib_s": 5408.3,
         "nvme_cold_scan_v2_aes_mib_s": 5461.6,
@@ -102,7 +110,11 @@
         "ddp_h2d_py314t_warm_nvme_rss_gib": 11.91,
         "ddp_h2d_py314t_warm_nvme_threads": 237
       },
-      "files": ["litdata_vs_world.json", "resource_verify.json", "zephon.json"],
+      "files": [
+        "litdata_vs_world.json",
+        "resource_verify.json",
+        "zephon.json"
+      ],
       "competitive_highlights": {
         "nvme_cold_scan_v2_none_mib_s": 5975.6,
         "nvme_cold_scan_v2_aes_mib_s": 5085.8,
@@ -156,7 +168,6 @@
         "resource_verify.json",
         "strings_to_arrow.json",
         "suite1_storage_nvme.json",
-        "suite2_dlpack.json",
         "suite3_loaders_py313.json",
         "suite3_loaders_py314t.json",
         "suite4_cloud_r2.json",
@@ -164,6 +175,5 @@
         "zephon_threads.json"
       ]
     }
-  },
-  "pre_tuning_baselines": ["sweep_1xh200.json", "sweep_2xh200.json", "sweep_4xh200.json"]
+  }
 }

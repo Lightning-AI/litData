@@ -138,7 +138,7 @@ def resolve_r2_config() -> dict[str, str]:
     if os.environ.get("LIGHTNING_BUCKET_NAME") and os.environ["LIGHTNING_BUCKET_NAME"] not in cand_buckets:
         cand_buckets.append(os.environ["LIGHTNING_BUCKET_NAME"])
     cand_buckets.sort(key=lambda b: ("litdata" not in b, b))
-    bucket = cand_buckets[0] if cand_buckets else "lai-da0bfa2c-7ce606f9-litdata"
+    bucket = cand_buckets[0] if cand_buckets else os.environ.get("LITDATA_BENCH_BUCKET", "")
 
     ak = (frozen.access_key if frozen else "") or os.environ.get("AWS_ACCESS_KEY_ID", "")
     sk = (frozen.secret_key if frozen else "") or os.environ.get("AWS_SECRET_ACCESS_KEY", "")
