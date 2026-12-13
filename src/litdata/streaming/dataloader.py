@@ -32,7 +32,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from importlib import reload
 from itertools import cycle
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 import torch
@@ -3055,6 +3055,17 @@ class StreamingDataLoader(DataLoader):
     def _get_iterator(self) -> "_BaseDataLoaderIter":
         """Overridden to ensure the `Cache.done()` method is triggered on iteration done."""
         if self.num_workers == 0:
+            if (
+                isinstance(self.dataset, StreamingDataset)
+                and type(self.dataset).__iter__ is StreamingDataset.__iter__
+                and type(self.dataset).__next__ is StreamingDataset.__next__
+                and self.dataset._backend.format_name == "v2"
+                and not self._has_custom_collate
+                and not self.pin_memory
+                and self.batch_size is not None
+                and self.batch_size > 0
+            ):
+                return cast("_BaseDataLoaderIter", _StreamingSingleProcessDirectIter(self))
             return _SingleProcessDataLoaderIter(self)
         if self._resolved_backend == "thread":
             return _StreamingThreadedDataLoaderIter(self, cuda_device=self._target_cuda_device)
@@ -3062,3 +3073,24 @@ class StreamingDataLoader(DataLoader):
             return _StreamingIceoryx2DataLoaderIter(self)
         self.check_worker_number_rationality()
         return _StreamingMultiProcessingDataLoaderIter(self)
+
+
+class _StreamingSingleProcessDirectIter:
+    """Zero-copy single-process (num_workers=0) direct batch iterator for LitData v2 datasets."""
+
+    def __init__(self, loader: StreamingDataLoader) -> None:
+        self._ds: StreamingDataset = cast("StreamingDataset", loader.dataset)
+        self._batch_size = int(loader.batch_size or 1)
+        self._drop_last = bool(loader.drop_last)
+        self._collate_fn = loader.collate_fn
+        self._ds_iter = iter(self._ds)
+        self._use_direct = self._ds._can_direct_tensor()
+
+    def __iter__(self) -> "_StreamingSingleProcessDirectIter":
+        return self
+
+    def __next__(self) -> Any:
+        if self._use_direct:
+            return self._ds._next_batch_tensor(self._batch_size, self._drop_last)
+        items = self._ds._next_batch(self._batch_size, self._drop_last)
+        return self._collate_fn(items)

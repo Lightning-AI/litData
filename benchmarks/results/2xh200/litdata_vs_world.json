@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-12T23:05:02Z",
+  "timestamp_utc": "2026-12-13T00:36:08Z",
   "env": {
     "python": "3.13.13",
     "gil_enabled": true,
@@ -1303,222 +1303,222 @@
       "llm_tokens": {
         "write": {
           "LDV2": {
-            "time_s": 0.07,
+            "time_s": 0.52,
             "disk_mib": 390.7
           },
           "LitData v1": {
-            "time_s": 0.8,
+            "time_s": 1.07,
             "disk_mib": 391.4
           },
           "MosaicML MDS": {
-            "time_s": 0.97,
+            "time_s": 1.22,
             "disk_mib": 391.0
           },
           "WebDataset": {
-            "time_s": 2.32,
+            "time_s": 2.86,
             "disk_mib": 439.9
           },
           "Google Grain (AR)": {
-            "time_s": 1.08,
+            "time_s": 1.19,
             "disk_mib": 403.1
           },
           "HF Datasets": {
-            "time_s": 0.94,
+            "time_s": 0.91,
             "disk_mib": 390.6
           },
           "Lance (v2)": {
-            "time_s": 0.34,
+            "time_s": 0.35,
             "disk_mib": 390.6
           }
         },
         "stream": {
           "w0": {
             "LDV2 (thread)": {
-              "samples_s": 260050.8,
-              "mib_s": 1015.8,
-              "time_s": 0.385,
-              "ttfb_ms": 9.45,
-              "peak_rss_mib": 4006.3
+              "samples_s": 1521628.3,
+              "mib_s": 5943.9,
+              "time_s": 0.066,
+              "ttfb_ms": 1.28,
+              "peak_rss_mib": 2405.0
             },
             "LitData v1 (thread)": {
-              "samples_s": 178864.5,
-              "mib_s": 698.7,
-              "time_s": 0.559,
-              "ttfb_ms": 4.06,
-              "peak_rss_mib": 3641.5
+              "samples_s": 170602.5,
+              "mib_s": 666.4,
+              "time_s": 0.586,
+              "ttfb_ms": 5.81,
+              "peak_rss_mib": 2040.6
             },
             "MosaicML MDS": {
-              "samples_s": 6023.2,
-              "mib_s": 23.5,
-              "time_s": 16.603,
-              "ttfb_ms": 18.45,
-              "peak_rss_mib": 3616.4
+              "samples_s": 3981.4,
+              "mib_s": 15.6,
+              "time_s": 25.117,
+              "ttfb_ms": 28.95,
+              "peak_rss_mib": 2017.2
             },
             "WebDataset": {
-              "samples_s": 39743.8,
-              "mib_s": 155.2,
-              "time_s": 2.516,
-              "ttfb_ms": 2.66,
-              "peak_rss_mib": 3225.9
+              "samples_s": 39071.0,
+              "mib_s": 152.6,
+              "time_s": 2.559,
+              "ttfb_ms": 2.99,
+              "peak_rss_mib": 1633.8
             },
             "Google Grain (AR)": {
-              "samples_s": 54918.8,
-              "mib_s": 214.5,
-              "time_s": 1.821,
-              "ttfb_ms": 15.88,
-              "peak_rss_mib": 3254.8
+              "samples_s": 51731.6,
+              "mib_s": 202.1,
+              "time_s": 1.933,
+              "ttfb_ms": 20.36,
+              "peak_rss_mib": 1677.1
             },
             "HF Datasets": {
-              "samples_s": 72352.7,
-              "mib_s": 282.6,
-              "time_s": 1.382,
-              "ttfb_ms": 1.95,
-              "peak_rss_mib": 3645.2
+              "samples_s": 68157.3,
+              "mib_s": 266.2,
+              "time_s": 1.467,
+              "ttfb_ms": 2.71,
+              "peak_rss_mib": 2068.6
             },
             "Lance (native Rust)": {
-              "samples_s": 312257.3,
-              "mib_s": 1219.8,
-              "time_s": 0.32,
-              "ttfb_ms": 279.18,
-              "peak_rss_mib": 3991.2
+              "samples_s": 294537.1,
+              "mib_s": 1150.5,
+              "time_s": 0.34,
+              "ttfb_ms": 298.98,
+              "peak_rss_mib": 2105.5
             }
           },
           "w4": {
             "LDV2 (thread)": {
-              "samples_s": 151532.3,
-              "mib_s": 591.9,
-              "time_s": 0.66,
-              "ttfb_ms": 6.77,
-              "peak_rss_mib": 4072.4
+              "samples_s": 1327923.5,
+              "mib_s": 5187.2,
+              "time_s": 0.075,
+              "ttfb_ms": 2.96,
+              "peak_rss_mib": 2117.4
             },
             "LDV2 (process)": {
-              "samples_s": 102730.4,
-              "mib_s": 401.3,
-              "time_s": 0.973,
-              "ttfb_ms": 412.03,
-              "peak_rss_mib": 3681.5
+              "samples_s": 125599.3,
+              "mib_s": 490.6,
+              "time_s": 0.796,
+              "ttfb_ms": 250.83,
+              "peak_rss_mib": 1726.6
             },
             "LitData v1 (thread)": {
-              "samples_s": 207267.9,
-              "mib_s": 809.6,
-              "time_s": 0.482,
-              "ttfb_ms": 10.35,
-              "peak_rss_mib": 4073.3
+              "samples_s": 226986.4,
+              "mib_s": 886.7,
+              "time_s": 0.441,
+              "ttfb_ms": 10.52,
+              "peak_rss_mib": 2118.4
             },
             "LitData v1 (process)": {
-              "samples_s": 99071.9,
-              "mib_s": 387.0,
-              "time_s": 1.009,
-              "ttfb_ms": 402.08,
-              "peak_rss_mib": 4073.4
+              "samples_s": 104359.3,
+              "mib_s": 407.7,
+              "time_s": 0.958,
+              "ttfb_ms": 258.55,
+              "peak_rss_mib": 2118.5
             },
             "MosaicML MDS": {
-              "samples_s": 25429.2,
-              "mib_s": 99.3,
-              "time_s": 3.932,
-              "ttfb_ms": 413.41,
-              "peak_rss_mib": 4073.4
+              "samples_s": 24932.0,
+              "mib_s": 97.4,
+              "time_s": 4.011,
+              "ttfb_ms": 269.59,
+              "peak_rss_mib": 2118.5
             },
             "WebDataset": {
-              "samples_s": 70730.4,
-              "mib_s": 276.3,
-              "time_s": 1.414,
-              "ttfb_ms": 217.4,
-              "peak_rss_mib": 4073.4
+              "samples_s": 91959.1,
+              "mib_s": 359.2,
+              "time_s": 1.087,
+              "ttfb_ms": 103.66,
+              "peak_rss_mib": 2118.5
             },
             "Google Grain (AR)": {
-              "samples_s": 63103.9,
-              "mib_s": 246.5,
-              "time_s": 1.585,
-              "ttfb_ms": 6.53,
-              "peak_rss_mib": 4074.5
+              "samples_s": 58356.2,
+              "mib_s": 228.0,
+              "time_s": 1.714,
+              "ttfb_ms": 6.33,
+              "peak_rss_mib": 2122.6
             },
             "HF Datasets": {
-              "samples_s": 94061.2,
-              "mib_s": 367.4,
-              "time_s": 1.063,
-              "ttfb_ms": 223.48,
-              "peak_rss_mib": 4080.8
+              "samples_s": 117464.3,
+              "mib_s": 458.8,
+              "time_s": 0.851,
+              "ttfb_ms": 89.58,
+              "peak_rss_mib": 2141.9
             }
           },
           "w8": {
             "LDV2 (thread)": {
-              "samples_s": 90104.9,
-              "mib_s": 352.0,
-              "time_s": 1.11,
-              "ttfb_ms": 6.75,
-              "peak_rss_mib": 4465.3
+              "samples_s": 937454.3,
+              "mib_s": 3661.9,
+              "time_s": 0.107,
+              "ttfb_ms": 4.44,
+              "peak_rss_mib": 2535.3
             },
             "LDV2 (process)": {
-              "samples_s": 83270.9,
-              "mib_s": 325.3,
-              "time_s": 1.201,
-              "ttfb_ms": 614.3,
-              "peak_rss_mib": 4074.6
+              "samples_s": 97313.2,
+              "mib_s": 380.1,
+              "time_s": 1.028,
+              "ttfb_ms": 335.43,
+              "peak_rss_mib": 2144.7
             },
             "LitData v1 (thread)": {
-              "samples_s": 168663.5,
-              "mib_s": 658.8,
-              "time_s": 0.593,
-              "ttfb_ms": 17.74,
-              "peak_rss_mib": 4077.9
+              "samples_s": 161434.6,
+              "mib_s": 630.6,
+              "time_s": 0.619,
+              "ttfb_ms": 17.9,
+              "peak_rss_mib": 2148.0
             },
             "LitData v1 (process)": {
-              "samples_s": 85833.1,
-              "mib_s": 335.3,
-              "time_s": 1.165,
-              "ttfb_ms": 603.38,
-              "peak_rss_mib": 4075.9
+              "samples_s": 115194.5,
+              "mib_s": 450.0,
+              "time_s": 0.868,
+              "ttfb_ms": 341.72,
+              "peak_rss_mib": 2145.0
             },
             "MosaicML MDS": {
-              "samples_s": 42537.6,
-              "mib_s": 166.2,
-              "time_s": 2.351,
-              "ttfb_ms": 804.8,
-              "peak_rss_mib": 4075.9
+              "samples_s": 41948.6,
+              "mib_s": 163.9,
+              "time_s": 2.384,
+              "ttfb_ms": 506.88,
+              "peak_rss_mib": 2145.1
             },
             "WebDataset": {
-              "samples_s": 77466.8,
-              "mib_s": 302.6,
-              "time_s": 1.291,
-              "ttfb_ms": 430.92,
-              "peak_rss_mib": 4075.9
+              "samples_s": 108509.5,
+              "mib_s": 423.9,
+              "time_s": 0.922,
+              "ttfb_ms": 156.65,
+              "peak_rss_mib": 2145.1
             },
             "Google Grain (AR)": {
-              "samples_s": 56441.8,
-              "mib_s": 220.5,
-              "time_s": 1.772,
-              "ttfb_ms": 10.7,
-              "peak_rss_mib": 4075.9
+              "samples_s": 53393.6,
+              "mib_s": 208.6,
+              "time_s": 1.873,
+              "ttfb_ms": 13.9,
+              "peak_rss_mib": 2150.8
             },
             "HF Datasets": {
-              "samples_s": 90252.9,
-              "mib_s": 352.6,
-              "time_s": 1.108,
-              "ttfb_ms": 441.07,
-              "peak_rss_mib": 4082.2
+              "samples_s": 123078.3,
+              "mib_s": 480.8,
+              "time_s": 0.812,
+              "ttfb_ms": 166.99,
+              "peak_rss_mib": 2170.1
             }
           }
         },
         "checkpoint": {
           "LDV2": {
-            "save_ms": 0.07,
-            "resume_first_batch_ms": 2.874,
-            "size_bytes": 643
+            "save_ms": 0.089,
+            "resume_first_batch_ms": 1.505,
+            "size_bytes": 660
           },
           "LitData v1": {
-            "save_ms": 0.062,
-            "resume_first_batch_ms": 4.732,
-            "size_bytes": 2049
+            "save_ms": 0.057,
+            "resume_first_batch_ms": 4.265,
+            "size_bytes": 2069
           },
           "MosaicML MDS": {
-            "save_ms": 0.086,
-            "resume_first_batch_ms": 57.294,
+            "save_ms": 0.106,
+            "resume_first_batch_ms": 67.754,
             "size_bytes": 112
           },
           "Google Grain": {
-            "save_ms": 0.014,
-            "resume_first_batch_ms": 94.926,
+            "save_ms": 0.021,
+            "resume_first_batch_ms": 93.246,
             "size_bytes": 18
           }
         }
@@ -1526,200 +1526,200 @@
       "vlm_jpeg": {
         "write": {
           "LDV2": {
-            "time_s": 0.79,
+            "time_s": 1.99,
             "disk_mib": 827.8
           },
           "LitData v1": {
-            "time_s": 2.64,
+            "time_s": 2.67,
             "disk_mib": 827.8
           },
           "MosaicML MDS": {
-            "time_s": 1.11,
+            "time_s": 1.21,
             "disk_mib": 827.7
           },
           "WebDataset": {
-            "time_s": 1.4,
+            "time_s": 2.12,
             "disk_mib": 879.1
           },
           "Google Grain (AR)": {
-            "time_s": 1.2,
+            "time_s": 1.48,
             "disk_mib": 831.2
           },
           "HF Datasets": {
-            "time_s": 2.59,
+            "time_s": 2.94,
             "disk_mib": 827.7
           },
           "Lance (v2)": {
-            "time_s": 0.86,
+            "time_s": 1.18,
             "disk_mib": 3.2
           }
         },
         "stream": {
           "w0": {
             "LDV2 (thread)": {
-              "samples_s": 40603.4,
-              "mib_s": 1680.0,
-              "time_s": 0.493,
-              "ttfb_ms": 11.65,
-              "peak_rss_mib": 7446.1
+              "samples_s": 162258.2,
+              "mib_s": 6713.4,
+              "time_s": 0.123,
+              "ttfb_ms": 1.5,
+              "peak_rss_mib": 5483.6
             },
             "LitData v1 (thread)": {
-              "samples_s": 87523.1,
-              "mib_s": 3621.3,
-              "time_s": 0.229,
-              "ttfb_ms": 2.0,
-              "peak_rss_mib": 6720.5
+              "samples_s": 89113.3,
+              "mib_s": 3687.1,
+              "time_s": 0.224,
+              "ttfb_ms": 2.24,
+              "peak_rss_mib": 4758.4
             },
             "MosaicML MDS": {
-              "samples_s": 6211.6,
-              "mib_s": 257.0,
-              "time_s": 3.22,
-              "ttfb_ms": 10.65,
-              "peak_rss_mib": 6618.4
+              "samples_s": 4335.6,
+              "mib_s": 179.4,
+              "time_s": 4.613,
+              "ttfb_ms": 12.18,
+              "peak_rss_mib": 4656.2
             },
             "WebDataset": {
-              "samples_s": 11703.1,
-              "mib_s": 484.2,
-              "time_s": 1.709,
-              "ttfb_ms": 3.62,
-              "peak_rss_mib": 6618.3
+              "samples_s": 10100.3,
+              "mib_s": 417.9,
+              "time_s": 1.98,
+              "ttfb_ms": 4.1,
+              "peak_rss_mib": 4656.2
             },
             "Google Grain (AR)": {
-              "samples_s": 47900.9,
-              "mib_s": 1981.9,
-              "time_s": 0.418,
-              "ttfb_ms": 10.31,
-              "peak_rss_mib": 6635.7
+              "samples_s": 38544.6,
+              "mib_s": 1594.8,
+              "time_s": 0.519,
+              "ttfb_ms": 11.7,
+              "peak_rss_mib": 4683.7
             },
             "HF Datasets": {
-              "samples_s": 92447.9,
-              "mib_s": 3825.0,
-              "time_s": 0.216,
-              "ttfb_ms": 1.19,
-              "peak_rss_mib": 7463.2
+              "samples_s": 92892.7,
+              "mib_s": 3843.4,
+              "time_s": 0.215,
+              "ttfb_ms": 0.87,
+              "peak_rss_mib": 5511.2
             },
             "Lance (native Rust)": {
-              "samples_s": 202608.0,
-              "mib_s": 8382.9,
-              "time_s": 0.099,
-              "ttfb_ms": 7.31,
-              "peak_rss_mib": 6635.6
+              "samples_s": 209944.1,
+              "mib_s": 8686.4,
+              "time_s": 0.095,
+              "ttfb_ms": 6.4,
+              "peak_rss_mib": 4818.2
             }
           },
           "w4": {
             "LDV2 (thread)": {
-              "samples_s": 56268.1,
-              "mib_s": 2328.1,
-              "time_s": 0.355,
-              "ttfb_ms": 75.79,
-              "peak_rss_mib": 7831.1
+              "samples_s": 126417.2,
+              "mib_s": 5230.5,
+              "time_s": 0.158,
+              "ttfb_ms": 5.98,
+              "peak_rss_mib": 5647.3
             },
             "LDV2 (process)": {
-              "samples_s": 21265.9,
-              "mib_s": 879.9,
-              "time_s": 0.94,
-              "ttfb_ms": 508.93,
-              "peak_rss_mib": 7025.2
+              "samples_s": 26094.9,
+              "mib_s": 1079.7,
+              "time_s": 0.766,
+              "ttfb_ms": 395.62,
+              "peak_rss_mib": 4862.0
             },
             "LitData v1 (thread)": {
-              "samples_s": 82428.0,
-              "mib_s": 3410.5,
-              "time_s": 0.243,
-              "ttfb_ms": 6.45,
-              "peak_rss_mib": 7478.5
+              "samples_s": 80612.5,
+              "mib_s": 3335.3,
+              "time_s": 0.248,
+              "ttfb_ms": 8.26,
+              "peak_rss_mib": 5316.5
             },
             "LitData v1 (process)": {
-              "samples_s": 26029.3,
-              "mib_s": 1077.0,
-              "time_s": 0.768,
-              "ttfb_ms": 490.09,
-              "peak_rss_mib": 7027.5
+              "samples_s": 30805.5,
+              "mib_s": 1274.6,
+              "time_s": 0.649,
+              "ttfb_ms": 380.6,
+              "peak_rss_mib": 4866.6
             },
             "MosaicML MDS": {
-              "samples_s": 12728.9,
-              "mib_s": 526.7,
-              "time_s": 1.571,
-              "ttfb_ms": 550.74,
-              "peak_rss_mib": 6985.2
+              "samples_s": 13389.2,
+              "mib_s": 554.0,
+              "time_s": 1.494,
+              "ttfb_ms": 340.4,
+              "peak_rss_mib": 4824.2
             },
             "WebDataset": {
-              "samples_s": 15386.3,
-              "mib_s": 636.6,
-              "time_s": 1.3,
-              "ttfb_ms": 346.95,
-              "peak_rss_mib": 6924.9
+              "samples_s": 17975.1,
+              "mib_s": 743.7,
+              "time_s": 1.113,
+              "ttfb_ms": 181.2,
+              "peak_rss_mib": 4824.2
             },
             "Google Grain (AR)": {
-              "samples_s": 49916.4,
-              "mib_s": 2065.3,
-              "time_s": 0.401,
-              "ttfb_ms": 4.06,
-              "peak_rss_mib": 6924.9
+              "samples_s": 52929.9,
+              "mib_s": 2190.0,
+              "time_s": 0.378,
+              "ttfb_ms": 3.42,
+              "peak_rss_mib": 4824.3
             },
             "HF Datasets": {
-              "samples_s": 16907.2,
-              "mib_s": 699.5,
-              "time_s": 1.183,
-              "ttfb_ms": 304.83,
-              "peak_rss_mib": 6937.6
+              "samples_s": 19476.7,
+              "mib_s": 805.9,
+              "time_s": 1.027,
+              "ttfb_ms": 196.05,
+              "peak_rss_mib": 4857.4
             }
           },
           "w8": {
             "LDV2 (thread)": {
-              "samples_s": 46155.8,
-              "mib_s": 1909.7,
-              "time_s": 0.433,
-              "ttfb_ms": 166.54,
-              "peak_rss_mib": 8169.6
+              "samples_s": 105559.7,
+              "mib_s": 4367.5,
+              "time_s": 0.189,
+              "ttfb_ms": 18.2,
+              "peak_rss_mib": 5658.8
             },
             "LDV2 (process)": {
-              "samples_s": 15557.8,
-              "mib_s": 643.7,
-              "time_s": 1.286,
-              "ttfb_ms": 855.05,
-              "peak_rss_mib": 7081.5
+              "samples_s": 21293.8,
+              "mib_s": 881.0,
+              "time_s": 0.939,
+              "ttfb_ms": 582.28,
+              "peak_rss_mib": 4915.9
             },
             "LitData v1 (thread)": {
-              "samples_s": 70575.6,
-              "mib_s": 2920.1,
-              "time_s": 0.283,
-              "ttfb_ms": 7.15,
-              "peak_rss_mib": 6374.1
+              "samples_s": 77007.5,
+              "mib_s": 3186.2,
+              "time_s": 0.26,
+              "ttfb_ms": 8.53,
+              "peak_rss_mib": 5630.5
             },
             "LitData v1 (process)": {
-              "samples_s": 19963.1,
-              "mib_s": 826.0,
-              "time_s": 1.002,
-              "ttfb_ms": 698.28,
-              "peak_rss_mib": 5660.9
+              "samples_s": 26214.6,
+              "mib_s": 1084.6,
+              "time_s": 0.763,
+              "ttfb_ms": 478.9,
+              "peak_rss_mib": 4831.7
             },
             "MosaicML MDS": {
-              "samples_s": 9748.1,
-              "mib_s": 403.3,
-              "time_s": 2.052,
-              "ttfb_ms": 961.55,
-              "peak_rss_mib": 5576.2
+              "samples_s": 12253.1,
+              "mib_s": 507.0,
+              "time_s": 1.632,
+              "ttfb_ms": 660.66,
+              "peak_rss_mib": 3326.4
             },
             "WebDataset": {
-              "samples_s": 12525.6,
-              "mib_s": 518.2,
-              "time_s": 1.597,
-              "ttfb_ms": 543.41,
-              "peak_rss_mib": 5576.2
+              "samples_s": 16949.3,
+              "mib_s": 701.3,
+              "time_s": 1.18,
+              "ttfb_ms": 292.99,
+              "peak_rss_mib": 3326.4
             },
             "Google Grain (AR)": {
-              "samples_s": 47753.4,
-              "mib_s": 1975.8,
-              "time_s": 0.419,
-              "ttfb_ms": 4.82,
-              "peak_rss_mib": 5576.1
+              "samples_s": 51914.4,
+              "mib_s": 2148.0,
+              "time_s": 0.385,
+              "ttfb_ms": 8.8,
+              "peak_rss_mib": 3331.0
             },
             "HF Datasets": {
-              "samples_s": 13155.6,
-              "mib_s": 544.3,
-              "time_s": 1.52,
-              "ttfb_ms": 537.89,
-              "peak_rss_mib": 5588.8
+              "samples_s": 17780.9,
+              "mib_s": 735.7,
+              "time_s": 1.125,
+              "ttfb_ms": 282.24,
+              "peak_rss_mib": 3364.1
             }
           }
         }

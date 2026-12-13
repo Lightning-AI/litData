@@ -502,10 +502,15 @@ def _run_ddp_child(args: argparse.Namespace) -> None:
     if world_size > 1:
         dist.barrier()
 
+    from litdata.streaming.decoders import FusedJPEGDecoder
+    from litdata.streaming.serializers import BytesSerializer
+
+    sers = {"jpeg": BytesSerializer()} if args.raw_only else {"jpeg": FusedJPEGDecoder(224, mode="rrc")}
     ds = StreamingDataset(
         input_dir=uri,
         cache_dir=str(cache_dir),
         storage_options=storage_options,
+        serializers=sers,
         shuffle=False,
         drop_last=False,
     )
@@ -513,7 +518,6 @@ def _run_ddp_child(args: argparse.Namespace) -> None:
     loader_kwargs: dict[str, Any] = {
         "batch_size": args.batch_size,
         "num_workers": args.num_workers,
-        "collate_fn": _collate_raw_ddp if args.raw_only else _collate_fused_ddp,
     }
     if args.backend != "default":
         loader_kwargs["backend"] = args.backend
@@ -534,7 +538,7 @@ def _run_ddp_child(args: argparse.Namespace) -> None:
             if use_cuda:
                 torch.cuda.synchronize(device)
             ttfb_ms = (time.perf_counter() - t0) * 1000.0
-        imgs, labels = batch
+        labels = batch["label"] if isinstance(batch, dict) else batch[1]
         n_imgs += int(labels.shape[0])
         if max_batches > 0 and n_batches >= max_batches:
             break

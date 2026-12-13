@@ -29,43 +29,43 @@
   <text x="699.2" y="157.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">325,744 img/s (35620 MiB/s)</text>
   <rect x="24" y="174" width="932" height="46" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
   <line x1="28" y1="171" x2="952" y2="171" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
-  <text x="263" y="201.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 NONE (StreamingDL Py3.14t)</text>
-  <rect x="275.0" y="178.0" width="202.8" height="15" rx="3.5" fill="#a78bfa"/>
-  <text x="484.8" y="190.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">5,103 img/s (558 MiB/s)</text>
-  <rect x="275.0" y="197.0" width="348.8" height="15" rx="3.5" fill="#22c55e"/>
-  <text x="630.8" y="209.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">86,621 img/s (9472 MiB/s)</text>
+  <text x="263" y="201.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 (StreamingDL Py3.14t)</text>
+  <rect x="275.0" y="178.0" width="214.4" height="15" rx="3.5" fill="#8b5cf6"/>
+  <text x="496.4" y="190.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">6,384 img/s (698 MiB/s)</text>
+  <rect x="275.0" y="197.0" width="407.4" height="15" rx="3.5" fill="#22c55e"/>
+  <text x="689.4" y="209.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">269,466 img/s (29466 MiB/s)</text>
+  <rect x="24" y="226" width="932" height="46" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
   <line x1="28" y1="223" x2="952" y2="223" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
-  <text x="263" y="253.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">LitData v1 (StreamingDL Py3.13)</text>
-  <rect x="275.0" y="230.0" width="224.1" height="15" rx="3.5" fill="#6366f1"/>
-  <text x="506.1" y="242.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">7,716 img/s (844 MiB/s)</text>
-  <rect x="275.0" y="249.0" width="307.7" height="15" rx="3.5" fill="#22c55e"/>
-  <text x="589.7" y="261.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">39,026 img/s (4267 MiB/s)</text>
+  <text x="263" y="253.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 (Snapshot AnyBlob)</text>
+  <rect x="275.0" y="230.0" width="205.2" height="15" rx="3.5" fill="#8b5cf6"/>
+  <text x="487.2" y="242.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">5,349 img/s (585 MiB/s)</text>
+  <rect x="275.0" y="249.0" width="330.3" height="15" rx="3.5" fill="#22c55e"/>
+  <text x="612.3" y="261.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">60,482 img/s (6614 MiB/s)</text>
   <rect x="24" y="278" width="932" height="46" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
   <line x1="28" y1="275" x2="952" y2="275" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
-  <text x="263" y="305.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 NONE (StreamingDL Py3.13)</text>
-  <rect x="275.0" y="282.0" width="210.4" height="15" rx="3.5" fill="#a78bfa"/>
-  <text x="492.4" y="294.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">5,917 img/s (647 MiB/s)</text>
-  <rect x="275.0" y="301.0" width="307.3" height="15" rx="3.5" fill="#22c55e"/>
-  <text x="589.3" y="313.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">38,725 img/s (4234 MiB/s)</text>
-  <rect x="24" y="330" width="932" height="46" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
+  <text x="263" y="305.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 (StreamingDL Py3.13)</text>
+  <rect x="275.0" y="282.0" width="222.9" height="15" rx="3.5" fill="#8b5cf6"/>
+  <text x="504.9" y="294.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">7,537 img/s (824 MiB/s)</text>
+  <rect x="275.0" y="301.0" width="310.4" height="15" rx="3.5" fill="#22c55e"/>
+  <text x="592.4" y="313.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">41,120 img/s (4496 MiB/s)</text>
   <line x1="28" y1="327" x2="952" y2="327" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
-  <text x="263" y="357.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 NONE (Snapshot AnyBlob)</text>
-  <rect x="275.0" y="334.0" width="211.9" height="15" rx="3.5" fill="#8b5cf6"/>
-  <text x="493.9" y="346.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">6,088 img/s (666 MiB/s)</text>
-  <rect x="275.0" y="353.0" width="298.4" height="15" rx="3.5" fill="#22c55e"/>
-  <text x="580.4" y="365.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">32,587 img/s (3563 MiB/s)</text>
+  <text x="263" y="357.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">LitData v1 (StreamingDL Py3.13)</text>
+  <rect x="275.0" y="334.0" width="224.1" height="15" rx="3.5" fill="#6366f1"/>
+  <text x="506.1" y="346.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">7,716 img/s (844 MiB/s)</text>
+  <rect x="275.0" y="353.0" width="307.7" height="15" rx="3.5" fill="#22c55e"/>
+  <text x="589.7" y="365.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">39,026 img/s (4267 MiB/s)</text>
   <rect x="24" y="382" width="932" height="46" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
   <line x1="28" y1="379" x2="952" y2="379" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
   <text x="263" y="409.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 LZ4 (Snapshot AnyBlob)</text>
-  <rect x="275.0" y="386.0" width="222.2" height="15" rx="3.5" fill="#a78bfa"/>
-  <text x="504.2" y="398.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">7,431 img/s (813 MiB/s)</text>
+  <rect x="275.0" y="386.0" width="203.5" height="15" rx="3.5" fill="#a78bfa"/>
+  <text x="485.5" y="398.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">5,169 img/s (565 MiB/s)</text>
   <rect x="275.0" y="405.0" width="286.2" height="15" rx="3.5" fill="#22c55e"/>
   <text x="568.2" y="417.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">25,719 img/s (2812 MiB/s)</text>
   <rect x="24" y="434" width="932" height="46" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
   <line x1="28" y1="431" x2="952" y2="431" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
   <text x="263" y="461.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 ZSTD (Snapshot AnyBlob)</text>
-  <rect x="275.0" y="438.0" width="207.1" height="15" rx="3.5" fill="#38bdf8"/>
-  <text x="489.1" y="450.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">5,546 img/s (606 MiB/s)</text>
+  <rect x="275.0" y="438.0" width="197.5" height="15" rx="3.5" fill="#38bdf8"/>
+  <text x="479.5" y="450.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">4,603 img/s (503 MiB/s)</text>
   <rect x="275.0" y="457.0" width="280.5" height="15" rx="3.5" fill="#22c55e"/>
   <text x="562.5" y="469.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">23,001 img/s (2515 MiB/s)</text>
   <line x1="28" y1="483" x2="952" y2="483" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>

@@ -225,7 +225,6 @@ def _wds_map_pil(sample):
 
 
 try:
-    import litdata as _litdata_mod
     from litdata.streaming.decoders import FusedJPEGDecoder as _FusedJPEGDecoder
     from litdata.streaming.serializers import Serializer as _LDSerializer
 
@@ -243,32 +242,17 @@ try:
         def deserialize(self, data):
             raw = bytes(data)
             return _decode_pil_224(raw) if self._decode_mode == "pil" else raw
-
-    class _LDV2ImageNetDataset(_litdata_mod.StreamingDataset):
-        def __init__(self, *args, decode_mode: str | None = None, **kwargs):
-            super().__init__(*args, **kwargs)
-            self._decode_mode = decode_mode
-            self._fused_dec: Any = None
-
-        def __getitem__(self, index):
-            item = super().__getitem__(index)
-            jpg = item["jpeg"] if isinstance(item, dict) else item[0]
-            lbl = item["label"] if isinstance(item, dict) else item[1]
-            if self._decode_mode == "pil":
-                return _decode_pil_224(jpg), int(lbl)
-            if self._decode_mode == "fused":
-                if self._fused_dec is None:
-                    self._fused_dec = _FusedJPEGDecoder(224, mode="rrc")
-                return self._fused_dec(jpg), int(lbl)
-            return jpg, int(lbl)
 except ImportError:
     _V1ImageSerializer = None  # type: ignore[assignment]
-    _LDV2ImageNetDataset = None  # type: ignore[assignment]
 
 
 def _make_v1_serializers(decode: str | None):
     if decode == "fused":
         return {"jpeg": _FusedJPEGDecoder(224, mode="rrc")}
+    if decode is None:
+        from litdata.streaming.serializers import BytesSerializer
+
+        return {"jpeg": BytesSerializer()}
     return {"jpeg": _V1ImageSerializer(decode)}
 
 
@@ -399,6 +383,8 @@ def _run_ldv2_snapshot(
     decode_workers: int,
     max_images: int | None,
 ) -> tuple[int, int, float]:
+    import torch
+
     from litdata.ldv2 import DatasetRepo
     from litdata.streaming.decoders import FusedJPEGDecoder
 
@@ -408,8 +394,9 @@ def _run_ldv2_snapshot(
     ttfb_ms = 0.0
     n_seen = 0
     n_bytes = 0
-    pool = ThreadPoolExecutor(max_workers=decode_workers) if decode else None
-    fused_decs = [FusedJPEGDecoder(224, mode="rrc") for _ in range(decode_workers)] if decode == "fused" else []
+    pool = ThreadPoolExecutor(max_workers=decode_workers) if decode == "pil" else None
+    fused_dec = FusedJPEGDecoder(224, mode="rrc") if decode == "fused" else None
+    fused_buf: torch.Tensor | None = None
     try:
         for batch in snap.iter_batches(
             columns=["jpeg", "label"],
@@ -418,15 +405,18 @@ def _run_ldv2_snapshot(
             jpegs = batch["jpeg"]
             if isinstance(jpegs, np.ndarray):
                 jpegs = jpegs.tolist()
+            n_b = len(jpegs)
             if decode == "pil":
                 assert pool is not None
                 _ = _decode_batch_pil(jpegs, pool)
             elif decode == "fused":
-                assert pool is not None
-                _ = _decode_batch_fused(jpegs, fused_decs, pool)
+                assert fused_dec is not None
+                if fused_buf is None or fused_buf.shape[0] < n_b:
+                    fused_buf = torch.empty((n_b, 224, 224, 3), dtype=torch.uint8)
+                fused_dec.decode_batch_into(jpegs, fused_buf[:n_b], num_threads=decode_workers)
             if ttfb_ms == 0.0:
                 ttfb_ms = (time.perf_counter() - t0) * 1000.0
-            n_seen += len(jpegs)
+            n_seen += n_b
             n_bytes += sum(len(x) for x in jpegs)
             if max_images and n_seen >= max_images:
                 break
@@ -448,26 +438,27 @@ def _run_ldv2_streaming_dl(
     import litdata
 
     t0 = time.perf_counter()
-    ds = _LDV2ImageNetDataset(
+    sers = _make_v1_serializers(decode)
+    ds = litdata.StreamingDataset(
         uri,
         cache_dir=str(cache_dir),
         max_cache_size="200GB",
         shuffle=False,
         storage_options=storage_opts,
-        decode_mode=decode,
+        serializers=sers,
     )
     dl = litdata.StreamingDataLoader(
         ds,
         batch_size=batch_size,
         num_workers=workers,
-        collate_fn=_collate_raw if decode is None else None,
     )
     ttfb_ms = 0.0
     n_seen = 0
     n_bytes = 0
-    for imgs, _lbls in dl:
+    for batch in dl:
         if ttfb_ms == 0.0:
             ttfb_ms = (time.perf_counter() - t0) * 1000.0
+        imgs = batch["jpeg"] if isinstance(batch, dict) else batch[0]
         if decode is None:
             n_seen += len(imgs)
             n_bytes += sum(len(x) for x in imgs)
@@ -950,7 +941,7 @@ def main() -> None:
             _upsert(
                 "raw_jpeg",
                 _measure(
-                    "LDV2 NONE (Snapshot AnyBlob)",
+                    "LitData v2 (Snapshot AnyBlob)",
                     "COLD_R2",
                     lambda: _run_ldv2_snapshot(
                         f"s3://{bucket}/{fp}/ldv2",
@@ -967,7 +958,7 @@ def main() -> None:
                 _upsert(
                     "raw_jpeg",
                     _measure(
-                        "LDV2 NONE (Snapshot AnyBlob)",
+                        "LitData v2 (Snapshot AnyBlob)",
                         "WARM_NVME",
                         lambda: _run_ldv2_snapshot(
                             str(local_fmts / "ldv2"),
@@ -985,7 +976,7 @@ def main() -> None:
             _upsert(
                 "raw_jpeg",
                 _measure(
-                    "LDV2 ZSTD (Snapshot AnyBlob)",
+                    "LitData v2 ZSTD (Snapshot AnyBlob)",
                     "COLD_R2",
                     lambda: _run_ldv2_snapshot(
                         f"s3://{bucket}/{fp}/ldv2_zstd",
@@ -1002,7 +993,7 @@ def main() -> None:
                 _upsert(
                     "raw_jpeg",
                     _measure(
-                        "LDV2 ZSTD (Snapshot AnyBlob)",
+                        "LitData v2 ZSTD (Snapshot AnyBlob)",
                         "WARM_NVME",
                         lambda: _run_ldv2_snapshot(
                             str(local_fmts / "ldv2_zstd"),
@@ -1020,7 +1011,7 @@ def main() -> None:
             _upsert(
                 "raw_jpeg",
                 _measure(
-                    "LDV2 LZ4 (Snapshot AnyBlob)",
+                    "LitData v2 LZ4 (Snapshot AnyBlob)",
                     "COLD_R2",
                     lambda: _run_ldv2_snapshot(
                         f"s3://{bucket}/{fp}/ldv2_lz4",
@@ -1037,7 +1028,7 @@ def main() -> None:
                 _upsert(
                     "raw_jpeg",
                     _measure(
-                        "LDV2 LZ4 (Snapshot AnyBlob)",
+                        "LitData v2 LZ4 (Snapshot AnyBlob)",
                         "WARM_NVME",
                         lambda: _run_ldv2_snapshot(
                             str(local_fmts / "ldv2_lz4"),
@@ -1057,7 +1048,7 @@ def main() -> None:
             _upsert(
                 "raw_jpeg",
                 _measure(
-                    f"LDV2 NONE (StreamingDL {py_tag})",
+                    f"LitData v2 (StreamingDL {py_tag})",
                     "COLD_R2",
                     lambda: _run_ldv2_streaming_dl(
                         f"s3://{bucket}/{fp}/ldv2",
@@ -1073,7 +1064,7 @@ def main() -> None:
             _upsert(
                 "raw_jpeg",
                 _measure(
-                    f"LDV2 NONE (StreamingDL {py_tag})",
+                    f"LitData v2 (StreamingDL {py_tag})",
                     "WARM_NVME",
                     lambda: _run_ldv2_streaming_dl(
                         f"s3://{bucket}/{fp}/ldv2",
@@ -1293,7 +1284,7 @@ def main() -> None:
             _upsert(
                 "decoded_224",
                 _measure(
-                    f"LDV2 NONE (FusedJPEG {py_tag})",
+                    f"LitData v2 (FusedJPEG {py_tag})",
                     "COLD_R2",
                     lambda: _run_ldv2_snapshot(
                         f"s3://{bucket}/{fp}/ldv2",
@@ -1310,7 +1301,7 @@ def main() -> None:
                 _upsert(
                     "decoded_224",
                     _measure(
-                        f"LDV2 NONE (FusedJPEG {py_tag})",
+                        f"LitData v2 (FusedJPEG {py_tag})",
                         "WARM_NVME",
                         lambda: _run_ldv2_snapshot(
                             str(local_fmts / "ldv2"),
@@ -1326,7 +1317,7 @@ def main() -> None:
             _upsert(
                 "decoded_224",
                 _measure(
-                    f"LDV2 NONE (PIL 224x224 {py_tag})",
+                    f"LitData v2 (PIL 224x224 {py_tag})",
                     "COLD_R2",
                     lambda: _run_ldv2_snapshot(
                         f"s3://{bucket}/{fp}/ldv2",
@@ -1343,7 +1334,7 @@ def main() -> None:
                 _upsert(
                     "decoded_224",
                     _measure(
-                        f"LDV2 NONE (PIL 224x224 {py_tag})",
+                        f"LitData v2 (PIL 224x224 {py_tag})",
                         "WARM_NVME",
                         lambda: _run_ldv2_snapshot(
                             str(local_fmts / "ldv2"),
@@ -1361,7 +1352,7 @@ def main() -> None:
             _upsert(
                 "decoded_224",
                 _measure(
-                    f"LDV2 ZSTD (FusedJPEG {py_tag})",
+                    f"LitData v2 ZSTD (FusedJPEG {py_tag})",
                     "COLD_R2",
                     lambda: _run_ldv2_snapshot(
                         f"s3://{bucket}/{fp}/ldv2_zstd",
@@ -1378,7 +1369,7 @@ def main() -> None:
                 _upsert(
                     "decoded_224",
                     _measure(
-                        f"LDV2 ZSTD (FusedJPEG {py_tag})",
+                        f"LitData v2 ZSTD (FusedJPEG {py_tag})",
                         "WARM_NVME",
                         lambda: _run_ldv2_snapshot(
                             str(local_fmts / "ldv2_zstd"),
@@ -1396,7 +1387,7 @@ def main() -> None:
             _upsert(
                 "decoded_224",
                 _measure(
-                    f"LDV2 LZ4 (FusedJPEG {py_tag})",
+                    f"LitData v2 LZ4 (FusedJPEG {py_tag})",
                     "COLD_R2",
                     lambda: _run_ldv2_snapshot(
                         f"s3://{bucket}/{fp}/ldv2_lz4",
@@ -1413,7 +1404,7 @@ def main() -> None:
                 _upsert(
                     "decoded_224",
                     _measure(
-                        f"LDV2 LZ4 (FusedJPEG {py_tag})",
+                        f"LitData v2 LZ4 (FusedJPEG {py_tag})",
                         "WARM_NVME",
                         lambda: _run_ldv2_snapshot(
                             str(local_fmts / "ldv2_lz4"),
@@ -1426,6 +1417,43 @@ def main() -> None:
                         ),
                     ),
                 )
+
+        if "ldv2_dl" in arms:
+            cdir = cache_root / "ldv2_dl_fused"
+            shutil.rmtree(cdir, ignore_errors=True)
+            _upsert(
+                "decoded_224",
+                _measure(
+                    f"LitData v2 (StreamingDL FusedJPEG {py_tag})",
+                    "COLD_R2",
+                    lambda: _run_ldv2_streaming_dl(
+                        f"s3://{bucket}/{fp}/ldv2",
+                        boto_opts,
+                        cdir,
+                        args.workers,
+                        args.batch_size,
+                        "fused",
+                        args.max_images,
+                    ),
+                ),
+            )
+            _upsert(
+                "decoded_224",
+                _measure(
+                    f"LitData v2 (StreamingDL FusedJPEG {py_tag})",
+                    "WARM_NVME",
+                    lambda: _run_ldv2_streaming_dl(
+                        f"s3://{bucket}/{fp}/ldv2",
+                        boto_opts,
+                        cdir,
+                        args.workers,
+                        args.batch_size,
+                        "fused",
+                        args.max_images,
+                    ),
+                ),
+            )
+            shutil.rmtree(cdir, ignore_errors=True)
 
         if "litdata_v1" in arms:
             cdir = cache_root / "v1_fused"

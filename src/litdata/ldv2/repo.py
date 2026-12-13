@@ -560,12 +560,19 @@ class DatasetRepo:
         metadata: dict[str, str] | None = None,
         key_id: int | None = None,
         columnar_batches: bool = False,
+        column_types: dict[str, Any] | None = None,
     ) -> Snapshot:
         """Ingests `inputs` (optionally transformed by `fn`) into `.ld2` chunks & commits onto `branch`."""
         self._ensure_cas_verified()
         bname = validate_ref_name(branch, kind="branch")
         if mode not in ("create", "overwrite", "append"):
             raise ValueError(f"mode must be 'create', 'overwrite', or 'append'; got {mode!r}")
+
+        pytree_spec_json = "{}"
+        if column_types:
+            from litdata.ldv2.pytree_codec import make_column_types_pytree_spec
+
+            pytree_spec_json = make_column_types_pytree_spec(column_types)
 
         records: Iterable[dict[str, Any]] = (fn(x) for x in inputs) if fn is not None else inputs
 
@@ -580,6 +587,7 @@ class DatasetRepo:
                 metadata=metadata,
                 key_id=key_id,
                 columnar_batches=columnar_batches,
+                pytree_spec_json=pytree_spec_json,
             )
 
         existing_ref: tuple[dict[str, Any], dict[str, Any]] | None = None
@@ -615,6 +623,7 @@ class DatasetRepo:
                 author=author,
                 metadata=metadata,
                 key_id=key_id,
+                pytree_spec_json=pytree_spec_json,
             )
 
     def commit_prewritten_chunks(

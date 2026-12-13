@@ -557,7 +557,11 @@ impl LocalPosixStore {
                     if i >= paths.len() {
                         break;
                     }
-                    if let Err(e) = File::open(&paths[i]).and_then(|f| f.sync_all()) {
+                    #[cfg(windows)]
+                    let open_res = std::fs::OpenOptions::new().write(true).open(&paths[i]);
+                    #[cfg(not(windows))]
+                    let open_res = File::open(&paths[i]);
+                    if let Err(e) = open_res.and_then(|f| f.sync_all()) {
                         let mut g = err_slot.lock().unwrap();
                         if g.is_none() {
                             *g = Some(Ldv2Error::Io(format!(
@@ -3498,6 +3502,17 @@ impl Ldv2Prefetcher {
                 .map_err(|_| Ldv2Error::Io("prefetch thread panicked".into()))??;
             Ok(Some(res))
         }
+    }
+
+    pub fn open_now(&self, rel_path: &str, cache_key: &str) -> Ldv2Result<Arc<ChunkReaderV2>> {
+        self.store
+            .open_chunk_reader_remote(
+                rel_path,
+                cache_key,
+                self.key_ring.as_deref(),
+                self.require_encryption,
+            )
+            .map(Arc::new)
     }
 
     pub fn cancel_all(&self) {

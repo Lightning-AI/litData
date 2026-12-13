@@ -2,43 +2,43 @@
   "meta": {},
   "raw_jpeg": [
     {
-      "library": "LDV2 NONE (Snapshot AnyBlob)",
+      "library": "LitData v2 (Snapshot AnyBlob)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 210.445,
-      "img_s": 6087.9,
-      "mib_s": 665.7,
-      "ttfb_ms": 1489.6,
-      "rx_mib": 142334.78,
+      "time_s": 239.496,
+      "img_s": 5349.4,
+      "mib_s": 584.95,
+      "ttfb_ms": 1890.4,
+      "rx_mib": 142543.84,
       "error": null
     },
     {
-      "library": "LDV2 NONE (Snapshot AnyBlob)",
+      "library": "LitData v2 (Snapshot AnyBlob)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 39.316,
-      "img_s": 32586.7,
-      "mib_s": 3563.3,
-      "ttfb_ms": 90.7,
-      "rx_mib": 0.08,
+      "time_s": 21.182,
+      "img_s": 60482.4,
+      "mib_s": 6613.64,
+      "ttfb_ms": 89.2,
+      "rx_mib": 0.03,
       "error": null
     },
     {
-      "library": "LDV2 ZSTD (Snapshot AnyBlob)",
+      "library": "LitData v2 ZSTD (Snapshot AnyBlob)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 231.014,
-      "img_s": 5545.9,
-      "mib_s": 606.43,
-      "ttfb_ms": 1120.0,
-      "rx_mib": 140670.76,
+      "time_s": 278.339,
+      "img_s": 4602.9,
+      "mib_s": 503.32,
+      "ttfb_ms": 1238.7,
+      "rx_mib": 141824.96,
       "error": null
     },
     {
-      "library": "LDV2 ZSTD (Snapshot AnyBlob)",
+      "library": "LitData v2 ZSTD (Snapshot AnyBlob)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
@@ -50,19 +50,19 @@
       "error": null
     },
     {
-      "library": "LDV2 LZ4 (Snapshot AnyBlob)",
+      "library": "LitData v2 LZ4 (Snapshot AnyBlob)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 172.416,
-      "img_s": 7430.7,
-      "mib_s": 812.53,
-      "ttfb_ms": 1787.6,
-      "rx_mib": 140786.54,
+      "time_s": 247.856,
+      "img_s": 5169.0,
+      "mib_s": 565.22,
+      "ttfb_ms": 1762.5,
+      "rx_mib": 142679.0,
       "error": null
     },
     {
-      "library": "LDV2 LZ4 (Snapshot AnyBlob)",
+      "library": "LitData v2 LZ4 (Snapshot AnyBlob)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
@@ -74,27 +74,27 @@
       "error": null
     },
     {
-      "library": "LDV2 NONE (StreamingDL Py3.13)",
+      "library": "LitData v2 (StreamingDL Py3.13)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 216.515,
-      "img_s": 5917.2,
-      "mib_s": 647.04,
-      "ttfb_ms": 9700.8,
-      "rx_mib": 142408.74,
+      "time_s": 169.975,
+      "img_s": 7537.4,
+      "mib_s": 824.2,
+      "ttfb_ms": 5307.6,
+      "rx_mib": 141957.2,
       "error": null
     },
     {
-      "library": "LDV2 NONE (StreamingDL Py3.13)",
+      "library": "LitData v2 (StreamingDL Py3.13)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 33.084,
-      "img_s": 38724.6,
-      "mib_s": 4234.47,
-      "ttfb_ms": 4890.5,
-      "rx_mib": 0.85,
+      "time_s": 31.157,
+      "img_s": 41119.5,
+      "mib_s": 4496.34,
+      "ttfb_ms": 5678.5,
+      "rx_mib": 0.87,
       "error": null
     },
     {
@@ -122,27 +122,27 @@
       "error": null
     },
     {
-      "library": "LDV2 NONE (StreamingDL Py3.14t)",
+      "library": "LitData v2 (StreamingDL Py3.14t)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 251.043,
-      "img_s": 5103.4,
-      "mib_s": 558.05,
-      "ttfb_ms": 7195.6,
-      "rx_mib": 144935.77,
+      "time_s": 200.668,
+      "img_s": 6384.5,
+      "mib_s": 698.14,
+      "ttfb_ms": 3445.0,
+      "rx_mib": 142387.33,
       "error": null
     },
     {
-      "library": "LDV2 NONE (StreamingDL Py3.14t)",
+      "library": "LitData v2 (StreamingDL Py3.14t)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 14.791,
-      "img_s": 86620.9,
-      "mib_s": 9471.85,
-      "ttfb_ms": 1957.8,
-      "rx_mib": 0.86,
+      "time_s": 4.754,
+      "img_s": 269466.0,
+      "mib_s": 29465.66,
+      "ttfb_ms": 1049.7,
+      "rx_mib": 0.84,
       "error": null
     },
     {
@@ -244,19 +244,19 @@
   ],
   "decoded_224": [
     {
-      "library": "LDV2 NONE (FusedJPEG Py3.13)",
+      "library": "LitData v2 (Snapshot FusedJPEG Py3.13)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 196.636,
-      "img_s": 6515.4,
-      "mib_s": 712.45,
-      "ttfb_ms": 1795.2,
-      "rx_mib": 141687.82,
+      "time_s": 223.002,
+      "img_s": 5745.1,
+      "mib_s": 628.22,
+      "ttfb_ms": 1647.2,
+      "rx_mib": 142821.33,
       "error": null
     },
     {
-      "library": "LDV2 NONE (FusedJPEG Py3.13)",
+      "library": "LitData v2 (Snapshot FusedJPEG Py3.13)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
@@ -268,7 +268,7 @@
       "error": null
     },
     {
-      "library": "LDV2 NONE (PIL 224x224 Py3.13)",
+      "library": "LitData v2 (PIL 224x224 Py3.13)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
@@ -280,7 +280,7 @@
       "error": null
     },
     {
-      "library": "LDV2 NONE (PIL 224x224 Py3.13)",
+      "library": "LitData v2 (PIL 224x224 Py3.13)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
@@ -292,7 +292,7 @@
       "error": null
     },
     {
-      "library": "LDV2 ZSTD (FusedJPEG Py3.13)",
+      "library": "LitData v2 ZSTD (FusedJPEG Py3.13)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
@@ -304,7 +304,7 @@
       "error": null
     },
     {
-      "library": "LDV2 ZSTD (FusedJPEG Py3.13)",
+      "library": "LitData v2 ZSTD (FusedJPEG Py3.13)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
@@ -316,7 +316,7 @@
       "error": null
     },
     {
-      "library": "LDV2 LZ4 (FusedJPEG Py3.13)",
+      "library": "LitData v2 LZ4 (FusedJPEG Py3.13)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
@@ -328,7 +328,7 @@
       "error": null
     },
     {
-      "library": "LDV2 LZ4 (FusedJPEG Py3.13)",
+      "library": "LitData v2 LZ4 (FusedJPEG Py3.13)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
@@ -364,27 +364,75 @@
       "error": null
     },
     {
-      "library": "LDV2 NONE (FusedJPEG Py3.14t)",
+      "library": "LitData v2 (Snapshot FusedJPEG Py3.14t)",
       "phase": "COLD_R2",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 205.252,
-      "img_s": 6241.9,
-      "mib_s": 682.54,
-      "ttfb_ms": 1896.9,
-      "rx_mib": 142559.54,
+      "time_s": 211.792,
+      "img_s": 6049.2,
+      "mib_s": 661.47,
+      "ttfb_ms": 1694.4,
+      "rx_mib": 142885.71,
       "error": null
     },
     {
-      "library": "LDV2 NONE (FusedJPEG Py3.14t)",
+      "library": "LitData v2 (Snapshot FusedJPEG Py3.14t)",
       "phase": "WARM_NVME",
       "images": 1281167,
       "raw_mib": 140093.44,
-      "time_s": 96.984,
-      "img_s": 13210.1,
-      "mib_s": 1444.5,
-      "ttfb_ms": 178.5,
-      "rx_mib": 0.06,
+      "time_s": 87.988,
+      "img_s": 14560.6,
+      "mib_s": 1592.18,
+      "ttfb_ms": 102.3,
+      "rx_mib": 0.08,
+      "error": null
+    },
+    {
+      "library": "LitData v2 (StreamingDL FusedJPEG Py3.14t)",
+      "phase": "COLD_R2",
+      "images": 1281167,
+      "raw_mib": 140118.18,
+      "time_s": 199.74,
+      "img_s": 6414.2,
+      "mib_s": 701.5,
+      "ttfb_ms": 3102.9,
+      "rx_mib": 142619.68,
+      "error": null
+    },
+    {
+      "library": "LitData v2 (StreamingDL FusedJPEG Py3.14t)",
+      "phase": "WARM_NVME",
+      "images": 1281167,
+      "raw_mib": 140118.18,
+      "time_s": 61.56,
+      "img_s": 20811.7,
+      "mib_s": 2276.13,
+      "ttfb_ms": 2181.0,
+      "rx_mib": 0.89,
+      "error": null
+    },
+    {
+      "library": "LitData v2 (StreamingDL FusedJPEG Py3.13)",
+      "phase": "COLD_R2",
+      "images": 1281167,
+      "raw_mib": 140118.18,
+      "time_s": 191.012,
+      "img_s": 6707.2,
+      "mib_s": 733.56,
+      "ttfb_ms": 3507.1,
+      "rx_mib": 143242.9,
+      "error": null
+    },
+    {
+      "library": "LitData v2 (StreamingDL FusedJPEG Py3.13)",
+      "phase": "WARM_NVME",
+      "images": 1281167,
+      "raw_mib": 140118.18,
+      "time_s": 89.062,
+      "img_s": 14385.1,
+      "mib_s": 1573.26,
+      "ttfb_ms": 2606.9,
+      "rx_mib": 0.95,
       "error": null
     }
   ]

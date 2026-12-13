@@ -447,6 +447,8 @@ def stage_ldv2(
                     print(f"[{variant}]   fed {i + 1}/{len(chunks)} chunks ({dt:.1f}s)", flush=True)
                 yield {"jpeg": jpegs, "label": labels}
 
+        from litdata.types import Jpeg
+
         repo = DatasetRepo(str(local_ldv2), single_writer=True)
         snap = repo.optimize(
             None,
@@ -455,6 +457,7 @@ def stage_ldv2(
             chunk_bytes=64 * 1024 * 1024,
             codecs=eff_codecs,
             columnar_batches=True,
+            column_types={"jpeg": Jpeg},
             message=f"ImageNet-1K full train (1,281,167 JPEGs, {variant})",
         )
         dt = time.perf_counter() - t0

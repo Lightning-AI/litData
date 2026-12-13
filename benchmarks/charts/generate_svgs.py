@@ -416,30 +416,31 @@ def _write_svg(out_dirs: list[Path], filename: str, content: str) -> None:
 def generate_all(results_dir: Path, out_dirs: list[Path], sku_dir: Path | None = None) -> list[str]:
     written: list[str] = []
 
-    def _load(name: str) -> dict[str, Any] | None:
-        p = results_dir / name
-        if p.exists():
-            return json.loads(p.read_text())
-        if sku_dir is not None:
-            p2 = sku_dir / "8xh200" / name
-            if p2.exists():
-                return json.loads(p2.read_text())
+    def _load(name: str, *fallbacks: str) -> dict[str, Any] | None:
+        for cand in (name, *fallbacks):
+            p = results_dir / cand
+            if p.exists():
+                return json.loads(p.read_text())
+            if sku_dir is not None:
+                p2 = sku_dir / "8xh200" / cand
+                if p2.exists():
+                    return json.loads(p2.read_text())
         return None
 
-    s1_after = _load("suite1_storage_NVME_AFTER_h200_2.json")
+    s1_after = _load("suite1_storage_NVME_AFTER_h200_2.json", "suite1_storage_nvme.json")
     s1_before = _load("suite1_storage_h200_1.json")
-    s2 = _load("suite2_dlpack_h200_1.json")
-    s3_13 = _load("suite3_loaders_py313_h200_2.json")
-    s3_14 = _load("suite3_loaders_py314t_h200_2.json")
-    s4_after = _load("suite4_cloud_r2_AFTER_h200_3.json")
+    s2 = _load("suite2_dlpack_h200_1.json", "suite2_dlpack.json")
+    s3_13 = _load("suite3_loaders_py313_h200_2.json", "suite3_loaders_py313.json")
+    s3_14 = _load("suite3_loaders_py314t_h200_2.json", "suite3_loaders_py314t.json")
+    s4_after = _load("suite4_cloud_r2_AFTER_h200_3.json", "suite4_cloud_r2.json")
     s4_before = _load("suite4_cloud_r2_h200_3.json")
-    ab_after = _load("deep_anyblob_r2_AFTER_h200_3.json")
+    ab_after = _load("deep_anyblob_r2_AFTER_h200_3.json", "deep_anyblob_r2.json")
     ab_before = _load("deep_anyblob_r2_h200_3.json")
-    vx_arena = _load("deep_vortex_arena_h200_2.json")
-    zephon = _load("zephon_h200_2.json")
-    zephon_th = _load("zephon_threads_h200_2.json")
-    strings_after = _load("strings_to_arrow_AFTER_h200_2.json")
-    hf_hub = _load("hf_hub_v2_h200_2.json")
+    vx_arena = _load("deep_vortex_arena_h200_2.json", "deep_vortex_arena.json")
+    zephon = _load("zephon_h200_2.json", "zephon.json")
+    zephon_th = _load("zephon_threads_h200_2.json", "zephon_threads.json")
+    strings_after = _load("strings_to_arrow_AFTER_h200_2.json", "strings_to_arrow.json")
+    hf_hub = _load("hf_hub_v2_h200_2.json", "hf_hub_v2.json")
     r2_img = _load("r2_imagenet1m_full.json")
 
     # 1. Cold Real NVMe Full-Table Scan Leaderboard
@@ -648,7 +649,7 @@ def generate_all(results_dir: Path, out_dirs: list[Path], sku_dir: Path | None =
                     groups=dec_groups,
                     legend=[("Cold Cloudflare R2 (Epoch 1)", C_LDV2), ("Warm NVMe Cache (Epoch 2)", C_GREEN)],
                     unit_label="Decoded Training Throughput (images / sec)",
-                    left_pad=275,
+                    left_pad=325,
                     right_pad=195,
                 ),
             )
@@ -737,57 +738,47 @@ def generate_all(results_dir: Path, out_dirs: list[Path], sku_dir: Path | None =
         )
         written.append("07_r2_sparse_take_latency_egress.svg")
 
-    # 8. LLM Token Dataloaders Including DatologyAI Zephon 0.3.0
+    # 8. LLM Token Dataloaders Including DatologyAI Zephon 0.3.0 (Best worker config per engine)
+    def _best_stream(stream_dict: dict[str, Any], key: str) -> tuple[float, str]:
+        best_s, best_w = 0.0, ""
+        for wk in ("w0", "w4", "w8"):
+            v = stream_dict.get(wk, {}).get(key, {})
+            if isinstance(v, dict) and v.get("samples_s", 0.0) > best_s:
+                best_s = float(v["samples_s"])
+                best_w = wk.replace("w", "w=")
+        return best_s, best_w
+
     if s3_13 and s3_14 and zephon:
-        w8_13 = s3_13["suites"]["loaders"]["llm_tokens"]["stream"]["w8"]
-        w8_14 = s3_14["suites"]["loaders"]["llm_tokens"]["stream"]["w8"]
+        st_13 = s3_13["suites"]["loaders"]["llm_tokens"]["stream"]
+        st_14 = s3_14["suites"]["loaders"]["llm_tokens"]["stream"]
         zl = zephon["llm_tokens"]
         zth = zephon_th or {}
 
-        llm_items = [
-            (
-                "LitData v1 (thread, Py3.14t GIL=0)",
-                w8_14["LitData v1 (thread)"]["samples_s"],
-                f"{w8_14['LitData v1 (thread)']['samples_s'] / 1e3:,.1f}k/s",
-                C_LDV1,
-            ),
-            (
-                "LitData v2 (thread, Py3.14t GIL=0)",
-                w8_14["LDV2 (thread)"]["samples_s"],
-                f"{w8_14['LDV2 (thread)']['samples_s'] / 1e3:,.1f}k/s",
-                C_LDV2,
-            ),
-            (
-                "LitData v1 (thread, Py3.13)",
-                w8_13["LitData v1 (thread)"]["samples_s"],
-                f"{w8_13['LitData v1 (thread)']['samples_s'] / 1e3:,.1f}k/s",
-                C_LDV1,
-            ),
-            (
-                "WebDataset (w=8, Py3.13)",
-                w8_13["WebDataset"]["samples_s"],
-                f"{w8_13['WebDataset']['samples_s'] / 1e3:,.1f}k/s",
-                C_WDS,
-            ),
-            (
-                "HF Datasets (w=8, Py3.13)",
-                w8_13["HF Datasets"]["samples_s"],
-                f"{w8_13['HF Datasets']['samples_s'] / 1e3:,.1f}k/s",
-                C_SLATE,
-            ),
-            (
-                "LitData v2 (process, w=8, Py3.13)",
-                w8_13["LDV2 (process)"]["samples_s"],
-                f"{w8_13['LDV2 (process)']['samples_s'] / 1e3:,.1f}k/s",
-                C_LDV2_ALT,
-            ),
+        llm_items: list[tuple[str, float, str, str]] = []
+        for label, st, key, col in [
+            ("LitData v2 (Py3.14t GIL=0)", st_14, "LDV2 (thread)", C_LDV2),
+            ("LitData v1 (Py3.14t GIL=0)", st_14, "LitData v1 (thread)", C_LDV1),
+            ("LitData v2 (thread, Py3.13)", st_13, "LDV2 (thread)", C_LDV2_ALT),
+            ("LitData v1 (thread, Py3.13)", st_13, "LitData v1 (thread)", C_LDV1),
+            ("Lance (native Rust, Py3.13)", st_13, "Lance (native Rust)", C_LANCE),
+            ("WebDataset (Py3.13)", st_13, "WebDataset", C_WDS),
+            ("HF Datasets (Py3.13)", st_13, "HF Datasets", C_SLATE),
+            ("Google Grain (ArrayRecord)", st_13, "Google Grain (AR)", C_SLATE),
+            ("MosaicML MDS (Py3.13)", st_13, "MosaicML MDS", C_MDS),
+        ]:
+            val, wk = _best_stream(st, key)
+            if val > 0:
+                tag = f" {wk}" if wk and "Rust" not in label else ""
+                llm_items.append((f"{label}{tag}", val, f"{val / 1e3:,.1f}k/s", col))
+
+        llm_items.append(
             (
                 "Zephon 0.3 [Lance default]",
                 zl["lance_default"]["samples_s"],
                 f"{zl['lance_default']['samples_s'] / 1e3:,.1f}k/s",
                 C_ZEPHON,
-            ),
-        ]
+            )
+        )
         if "vortex_inline" in zth:
             llm_items.append(
                 (
@@ -806,24 +797,6 @@ def generate_all(results_dir: Path, out_dirs: list[Path], sku_dir: Path | None =
                     C_ZEPHON,
                 ),
                 (
-                    "MosaicML MDS (w=8, Py3.13)",
-                    w8_13["MosaicML MDS"]["samples_s"],
-                    f"{w8_13['MosaicML MDS']['samples_s'] / 1e3:,.1f}k/s",
-                    C_MDS,
-                ),
-                (
-                    "Google Grain (ArrayRecord, w=8)",
-                    w8_13["Google Grain (AR)"]["samples_s"],
-                    f"{w8_13['Google Grain (AR)']['samples_s'] / 1e3:,.1f}k/s",
-                    C_SLATE,
-                ),
-                (
-                    "Zephon 0.3 [Vortex process w=4]",
-                    zl["vortex_process_w4"]["samples_s"],
-                    f"{zl['vortex_process_w4']['samples_s'] / 1e3:,.1f}k/s",
-                    C_ZEPHON,
-                ),
-                (
                     "Zephon 0.3 [Parquet default]",
                     zl["parquet_default"]["samples_s"],
                     f"{zl['parquet_default']['samples_s'] / 1e3:,.2f}k/s",
@@ -836,14 +809,14 @@ def generate_all(results_dir: Path, out_dirs: list[Path], sku_dir: Path | None =
             out_dirs,
             "08_llm_loaders_incl_zephon.svg",
             _render_hbar_chart(
-                title="LLM Token Pretraining Dataloader Throughput (incl. Zephon 0.3.0)",
-                subtitle="100,000 × uint16[2048] sequences (390.6 MiB raw) · 8×H200 baremetal (log₁₀ scale)",
+                title="LLM Token Pretraining DataLoader Leaderboard (LitData v2 vs the World)",
+                subtitle="100,000 × uint16[2048] sequences (390.6 MiB raw) · best worker count per engine · 8×H200 baremetal (log₁₀)",
                 footer="Source: benchmarks/results/8xh200/{suite3_loaders_py313,suite3_loaders_py314t,zephon,zephon_threads}.json",
                 items=llm_items,
                 unit_label="Throughput (samples / sec, log₁₀ scale)",
                 log_scale=True,
-                left_pad=260,
-                right_pad=110,
+                left_pad=265,
+                right_pad=115,
             ),
         )
         written.append("08_llm_loaders_incl_zephon.svg")
@@ -852,41 +825,46 @@ def generate_all(results_dir: Path, out_dirs: list[Path], sku_dir: Path | None =
     if s3_13 and zephon:
         ck = s3_13["suites"]["loaders"]["llm_tokens"]["checkpoint"]
         zck = zephon["checkpointing"]
+        v2_ms = float(ck["LDV2"]["resume_first_batch_ms"])
+        v2_sz = int(ck["LDV2"]["size_bytes"])
+        v1_sz = int(ck["LitData v1"]["size_bytes"])
+        mds_sz = int(ck["MosaicML MDS"]["size_bytes"])
+        gr_sz = int(ck["Google Grain"]["size_bytes"])
         ck_items = [
             (
-                "LitData v2 (663 B state)",
-                ck["LDV2"]["resume_first_batch_ms"],
-                f"{ck['LDV2']['resume_first_batch_ms']:.2f} ms",
+                f"LitData v2 ({v2_sz:,} B state)",
+                v2_ms,
+                f"{v2_ms:.2f} ms (#1 fastest)",
                 C_LDV2,
             ),
             (
-                "LitData v1 (2,069 B state)",
+                f"LitData v1 ({v1_sz:,} B state)",
                 ck["LitData v1"]["resume_first_batch_ms"],
-                f"{ck['LitData v1']['resume_first_batch_ms']:.2f} ms",
+                f"{ck['LitData v1']['resume_first_batch_ms']:.2f} ms ({ck['LitData v1']['resume_first_batch_ms'] / v2_ms:.1f}×)",
                 C_LDV1,
             ),
             (
-                "MosaicML MDS (112 B state)",
+                f"MosaicML MDS ({mds_sz:,} B state)",
                 ck["MosaicML MDS"]["resume_first_batch_ms"],
-                f"{ck['MosaicML MDS']['resume_first_batch_ms']:.1f} ms",
+                f"{ck['MosaicML MDS']['resume_first_batch_ms']:.1f} ms ({ck['MosaicML MDS']['resume_first_batch_ms'] / v2_ms:.0f}×)",
                 C_MDS,
             ),
             (
-                "Google Grain (18 B state)",
+                f"Google Grain ({gr_sz:,} B state)",
                 ck["Google Grain"]["resume_first_batch_ms"],
-                f"{ck['Google Grain']['resume_first_batch_ms']:.1f} ms",
+                f"{ck['Google Grain']['resume_first_batch_ms']:.1f} ms ({ck['Google Grain']['resume_first_batch_ms'] / v2_ms:.0f}×)",
                 C_SLATE,
             ),
             (
                 "Zephon 0.3 [Vortex] (181 KiB)",
                 zck["vortex"]["resume_ms"],
-                f"{zck['vortex']['resume_ms']:.1f} ms (101×)",
+                f"{zck['vortex']['resume_ms']:.1f} ms ({zck['vortex']['resume_ms'] / v2_ms:,.0f}×)",
                 C_ZEPHON,
             ),
             (
                 "Zephon 0.3 [Parquet] (181 KiB)",
                 zck["parquet"]["resume_ms"],
-                f"{zck['parquet']['resume_ms']:,.1f} ms (1,366×)",
+                f"{zck['parquet']['resume_ms']:,.1f} ms ({zck['parquet']['resume_ms'] / v2_ms:,.0f}×)",
                 C_SLATE,
             ),
         ]
@@ -902,10 +880,109 @@ def generate_all(results_dir: Path, out_dirs: list[Path], sku_dir: Path | None =
                 log_scale=True,
                 lower_is_better=True,
                 left_pad=245,
-                right_pad=160,
+                right_pad=180,
             ),
         )
         written.append("09_elastic_checkpoint_resume.svg")
+
+    # 15. Multimodal VLM JPEG DataLoader Leaderboard (LitData v2 vs the World)
+    if s3_13 and s3_14 and zephon:
+        vt_13 = s3_13["suites"]["loaders"]["vlm_jpeg"]["stream"]
+        vt_14 = s3_14["suites"]["loaders"]["vlm_jpeg"]["stream"]
+        zv = zephon.get("vlm_jpeg", {})
+        zth = zephon_th or {}
+
+        vlm_items: list[tuple[str, float, str, str]] = []
+        for label, st, key, col in [
+            ("LitData v2 (Py3.14t GIL=0)", vt_14, "LDV2 (thread)", C_LDV2),
+            ("LitData v1 (Py3.14t GIL=0)", vt_14, "LitData v1 (thread)", C_LDV1),
+            ("LitData v2 (Py3.13)", vt_13, "LDV2 (thread)", C_LDV2_ALT),
+            ("Lance (native Rust, Py3.13)", vt_13, "Lance (native Rust)", C_LANCE),
+            ("HF Datasets (Py3.13)", vt_13, "HF Datasets", C_SLATE),
+            ("LitData v1 (Py3.13)", vt_13, "LitData v1 (thread)", C_LDV1),
+            ("Google Grain (ArrayRecord)", vt_13, "Google Grain (AR)", C_SLATE),
+            ("WebDataset (Py3.13)", vt_13, "WebDataset", C_WDS),
+            ("MosaicML MDS (Py3.13)", vt_13, "MosaicML MDS", C_MDS),
+        ]:
+            val, wk = _best_stream(st, key)
+            if val > 0:
+                tag = f" {wk}" if wk and "Rust" not in label else ""
+                mib_s = val * (827.8 / 20000.0)
+                vlm_items.append(
+                    (
+                        f"{label}{tag}",
+                        val,
+                        f"{val / 1e3:,.1f}k/s ({mib_s / 1024:.1f} GiB/s)" if val >= 100000 else f"{val / 1e3:,.1f}k/s",
+                        col,
+                    )
+                )
+
+        if "vlm_vortex_inline" in zth:
+            v = zth["vlm_vortex_inline"]["samples_s"]
+            vlm_items.append(("Zephon 0.3 [Vortex inline]", v, f"{v / 1e3:,.1f}k/s", C_ZEPHON))
+        elif "vortex_default" in zv:
+            v = zv["vortex_default"]["samples_s"]
+            vlm_items.append(("Zephon 0.3 [Vortex default]", v, f"{v / 1e3:,.1f}k/s", C_ZEPHON))
+        if "parquet_default" in zv:
+            v = zv["parquet_default"]["samples_s"]
+            vlm_items.append(("Zephon 0.3 [Parquet default]", v, f"{v / 1e3:,.2f}k/s", C_SLATE))
+
+        vlm_items.sort(key=lambda x: x[1], reverse=True)
+        _write_svg(
+            out_dirs,
+            "15_vlm_multimodal_loaders_vs_world.svg",
+            _render_hbar_chart(
+                title="Multimodal VLM JPEG DataLoader Leaderboard (LitData v2 vs the World)",
+                subtitle="20,000 real 256×256 JPEGs + captions (827.8 MiB) · best worker count per engine · 8×H200 baremetal (log₁₀)",
+                footer="Source: benchmarks/results/8xh200/{suite3_loaders_py313,suite3_loaders_py314t,zephon,zephon_threads}.json",
+                items=vlm_items,
+                unit_label="Throughput (multimodal samples / sec, log₁₀ scale)",
+                log_scale=True,
+                left_pad=265,
+                right_pad=185,
+            ),
+        )
+        written.append("15_vlm_multimodal_loaders_vs_world.svg")
+
+    # 16. Live Cloudflare R2 Random Access: LitData v2 vs Lance, Vortex & Parquet
+    if s4_after:
+        c4 = s4_after["suites"]["cloud"]
+        t1 = c4.get("take_1_cold", {})
+        t10 = c4.get("take_10_cold", {})
+        r2_engines = [
+            ("LitData v2 (1-RTT span take)", "LDV2 (1-RTT span take)", C_LDV2),
+            ("Lance v2 (R2)", "Lance (v2 R2)", C_LANCE),
+            ("Vortex 0.97 (R2)", "Vortex (R2)", C_VORTEX),
+            ("Parquet (PyArrow R2)", "Parquet (PyArrow R2)", C_SLATE),
+        ]
+        r2_groups = []
+        for nice, key, col in r2_engines:
+            bars = []
+            if key in t1:
+                v = t1[key]
+                bars.append((v["time_ms"], f"{v['time_ms']:.1f} ms ({v['rx_mib']:.2f} MiB RX)", col))
+            if key in t10:
+                v = t10[key]
+                bars.append((v["time_ms"], f"{v['time_ms']:,.1f} ms ({v['rx_mib']:.2f} MiB RX)", C_LDV2_ENC))
+            if bars:
+                r2_groups.append((nice, bars))
+        if r2_groups:
+            _write_svg(
+                out_dirs,
+                "16_r2_storage_engines_vs_world.svg",
+                _render_grouped_hbar_chart(
+                    title="Live Cloudflare R2 Random Access: LitData v2 vs Lance, Vortex & Parquet",
+                    subtitle="Cold remote take(1) and take(10) on live Cloudflare R2 (200k rows × 10 cols, 61.8 MiB) · 8×H200",
+                    footer="Source: benchmarks/results/8xh200/suite4_cloud_r2.json (live Cloudflare R2)",
+                    groups=r2_groups,
+                    legend=[("Cold R2 take(1)", C_LDV2), ("Cold R2 take(10)", C_LDV2_ENC)],
+                    unit_label="Cold Live Cloudflare R2 Latency (ms)",
+                    lower_is_better=True,
+                    left_pad=245,
+                    right_pad=205,
+                ),
+            )
+            written.append("16_r2_storage_engines_vs_world.svg")
 
     # 10. BtrBlocks / Vortex Arena Cold take(256) Latency Across 8 Data Distributions
     if vx_arena:

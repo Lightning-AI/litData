@@ -1,62 +1,62 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 620" width="980" height="620" role="img">
-  <title>LLM Token Pretraining Dataloader Throughput (incl. Zephon 0.3.0)</title>
+  <title>LLM Token Pretraining DataLoader Leaderboard (LitData v2 vs the World)</title>
   <rect x="0" y="0" width="980" height="620" rx="12" fill="#16161d" stroke="#2a2a3a" stroke-width="1"/>
-  <text x="32" y="42" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="700">LLM Token Pretraining Dataloader Throughput (incl. Zephon 0.3.0)</text>
-  <text x="32" y="65" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13">100,000 × uint16[2048] sequences (390.6 MiB raw) · 8×H200 baremetal (log₁₀ scale)</text>
+  <text x="32" y="42" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="700">LLM Token Pretraining DataLoader Leaderboard (LitData v2 vs the World)</text>
+  <text x="32" y="65" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13">100,000 × uint16[2048] sequences (390.6 MiB raw) · best worker count per engine · 8×H200 baremetal (log₁₀)</text>
   <line x1="32" y1="80" x2="948" y2="80" stroke="#2a2a3a" stroke-width="1"/>
   <text x="32" y="602" fill="#71717a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Source: benchmarks/results/8xh200/{suite3_loaders_py313,suite3_loaders_py314t,zephon,zephon_threads}.json</text>
   <rect x="824" y="22" width="124" height="24" rx="12" fill="#1d1d27" stroke="#2a2a3a" stroke-width="1"/>
   <text x="886" y="38" text-anchor="middle" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Higher is better</text>
-  <line x1="260.0" y1="98" x2="260.0" y2="548" stroke="#262636" stroke-width="1"/>
-  <text x="260.0" y="566" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">1,000</text>
-  <line x1="412.5" y1="98" x2="412.5" y2="548" stroke="#262636" stroke-width="1"/>
-  <text x="412.5" y="566" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">10,000</text>
+  <line x1="265.0" y1="98" x2="265.0" y2="548" stroke="#262636" stroke-width="1"/>
+  <text x="265.0" y="566" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">1,000</text>
+  <line x1="415.0" y1="98" x2="415.0" y2="548" stroke="#262636" stroke-width="1"/>
+  <text x="415.0" y="566" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">10,000</text>
   <line x1="565.0" y1="98" x2="565.0" y2="548" stroke="#262636" stroke-width="1"/>
   <text x="565.0" y="566" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">100,000</text>
-  <line x1="717.5" y1="98" x2="717.5" y2="548" stroke="#262636" stroke-width="1"/>
-  <text x="717.5" y="566" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">1,000,000</text>
-  <line x1="870.0" y1="98" x2="870.0" y2="548" stroke="#262636" stroke-width="1"/>
-  <text x="870.0" y="566" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">10,000,000</text>
+  <line x1="715.0" y1="98" x2="715.0" y2="548" stroke="#262636" stroke-width="1"/>
+  <text x="715.0" y="566" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">1,000,000</text>
+  <line x1="865.0" y1="98" x2="865.0" y2="548" stroke="#262636" stroke-width="1"/>
+  <text x="865.0" y="566" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">10,000,000</text>
   <text x="565.0" y="584" text-anchor="middle" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Throughput (samples / sec, log₁₀ scale)</text>
-  <text x="248" y="125.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">LitData v1 (thread, Py3.14t GIL=0)</text>
-  <rect x="260.0" y="111.0" width="512.8" height="20" rx="4" fill="#6366f1"/>
-  <text x="780.8" y="125.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">2,303.5k/s</text>
-  <rect x="24" y="139" width="932" height="32" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
-  <text x="248" y="159.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 (thread, Py3.14t GIL=0)</text>
-  <rect x="260.0" y="145.0" width="424.4" height="20" rx="4" fill="#8b5cf6"/>
-  <text x="692.4" y="159.0" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">606.3k/s</text>
-  <text x="248" y="193.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">LitData v1 (thread, Py3.13)</text>
-  <rect x="260.0" y="179.0" width="343.9" height="20" rx="4" fill="#6366f1"/>
-  <text x="611.9" y="193.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">179.9k/s</text>
-  <text x="248" y="227.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">WebDataset (w=8, Py3.13)</text>
-  <rect x="260.0" y="213.0" width="313.2" height="20" rx="4" fill="#f59e0b"/>
-  <text x="581.2" y="227.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">113.2k/s</text>
-  <text x="248" y="261.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">HF Datasets (w=8, Py3.13)</text>
-  <rect x="260.0" y="247.0" width="312.6" height="20" rx="4" fill="#64748b"/>
-  <text x="580.6" y="261.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">112.2k/s</text>
-  <rect x="24" y="275" width="932" height="32" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
-  <text x="248" y="295.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 (process, w=8, Py3.13)</text>
-  <rect x="260.0" y="281.0" width="305.2" height="20" rx="4" fill="#a78bfa"/>
-  <text x="573.2" y="295.0" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">100.3k/s</text>
-  <text x="248" y="329.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Zephon 0.3 [Lance default]</text>
-  <rect x="260.0" y="315.0" width="275.0" height="20" rx="4" fill="#ec4899"/>
-  <text x="543.0" y="329.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">63.6k/s</text>
-  <text x="248" y="363.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Zephon 0.3 [Vortex inline]</text>
-  <rect x="260.0" y="349.0" width="265.6" height="20" rx="4" fill="#ec4899"/>
-  <text x="533.6" y="363.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">55.2k/s</text>
-  <text x="248" y="397.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Zephon 0.3 [Vortex default]</text>
-  <rect x="260.0" y="383.0" width="254.7" height="20" rx="4" fill="#ec4899"/>
-  <text x="522.7" y="397.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">46.8k/s</text>
-  <text x="248" y="431.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">MosaicML MDS (w=8, Py3.13)</text>
-  <rect x="260.0" y="417.0" width="249.6" height="20" rx="4" fill="#14b8a6"/>
-  <text x="517.6" y="431.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">43.3k/s</text>
-  <text x="248" y="465.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Google Grain (ArrayRecord, w=8)</text>
-  <rect x="260.0" y="451.0" width="247.7" height="20" rx="4" fill="#64748b"/>
-  <text x="515.7" y="465.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">42.1k/s</text>
-  <text x="248" y="499.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Zephon 0.3 [Vortex process w=4]</text>
-  <rect x="260.0" y="485.0" width="222.1" height="20" rx="4" fill="#ec4899"/>
-  <text x="490.1" y="499.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">28.6k/s</text>
-  <text x="248" y="533.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Zephon 0.3 [Parquet default]</text>
-  <rect x="260.0" y="519.0" width="28.9" height="20" rx="4" fill="#64748b"/>
-  <text x="296.9" y="533.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1.55k/s</text>
+  <rect x="24" y="105" width="932" height="32" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
+  <text x="253" y="125.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 (Py3.14t GIL=0) w=4</text>
+  <rect x="265.0" y="111.0" width="522.8" height="20" rx="4" fill="#8b5cf6"/>
+  <text x="795.8" y="125.0" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">3,055.5k/s</text>
+  <text x="253" y="159.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">LitData v1 (Py3.14t GIL=0) w=8</text>
+  <rect x="265.0" y="145.0" width="492.1" height="20" rx="4" fill="#6366f1"/>
+  <text x="765.1" y="159.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1,908.7k/s</text>
+  <rect x="24" y="173" width="932" height="32" rx="6" fill="#8b5cf6" fill-opacity="0.09"/>
+  <text x="253" y="193.0" text-anchor="end" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">LitData v2 (thread, Py3.13) w=8</text>
+  <rect x="265.0" y="179.0" width="461.7" height="20" rx="4" fill="#a78bfa"/>
+  <text x="734.7" y="193.0" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">1,196.9k/s</text>
+  <text x="253" y="227.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">LitData v1 (thread, Py3.13) w=4</text>
+  <rect x="265.0" y="213.0" width="352.6" height="20" rx="4" fill="#6366f1"/>
+  <text x="625.6" y="227.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">224.2k/s</text>
+  <text x="253" y="261.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Lance (native Rust, Py3.13)</text>
+  <rect x="265.0" y="247.0" width="345.3" height="20" rx="4" fill="#06b6d4"/>
+  <text x="618.3" y="261.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">200.5k/s</text>
+  <text x="253" y="295.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">WebDataset (Py3.13) w=8</text>
+  <rect x="265.0" y="281.0" width="312.6" height="20" rx="4" fill="#f59e0b"/>
+  <text x="585.6" y="295.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">121.4k/s</text>
+  <text x="253" y="329.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">HF Datasets (Py3.13) w=8</text>
+  <rect x="265.0" y="315.0" width="311.9" height="20" rx="4" fill="#64748b"/>
+  <text x="584.9" y="329.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">120.1k/s</text>
+  <text x="253" y="363.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Zephon 0.3 [Lance default]</text>
+  <rect x="265.0" y="349.0" width="270.5" height="20" rx="4" fill="#ec4899"/>
+  <text x="543.5" y="363.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">63.6k/s</text>
+  <text x="253" y="397.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Zephon 0.3 [Vortex inline]</text>
+  <rect x="265.0" y="383.0" width="261.3" height="20" rx="4" fill="#ec4899"/>
+  <text x="534.3" y="397.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">55.2k/s</text>
+  <text x="253" y="431.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Google Grain (ArrayRecord) w=8</text>
+  <rect x="265.0" y="417.0" width="260.9" height="20" rx="4" fill="#64748b"/>
+  <text x="533.9" y="431.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">54.8k/s</text>
+  <text x="253" y="465.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Zephon 0.3 [Vortex default]</text>
+  <rect x="265.0" y="451.0" width="250.5" height="20" rx="4" fill="#ec4899"/>
+  <text x="523.5" y="465.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">46.8k/s</text>
+  <text x="253" y="499.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">MosaicML MDS (Py3.13) w=8</text>
+  <rect x="265.0" y="485.0" width="241.5" height="20" rx="4" fill="#14b8a6"/>
+  <text x="514.5" y="499.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">40.8k/s</text>
+  <text x="253" y="533.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Zephon 0.3 [Parquet default]</text>
+  <rect x="265.0" y="519.0" width="28.4" height="20" rx="4" fill="#64748b"/>
+  <text x="301.4" y="533.0" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1.55k/s</text>
 </svg>

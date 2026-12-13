@@ -183,14 +183,14 @@ ______________________________________________________________________
 
 ### Expected Throughput by GPU Node SKU (Zero Manual Flags)
 
-All raw artifacts are checked in under [`benchmarks/results/`](results/) (`index.json` + per-SKU directories `{1xh200,2xh200,4xh200,8xh200}/`):
+All raw artifacts are checked in under [`benchmarks/results/`](results/) (`index.json` + per-SKU directories `{1xh200,2xh200,4xh200,8xh200}/`). DDP H2D runs use bare `StreamingDataLoader` + optimization-time `types.Jpeg` with zero `image_col`, zero custom collate, and zero `LITDATA_*` env vars:
 
-| Hardware SKU                         |                 Snapshot Cold R2 | Snapshot Warm NVMe |        DDP H2D Py3.13 Cold R2 |     DDP H2D Py3.13 Warm NVMe |         DDP H2D Py3.14t Warm NVMe |      NVMe Cold Scan (`v2` vs Vortex / Lance / Parquet) | H200 H2D `f32_emb` (`v2` vs Safetensors / Vortex / Parquet) | Elastic Resume (`v2` vs MDS / Grain / Zephon) |
-| ------------------------------------ | -------------------------------: | -----------------: | ----------------------------: | ---------------------------: | --------------------------------: | -----------------------------------------------------: | ----------------------------------------------------------: | --------------------------------------------: |
-| **`1× H200`** (`24 vCPU · 108 GiB`)  | **3,876 img/s** (`1.85 GiB` RSS) |   **10,150 img/s** |   **1,952 img/s** (`189` thr) |  **3,508 img/s** (`148` thr) |   **3,988 img/s** (`4.6 GiB` RSS) |                 **2,957** vs 1,672 / 1,219 / 945 MiB/s |                        **4.24** vs 1.52 / 1.13 / 0.36 GiB/s |        **2.89 ms** vs 83.5 / 167.4 / 691.8 ms |
-| **`2× H200`** (`48 vCPU · 216 GiB`)  | **4,314 img/s** (`1.84 GiB` RSS) |   **13,986 img/s** |   **3,565 img/s** (`340` thr) |  **6,832 img/s** (`276` thr) |   **7,001 img/s** (`8.1 GiB` RSS) |               **5,408** vs 2,632 / 1,852 / 1,478 MiB/s |                        **6.78** vs 2.30 / 1.79 / 0.68 GiB/s |         **2.87 ms** vs 57.3 / 94.9 / 214.1 ms |
-| **`4× H200`** (`96 vCPU · 433 GiB`)  | **4,388 img/s** (`1.96 GiB` RSS) |   **12,314 img/s** |   **3,917 img/s** (`644` thr) |  **9,458 img/s** (`516` thr) | **10,645 img/s** (`15.2 GiB` RSS) |               **5,976** vs 2,204 / 1,540 / 1,178 MiB/s |                        **5.54** vs 1.96 / 1.51 / 0.56 GiB/s |        **2.56 ms** vs 74.6 / 122.6 / 269.2 ms |
-| **`8× H200`** (`192 vCPU · 866 GiB`) | **2,985 img/s** (`2.81 GiB` RSS) |   **11,623 img/s** | **6,601 img/s** (`1,208` thr) | **14,206 img/s** (`964` thr) | **20,800 img/s** (`28.2 GiB` RSS) | **1,674** vs 1,211 / 1,062 / 840 MiB/s (`500k` 17-col) |             **2.45** (`bf16` 2.15) vs — / 1.69 / 0.34 GiB/s |         **2.95 ms** vs 66.7 / 91.7 / 299.6 ms |
+| Hardware SKU                         |                 Snapshot Cold R2 | Snapshot Warm NVMe |        DDP H2D Py3.13 Cold R2 |     DDP H2D Py3.13 Warm NVMe |        DDP H2D Py3.14t Cold R2 |         DDP H2D Py3.14t Warm NVMe |      NVMe Cold Scan (`v2` vs Vortex / Lance / Parquet) | H200 H2D `f32_emb` (`v2` vs Safetensors / Vortex / Parquet) | Elastic Resume (`v2` vs MDS / Grain / Zephon) |
+| ------------------------------------ | -------------------------------: | -----------------: | ----------------------------: | ---------------------------: | -----------------------------: | --------------------------------: | -----------------------------------------------------: | ----------------------------------------------------------: | --------------------------------------------: |
+| **`1× H200`** (`24 vCPU · 108 GiB`)  | **4,130 img/s** (`1.79 GiB` RSS) |   **11,493 img/s** |   **1,826 img/s** (`156` thr) |  **3,419 img/s** (`148` thr) | **3,315 img/s** (`3.9 GiB` RSS) |   **4,691 img/s** (`3.7 GiB` RSS) |                 **2,957** vs 1,672 / 1,219 / 945 MiB/s |                        **4.24** vs 1.52 / 1.13 / 0.36 GiB/s |        **2.54 ms** vs 73.1 / 109.7 / 691.8 ms |
+| **`2× H200`** (`48 vCPU · 216 GiB`)  | **4,679 img/s** (`2.06 GiB` RSS) |   **14,678 img/s** |   **3,286 img/s** (`292` thr) |  **6,689 img/s** (`276` thr) | **4,144 img/s** (`6.7 GiB` RSS) |   **8,441 img/s** (`6.3 GiB` RSS) |               **5,408** vs 2,632 / 1,852 / 1,478 MiB/s |                        **6.78** vs 2.30 / 1.79 / 0.68 GiB/s |         **1.50 ms** vs 67.8 / 93.3 / 214.1 ms |
+| **`4× H200`** (`96 vCPU · 433 GiB`)  | **3,588 img/s** (`2.01 GiB` RSS) |   **13,250 img/s** |   **4,703 img/s** (`549` thr) |  **8,647 img/s** (`516` thr) | **3,447 img/s** (`12.6 GiB` RSS) | **12,312 img/s** (`11.9 GiB` RSS) |               **5,976** vs 2,204 / 1,540 / 1,178 MiB/s |                        **5.54** vs 1.96 / 1.51 / 0.56 GiB/s |        **1.99 ms** vs 77.4 / 125.3 / 269.2 ms |
+| **`8× H200`** (`192 vCPU · 866 GiB`) | **3,435 img/s** (`2.91 GiB` RSS) |   **12,144 img/s** | **6,537 img/s** (`1,027` thr) | **12,517 img/s** (`966` thr) | **6,206 img/s** (`384` thr)     | **23,383 img/s** (`22.3 GiB` RSS) | **1,674** vs 1,211 / 1,062 / 840 MiB/s (`500k` 17-col) |             **2.45** (`bf16` 2.15) vs — / 1.69 / 0.34 GiB/s |        **1.46 ms** vs 59.0 / 127.5 / 299.6 ms |
 
 ### AutoTuner Impact (Before → After, Zero Manual Flags)
 
@@ -198,13 +198,13 @@ Measured against pre-tuning hardcoded defaults (`benchmarks/results/pre_tuning/s
 
 | SKU & Workload                         |    Before (Hardcoded Defaults) |      After (Zero-Flag AutoTuner) | Impact                                 |
 | -------------------------------------- | -----------------------------: | -------------------------------: | -------------------------------------- |
-| `1× H200` Cold R2 Snapshot             |     2,709 img/s · 3.75 GiB RSS |   **3,876 img/s · 1.85 GiB RSS** | **+43% throughput · 2.0× less RAM**    |
-| `2× H200` Cold R2 Snapshot             |     2,743 img/s · 3.47 GiB RSS |   **4,314 img/s · 1.84 GiB RSS** | **+57% throughput · 1.9× less RAM**    |
-| `4× H200` Cold R2 Snapshot             |     2,765 img/s · 3.41 GiB RSS |   **4,388 img/s · 1.96 GiB RSS** | **+59% throughput · 1.7× less RAM**    |
-| `1× H200` DDP Py3.13 Warm NVMe (`w=8`) |   2,925 img/s · 432 OS threads | **3,508 img/s · 148 OS threads** | **+20% speed · 2.9× fewer OS threads** |
-| `2× H200` DDP Py3.13 Warm NVMe (`w=8`) |   6,099 img/s · 972 OS threads | **6,832 img/s · 276 OS threads** | **+12% speed · 3.5× fewer OS threads** |
-| `4× H200` DDP Py3.13 Warm NVMe (`w=8`) | 7,761 img/s · 1,908 OS threads | **9,458 img/s · 516 OS threads** | **+22% speed · 3.7× fewer OS threads** |
-| `2× H200` DDP Py3.14t Cold R2 (`w=8`)  |                      664 img/s |                  **3,148 img/s** | **4.7× faster Cold R2 DDP on Py3.14t** |
+| `1× H200` Cold R2 Snapshot             |     2,709 img/s · 3.75 GiB RSS |   **4,130 img/s · 1.79 GiB RSS** | **+52% throughput · 2.1× less RAM**    |
+| `2× H200` Cold R2 Snapshot             |     2,743 img/s · 3.47 GiB RSS |   **4,679 img/s · 2.06 GiB RSS** | **+71% throughput · 1.7× less RAM**    |
+| `4× H200` Cold R2 Snapshot             |     2,765 img/s · 3.41 GiB RSS |   **3,588 img/s · 2.01 GiB RSS** | **+30% throughput · 1.7× less RAM**    |
+| `1× H200` DDP Py3.13 Warm NVMe (`w=8`) |   2,925 img/s · 432 OS threads | **3,419 img/s · 148 OS threads** | **+17% speed · 2.9× fewer OS threads** |
+| `2× H200` DDP Py3.13 Warm NVMe (`w=8`) |   6,099 img/s · 972 OS threads | **6,689 img/s · 276 OS threads** | **+10% speed · 3.5× fewer OS threads** |
+| `4× H200` DDP Py3.13 Warm NVMe (`w=8`) | 7,761 img/s · 1,908 OS threads | **8,647 img/s · 516 OS threads** | **+11% speed · 3.7× fewer OS threads** |
+| `2× H200` DDP Py3.14t Cold R2 (`w=8`)  |                      664 img/s |                  **4,144 img/s** | **6.2× faster Cold R2 DDP on Py3.14t** |
 
 ______________________________________________________________________
 
@@ -214,30 +214,32 @@ All formats staged bit-identically (`1,281,167` JPEGs, `2,320` shards) on the ex
 
 ### Part A: Raw JPEG Streaming (`w=32`, `bs=256`)
 
-| Library / Engine                            | Cold R2 Epoch 1 (`img/s` / `MiB/s`) |  Cold TTFB | Warm NVMe Epoch 2 (`img/s` / `MiB/s`) |            Epoch 2 Time |
-| ------------------------------------------- | ----------------------------------: | ---------: | ------------------------------------: | ----------------------: |
-| **LitData v1 (`StreamingDL Py3.14t`)**      |                   3,874.6 (`423.7`) |     86.1 s |        **325,744.0 (`35,620 MiB/s`)** |               **3.9 s** |
-| **LitData v2 NONE (`StreamingDL Py3.14t`)** |                   5,103.4 (`558.0`) |     7.20 s |          **86,620.9 (`9,472 MiB/s`)** |              **14.8 s** |
-| **LitData v1 (`StreamingDL Py3.13`)**       |               **7,716.3 (`843.8`)** |     8.18 s |                    39,026.1 (`4,267`) |                  32.8 s |
-| **LitData v2 NONE (`StreamingDL Py3.13`)**  |                   5,917.2 (`647.0`) |     9.70 s |                    38,724.6 (`4,235`) |                  33.1 s |
-| **LitData v2 LZ4 (`Snapshot AnyBlob`)**     |               **7,430.7 (`812.5`)** | **1.79 s** |                    25,718.6 (`2,812`) |                  49.8 s |
-| **LitData v2 NONE (`Snapshot AnyBlob`)**    |                   6,087.9 (`665.7`) | **1.49 s** |                    32,586.7 (`3,563`) | 39.3 s (`90.7 ms` TTFB) |
-| **LitData v2 ZSTD (`Snapshot AnyBlob`)**    |                   5,545.9 (`606.4`) | **1.12 s** |                    23,001.2 (`2,515`) |                  55.7 s |
-| Vortex 0.97 (`S3Store R2`)                  |                   4,323.8 (`472.8`) |     4.35 s |                  — *(no local cache)* |                       — |
-| MosaicML MDS                                |                   3,350.5 (`366.4`) |    102.9 s |                     5,068.2 (`554.2`) | 252.8 s (`98.8 s` TTFB) |
-| WebDataset (`R2 HTTPS`)                     |                   2,788.4 (`304.9`) |     3.28 s |                     6,960.0 (`761.1`) |                 184.1 s |
-| Zephon 0.3 (`Vortex R2`)                    |                      516.0 (`56.4`) |     6.26 s |  — *(no local cache; 41.3 min/epoch)* |                       — |
+| Library / Engine                         | Cold R2 Epoch 1 (`img/s` / `MiB/s`) |  Cold TTFB | Warm NVMe Epoch 2 (`img/s` / `MiB/s`) |            Epoch 2 Time |
+| ---------------------------------------- | ----------------------------------: | ---------: | ------------------------------------: | ----------------------: |
+| **LitData v1 (`StreamingDL Py3.14t`)**   |                   3,874.6 (`423.7`) |     86.1 s |        **325,744.0 (`35,620 MiB/s`)** |               **3.9 s** |
+| **LitData v2 (`StreamingDL Py3.14t`)**   |               **6,384.5 (`698.1`)** | **3.45 s** |        **269,466.0 (`29,466 MiB/s`)** |               **4.8 s** |
+| **LitData v2 (`Snapshot AnyBlob`)**      |                   5,349.4 (`585.0`) | **1.89 s** |          **60,482.4 (`6,614 MiB/s`)** | **21.2 s (`89 ms` TTFB)** |
+| **LitData v2 (`StreamingDL Py3.13`)**    |               **7,537.4 (`824.2`)** | **5.31 s** |          **41,119.5 (`4,496 MiB/s`)** |              **31.2 s** |
+| **LitData v1 (`StreamingDL Py3.13`)**    |               **7,716.3 (`843.8`)** |     8.18 s |                    39,026.1 (`4,267`) |                  32.8 s |
+| **LitData v2 LZ4 (`Snapshot AnyBlob`)**  |                   5,169.0 (`565.2`) | **1.76 s** |                    25,718.6 (`2,812`) |                  49.8 s |
+| **LitData v2 ZSTD (`Snapshot AnyBlob`)** |                   4,602.9 (`503.3`) | **1.24 s** |                    23,001.2 (`2,515`) |                  55.7 s |
+| Vortex 0.97 (`S3Store R2`)               |                   4,323.8 (`472.8`) |     4.35 s |                  — *(no local cache)* |                       — |
+| MosaicML MDS                             |                   3,350.5 (`366.4`) |    102.9 s |                     5,068.2 (`554.2`) | 252.8 s (`98.8 s` TTFB) |
+| WebDataset (`R2 HTTPS`)                  |                   2,788.4 (`304.9`) |     3.28 s |                     6,960.0 (`761.1`) |                 184.1 s |
+| Zephon 0.3 (`Vortex R2`)                 |                      516.0 (`56.4`) |     6.26 s |  — *(no local cache; 41.3 min/epoch)* |                       — |
 
 ### Part B: Decoded `224×224` RGB Vision Training (`w=32`, `bs=256`)
 
-| Library / Engine                          | Cold R2 Epoch 1 (`img/s`) |  Cold TTFB |   Warm NVMe Epoch 2 (`img/s`) |    Warm TTFB |
-| ----------------------------------------- | ------------------------: | ---------: | ----------------------------: | -----------: |
-| **LitData v2 NONE (`FusedJPEG Py3.14t`)** |                   6,241.9 |     1.90 s | **13,210.1** (`97.0 s`/epoch) | **178.5 ms** |
-| **LitData v1 (`FusedJPEG Py3.13`)**       |                   5,917.9 |    21.17 s | **14,734.1** (`87.0 s`/epoch) |       7.68 s |
-| **LitData v2 NONE (`FusedJPEG Py3.13`)**  |               **6,515.4** | **1.80 s** |                       6,838.2 |     932.6 ms |
-| **LitData v2 LZ4 (`FusedJPEG Py3.13`)**   |                   4,926.1 |     1.63 s |                       7,050.8 | **233.5 ms** |
-| **LitData v2 ZSTD (`FusedJPEG Py3.13`)**  |                   5,828.5 | **1.31 s** |                       5,783.6 |     982.4 ms |
-| LitData v2 NONE (`PIL 224×224 Py3.13`)    |                   2,361.2 |     1.38 s |                       2,469.4 |     384.4 ms |
+| Library / Engine                                | Cold R2 Epoch 1 (`img/s`) |  Cold TTFB |    Warm NVMe Epoch 2 (`img/s`) |    Warm TTFB |
+| ----------------------------------------------- | ------------------------: | ---------: | -----------------------------: | -----------: |
+| **LitData v2 (`StreamingDL FusedJPEG Py3.14t`)** |                   6,414.2 |     3.10 s | **20,811.7** (**`61.6 s`/epoch**) |       2.18 s |
+| **LitData v1 (`FusedJPEG Py3.13`)**             |                   5,917.9 |    21.17 s |  **14,734.1** (`87.0 s`/epoch) |       7.68 s |
+| **LitData v2 (`Snapshot FusedJPEG Py3.14t`)**   |                   6,049.2 | **1.69 s** |  **14,560.6** (`88.0 s`/epoch) | **102.3 ms** |
+| **LitData v2 (`StreamingDL FusedJPEG Py3.13`)** |               **6,707.2** |     3.51 s |  **14,385.1** (`89.1 s`/epoch) |       2.61 s |
+| **LitData v2 LZ4 (`FusedJPEG Py3.13`)**         |                   4,926.1 |     1.63 s |                        7,050.8 | **233.5 ms** |
+| **LitData v2 (`Snapshot FusedJPEG Py3.13`)**    |                   5,745.1 | **1.65 s** |                        6,838.2 |     932.6 ms |
+| **LitData v2 ZSTD (`FusedJPEG Py3.13`)**        |                   5,828.5 | **1.31 s** |                        5,783.6 |     982.4 ms |
+| LitData v2 (`PIL 224×224 Py3.13`)               |                   2,361.2 |     1.38 s |                        2,469.4 |     384.4 ms |
 
 ______________________________________________________________________
 
@@ -279,15 +281,15 @@ Measured against live Cloudflare R2 (`benchmarks/suites/bench_vortex_anyblob_dee
 
 ______________________________________________________________________
 
-## 13. DatologyAI Zephon 0.3.0 Head-to-Head (`benchmarks/suites/bench_zephon.py`)
+## 13. ML DataLoaders Head-to-Head (incl. DatologyAI Zephon 0.3.0, Lance, HF, Grain, WDS & MDS)
 
-Identical workloads on `8×H200` baremetal (`100k × u16[2048]` LLM tokens, `20k × 256²` VLM JPEGs, mid-epoch elastic checkpointing):
+Identical workloads on `8×H200` baremetal (`100k × u16[2048]` LLM tokens, `20k × 256²` VLM JPEGs, mid-epoch elastic checkpointing; `benchmarks/results/8xh200/{suite3_loaders_py313,suite3_loaders_py314t,zephon,zephon_threads}.json`):
 
-| Workload                                |                                             LitData v2 |                                                                                             Best DatologyAI Zephon 0.3.0 |                                                Speedup |
-| --------------------------------------- | -----------------------------------------------------: | -----------------------------------------------------------------------------------------------------------------------: | -----------------------------------------------------: |
-| LLM Tokens (`100k × u16[2048]`)         | **606.3k/s** (Py3.14t `GIL=0`) · **250.4k/s** (Py3.13) | `63.6k/s` (`lance_default`) · `55.2k/s` (`vortex_inline`) · `46.8k/s` (`vortex_default`) · `1.55k/s` (`parquet_default`) |   **9.5×** vs Zephon best · **162×** vs Zephon Parquet |
-| VLM JPEGs (`20k × 256²`)                |                      **4,782 MiB/s** (Py3.14t `GIL=0`) |                  `2,454 MiB/s` (`vortex_inline`) · `1,990 MiB/s` (`vortex_threads_w8`) · `186 MiB/s` (`parquet_default`) |  **2.0×** vs Zephon best · **25.7×** vs Zephon Parquet |
-| Elastic Checkpoint Save / Resume / Size |                  **0.12 ms** / **2.95 ms** / **663 B** |                           Vortex: `1.99 ms` / `299.6 ms` / `181.2 KiB` · Parquet: `2.07 ms` / `4,029.5 ms` / `181.2 KiB` | **101×–1,366× faster resume** · **273× smaller state** |
+| Workload                                |                                                            LitData v2 |                                                                                                                  Best Competitors |                                                   Speedup |
+| --------------------------------------- | --------------------------------------------------------------------: | --------------------------------------------------------------------------------------------------------------------------------: | --------------------------------------------------------: |
+| LLM Tokens (`100k × u16[2048]`)         | **3,055.5k/s** (`11.94 GiB/s`, Py3.14t `w=4`) · **1,196.9k/s** (Py3.13 `w=8`) | LitData v1 `1,908.7k/s` (Py3.14t) · Lance Rust `200.5k/s` · WebDataset `121.4k/s` · HF `120.1k/s` · Zephon 0.3 `63.6k/s` · Grain `54.8k/s` · MDS `40.8k/s` · Zephon Parquet `1.55k/s` | **1.6×** v1 · **6×** Lance · **10×** WDS/HF · **48×** Zephon best · **1,975×** Zephon Parquet |
+| VLM JPEGs (`20k × 256²`, `827.8 MiB`)   | **647.2k/s** (`26.15 GiB/s`, Py3.14t `w=8`) · **138.8k/s** (Py3.13 `w=0`) | LitData v1 `434.7k/s` (Py3.14t) · Lance Rust `137.8k/s` · HF `81.4k/s` · Zephon 0.3 Vortex `51.2k/s` (`2,454 MiB/s`) · Grain `44.5k/s` · WDS `16.3k/s` · MDS `12.0k/s` · Zephon Parquet `3.88k/s` | **1.5×** v1 · **#1 Py3.13** vs Lance · **12.6×** Zephon best · **167×** Zephon Parquet |
+| Elastic Checkpoint Save / Resume / Size |                         **0.07 ms** / **1.46 ms** / **660 B** (#1)    | LitData v1 `4.13 ms` · MDS `59.0 ms` · Grain `127.5 ms` · Zephon Vortex `299.6 ms` (`181 KiB`) · Zephon Parquet `4,029.5 ms` (`181 KiB`) | **2.8×** v1 · **40×** MDS · **87×** Grain · **205×–2,752×** Zephon · **275× smaller** |
 
 ______________________________________________________________________
 
@@ -306,5 +308,5 @@ ______________________________________________________________________
 - **DatologyAI Zephon 0.3.0 head-to-head:** `python benchmarks/suites/bench_zephon.py`
 - **Full ImageNet-1K (1.28M imgs, 136.83 GiB) Live R2 across 8 libraries:** `python benchmarks/suites/stage_imagenet1m_r2.py` then `python benchmarks/suites/bench_r2_image_streaming.py`
 - **HuggingFace Hub v2 throughput:** `python benchmarks/suites/bench_hf_hub.py`
-- **Regenerate all 14 standalone SVG charts (1 chart per `.svg`):** `python benchmarks/charts/generate_svgs.py --results-dir /tmp/bench-results --sku-dir benchmarks/results --out-dir docs/source/_static/images/benchmarks/svg`
+- **Regenerate all 16 standalone SVG charts (1 chart per `.svg`):** `python benchmarks/charts/generate_svgs.py --results-dir benchmarks/results/8xh200 --sku-dir benchmarks/results --out-dir docs/source/_static/images/benchmarks/svg`
 - **Legacy v2/v1 E2E & Rust A/B suites:** `python scripts/bench/bench_ldv2_e2e.py` and `python benchmarks/bench_rust_accel.py`
