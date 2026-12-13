@@ -26,16 +26,24 @@ from litdata.ldv2.types import (
     PRIM_BYTE_WIDTH,
     TYPE_BF16,
     TYPE_BINARY,
+    TYPE_BLOB_REF,
     TYPE_BOOL,
     TYPE_F16,
     TYPE_F32,
     TYPE_F64,
     TYPE_FIXED_TENSOR,
+    TYPE_FP4_E2M1,
+    TYPE_FP8_E4M3FN,
+    TYPE_FP8_E4M3FNUZ,
+    TYPE_FP8_E5M2,
+    TYPE_FP8_E5M2FNUZ,
+    TYPE_FP8_E8M0,
     TYPE_I8,
     TYPE_I16,
     TYPE_I32,
     TYPE_I64,
     TYPE_ID_TO_NP_DTYPE,
+    TYPE_INT4,
     TYPE_LIST,
     TYPE_TIMESTAMP_NS,
     TYPE_TIMESTAMP_US,
@@ -43,8 +51,10 @@ from litdata.ldv2.types import (
     TYPE_U16,
     TYPE_U32,
     TYPE_U64,
+    TYPE_UINT4,
     TYPE_UTF8,
     TYPE_VAR_TENSOR,
+    TYPE_VIDEO_SEGMENT,
     ColumnExpr,
     Schema,
     _decode_zone_scalar,
@@ -1441,7 +1451,7 @@ class Snapshot:
             ent = reqs[0][2]
             local_rows = [r[1] for r in reqs]
             cols_chunk = self._read_chunk_columns(
-                p_idx, slot_idx, ent, col_names, local_row_indices=local_rows, sidecar_page_cache=sidecar_cache
+                p_idx, slot_idx, ent, col_names, local_row_indices=local_rows, sidecar_page_cache=dict(sidecar_cache)
             )
             return reqs, cols_chunk
 
@@ -1785,12 +1795,18 @@ class Snapshot:
         def _filter_chunk(batch: dict[str, Any]) -> dict[str, Any] | None:
             if where is None:
                 return batch
+            chunk_rows = len(next(iter(batch.values()))) if batch else 0
             if isinstance(where, ColumnExpr):
                 raw_mask = where.evaluate(batch)
                 mask = np.asarray(raw_mask, dtype=np.bool_)
             else:
                 raw_mask = where(batch)
                 mask = np.asarray(raw_mask, dtype=np.bool_)
+                if mask.ndim != 1 or mask.shape[0] != chunk_rows:
+                    raise ValueError(
+                        f"Callable `where` predicate must return a 1-D boolean mask of length {chunk_rows}, "
+                        f"got shape {mask.shape}"
+                    )
             if mask.size == 0 or not bool(mask.any()):
                 return None
             if bool(mask.all()):
@@ -1966,6 +1982,46 @@ class Snapshot:
                 return pa.int64()
             if tid == TYPE_U8:
                 return pa.uint8()
+            if tid in (
+                TYPE_FP8_E4M3FN,
+                TYPE_FP8_E5M2,
+                TYPE_FP8_E4M3FNUZ,
+                TYPE_FP8_E5M2FNUZ,
+                TYPE_FP8_E8M0,
+                TYPE_INT4,
+                TYPE_UINT4,
+                TYPE_FP4_E2M1,
+            ):
+                return pa.uint8()
+            if tid == TYPE_BLOB_REF:
+                return pa.struct(
+                    [
+                        ("uri_id", pa.uint32()),
+                        ("version_id_idx", pa.uint32()),
+                        ("byte_off", pa.uint64()),
+                        ("byte_len", pa.uint64()),
+                        ("etag_hint64", pa.uint64()),
+                        ("media_flags", pa.uint16()),
+                        ("content_type_id", pa.uint16()),
+                        ("blake3_64", pa.uint64()),
+                    ]
+                )
+            if tid == TYPE_VIDEO_SEGMENT:
+                return pa.struct(
+                    [
+                        ("uri_id", pa.uint32()),
+                        ("init_segment_id", pa.uint32()),
+                        ("media_byte_off", pa.uint64()),
+                        ("media_byte_len", pa.uint32()),
+                        ("flags", pa.uint16()),
+                        ("decode_start_dts_us", pa.int64()),
+                        ("requested_pts_start_us", pa.int64()),
+                        ("requested_pts_end_us", pa.int64()),
+                        ("codec_fourcc", pa.list_(pa.uint8(), 4)),
+                        ("version_id_idx", pa.uint32()),
+                        ("etag_hint64", pa.uint64()),
+                    ]
+                )
             if tid == TYPE_U16:
                 return pa.uint16()
             if tid == TYPE_U32:
@@ -2052,6 +2108,17 @@ class Snapshot:
                     np_dt = TYPE_ID_TO_NP_DTYPE.get(ed)
                     if np_dt is None and ed == TYPE_BF16:
                         np_dt = np.dtype(np.float32)
+                    elif np_dt is None and ed in (
+                        TYPE_FP8_E4M3FN,
+                        TYPE_FP8_E5M2,
+                        TYPE_FP8_E4M3FNUZ,
+                        TYPE_FP8_E5M2FNUZ,
+                        TYPE_FP8_E8M0,
+                        TYPE_INT4,
+                        TYPE_UINT4,
+                        TYPE_FP4_E2M1,
+                    ):
+                        np_dt = np.dtype(np.uint8)
                     if np_dt is not None:
                         flat_arr = np.zeros((n_rows, stride), dtype=np_dt)
                         null_mask = np.zeros(n_rows, dtype=np.bool_)
@@ -2089,10 +2156,13 @@ class Snapshot:
                         dt, n, [v_buf, o_buf, d_buf], null_count=int(raw_col.get("null_count", 0))
                     )
                 # All-null placeholder chunk packed as empty varlen -> emit typed Arrow nulls matching schema!
-                pt = _pa_type_for_col(c_meta)
-                if pt is not None:
-                    return pa.nulls(n, type=pt)
-                return _col_val_to_arrow([None] * n, c_meta)
+                if int(raw_col.get("null_count", 0)) == n:
+                    pt = _pa_type_for_col(c_meta)
+                    if pt is not None:
+                        return pa.nulls(n, type=pt)
+                    return _col_val_to_arrow([None] * n, c_meta)
+                target_ed = int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
+                return _col_val_to_arrow(decode_rust_column(raw_col, target_tid, target_ed), c_meta)
             target_ed = int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
             val = decode_rust_column(raw_col, target_tid, target_ed)
             return _col_val_to_arrow(val, c_meta)
@@ -2197,7 +2267,13 @@ class Snapshot:
         try:
             return pl.from_arrow(self.to_arrow(columns=columns, view=view, where=where, prefetch=prefetch))
         except ImportError:
-            return pl.DataFrame(self.to_dict(columns=columns, view=view, where=where, prefetch=prefetch))
+            col_names = list(columns) if columns is not None else self.columns
+            cols_acc: dict[str, list[Any]] = {c: [] for c in col_names}
+            for batch in self.iter_batches(columns=col_names, view=view, where=where, prefetch=prefetch):
+                for c in col_names:
+                    vals = batch[c]
+                    cols_acc[c].extend(vals.tolist() if isinstance(vals, np.ndarray) else vals)
+            return pl.DataFrame(cols_acc)
 
     def stats(self, *, columns: list[str] | None = None) -> dict[str, dict[str, Any]]:
         """O(page-metadata) per-column min/max/null statistics from LDV2 directory ZoneMaps (zero chunk reads)."""
@@ -2207,10 +2283,15 @@ class Snapshot:
         schema = self.schema
         num_pages = len(self._root["base_pages"]["page_hashes"])
 
-        # Pre-load base pages and touched sidecar pages once
+        # Pre-load base pages, sidecar pages (including fallback layers), and deletion bitmaps once
         base_pages = [self._load_base_page(p) for p in range(num_pages)]
         sc_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
         self._prewarm_sidecar_pages(col_names, range(num_pages), sc_cache)
+        del_by_chunk: dict[str, set[int]] = {}
+        if self._has_active_deletions():
+            for p_idx in range(num_pages):
+                base_rows = {ent["chunk_uuid_hex"]: int(ent.get("num_rows", 0)) for ent in base_pages[p_idx]}
+                del_by_chunk.update(self._load_deletion_page(p_idx, base_rows))
 
         out: dict[str, dict[str, Any]] = {}
         for cname in col_names:
@@ -2237,9 +2318,14 @@ class Snapshot:
             for p_idx in range(num_pages):
                 entries = base_pages[p_idx]
                 sc_slots = sc_cache.get((lid, p_idx), []) if lid > 0 else []
+                fb_slots = sc_cache.get((fb_lid, p_idx), []) if (has_fb and fb_lid > 0) else []
                 for slot_idx, ent in enumerate(entries):
                     nrows = int(ent.get("num_rows", 0))
                     if nrows == 0:
+                        continue
+                    del_bm = del_by_chunk.get(ent["chunk_uuid_hex"])
+                    if del_bm is not None and len(del_bm) >= nrows:
+                        # Entire chunk is soft-deleted — skip its ZoneMap contribution!
                         continue
                     zm_list: list[dict[str, Any]] | None = None
                     target_flid = flid
@@ -2256,6 +2342,18 @@ class Snapshot:
                         # Fallback to base layer ZoneMap!
                         zm_list = ent.get("zone_maps") or []
                         target_flid = fb_flid
+                    elif has_fb and fb_lid > 0:
+                        if slot_idx < len(fb_slots) and fb_slots[slot_idx] is not None:
+                            fb_slot = fb_slots[slot_idx]
+                            assert fb_slot is not None
+                            if (int(fb_slot.get("file_flags", 0)) & FLAG_SPARSE_PATCH) != 0:
+                                saw_sparse = True
+                                continue
+                            zm_list = fb_slot.get("zone_maps") or []
+                            target_flid = fb_flid
+                        else:
+                            saw_missing_zm = True
+                            continue
                     elif has_def:
                         # Missing sidecar slot with schema default -> fold default scalar into min/max!
                         dv = decode_default_value_bytes(c_meta, 1)[0]
@@ -2263,7 +2361,12 @@ class Snapshot:
                             dv = dv.item()
                         if dv is None:
                             has_nulls = True
-                        elif isinstance(dv, (int, float, bool)) and not (isinstance(dv, float) and math.isnan(dv)):
+                        elif isinstance(dv, bool):
+                            if min_val is None or (dv is False and min_val is True):
+                                min_val = dv
+                            if max_val is None or (dv is True and max_val is False):
+                                max_val = dv
+                        elif isinstance(dv, (int, float)) and not (isinstance(dv, float) and math.isnan(dv)):
                             if min_val is None or dv < min_val:
                                 min_val = dv
                             if max_val is None or dv > max_val:
@@ -2303,6 +2406,8 @@ class Snapshot:
                                 and (max_val is None or hi > max_val)
                             ):
                                 max_val = hi
+                        else:
+                            saw_missing_zm = True
                         break
                     if not found_zm:
                         saw_missing_zm = True
@@ -2315,8 +2420,8 @@ class Snapshot:
                 "dtype": col_schema.dtype,
                 "nullable": col_schema.nullable,
                 "layer": col_schema.layer,
-                "min": None if saw_sparse else min_val,
-                "max": None if saw_sparse else max_val,
+                "min": None if (saw_sparse or saw_missing_zm) else min_val,
+                "max": None if (saw_sparse or saw_missing_zm) else max_val,
                 "has_nulls": has_nulls,
             }
         return out
@@ -2354,30 +2459,14 @@ class Snapshot:
             lines.append(f"  {line}")
         return "\n".join(lines)
 
-    def stream(
-        self,
+    @staticmethod
+    def _merge_image_decoder_serializers(
+        serializers: dict[str, Any] | None,
         *,
-        columns: list[str] | None = None,
-        view: str | None = None,
-        shuffle: bool = False,
-        seed: int = 42,
-        leases: str | bool = "auto",
-        transform: Any = None,
-        serializers: dict[str, Any] | None = None,
-        item_loader: Any = None,
-        subsample: float = 1.0,
-        allow_pickle: bool = False,
-        image_size: int | tuple[int, int] | None = None,
-        image_mode: Literal["rrc", "center", "full", "explicit"] | None = None,
-        image_layout: Literal["HWC", "CHW"] | None = None,
-    ) -> Ldv2StreamingDataset:
-        """Create a PyTorch-ready ``Ldv2StreamingDataset`` over this snapshot.
-
-        JPEG columns decode automatically via ``FusedJPEGDecoder`` (native full resolution by default).
-        Pass ``image_size=(H, W)`` (or ``image_size=224``) and optionally ``image_mode="center"`` /
-        ``image_layout="CHW"`` to enable fused libjpeg-turbo DCT-scale + resize decoding without
-        manually constructing a decoder.
-        """
+        image_size: int | tuple[int, int] | None,
+        image_mode: Literal["rrc", "center", "full"] | None,
+        image_layout: Literal["HWC", "CHW"] | None,
+    ) -> dict[str, Any] | None:
         eff_serializers = dict(serializers) if serializers is not None else None
         if image_size is not None or image_mode is not None or image_layout is not None:
             from litdata.streaming.decoders import FusedJPEGDecoder
@@ -2392,6 +2481,35 @@ class Snapshot:
             if "jpeg" not in eff_serializers and "jpg" not in eff_serializers:
                 eff_serializers["jpeg"] = dec
             eff_serializers.setdefault("image", dec)
+        return eff_serializers
+
+    def stream(
+        self,
+        *,
+        columns: list[str] | None = None,
+        view: str | None = None,
+        shuffle: bool = False,
+        seed: int = 42,
+        leases: str | bool = "auto",
+        transform: Any = None,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+        subsample: float = 1.0,
+        allow_pickle: bool = False,
+        image_size: int | tuple[int, int] | None = None,
+        image_mode: Literal["rrc", "center", "full"] | None = None,
+        image_layout: Literal["HWC", "CHW"] | None = None,
+    ) -> Ldv2StreamingDataset:
+        """Create a PyTorch-ready ``Ldv2StreamingDataset`` over this snapshot.
+
+        JPEG columns decode automatically via ``FusedJPEGDecoder`` (native full resolution by default).
+        Pass ``image_size=(H, W)`` (or ``image_size=224``) and optionally ``image_mode="full"`` /
+        ``"center"`` / ``"rrc"`` and ``image_layout="CHW"`` / ``"HWC"`` to enable fused
+        libjpeg-turbo DCT-scale + resize decoding without manually constructing a decoder.
+        """
+        eff_serializers = self._merge_image_decoder_serializers(
+            serializers, image_size=image_size, image_mode=image_mode, image_layout=image_layout
+        )
 
         from litdata.ldv2.stream import _build_ldv2_streaming_dataset_cls
 
@@ -2429,7 +2547,7 @@ class Snapshot:
         subsample: float = 1.0,
         allow_pickle: bool = False,
         image_size: int | tuple[int, int] | None = None,
-        image_mode: Literal["rrc", "center", "full", "explicit"] | None = None,
+        image_mode: Literal["rrc", "center", "full"] | None = None,
         image_layout: Literal["HWC", "CHW"] | None = None,
         **dataloader_kwargs: Any,
     ) -> Any:
@@ -2437,20 +2555,9 @@ class Snapshot:
         from litdata.streaming.dataloader import StreamingDataLoader
         from litdata.streaming.dataset import StreamingDataset
 
-        eff_serializers = dict(serializers) if serializers is not None else None
-        if image_size is not None or image_mode is not None or image_layout is not None:
-            from litdata.streaming.decoders import FusedJPEGDecoder
-
-            dec = FusedJPEGDecoder(
-                output_size=image_size,
-                mode=image_mode or "full",
-                layout=image_layout or "CHW",
-            )
-            if eff_serializers is None:
-                eff_serializers = {}
-            if "jpeg" not in eff_serializers and "jpg" not in eff_serializers:
-                eff_serializers["jpeg"] = dec
-            eff_serializers.setdefault("image", dec)
+        eff_serializers = self._merge_image_decoder_serializers(
+            serializers, image_size=image_size, image_mode=image_mode, image_layout=image_layout
+        )
 
         ds = StreamingDataset(
             self,
@@ -2537,6 +2644,10 @@ class Tag:
     @property
     def views(self) -> list[str]:
         return self.snapshot().views
+
+    @property
+    def sidecar_layers(self) -> list[str]:
+        return self.snapshot().sidecar_layers
 
     def view_info(self, name: str) -> dict[str, Any]:
         return self.snapshot().view_info(name)
@@ -2662,7 +2773,7 @@ class Tag:
         subsample: float = 1.0,
         allow_pickle: bool = False,
         image_size: int | tuple[int, int] | None = None,
-        image_mode: Literal["rrc", "center", "full", "explicit"] | None = None,
+        image_mode: Literal["rrc", "center", "full"] | None = None,
         image_layout: Literal["HWC", "CHW"] | None = None,
     ) -> Ldv2StreamingDataset:
         return self.snapshot().stream(
@@ -2699,7 +2810,7 @@ class Tag:
         subsample: float = 1.0,
         allow_pickle: bool = False,
         image_size: int | tuple[int, int] | None = None,
-        image_mode: Literal["rrc", "center", "full", "explicit"] | None = None,
+        image_mode: Literal["rrc", "center", "full"] | None = None,
         image_layout: Literal["HWC", "CHW"] | None = None,
         **dataloader_kwargs: Any,
     ) -> Any:

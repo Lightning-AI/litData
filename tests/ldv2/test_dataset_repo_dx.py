@@ -5,6 +5,7 @@
 # and default FusedJPEGDecoder behavior.
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -175,8 +176,9 @@ def test_unified_read_query_inspect_surface_across_repo_branch_snapshot_tag(tmp_
         assert len(handle.to_list(limit=3)) == 3
         batched = list(handle.iter_batches(columns=["id"], where=col("id") < 7, batch_size=3))
         assert [len(b["id"]) for b in batched] == [3, 3, 1]
-        tbl = handle.to_arrow(columns=["id", "score"], where=col("id") >= 10)
-        assert tbl.num_rows == 2
+        if importlib.util.find_spec("pyarrow") is not None:
+            tbl = handle.to_arrow(columns=["id", "score"], where=col("id") >= 10)
+            assert tbl.num_rows == 2
         st = handle.stats(columns=["id", "score"])
         assert st["id"]["min"] == 0
         assert st["id"]["max"] == 11

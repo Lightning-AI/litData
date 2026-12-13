@@ -303,3 +303,230 @@ def test_append_honors_has_default_column(tmp_path: Path) -> None:
         )
     br.append([{"id": 2}, {"id": 3, "score": 99}], chunk_size=2)
     assert br["score"] == [10, 20, 77, 99]
+
+
+def test_merge_schema_descs_trailing_null_chunk_preserves_flags(tmp_path: Path) -> None:
+    """Trailing all-null or empty-list chunks must not pollute unresolved schema flags."""
+    from litdata.ldv2.types import COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL, COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
+
+    repo = DatasetRepo(str(tmp_path))
+    recs = [
+        {"id": 0, "v": 10, "tags": ["a"]},
+        {"id": 1, "v": 20, "tags": ["b"]},
+        {"id": 2, "v": None, "tags": []},
+        {"id": 3, "v": None, "tags": []},
+    ]
+    snap = repo.optimize(recs, chunk_size=2)
+    cols = {c["name"]: c for c in snap._root["schema"]["columns"]}
+    assert int(cols["v"]["flags"]) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL == 0
+    assert int(cols["tags"]["flags"]) & COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST == 0
+    assert snap["v"] == [10, 20, None, None]
+    assert snap["tags"] == [["a"], ["b"], [], []]
+
+
+def test_compact_fold_sidecars_false_materializes_overlays_and_clears_tombstones(tmp_path: Path) -> None:
+    """compact(fold_sidecars=False) must fold base overlays into base chunks and clear dead overlay resolutions."""
+    repo = DatasetRepo(str(tmp_path))
+    repo.optimize([{"id": i, "label": i, "dropme": i * 10} for i in range(12)], chunk_size=4)
+    br = repo.branch("main")
+    br.add_columns({"score": col("id") * 2}, layer="feats")
+    br.update({2: {"label": 999}, 9: {"label": 888}}, strategy="overlay")
+    br.drop_columns(["dropme"])
+    snap = br.compact(chunk_size=6, fold_sidecars=False)
+
+    assert snap.total_rows == 12
+    assert snap["label"][2] == 999
+    assert snap["label"][9] == 888
+    assert snap["score"] == [i * 2 for i in range(12)]
+    assert "dropme" not in snap.columns
+    # No remaining active or tombstoned resolution may point to a removed overlay layer.
+    live_lids = {int(sl["layer_id"]) for sl in snap._root.get("sidecar_layers", [])}
+    for res in snap._root.get("resolution", []):
+        lid = int(res.get("layer_id", 0))
+        fb = int(res.get("fallback_layer_id", 0))
+        assert lid == 0 or lid in live_lids
+        assert fb == 0 or fb in live_lids
+    assert repo.verify(deep=True).ok
+
+
+def test_three_way_merge_preserves_defaults_and_resolves_all_null_column(tmp_path: Path) -> None:
+    """Three-way merge preserves COL_SCHEMA_FLAG_HAS_DEFAULT and resolves all-null columns."""
+    from litdata.ldv2.leases import WriterLease
+    from litdata.ldv2.types import COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL
+
+    repo = DatasetRepo(str(tmp_path))
+    repo.optimize([{"id": 0, "opt": None}, {"id": 1, "opt": None}], chunk_size=2)
+    br_main = repo.branch("main")
+    # Attach default to id on main and create diverging branch b1 that resolves 'opt' to int64.
+    ref_doc, ref_meta = br_main.head_ref()
+    snap = br_main.snapshot()
+    new_root = json.loads(json.dumps(snap._root))
+    for c in new_root["schema"]["columns"]:
+        if c["name"] == "id":
+            c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_HAS_DEFAULT
+            c["default_value_bytes"] = list(struct.pack("<q", 42))
+    tx_id = "b" * 32
+    with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=snap.id) as lease:
+        repo._commit_new_snapshot(
+            branch_name="main",
+            parent_ref_doc=ref_doc,
+            parent_ref_meta=ref_meta,
+            new_root=new_root,
+            tx_id=tx_id,
+            lease=lease,
+            newly_written_ca_keys=[],
+            message="default on id",
+        )
+    br_feat = repo.create_branch("feat", source="main")
+    br_feat.append([{"id": 2, "opt": 123}, {"id": 3, "opt": 456}], chunk_size=2)
+    br_main.append([{"id": 4, "opt": None}], chunk_size=2)
+
+    merged = br_main.merge("feat")
+    cols = {c["name"]: c for c in merged._root["schema"]["columns"]}
+    assert int(cols["id"]["flags"]) & COL_SCHEMA_FLAG_HAS_DEFAULT != 0
+    assert cols["id"]["default_value_bytes"] == list(struct.pack("<q", 42))
+    assert int(cols["opt"]["flags"]) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL == 0
+    assert int(cols["opt"]["logical_type_id"]) == TYPE_I64
+
+
+def test_overlay_update_clears_unresolved_all_null_flag(tmp_path: Path) -> None:
+    """Updating an all-null column with concrete values clears COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL."""
+    from litdata.ldv2.types import COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL
+
+    repo = DatasetRepo(str(tmp_path))
+    repo.optimize([{"id": i, "note": None} for i in range(6)], chunk_size=3)
+    br = repo.branch("main")
+    snap = br.update({1: {"note": "hello"}, 4: {"note": "world"}}, strategy="overlay")
+    cols = {c["name"]: c for c in snap._root["schema"]["columns"]}
+    assert int(cols["note"]["flags"]) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL == 0
+    assert snap["note"] == [None, "hello", None, None, "world", None]
+
+
+def test_drop_all_columns_and_last_base_column_rejected(tmp_path: Path) -> None:
+    """Dropping all active columns or the last base column when sidecars remain raises SchemaEvolutionError."""
+    from litdata.ldv2.exceptions import SchemaEvolutionError
+
+    repo = DatasetRepo(str(tmp_path))
+    repo.optimize([{"id": i} for i in range(4)], chunk_size=4)
+    br = repo.branch("main")
+    with pytest.raises(SchemaEvolutionError):
+        br.drop_columns(["id"])
+
+    br.add_columns({"score": col("id") * 2}, layer="feats")
+    with pytest.raises(SchemaEvolutionError):
+        br.drop_columns(["id"])
+
+
+def test_snapshot_stats_skips_deleted_chunks_and_clears_unzonemapped(tmp_path: Path) -> None:
+    """stats() excludes fully soft-deleted chunks and clears min/max when sparse overlays exist."""
+    repo = DatasetRepo(str(tmp_path))
+    recs = [{"id": i, "val": i} for i in range(200)]
+    repo.optimize(recs, chunk_size=100)
+    br = repo.branch("main")
+    br.delete(where=col("id") < 100, strategy="dv")
+    st = br.snapshot().stats()
+    assert st["val"]["min"] == 100
+    assert st["val"]["max"] == 199
+
+    # Sparse overlay (1 of 100 rows = 1%) mutates a row out of base zone-map bounds -> stats() clears min/max.
+    br.update({1: {"val": 9999}}, strategy="overlay")
+    st2 = br.snapshot().stats()
+    assert st2["val"]["min"] is None
+    assert st2["val"]["max"] is None
+
+
+def test_to_arrow_all_null_fp8_and_blob_ref(tmp_path: Path) -> None:
+    """to_arrow() handles all-null columns and FP8 columns (mapped to uint8)."""
+    pa = pytest.importorskip("pyarrow")
+
+    repo = DatasetRepo(str(tmp_path))
+    recs = [
+        {
+            "id": i,
+            "empty": None,
+            "fp8": torch.tensor([1.0, 2.0], dtype=torch.float8_e4m3fn),
+        }
+        for i in range(4)
+    ]
+    snap = repo.optimize(recs, chunk_size=4)
+    tbl = snap.to_arrow()
+    assert tbl.num_rows == 4
+    assert tbl.column("empty").null_count == 4
+    assert pa.types.is_fixed_size_list(tbl.schema.field("fp8").type)
+
+
+def test_ingest_validation_and_transaction_guards(tmp_path: Path) -> None:
+    """Validate columnar batch checks, compression cparam checks, tx strategy/delete guards, and callable where."""
+    from litdata.ldv2._ingest import parse_compression
+
+    with pytest.raises(ValueError, match="compression parameter"):
+        parse_compression((1, 5))
+
+    repo = DatasetRepo(str(tmp_path / "r1"))
+    with pytest.raises(ValueError, match="length"):
+        repo.optimize({"a": [1, 2], "b": [1]}, chunk_size=2)
+    with pytest.raises(ValueError, match="0-D|1-D|scalar|dimension"):
+        repo.optimize({"a": np.array(5)}, chunk_size=2)
+
+    repo.optimize([{"id": i, "x": i} for i in range(6)], chunk_size=3)
+    br = repo.branch("main")
+    with pytest.raises(ValueError, match="strategy"), br.transaction() as tx:
+        tx.update({"x": 1}, where=col("id") == 0, strategy="invalid")  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="indices"), br.transaction() as tx:
+        tx.delete([0, 1])  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="sequence/array"):
+        br.add_columns({"bad": {0: 1, 1: 2}}, layer="l1")
+    with pytest.raises(ValueError, match="length"):
+        br.add_columns({"bad": [1, 2]}, layer="l2")
+
+    with pytest.raises(ValueError, match="1-D"):
+        list(br.snapshot().iter_batches(where=lambda b: np.ones((len(b["id"]), 2), dtype=bool)))
+
+
+def test_zone_map_pruning_negated_null_and_nan_and_isin_precision(tmp_path: Path) -> None:
+    """Negated is_null/is_not_null/is_nan must not falsely prune chunks; isin respects f32/i64 precision."""
+    repo = DatasetRepo(str(tmp_path))
+    recs = [
+        {"id": 0, "x": None, "f": np.float32(1.0)},
+        {"id": 1, "x": None, "f": np.float32(float("nan"))},
+        {"id": 2, "x": 10, "f": np.float32(float(1 << 24))},
+        {"id": 3, "x": 20, "f": np.float32(2.0)},
+    ]
+    snap = repo.optimize(recs, chunk_size=2)
+
+    # Chunk 0 is all-null for 'x'; ~is_null must return rows 2, 3 and ~is_not_null must return rows 0, 1.
+    r_not_null = [r["id"] for r in snap.to_list(where=~col("x").is_null())]
+    r_null = [r["id"] for r in snap.to_list(where=~col("x").is_not_null())]
+    assert r_not_null == [2, 3]
+    assert r_null == [0, 1]
+
+    # 2^53 + 1 is not representable as float32/float64 and must not match float32(2^53) or any row.
+    hits = snap.to_list(where=col("f").isin([(1 << 53) + 1]))
+    assert hits == []
+
+    # Direct Rust zone-map check for negated is_null / is_not_null / is_nan.
+    z8 = b"\x00" * 8
+    # zm_flags: bit0=has_null(1), bit1=all_null(2), bit2=has_nan(4)
+    assert rs.ldv2_zone_map_can_prune(TYPE_I64, 1 | 2, z8, z8, "is_null", None, True) is True
+    assert rs.ldv2_zone_map_can_prune(TYPE_I64, 1 | 2, z8, z8, "is_not_null", None, True) is False
+    assert rs.ldv2_zone_map_can_prune(TYPE_I64, 0, z8, z8, "is_null", None, True) is False
+    assert rs.ldv2_zone_map_can_prune(TYPE_I64, 0, z8, z8, "is_not_null", None, True) is True
+    assert rs.ldv2_zone_map_can_prune(TYPE_F64, 0, z8, z8, "is_nan", None, False) is True
+    assert rs.ldv2_zone_map_can_prune(TYPE_F64, 4, z8, z8, "is_nan", None, True) is False
+
+
+def test_parse_pytree_spec_strips_untrusted_cached_key_and_write_append_fn(tmp_path: Path) -> None:
+    """parse_pytree_spec ignores untrusted _parsed_tree_spec and write(mode='append', fn=...) preserves spec."""
+    from litdata.ldv2.pytree_codec import parse_pytree_spec
+
+    spec = parse_pytree_spec(json.dumps({"_parsed_tree_spec": "evil", "kind": "dict_cols", "col_codecs": {}}))
+    assert spec is not None
+    assert "_parsed_tree_spec" not in spec
+
+    repo = DatasetRepo(str(tmp_path))
+    repo.write(range(4), fn=lambda i: {"id": i, "v": i * 2}, chunk_size=2)
+    snap = repo.write(range(4, 8), fn=lambda i: {"id": i, "v": i * 2}, mode="append", chunk_size=2)
+    assert snap.total_rows == 8
+    assert snap["v"] == [i * 2 for i in range(8)]

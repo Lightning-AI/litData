@@ -3231,6 +3231,13 @@ pub fn ldv2_decode_ldsv_page(
             None => None,
         };
         let page = decode_ldsv_page(&raw, bmap.as_ref())?;
+        const MAX_FLAT_JSON_ROWS: u64 = 16_777_216;
+        let total_rows: u64 = page.chunks.iter().map(|c| c.bitmap.len()).sum();
+        if total_rows > MAX_FLAT_JSON_ROWS {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "LDSV flat JSON export exceeds {MAX_FLAT_JSON_ROWS} rows ({total_rows}); use Ldv2LdsvPage.decode() instead"
+            )));
+        }
         let out: Vec<PySelChunk> = page
             .chunks
             .into_iter()
@@ -3891,11 +3898,12 @@ pub fn ldv2_zone_map_can_prune(
         min: min_bytes.try_into().unwrap(),
         max: max_bytes.try_into().unwrap(),
     };
-    let pred = if !negated && matches!(op, "is_null" | "is_not_null" | "is_nan") {
-        match op {
-            "is_null" => ZonePredicate::IsNull,
-            "is_not_null" => ZonePredicate::IsNotNull,
-            "is_nan" => ZonePredicate::IsNan,
+    let pred = if matches!(op, "is_null" | "is_not_null" | "is_nan") {
+        match (op, negated) {
+            ("is_null", false) | ("is_not_null", true) => ZonePredicate::IsNull,
+            ("is_not_null", false) | ("is_null", true) => ZonePredicate::IsNotNull,
+            ("is_nan", false) => ZonePredicate::IsNan,
+            ("is_nan", true) => return Ok(false),
             _ => unreachable!(),
         }
     } else {

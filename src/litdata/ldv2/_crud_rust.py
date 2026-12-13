@@ -37,6 +37,8 @@ from litdata.ldv2.types import (
     COL_SCHEMA_FLAG_HAS_DEFAULT,
     COL_SCHEMA_FLAG_NULLABLE,
     COL_SCHEMA_FLAG_TOMBSTONED,
+    COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL,
+    COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST,
     TYPE_BF16,
     TYPE_BINARY,
     TYPE_BOOL,
@@ -711,6 +713,21 @@ def _apply_overlay_update_to_root(
         c["name"]: c for c in new_root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
     }
 
+    non_null_written_cols: set[str] = set()
+    non_empty_list_written_cols: set[str] = set()
+    for op in global_ops:
+        for cn, ev in (op.get("updates") or {}).items():
+            if isinstance(ev, dict) and ev.get("kind") != "Null":
+                non_null_written_cols.add(cn)
+                non_empty_list_written_cols.add(cn)
+    for ops_list in chunk_sparse_ops.values():
+        for op in ops_list:
+            for cn, pairs in (op.get("patches_by_col") or {}).items():
+                for _, ev in pairs:
+                    if isinstance(ev, dict) and ev.get("kind") != "Null":
+                        non_null_written_cols.add(cn)
+                        non_empty_list_written_cols.add(cn)
+
     sidecar_bytes_delta = 0
     for cname, page_map in outcomes_by_col_page.items():
         layer_name, existing_lid, _force_dense, fb_base_flid, target_flid = col_target_plan[cname]
@@ -737,8 +754,15 @@ def _apply_overlay_update_to_root(
             target_lid = existing_lid
             target_layer_doc = existing_layer_by_id[target_lid]
 
-        if cname in null_written_cols and cname in cols_by_name:
-            cols_by_name[cname]["flags"] = int(cols_by_name[cname]["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+        if cname in cols_by_name:
+            if cname in null_written_cols:
+                cols_by_name[cname]["flags"] = int(cols_by_name[cname]["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+            if cname in non_null_written_cols:
+                cols_by_name[cname]["flags"] = int(cols_by_name[cname]["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL
+            if cname in non_empty_list_written_cols:
+                cols_by_name[cname]["flags"] = (
+                    int(cols_by_name[cname]["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
+                )
 
         for p_idx, slot_updates in page_map.items():
             page_entries = base_snap._load_base_page(p_idx)
@@ -1927,40 +1951,54 @@ def _append_records_to_root(
             existing_pt_meta = json.loads(existing_pt_json)
     existing_col_codecs = existing_pt_meta.get("col_codecs", {}) if isinstance(existing_pt_meta, dict) else {}
 
+    existing_col_codec_names = set(existing_col_codecs.keys()) if isinstance(existing_col_codecs, dict) else set()
+
     def _is_json_utf8_col(cname: str) -> bool:
         cmeta = active_cols.get(cname)
         return (
-            cmeta is not None and int(cmeta.get("logical_type_id", 0)) == TYPE_UTF8 and cname not in existing_col_codecs
+            cmeta is not None
+            and int(cmeta.get("logical_type_id", 0)) == TYPE_UTF8
+            and cname not in existing_col_codec_names
         )
 
     has_non_native = any(
-        not isinstance(v, _NATIVE_TYPES) and not (isinstance(v, dict) and _is_json_utf8_col(k))
+        not isinstance(v, _NATIVE_TYPES) and not (isinstance(v, (dict, list, tuple)) and _is_json_utf8_col(k))
         for rec in records
         for k, v in rec.items()
     )
+    has_json_utf8 = any(
+        isinstance(v, (dict, list, tuple)) and _is_json_utf8_col(k) for rec in records for k, v in rec.items()
+    )
 
-    if has_non_native:
+    from litdata.ldv2.crud import _apply_ts_overrides, _preserve_existing_col_dtypes
+
+    if has_non_native or has_json_utf8:
         norm_base_cols: dict[str, Any] = {}
         for cname in base_col_ids:
             col_vals = [rec.get(cname, base_defaults.get(cname)) for rec in records]
             if _is_json_utf8_col(cname):
                 norm_base_cols[cname] = [json.dumps(v) if isinstance(v, (dict, list, tuple)) else v for v in col_vals]
-            else:
+            elif has_non_native:
                 norm_base_cols[cname] = _normalize_column_for_v2(
                     cname,
                     col_vals,
                     ser_map_cache=ser_map_cache,
                     pytree_codecs_out=pytree_codecs_updates,
+                    col_meta=active_cols.get(cname),
+                    existing_pytree_codecs=existing_col_codec_names,
                 )
+            else:
+                norm_base_cols[cname] = col_vals
+        _preserve_existing_col_dtypes(norm_base_cols, active_cols)
         base_only_recs = [{cname: norm_base_cols[cname][i] for cname in base_col_ids} for i in range(len(records))]
     else:
+        col_dict: dict[str, Any] = {
+            cname: [rec.get(cname, base_defaults.get(cname)) for rec in records] for cname in base_col_ids
+        }
+        _preserve_existing_col_dtypes(col_dict, active_cols)
         base_only_recs = [
-            {
-                cname: rec[cname] if cname in rec else base_defaults[cname]
-                for cname in base_col_ids
-                if cname in rec or cname in base_defaults
-            }
-            for rec in records
+            {cname: col_dict[cname][i] for cname in base_col_ids if cname in rec or cname in base_defaults}
+            for i, rec in enumerate(records)
         ]
     # Preserve sidecar column values if provided on appended records
     non_overlay_layers: dict[int, tuple[str, dict[str, int]]] = {}
@@ -2060,18 +2098,23 @@ def _append_records_to_root(
                     else:
                         dval = None
                     raw_vals = [r.get(cn, dval) for r in chunk_recs]
-                    sc_batch[cn] = (
-                        _normalize_column_for_v2(
+                    if _is_json_utf8_col(cn):
+                        sc_batch[cn] = [json.dumps(v) if isinstance(v, (dict, list, tuple)) else v for v in raw_vals]
+                    elif has_non_native:
+                        sc_batch[cn] = _normalize_column_for_v2(
                             cn,
                             raw_vals,
                             ser_map_cache=ser_map_cache,
                             pytree_codecs_out=pytree_codecs_updates,
+                            col_meta=active_cols.get(cn),
+                            existing_pytree_codecs=existing_col_codec_names,
                         )
-                        if has_non_native
-                        else raw_vals
-                    )
+                    else:
+                        sc_batch[cn] = raw_vals
+                sc_ts = _preserve_existing_col_dtypes(sc_batch, active_cols)
                 sc_codecs = {c: v for c, v in (user_codecs or {}).items() if c in l_cids}
                 n_sc, sc_rust, sc_sdescs = infer_and_pack_columns(sc_batch, l_cids, codecs=sc_codecs or None)
+                _apply_ts_overrides(sc_rust, sc_sdescs, sc_ts)
                 _sanitize_bitpack_codecs(sc_rust)
                 _validate_and_widen_schema(new_root, sc_sdescs, active_cols)
                 slot = _write_sidecar_chunk(
@@ -2091,6 +2134,15 @@ def _append_records_to_root(
                 new_slots_all.append(slot)
             else:
                 new_slots_all.append(None)
+                for cn in l_cids:
+                    cmeta = active_cols.get(cn)
+                    if cmeta is None:
+                        continue
+                    r_doc = res_map.get(int(cmeta["logical_column_id"]), {})
+                    if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0 and (
+                        int(r_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE
+                    ) == 0:
+                        cmeta["flags"] = int(cmeta["flags"]) | COL_SCHEMA_FLAG_NULLABLE
 
         slot_cursor = 0
         for p_count in new_page_chunks:
@@ -2171,9 +2223,9 @@ def _apply_upsert_to_root(
         return (0, 0)
 
     keys_list = list(incoming_by_key.keys())
-    hits: list[dict[str, Any]] | None = []
+    hits: list[dict[str, Any]] = []
     if keys_list:
-        hits = rust_find_keys(
+        found = rust_find_keys(
             base_snap,
             on,
             keys_list,
@@ -2183,8 +2235,9 @@ def _apply_upsert_to_root(
             sidecar_cache=sidecar_cache,
             max_workers=max_workers,
         )
-        if hits is None:
+        if found is None:
             return None
+        hits = found
 
     matched_tidx: set[int] = set()
     # Keep last-wins target_idx per (chunk_key, local_row) while marking ALL colliding target_idx
@@ -2805,9 +2858,11 @@ def _plan_expr_rhs_overlay_inputs(
                 cmeta = active_cols[cname]
                 if isinstance(rhs, ColumnExpr):
                     eval_vals = rhs.evaluate(batch)
+                    is_scalar = isinstance(eval_vals, np.ndarray) and eval_vals.ndim == 0
+                    scalar_val = eval_vals.item() if is_scalar else None
                     pairs: list[tuple[int, dict[str, Any]]] = []
                     for r_idx in hit_rows.tolist():
-                        v = eval_vals[r_idx]
+                        v = scalar_val if is_scalar else eval_vals[r_idx]
                         if isinstance(v, np.generic):
                             v = v.item()
                         ev = encode_patch_value_for_col(cmeta, v)
@@ -2922,16 +2977,18 @@ def execute_transaction(
                         sidecar_cache=sidecar_cache,
                     )
                 else:
+                    effective_payload: Any = upd_payload
                     if raw_indices is not None and isinstance(upd_payload, Mapping):
+                        row_patch = dict(upd_payload)
                         idx_dict: dict[int, dict[str, Any]] = {}
                         for raw_i in raw_indices:
                             if isinstance(raw_i, (bool, np.bool_)) or not isinstance(raw_i, (int, np.integer)):
                                 raise TypeError(f"Row index must be an integer, got {type(raw_i).__name__}")
-                            idx_dict[int(raw_i)] = dict(upd_payload)
-                        upd_payload = idx_dict
+                            idx_dict[int(raw_i)] = dict(row_patch)
+                        effective_payload = idx_dict
                     planned = _plan_overlay_update_inputs(
                         cur_snap,
-                        upd_payload,
+                        effective_payload,
                         where=payload.get("where"),
                         on=payload.get("on"),
                         max_workers=max_workers,

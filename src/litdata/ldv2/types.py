@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -484,10 +485,33 @@ def _exact_py_compare(op: str, x: Any, y: Any) -> bool:
         if op == "!=":
             return not bool(np.array_equal(x, y))
         raise TypeError(f"Ordering comparison {op!r} is unsupported for array values")
-    if isinstance(x, np.generic):
-        x = x.item()
-    if isinstance(y, np.generic):
-        y = y.item()
+    if isinstance(x, np.floating) and isinstance(y, float):
+        if isinstance(x, (np.float16, np.float32)) and math.isfinite(y):
+            with np.errstate(over="ignore"):
+                qy = np.asarray(y, dtype=type(x))
+            if np.isfinite(qy):
+                x = float(x)
+                y = float(qy)
+            else:
+                x = float(x)
+        else:
+            x = float(x)
+    elif isinstance(y, np.floating) and isinstance(x, float):
+        if isinstance(y, (np.float16, np.float32)) and math.isfinite(x):
+            with np.errstate(over="ignore"):
+                qx = np.asarray(x, dtype=type(y))
+            if np.isfinite(qx):
+                x = float(qx)
+                y = float(y)
+            else:
+                y = float(y)
+        else:
+            y = float(y)
+    else:
+        if isinstance(x, np.generic):
+            x = x.item()
+        if isinstance(y, np.generic):
+            y = y.item()
     if op == "==":
         return bool(x == y)
     if op == "!=":
@@ -600,7 +624,7 @@ class BinaryExpr(ColumnExpr):
                 res = _null_safe_compare(self.op, lv, rv)
                 if res.ndim > 1:
                     axes = tuple(range(1, res.ndim))
-                    return res.all(axis=axes) if self.op == "==" else res.any(axis=axes)
+                    return np.asarray(res.all(axis=axes) if self.op == "==" else res.any(axis=axes), dtype=np.bool_)
                 return res
             # Preserve weak Python scalar literals for NumPy 2 NEP-50 (e.g., float32 == 0.1)
             # and handle exact int64/uint64 vs float64 comparisons without >2^53 precision loss!
@@ -633,7 +657,7 @@ class BinaryExpr(ColumnExpr):
                 res = _null_safe_compare(self.op, la, ra)
                 if res.ndim > 1:
                     axes = tuple(range(1, res.ndim))
-                    return res.all(axis=axes) if self.op == "==" else res.any(axis=axes)
+                    return np.asarray(res.all(axis=axes) if self.op == "==" else res.any(axis=axes), dtype=np.bool_)
                 return res
 
             # NEP-50 weak scalar preservation for narrow float arrays (float16 / float32) when finite literal fits;
@@ -818,15 +842,19 @@ class IsInExpr(ColumnExpr):
                         fv = 1.0 if bool(v) else 0.0
                     elif isinstance(v, (int, np.integer)):
                         iv = int(v)
-                        if vals.dtype == np.float64 and abs(iv) > (1 << 53):
-                            # Check exact equality: an f64 >= 2^53 is an exact integer iff float(iv) == iv.
+                        if abs(iv) > (1 << 53):
+                            # Check exact equality: an f16/f32/f64 >= 2^53 is an exact integer iff int(float(q)) == iv.
                             try:
                                 fv_test = float(iv)
                             except OverflowError:
                                 continue
-                            if np.isfinite(fv_test) and int(fv_test) == iv:
+                            if not np.isfinite(fv_test):
+                                continue
+                            with np.errstate(over="ignore"):
+                                q_test = np.asarray(fv_test, dtype=vals.dtype)
+                            if np.isfinite(q_test) and int(float(q_test)) == iv:
                                 exact_big_ints.add(iv)
-                                f_cands.append(fv_test)
+                                f_cands.append(q_test.item())
                             continue
                         try:
                             fv = float(iv)
@@ -848,6 +876,19 @@ class IsInExpr(ColumnExpr):
                 if not f_cands:
                     return np.zeros(vals.shape, dtype=np.bool_)
                 return np.isin(vals, np.asarray(f_cands, dtype=vals.dtype))
+            if vals.dtype == np.bool_:
+                bool_cands: list[bool] = []
+                for v in non_null:
+                    if isinstance(v, (bool, np.bool_)):
+                        bool_cands.append(bool(v))
+                    elif isinstance(v, (int, np.integer, float, np.floating)) and not isinstance(v, (bool, np.bool_)):
+                        if v == 0:
+                            bool_cands.append(False)
+                        elif v == 1:
+                            bool_cands.append(True)
+                if not bool_cands:
+                    return np.zeros(vals.shape, dtype=np.bool_)
+                return np.isin(vals, np.asarray(bool_cands, dtype=np.bool_))
             return np.isin(vals, np.asarray(non_null, dtype=vals.dtype))
         allowed = set(non_null)
         return np.asarray([False if v is None else (v in allowed) for v in vals.ravel()], dtype=np.bool_).reshape(
@@ -1033,10 +1074,16 @@ class FuncExpr(ColumnExpr):
             fill_v = self.args[0]
             if vals.dtype == object:
                 replaced = [fill_v if v is None else v for v in vals.ravel()]
+                if any(isinstance(x, (list, tuple, dict, np.ndarray)) for x in replaced):
+                    out = np.empty(len(replaced), dtype=object)
+                    out[:] = replaced
+                    return out.reshape(vals.shape)
                 try:
                     return np.asarray(replaced).reshape(vals.shape)
                 except Exception:
-                    return np.asarray(replaced, dtype=object).reshape(vals.shape)
+                    out = np.empty(len(replaced), dtype=object)
+                    out[:] = replaced
+                    return out.reshape(vals.shape)
             return vals
         raise ValueError(f"Unsupported FuncExpr {self.func!r}")
 
@@ -1289,12 +1336,19 @@ class Schema:
 def build_schema_from_root(root: dict[str, Any]) -> Schema:
     """Build a human-readable ``Schema`` from an LDSM snapshot root document."""
     from litdata.ldv2._helpers import _uuid_list_to_hex
-    from litdata.ldv2.pytree_codec import parse_pytree_spec, resolve_column_codecs
+    from litdata.ldv2.pytree_codec import resolve_column_codecs
 
     res_by_lcid = {int(r["logical_column_id"]): r for r in root.get("resolution", [])}
     layers_by_id = {int(layer["layer_id"]): str(layer["layer_name"]) for layer in root.get("sidecar_layers", [])}
     pt_json = str(root.get("schema", {}).get("pytree_spec_json", "") or "")
-    pt_meta = parse_pytree_spec(pt_json) if pt_json and pt_json != "{}" else None
+    pt_meta: dict[str, Any] | None = None
+    if pt_json and pt_json != "{}":
+        try:
+            parsed_pt = json.loads(pt_json)
+            if isinstance(parsed_pt, dict) and parsed_pt.get("kind"):
+                pt_meta = parsed_pt
+        except (ValueError, TypeError):
+            pt_meta = None
     raw_cols = root.get("schema", {}).get("columns", [])
     active_names = [str(c["name"]) for c in raw_cols if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED) == 0]
     uuid_by_name = {
@@ -1838,9 +1892,11 @@ def infer_and_pack_columns(
                 raise ValueError(
                     f"Mixed types in numeric column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
                 )
-            is_f32 = all(isinstance(v, np.float32) for v in non_null)
-            tid = TYPE_F32 if is_f32 else TYPE_F64
-            arr = np.asarray([0.0 if v is None else float(v) for v in raw_list], dtype="<f4" if is_f32 else "<f8")
+            is_f16 = all(isinstance(v, np.float16) for v in non_null)
+            is_f32 = not is_f16 and all(isinstance(v, np.float32) for v in non_null)
+            tid = TYPE_F16 if is_f16 else (TYPE_F32 if is_f32 else TYPE_F64)
+            arr_dtype = "<f2" if is_f16 else ("<f4" if is_f32 else "<f8")
+            arr = np.asarray([0.0 if v is None else float(v) for v in raw_list], dtype=arr_dtype)
             rust_inputs.append(
                 {
                     "column_id": cid,

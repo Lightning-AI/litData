@@ -2142,7 +2142,8 @@ pub fn zone_map_can_prune(logical_type_id: u16, stats: &ZoneMapStats, pred: Zone
                 }
             }
         }
-        _ => {
+        TYPE_F16 | TYPE_BF16 | TYPE_F32 | TYPE_F64 | TYPE_FP8_E4M3FN | TYPE_FP8_E5M2
+        | TYPE_FP8_E4M3FNUZ | TYPE_FP8_E5M2FNUZ | TYPE_FP8_E8M0 => {
             let mn = decode_float_to_f64(logical_type_id, &stats.min[..width]);
             let mx = decode_float_to_f64(logical_type_id, &stats.max[..width]);
             if mn.is_nan() || mx.is_nan() {
@@ -2206,6 +2207,7 @@ pub fn zone_map_can_prune(logical_type_id: u16, stats: &ZoneMapStats, pred: Zone
             }
             true
         }
+        _ => false,
     }
 }
 
@@ -2273,48 +2275,4 @@ pub(crate) fn f64_to_bf16_rne(v: f64) -> u16 {
     let sticky = mant & ((1u64 << 44) - 1);
     let inc = u16::from(round_bit != 0 && (sticky != 0 || (half_m & 1) != 0));
     sign | (((new_exp as u16) << 7) | half_m).wrapping_add(inc)
-}
-
-/// Round-to-nearest-even IEEE-754 binary32 -> binary16 bits (handles NaN/Inf/subnormals).
-#[allow(dead_code)]
-pub(crate) fn f32_to_f16_rne(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-    if exp == 0xFF {
-        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return sign | 0x7C00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let m = mant | 0x0080_0000;
-        let shift = (14 - new_exp) as u32;
-        let half_m = (m >> shift) as u16;
-        let round_bit = (m >> (shift - 1)) & 1;
-        let sticky = m & ((1u32 << (shift - 1)) - 1);
-        let inc = u16::from(round_bit != 0 && (sticky != 0 || (half_m & 1) != 0));
-        return sign | half_m.wrapping_add(inc);
-    }
-    let round = (mant >> 12) & 1;
-    let sticky = mant & 0x0FFF;
-    let half_m = (mant >> 13) as u16;
-    let inc = u16::from(round != 0 && (sticky != 0 || (half_m & 1) != 0));
-    sign | (((new_exp as u16) << 10) | half_m).wrapping_add(inc)
-}
-
-/// Round-to-nearest-even IEEE-754 binary32 -> bfloat16 bits (quiets NaN payloads instead of turning into Inf).
-#[allow(dead_code)]
-pub(crate) fn f32_to_bf16_rne(v: f32) -> u16 {
-    let bits = v.to_bits();
-    if v.is_nan() {
-        return ((bits >> 16) as u16) | 0x0040;
-    }
-    let lsb = (bits >> 16) & 1;
-    ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
 }

@@ -855,6 +855,44 @@ def _normalize_item_to_template(template: Any, item: Any) -> Any:
     return item
 
 
+def _infer_batch_sample_count(batch: Any, default_bs: int) -> int:
+    """Return actual sample count in a collated batch (partial tail, 0-D tensors, custom collate)."""
+    if default_bs <= 0:
+        return 0
+    if isinstance(batch, torch.Tensor):
+        return int(batch.shape[0]) if batch.ndim > 0 else 1
+    if isinstance(batch, np.ndarray):
+        return int(batch.shape[0]) if batch.ndim > 0 else 1
+    if isinstance(batch, dict):
+        for v in batch.values():
+            if isinstance(v, (str, bytes, bytearray, memoryview)):
+                continue
+            if isinstance(v, (torch.Tensor, np.ndarray)):
+                if v.ndim > 0:
+                    return min(default_bs, int(v.shape[0]))
+                continue
+            if hasattr(v, "__len__"):
+                n = len(v)
+                return min(default_bs, n) if n > 0 else default_bs
+        return default_bs
+    if isinstance(batch, (list, tuple)):
+        if not batch:
+            return 0
+        first = batch[0]
+        if isinstance(first, (torch.Tensor, np.ndarray)):
+            if first.ndim > 0:
+                return min(default_bs, int(first.shape[0]))
+            return min(default_bs, len(batch))
+        if isinstance(batch, tuple) and isinstance(first, list):
+            n = len(first)
+            return min(default_bs, n) if n > 0 else default_bs
+        return min(default_bs, len(batch))
+    if hasattr(batch, "__len__") and not isinstance(batch, (str, bytes, bytearray, memoryview)):
+        n = len(batch)
+        return min(default_bs, n) if n > 0 else default_bs
+    return default_bs
+
+
 def _snapshot_dataset_state_preserving_loaded(
     dataset: Any,
     fn: Callable[[], dict[str, Any]],
@@ -2395,10 +2433,12 @@ class StreamingDataLoader(DataLoader):
 
                 use_prefetch = self._prefetch_device is not None
 
-                def _apply_consumer_state(worker_id: int | None, wrapper_meta: dict[str, Any] | None) -> None:
+                def _apply_consumer_state(
+                    worker_id: int | None, wrapper_meta: dict[str, Any] | None, batch_n: int = bs
+                ) -> None:
                     if is_streaming_ds:
                         self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += bs
+                        self._num_samples_yielded_streaming += batch_n
                         return
                     self._latest_worker_idx = (
                         worker_id if worker_id is not None else next(self._worker_idx_iter)  # type: ignore
@@ -2426,7 +2466,7 @@ class StreamingDataLoader(DataLoader):
                         else self._prefetch_device
                     )
                     prefetch_is_cpu = prefetch_device.type == "cpu"
-                    meta_q: deque[tuple[int | None, dict[str, Any] | None, dict[str, Any] | None]] = deque()
+                    meta_q: deque[tuple[int | None, dict[str, Any] | None, dict[str, Any] | None, int]] = deque()
                     ring_aware = threaded_ring_active or consumer_ring_active
 
                     cancel_fn: Callable[[], None] | None = None
@@ -2447,12 +2487,14 @@ class StreamingDataLoader(DataLoader):
                     fed_wrapper_samples: dict[int, list[int]] = deepcopy(self._num_samples_yielded_wrapper)
                     fed_num_cycles: dict[int, list[int]] = deepcopy(self._num_cycles)
 
-                    def _capture_zero_worker_state(wrapper_meta: dict[str, Any] | None) -> dict[str, Any] | None:
+                    def _capture_zero_worker_state(
+                        wrapper_meta: dict[str, Any] | None, batch_n: int = bs
+                    ) -> dict[str, Any] | None:
                         nonlocal fed_samples_streaming
                         if self.num_workers != 0:
                             return None
                         if is_streaming_ds:
-                            fed_samples_streaming += bs
+                            fed_samples_streaming += batch_n
                             return _snapshot_dataset_state_preserving_loaded(
                                 self.dataset,
                                 lambda: self.dataset.state_dict(fed_samples_streaming, self.num_workers, bs),
@@ -2498,7 +2540,8 @@ class StreamingDataLoader(DataLoader):
                                 wid = base_iter._last_worker_id
                                 sample_batch, wrapper_meta = _split_wrapper(raw_batch)
                                 raw_batch = None
-                                meta_q.append((wid, wrapper_meta, None))
+                                batch_n = _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs
+                                meta_q.append((wid, wrapper_meta, None, batch_n))
                                 yield (slot_idx, sample_batch, release_cb)
                                 sample_batch = None
                                 release_cb = None
@@ -2516,8 +2559,9 @@ class StreamingDataLoader(DataLoader):
                                 )
                                 sample_batch, wrapper_meta = _split_wrapper(raw_batch)
                                 raw_batch = None
-                                ds_state = _capture_zero_worker_state(wrapper_meta)
-                                meta_q.append((wid, wrapper_meta, ds_state))
+                                batch_n = _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs
+                                ds_state = _capture_zero_worker_state(wrapper_meta, batch_n)
+                                meta_q.append((wid, wrapper_meta, ds_state, batch_n))
                                 if self._consumer_ring_unsupported or not c_ring.initialized:
                                     if not self._consumer_ring_unsupported and not c_ring.ensure_initialized_from_batch(
                                         sample_batch, bs
@@ -2562,8 +2606,9 @@ class StreamingDataLoader(DataLoader):
                                 )
                                 sample_batch, wrapper_meta = _split_wrapper(raw_batch)
                                 raw_batch = None
-                                ds_state = _capture_zero_worker_state(wrapper_meta)
-                                meta_q.append((wid, wrapper_meta, ds_state))
+                                batch_n = _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs
+                                ds_state = _capture_zero_worker_state(wrapper_meta, batch_n)
+                                meta_q.append((wid, wrapper_meta, ds_state, batch_n))
                                 yield sample_batch
                                 sample_batch = None
 
@@ -2577,11 +2622,11 @@ class StreamingDataLoader(DataLoader):
                     )
                     prefetch_iter = iter(active_prefetcher)
                     for gpu_batch in prefetch_iter:
-                        wid, wrapper_meta, ds_state = meta_q.popleft()
+                        wid, wrapper_meta, ds_state, batch_n = meta_q.popleft()
                         if trace_on:
                             emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                         t0 = timing.start() if timing.enabled else 0.0
-                        _apply_consumer_state(wid, wrapper_meta)
+                        _apply_consumer_state(wid, wrapper_meta, batch_n)
                         if self.num_workers == 0:
                             self._zero_worker_dataset_state = ds_state
                         if timing.enabled:
@@ -2611,7 +2656,11 @@ class StreamingDataLoader(DataLoader):
                                 if trace_on:
                                     emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                                 t0 = timing.start() if timing.enabled else 0.0
-                                _apply_consumer_state(wid, wrapper_meta)
+                                _apply_consumer_state(
+                                    wid,
+                                    wrapper_meta,
+                                    _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs,
+                                )
                                 if timing.enabled:
                                     timing.record("dataloader_yield_s", t0)
                                 yield sample_batch
@@ -2675,7 +2724,11 @@ class StreamingDataLoader(DataLoader):
                                 if trace_on:
                                     emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                                 t0 = timing.start() if timing.enabled else 0.0
-                                _apply_consumer_state(wid, wrapper_meta)
+                                _apply_consumer_state(
+                                    wid,
+                                    wrapper_meta,
+                                    _infer_batch_sample_count(out_batch, bs) if is_streaming_ds else bs,
+                                )
                                 if timing.enabled:
                                     timing.record("dataloader_yield_s", t0)
                                 yield out_batch
@@ -2714,28 +2767,14 @@ class StreamingDataLoader(DataLoader):
                     worker_idx_iter = self._worker_idx_iter
                     for batch in base_iter:
                         self._latest_worker_idx = next(worker_idx_iter)  # type: ignore
-                        if isinstance(batch, dict) and batch:
-                            first_v = next(iter(batch.values()))
-                            actual_n = len(first_v) if hasattr(first_v, "__len__") else bs
-                        elif (
-                            isinstance(batch, (list, tuple))
-                            and batch
-                            and hasattr(batch[0], "__len__")
-                            and not isinstance(batch[0], (str, bytes))
-                        ):
-                            actual_n = len(batch[0])
-                        elif hasattr(batch, "__len__"):
-                            actual_n = len(batch)
-                        else:
-                            actual_n = bs
-                        self._num_samples_yielded_streaming += min(bs, actual_n) if actual_n > 0 else bs
+                        self._num_samples_yielded_streaming += _infer_batch_sample_count(batch, bs)
                         yield batch
                 else:
                     for batch in base_iter:
                         emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                         t0 = timing.start()
                         self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += self.batch_size
+                        self._num_samples_yielded_streaming += _infer_batch_sample_count(batch, self.batch_size)
                         timing.record("dataloader_yield_s", t0)
                         yield batch
                         emit_trace("batch", "E", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
@@ -3057,10 +3096,18 @@ class StreamingDataLoader(DataLoader):
         elif isinstance(self.dataset, StreamingDataset):
             self.dataset.load_state_dict(obj["dataset"])
 
-            # Inform that the dataloader is resuming.
-            if elastic or (
-                self._num_samples_yielded_streaming > 0 and self._num_samples_yielded_streaming < len(self.dataset)
-            ):
+            # Inform that the dataloader is resuming (skip restore at epoch boundary: drop_first == 0 or >= epoch len).
+            if elastic:
+                drop_first_eff = int(self.dataset._elastic_drop_first or 0)
+                v2_be = getattr(self.dataset, "_v2_backend", None)
+                total_epoch_samples = (
+                    len(v2_be._delegate) if v2_be is not None else len(self.dataset) * max(1, world_size)
+                )
+                if 0 < drop_first_eff < total_epoch_samples:
+                    self.restore = True
+                else:
+                    self.dataset._elastic_drop_first = None
+            elif self._num_samples_yielded_streaming > 0 and self._num_samples_yielded_streaming < len(self.dataset):
                 self.restore = True
         else:
             raise RuntimeError(

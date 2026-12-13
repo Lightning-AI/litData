@@ -14,7 +14,10 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from litdata.ldv2.stream import Ldv2StreamingDataset
 
 import numpy as np
 
@@ -160,6 +163,7 @@ class DatasetRepo:
         author: str = "",
         metadata: dict[str, str] | None = None,
         key_id: int | None = None,
+        columnar_batches: bool = False,
         column_types: dict[str, Any] | None = None,
         storage_options: dict[str, str] | None = None,
         dek_map: dict[int, bytes] | None = None,
@@ -202,6 +206,7 @@ class DatasetRepo:
                 author=author,
                 metadata=metadata,
                 key_id=key_id,
+                columnar_batches=columnar_batches,
                 column_types=column_types,
             )
         return repo
@@ -852,7 +857,8 @@ class DatasetRepo:
                     metadata=metadata,
                     key_id=key_id,
                     columnar_batches=eff_col,
-                    pytree_spec_json=ingest_st.build_pytree_spec_json(pytree_spec_json),
+                    pytree_spec_json=pytree_spec_json,
+                    _ingest_state=ingest_st,
                 )
             return self.branch(bname).append(
                 eff_data,
@@ -1800,6 +1806,8 @@ class DatasetRepo:
         allowed_missing_cols: set[str] = (set(nullable_cols) if nullable_cols is not None else set()) | set(
             col_defaults.keys()
         )
+        if chunk_size is not None and chunk_size <= 0:
+            raise ValueError(f"chunk_size must be > 0, got {chunk_size!r}")
         max_rows = chunk_size if chunk_size is not None else 100_000
         env_w = os.environ.get("LITDATA_LDV2_WRITE_WORKERS", "").strip()
         write_workers = int(env_w) if env_w.isdigit() and int(env_w) >= 1 else min(8, max(1, os.cpu_count() or 1))
@@ -1944,10 +1952,45 @@ class DatasetRepo:
                 for batch in records:
                     if not batch:
                         continue
-                    n_b = len(next(iter(batch.values())))
-                    if chunk_size is not None and n_b > max_rows:
-                        for start in range(0, n_b, max_rows):
-                            end = min(n_b, start + max_rows)
+                    if not isinstance(batch, dict):
+                        raise TypeError(f"columnar_batches expects dict batches, got {type(batch).__name__}")
+                    lengths: dict[str, int] = {}
+                    for bk, bv in batch.items():
+                        if isinstance(bv, np.ndarray) and bv.ndim == 0:
+                            raise ValueError(f"Column {bk!r} in columnar batch cannot be a 0-D array")
+                        if isinstance(bv, (str, bytes, bytearray, memoryview)) or not hasattr(bv, "__len__"):
+                            raise TypeError(f"Column {bk!r} in columnar batch must be a sized sequence/array")
+                        lengths[bk] = len(bv)
+                    unique_lens = set(lengths.values())
+                    if len(unique_lens) > 1:
+                        raise ValueError(f"Columnar batch columns have mismatched lengths: {lengths}")
+                    n_b = next(iter(unique_lens))
+                    if n_b == 0:
+                        continue
+                    step = max_rows
+                    if chunk_bytes > 0 and n_b > 1:
+                        # Estimate average bytes per row so chunk_bytes splits huge columnar batches too.
+                        est_batch_bytes = 0
+                        for bv in batch.values():
+                            if isinstance(bv, np.ndarray):
+                                est_batch_bytes += int(bv.nbytes)
+                            elif isinstance(bv, (list, tuple)):
+                                sample_k = min(len(bv), 64)
+                                sample_bytes = sum(
+                                    len(x)
+                                    if isinstance(x, (bytes, bytearray, memoryview, str))
+                                    else (int(x.nbytes) if isinstance(x, np.ndarray) else 8)
+                                    for x in bv[:sample_k]
+                                )
+                                est_batch_bytes += int((sample_bytes / max(sample_k, 1)) * len(bv))
+                            else:
+                                est_batch_bytes += 8 * n_b
+                        if est_batch_bytes > chunk_bytes:
+                            rows_per_budget = max(1, int(n_b * (chunk_bytes / est_batch_bytes)))
+                            step = min(step, rows_per_budget)
+                    if n_b > step:
+                        for start in range(0, n_b, step):
+                            end = min(n_b, start + step)
                             _submit_batch({k: v[start:end] for k, v in batch.items()})
                     else:
                         _submit_batch(batch)
@@ -2339,9 +2382,9 @@ class DatasetRepo:
         subsample: float = 1.0,
         allow_pickle: bool = False,
         image_size: int | tuple[int, int] | None = None,
-        image_mode: Literal["rrc", "center", "full", "explicit"] | None = None,
+        image_mode: Literal["rrc", "center", "full"] | None = None,
         image_layout: Literal["HWC", "CHW"] | None = None,
-    ) -> Any:
+    ) -> Ldv2StreamingDataset:
         return self.snapshot().stream(
             columns=columns,
             view=view,
@@ -2376,7 +2419,7 @@ class DatasetRepo:
         subsample: float = 1.0,
         allow_pickle: bool = False,
         image_size: int | tuple[int, int] | None = None,
-        image_mode: Literal["rrc", "center", "full", "explicit"] | None = None,
+        image_mode: Literal["rrc", "center", "full"] | None = None,
         image_layout: Literal["HWC", "CHW"] | None = None,
         **dataloader_kwargs: Any,
     ) -> Any:
@@ -2740,14 +2783,96 @@ class DatasetRepo:
         return f"DatasetRepo(uri={self.uri!r})"
 
 
-def create_dataset(uri: str | Any, data: Any = None, **kwargs: Any) -> DatasetRepo:
+def create_dataset(
+    uri: str | Any,
+    data: Any = None,
+    *,
+    fn: Callable[[Any], Any] | None = None,
+    branch: str = "main",
+    mode: str = "create",
+    chunk_size: int | None = None,
+    chunk_bytes: int | str = "64MB",
+    compression: str | tuple[int, int] | None = None,
+    num_workers: int = 1,
+    codecs: dict[str, tuple[int, int]] | None = None,
+    message: str = "",
+    author: str = "",
+    metadata: dict[str, str] | None = None,
+    key_id: int | None = None,
+    columnar_batches: bool = False,
+    column_types: dict[str, Any] | None = None,
+    storage_options: dict[str, str] | None = None,
+    dek_map: dict[int, bytes] | None = None,
+    default_key_id: int | None = None,
+    encryption: Any = None,
+    require_encryption: bool | None = None,
+    cache_dir: str | None = None,
+    cache_block_size: int | None = None,
+    cache_max_bytes: int | None = None,
+    allow_unsafe_local_fs: bool = False,
+    single_writer: bool = False,
+) -> DatasetRepo:
     """Create a new versioned LDV2 dataset at ``uri`` (alias for ``DatasetRepo.create``)."""
-    return DatasetRepo.create(uri, data, **kwargs)
+    return DatasetRepo.create(
+        uri,
+        data,
+        fn=fn,
+        branch=branch,
+        mode=mode,
+        chunk_size=chunk_size,
+        chunk_bytes=chunk_bytes,
+        compression=compression,
+        num_workers=num_workers,
+        codecs=codecs,
+        message=message,
+        author=author,
+        metadata=metadata,
+        key_id=key_id,
+        columnar_batches=columnar_batches,
+        column_types=column_types,
+        storage_options=storage_options,
+        dek_map=dek_map,
+        default_key_id=default_key_id,
+        encryption=encryption,
+        require_encryption=require_encryption,
+        cache_dir=cache_dir,
+        cache_block_size=cache_block_size,
+        cache_max_bytes=cache_max_bytes,
+        allow_unsafe_local_fs=allow_unsafe_local_fs,
+        single_writer=single_writer,
+    )
 
 
-def open_dataset(uri: str | Any, **kwargs: Any) -> DatasetRepo:
+def open_dataset(
+    uri: str | Any,
+    *,
+    branch: str = "main",
+    storage_options: dict[str, str] | None = None,
+    dek_map: dict[int, bytes] | None = None,
+    default_key_id: int | None = None,
+    encryption: Any = None,
+    require_encryption: bool | None = None,
+    cache_dir: str | None = None,
+    cache_block_size: int | None = None,
+    cache_max_bytes: int | None = None,
+    allow_unsafe_local_fs: bool = False,
+    single_writer: bool = False,
+) -> DatasetRepo:
     """Open an existing versioned LDV2 dataset at ``uri`` (alias for ``DatasetRepo.open``)."""
-    return DatasetRepo.open(uri, **kwargs)
+    return DatasetRepo.open(
+        uri,
+        branch=branch,
+        storage_options=storage_options,
+        dek_map=dek_map,
+        default_key_id=default_key_id,
+        encryption=encryption,
+        require_encryption=require_encryption,
+        cache_dir=cache_dir,
+        cache_block_size=cache_block_size,
+        cache_max_bytes=cache_max_bytes,
+        allow_unsafe_local_fs=allow_unsafe_local_fs,
+        single_writer=single_writer,
+    )
 
 
 def __getattr__(name: str) -> Any:

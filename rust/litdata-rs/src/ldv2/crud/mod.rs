@@ -60,15 +60,19 @@ fn bounded_crud_pool(threads: usize) -> Ldv2Result<std::sync::Arc<rayon::ThreadP
     static POOLS: OnceLock<Mutex<PoolCache>> = OnceLock::new();
     let cache = POOLS.get_or_init(|| Mutex::new((0, HashMap::new())));
     let pid = std::process::id();
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.0 != pid {
-        // Post-fork child: drop stale parent pool handles without joining dead threads.
-        guard.0 = pid;
-        guard.1.clear();
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != pid {
+            // Post-fork child: leak stale parent pool handles without calling ThreadPool::drop
+            // (dropping would acquire per-worker Sleep mutexes left locked across os.fork()).
+            guard.0 = pid;
+            std::mem::forget(std::mem::take(&mut guard.1));
+        }
+        if let Some(p) = guard.1.get(&threads) {
+            return Ok(Arc::clone(p));
+        }
     }
-    if let Some(p) = guard.1.get(&threads) {
-        return Ok(Arc::clone(p));
-    }
+    // Build outside the mutex so fork() or concurrent callers never block on thread creation.
     let pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -76,8 +80,13 @@ fn bounded_crud_pool(threads: usize) -> Ldv2Result<std::sync::Arc<rayon::ThreadP
             .build()
             .map_err(|e| Ldv2Error::Io(format!("crud rayon pool init failed: {e}")))?,
     );
-    guard.1.insert(threads, Arc::clone(&pool));
-    Ok(pool)
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != pid {
+        guard.0 = pid;
+        std::mem::forget(std::mem::take(&mut guard.1));
+    }
+    let entry = guard.1.entry(threads).or_insert_with(|| Arc::clone(&pool));
+    Ok(Arc::clone(entry))
 }
 
 /// Runs `f` on `ldv2_rayon_pool()` (or a cached fork-safe bounded pool when `max_workers` is explicit).

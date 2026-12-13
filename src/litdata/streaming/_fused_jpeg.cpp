@@ -68,7 +68,7 @@ constexpr int LJ_DCT_ISLOW = 0;
 constexpr int LJ_DCT_IFAST = 1;
 
 constexpr uint64_t kMaxImagePixels = 90000000ULL;
-constexpr size_t kMaxRoiBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxRoiBytes = static_cast<size_t>(kMaxImagePixels) * 4ULL;
 constexpr size_t kScratchHighWaterBytes = 16ULL * 1024ULL * 1024ULL;
 constexpr size_t kScratchAuxHighWaterBytes = 4ULL * 1024ULL * 1024ULL;
 
@@ -1234,6 +1234,9 @@ int decode_jpeg_header(
     const uint64_t w = static_cast<uint64_t>(cinfo.image_width);
     const uint64_t h = static_cast<uint64_t>(cinfo.image_height);
     api.destroy_decompress(&any);
+    if (jerr.corrupt_warnings > 0) {
+        return -8;
+    }
     if (w == 0 || h == 0 || w > 65535ULL || h > 65535ULL || w * h > kMaxImagePixels) {
         return -4;
     }

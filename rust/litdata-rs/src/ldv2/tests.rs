@@ -4397,3 +4397,80 @@ fn test_mmap_magic_checked_skips_double_hash_and_self_heals() {
         other => panic!("unexpected legacy healed values: {other:?}"),
     }
 }
+
+#[test]
+fn test_store_path_guards_and_zone_map_complex64_and_missing_flid() {
+    use crate::ldv2::codecs::{zone_map_can_prune, ZoneMapStats, ZonePredicate, ZoneValue};
+    use crate::ldv2::format::TYPE_COMPLEX64;
+    use crate::ldv2::store::Ldv2Store;
+
+    // 1. LocalPosixStore rejects .commit.lock and .tmp writes, rejects double-slash prefixes,
+    //    and permits GC sweep (list_prefix + delete) of refs/.tmp/ orphans.
+    let dir = tempfile::tempdir().unwrap();
+    let empty_opts = HashMap::new();
+    let store = Ldv2Store::open(dir.path().to_str().unwrap(), &empty_opts, false, None).unwrap();
+    assert!(store
+        .put_if_not_exists(".commit.lock", b"x".to_vec(), false)
+        .is_err());
+    assert!(store
+        .put_if_not_exists("chunks/.tmp.123", b"x".to_vec(), false)
+        .is_err());
+    assert!(store
+        .put_if_not_exists("refs/.tmp/orphan", b"x".to_vec(), false)
+        .is_err());
+    assert!(store.delete(".commit.lock").is_err());
+    assert!(store.list_prefix("refs//").is_err());
+
+    let refs_tmp = dir.path().join("refs").join(".tmp");
+    std::fs::create_dir_all(&refs_tmp).unwrap();
+    std::fs::write(refs_tmp.join("stale.tmp"), b"orphan").unwrap();
+    let listed = store.list_prefix("refs/.tmp/").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, "refs/.tmp/stale.tmp");
+    store.delete("refs/.tmp/stale.tmp").unwrap();
+    assert!(store.list_prefix("refs/.tmp/").unwrap().is_empty());
+
+    // 2. zone_map_can_prune must never prune TYPE_COMPLEX64.
+    let stats = ZoneMapStats {
+        flags: COL_FLAG_HAS_ZONE_MAP,
+        min: [0u8; 8],
+        max: [0u8; 8],
+    };
+    assert!(!zone_map_can_prune(
+        TYPE_COMPLEX64,
+        &stats,
+        ZonePredicate::Eq(ZoneValue::F64(1.0)),
+    ));
+
+    // 3. read_chunk_columns_remote_with_spans_verified rejects missing flid cleanly.
+    let payload: Vec<u8> = [1i64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let chunk = write_chunk_to_vec(
+        3,
+        vec![ColumnInput::scalar(0, "a", TYPE_I64, payload)],
+        &ChunkWriteOptions::default(),
+    )
+    .unwrap();
+    store
+        .put_if_not_exists("chunks/00/missing_flid.ld2", chunk.bytes.clone(), false)
+        .unwrap();
+    let err = store
+        .read_chunk_columns_remote_with_spans_verified(
+            "chunks/00/missing_flid.ld2",
+            "missing_flid_cache",
+            chunk.bytes.len() as u64,
+            &[99],
+            &[],
+            None,
+            None,
+            chunk.footer_off,
+            chunk.footer_len,
+            None,
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("not found in chunk"),
+        "unexpected error: {err}"
+    );
+}

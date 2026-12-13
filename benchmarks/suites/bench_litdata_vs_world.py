@@ -1247,8 +1247,9 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
         def _arm_ldv2_rust_dlpack_direct(to_gpu: bool) -> int:
             # Direct ChunkReaderV2 mmap -> decode_dlpack_view (zero Python StreamingDataset wrapper overhead)
             tot = 0
+            entries = ds_stream._ensure_chunk_index()["entries"]
             for ci in range(n_chunks):
-                _, _, ent, _, local_path = ds_stream._chunk_index_cache["entries"][ci]
+                _, _, ent, _, local_path = entries[ci]
                 reader = ds_stream._get_reader(local_path, ent)
                 raw = reader.read_columns(["x"], fast_py=False)
                 v = decode_dlpack_view(raw[0], snap._root["schema"]["columns"][0])

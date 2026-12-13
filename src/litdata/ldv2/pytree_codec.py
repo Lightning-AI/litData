@@ -731,7 +731,8 @@ def parse_pytree_spec(pytree_spec_json: str | None, *, allow_pickle: bool = Fals
     doc = json.loads(pytree_spec_json)
     if not isinstance(doc, dict) or not doc.get("kind"):
         return None
-    if doc["kind"] == "pytree" and "_parsed_tree_spec" not in doc:
+    doc.pop("_parsed_tree_spec", None)
+    if doc["kind"] == "pytree":
         if not allow_pickle:
             _validate_safe_treespec_json(doc["tree_spec"])
         from litdata.utilities._pytree import treespec_loads
@@ -1002,9 +1003,11 @@ class PyTreeRowDecoder:
             return torch_mod.from_numpy(arr).to(torch_mod.bfloat16)
         if dtype_str in _TORCH_RAW_TYPED_DTYPES and hasattr(torch_mod, dtype_str):
             arr = np.asarray(val)
+            if arr.dtype != np.uint8:
+                arr = arr.view(np.uint8) if arr.dtype.itemsize == 1 else arr.astype(np.uint8)
             if not arr.flags.writeable:
                 arr = arr.copy()
-            return torch_mod.from_numpy(arr.view(np.uint8)).view(getattr(torch_mod, dtype_str))
+            return torch_mod.from_numpy(arr).view(getattr(torch_mod, dtype_str))
         target_np_dtype = getattr(np, dtype_str, None)
         arr = np.asarray(val, dtype=target_np_dtype) if isinstance(target_np_dtype, type) else np.asarray(val)
         if not arr.flags.writeable:

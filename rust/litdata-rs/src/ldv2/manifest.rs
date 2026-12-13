@@ -2202,8 +2202,6 @@ pub fn decode_ldsv_page(
     let mut row_sum = 0u64;
     let mut total_weight_acc = 0.0f64;
     let mut decoded_weight_bytes: usize = 0;
-    const MAX_LDSV_DECODED_ROWS: usize = MAX_LDSV_PAGE_BYTES / 4;
-    let mut total_decoded_rows: usize = 0;
 
     for i in 0..cc {
         let base = LDSV_HEADER_SIZE + i * CHUNK_SEL_ENTRY_SIZE;
@@ -2244,14 +2242,6 @@ pub fn decode_ldsv_page(
                 "LDSV Roaring cardinality {} != chunk_surviving_rows {}",
                 bm.len(),
                 e.chunk_surviving_rows
-            )));
-        }
-        total_decoded_rows = total_decoded_rows
-            .checked_add(e.chunk_surviving_rows as usize)
-            .ok_or_else(|| Ldv2Error::InvalidFormat("LDSV total decoded rows overflow".into()))?;
-        if !has_weights && total_decoded_rows > MAX_LDSV_DECODED_ROWS {
-            return Err(Ldv2Error::InvalidFormat(format!(
-                "LDSV cumulative decoded rows ({total_decoded_rows}) exceed MAX_LDSV_DECODED_ROWS ({MAX_LDSV_DECODED_ROWS})"
             )));
         }
         if let Some(map) = base_chunk_rows {

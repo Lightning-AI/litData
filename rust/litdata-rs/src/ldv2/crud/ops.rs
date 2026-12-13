@@ -9,13 +9,14 @@ use std::collections::{HashMap, HashSet};
 
 use roaring::RoaringBitmap;
 
-use crate::ldv2::codecs::{f16_to_f32, f64_to_bf16_rne, f64_to_f16_rne};
+use crate::ldv2::codecs::{decode_float_to_f64, f16_to_f32, f64_to_bf16_rne, f64_to_f16_rne};
 use crate::ldv2::crud::{CmpOp, ColSchemaSpec, CrudPred, ScalarValue};
 use crate::ldv2::format::{
     is_integer_or_timestamp, is_sub_byte_dtype, primitive_byte_width, tensor_row_byte_width,
     Ldv2Error, Ldv2Result, CODEC_BITPACK, CODEC_NONE, TYPE_ARROW_PASSTHROUGH, TYPE_BF16,
     TYPE_BINARY, TYPE_BLOB_REF, TYPE_BOOL, TYPE_F16, TYPE_F32, TYPE_F64, TYPE_FIXED_TENSOR,
-    TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_LIST, TYPE_TEMPORAL_ARRAY, TYPE_TIMESTAMP_NS,
+    TYPE_FP8_E4M3FN, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2, TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0, TYPE_I16,
+    TYPE_I32, TYPE_I64, TYPE_I8, TYPE_LIST, TYPE_TEMPORAL_ARRAY, TYPE_TIMESTAMP_NS,
     TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8, TYPE_UTF8, TYPE_VAR_TENSOR,
     TYPE_VIDEO_SEGMENT,
 };
@@ -211,7 +212,20 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                 TYPE_U32 => cmp_int_loop!(u32, 4),
                 TYPE_U64 => cmp_int_loop!(u64, 8),
                 TYPE_F16 => {
-                    if let Some(rhs_f64) = scalar_as_f64(val) {
+                    if let Some(rhs_i) =
+                        scalar_as_i128(val).filter(|v| v.unsigned_abs() > (1u128 << 53))
+                    {
+                        let rev = invert_cmp_op(op);
+                        for i in 0..n {
+                            if validity.is_some_and(|v| v[i] == 0) {
+                                continue;
+                            }
+                            let bits =
+                                u16::from_le_bytes(data[i * 2..i * 2 + 2].try_into().unwrap());
+                            let x = f16_to_f32(bits) as f64;
+                            out[i] = cmp_i128_f64(rhs_i, x, rev);
+                        }
+                    } else if let Some(rhs_f64) = scalar_as_f64(val) {
                         let qbits = f64_to_f16_rne(rhs_f64);
                         let use_f16 = rhs_f64.is_finite() && (qbits & 0x7FFF) < 0x7C00;
                         let rhs_f16 = f16_to_f32(qbits);
@@ -233,7 +247,20 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                     }
                 }
                 TYPE_BF16 => {
-                    if let Some(rhs_f64) = scalar_as_f64(val) {
+                    if let Some(rhs_i) =
+                        scalar_as_i128(val).filter(|v| v.unsigned_abs() > (1u128 << 53))
+                    {
+                        let rev = invert_cmp_op(op);
+                        for i in 0..n {
+                            if validity.is_some_and(|v| v[i] == 0) {
+                                continue;
+                            }
+                            let bits =
+                                u16::from_le_bytes(data[i * 2..i * 2 + 2].try_into().unwrap());
+                            let x = bf16_to_f32(bits) as f64;
+                            out[i] = cmp_i128_f64(rhs_i, x, rev);
+                        }
+                    } else if let Some(rhs_f64) = scalar_as_f64(val) {
                         let qbits = f64_to_bf16_rne(rhs_f64);
                         let use_bf16 = rhs_f64.is_finite() && (qbits & 0x7FFF) < 0x7F80;
                         let rhs_bf16 = bf16_to_f32(qbits);
@@ -255,7 +282,19 @@ fn eval_cmp_scalar(col: &DecodedColumn, op: CmpOp, val: &ScalarValue) -> Ldv2Res
                     }
                 }
                 TYPE_F32 => {
-                    if let Some(rhs_f64) = scalar_as_f64(val) {
+                    if let Some(rhs_i) =
+                        scalar_as_i128(val).filter(|v| v.unsigned_abs() > (1u128 << 53))
+                    {
+                        let rev = invert_cmp_op(op);
+                        for i in 0..n {
+                            if validity.is_some_and(|v| v[i] == 0) {
+                                continue;
+                            }
+                            let x = f32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap())
+                                as f64;
+                            out[i] = cmp_i128_f64(rhs_i, x, rev);
+                        }
+                    } else if let Some(rhs_f64) = scalar_as_f64(val) {
                         // Match NumPy 2.x NEP 50: float32 array vs Python float compares at f32 precision when finite.
                         let rhs_f32 = rhs_f64 as f32;
                         let use_f32 = rhs_f64.is_finite() && rhs_f32.is_finite();
@@ -380,6 +419,13 @@ fn fixed_tensor_rows_eq(elem_dtype_id: u16, a: &[u8], b: &[u8]) -> bool {
                 let fy = f64::from_le_bytes(*y);
                 fx == fy
             }),
+        TYPE_FP8_E4M3FN | TYPE_FP8_E5M2 | TYPE_FP8_E4M3FNUZ | TYPE_FP8_E5M2FNUZ | TYPE_FP8_E8M0 => {
+            a.iter().zip(b.iter()).all(|(&x, &y)| {
+                let fx = decode_float_to_f64(elem_dtype_id, &[x]);
+                let fy = decode_float_to_f64(elem_dtype_id, &[y]);
+                fx == fy
+            })
+        }
         _ => a == b,
     }
 }
@@ -666,6 +712,13 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                     let set: HashSet<u32> = vals
                         .iter()
                         .filter_map(|v| {
+                            if let Some(iv) =
+                                scalar_as_i128(v).filter(|x| x.unsigned_abs() > (1u128 << 53))
+                            {
+                                // f16 max is 65504 < 2^53: no integer > 2^53 can ever equal an f16 value.
+                                let _ = iv;
+                                return None;
+                            }
                             scalar_as_f64(v).and_then(|f| {
                                 if f.is_nan() {
                                     return None;
@@ -705,6 +758,24 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                     let set: HashSet<u32> = vals
                         .iter()
                         .filter_map(|v| {
+                            if let Some(iv) =
+                                scalar_as_i128(v).filter(|x| x.unsigned_abs() > (1u128 << 53))
+                            {
+                                let f = iv as f64;
+                                let qbits = f64_to_bf16_rne(f);
+                                if (qbits & 0x7FFF) >= 0x7F80 {
+                                    return None;
+                                }
+                                let q = bf16_to_f32(qbits);
+                                if cmp_i128_f64(iv, q as f64, CmpOp::Eq) {
+                                    return Some(if q == 0.0 {
+                                        0.0f32.to_bits()
+                                    } else {
+                                        q.to_bits()
+                                    });
+                                }
+                                return None;
+                            }
                             scalar_as_f64(v).and_then(|f| {
                                 if f.is_nan() {
                                     return None;
@@ -744,6 +815,19 @@ fn eval_isin(col: &DecodedColumn, vals: &[ScalarValue]) -> Ldv2Result<Vec<bool>>
                     let set: HashSet<u32> = vals
                         .iter()
                         .filter_map(|v| {
+                            if let Some(iv) =
+                                scalar_as_i128(v).filter(|x| x.unsigned_abs() > (1u128 << 53))
+                            {
+                                let f32v = (iv as f64) as f32;
+                                if f32v.is_finite() && cmp_i128_f64(iv, f32v as f64, CmpOp::Eq) {
+                                    return Some(if f32v == 0.0 {
+                                        0.0f32.to_bits()
+                                    } else {
+                                        f32v.to_bits()
+                                    });
+                                }
+                                return None;
+                            }
                             scalar_as_f64(v).and_then(|f| {
                                 if f.is_nan() {
                                     return None;
@@ -2029,7 +2113,18 @@ pub fn merge_sparse_overlay_column(
             sparse_map.len()
         )));
     }
+    // If base chunk was physically narrower (e.g. int32 before cast_columns("int64")) or all-null
+    // placeholder, widen base losslessly to match patch before splicing!
+    let needs_widen = base.logical_type_id != patch.logical_type_id
+        || (matches!(
+            base.logical_type_id,
+            TYPE_FIXED_TENSOR | TYPE_VAR_TENSOR | TYPE_LIST
+        ) && base.elem_dtype_id != patch.elem_dtype_id);
     if k == 0 {
+        if needs_widen {
+            let pspec = spec_from_decoded(patch);
+            return widen_decoded_column(base.clone(), &pspec);
+        }
         return Ok(base.clone());
     }
     if let Some(max_r) = sparse_map.max() {
@@ -2040,12 +2135,8 @@ pub fn merge_sparse_overlay_column(
         }
     }
 
-    // If base chunk was physically narrower (e.g. int32 before cast_columns("int64")) or all-null
-    // placeholder, widen base losslessly to match patch before splicing!
     let widened_holder;
-    let base_ref: &DecodedColumn = if base.logical_type_id != patch.logical_type_id
-        || (base.logical_type_id == TYPE_FIXED_TENSOR && base.elem_dtype_id != patch.elem_dtype_id)
-    {
+    let base_ref: &DecodedColumn = if needs_widen {
         let pspec = spec_from_decoded(patch);
         widened_holder = widen_decoded_column(base.clone(), &pspec)?;
         &widened_holder
@@ -2207,7 +2298,22 @@ pub fn take_merged_sparse_overlay(
         };
     };
 
+    let is_blob_or_video = matches!(
+        base_reader.columns[base_idx].logical_type_id,
+        TYPE_BLOB_REF | TYPE_VIDEO_SEGMENT
+    ) || matches!(
+        sparse_reader.columns[sparse_idx].logical_type_id,
+        TYPE_BLOB_REF | TYPE_VIDEO_SEGMENT
+    );
+    let blob_tables_differ = base_reader.blob_ref_tables != sparse_reader.blob_ref_tables;
+
     let Some(rows) = row_indices else {
+        if is_blob_or_video && blob_tables_differ && !sparse_map.is_empty() {
+            return Err(Ldv2Error::UnsupportedFeature(
+                "sparse overlay read on BLOB_REF/VIDEO_SEGMENT with distinct blob_ref_tables is unsupported"
+                    .into(),
+            ));
+        }
         let base_col = base_reader.read_column_by_index(base_idx)?;
         let patch_col = sparse_reader.read_column_by_index(sparse_idx)?;
         return merge_sparse_overlay_column(&base_col, &patch_col, sparse_map);
@@ -2253,6 +2359,12 @@ pub fn take_merged_sparse_overlay(
         }
         return Ok(base_sub);
     }
+    if is_blob_or_video && blob_tables_differ {
+        return Err(Ldv2Error::UnsupportedFeature(
+            "sparse overlay read on BLOB_REF/VIDEO_SEGMENT with distinct blob_ref_tables is unsupported"
+                .into(),
+        ));
+    }
     if base_req.is_empty() {
         return sparse_reader.take_column_rows(sparse_name, &patch_req);
     }
@@ -2262,8 +2374,10 @@ pub fn take_merged_sparse_overlay(
 
     // Widen base_sub to patch_sub if schema widened after base chunk creation (e.g. cast_columns).
     if base_sub.logical_type_id != patch_sub.logical_type_id
-        || (base_sub.logical_type_id == TYPE_FIXED_TENSOR
-            && base_sub.elem_dtype_id != patch_sub.elem_dtype_id)
+        || (matches!(
+            base_sub.logical_type_id,
+            TYPE_FIXED_TENSOR | TYPE_VAR_TENSOR | TYPE_LIST
+        ) && base_sub.elem_dtype_id != patch_sub.elem_dtype_id)
     {
         let pspec = spec_from_decoded(&patch_sub);
         base_sub = widen_decoded_column(base_sub, &pspec)?;

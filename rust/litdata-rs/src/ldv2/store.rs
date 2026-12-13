@@ -16,8 +16,9 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
 #[cfg(feature = "cloud")]
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32};
 #[cfg(feature = "cloud")]
 use std::sync::RwLock;
 use std::sync::{Arc, Condvar, Mutex};
@@ -377,6 +378,14 @@ impl LocalPosixStore {
     }
 
     fn validate_rel_path(rel: &str, allow_empty: bool) -> Ldv2Result<PathBuf> {
+        Self::validate_rel_path_opts(rel, allow_empty, false)
+    }
+
+    fn validate_rel_path_opts(
+        rel: &str,
+        allow_empty: bool,
+        allow_refs_tmp: bool,
+    ) -> Ldv2Result<PathBuf> {
         if rel.contains('\\') || rel.contains('\0') {
             return Err(Ldv2Error::InvalidArgument(format!(
                 "invalid relative store path: {rel:?}"
@@ -391,13 +400,23 @@ impl LocalPosixStore {
                 "empty relative store path".into(),
             ));
         }
-        if clean
-            .split('/')
-            .any(|p| p.is_empty() || p == "." || p == "..")
-        {
-            return Err(Ldv2Error::InvalidArgument(format!(
-                "invalid relative store path: {rel:?}"
-            )));
+        let parts: Vec<&str> = clean.split('/').collect();
+        let is_refs_tmp_path =
+            allow_refs_tmp && parts.len() >= 2 && parts[0] == "refs" && parts[1] == ".tmp";
+        for (idx, &p) in parts.iter().enumerate() {
+            if p.is_empty() || p == "." || p == ".." || p == ".commit.lock" {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "invalid relative store path: {rel:?}"
+                )));
+            }
+            if p == ".tmp" || p.starts_with(".tmp.") {
+                if is_refs_tmp_path && (idx == 1 || (idx == 2 && parts.len() == 3)) {
+                    continue;
+                }
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "invalid relative store path: {rel:?}"
+                )));
+            }
         }
         let mut out = PathBuf::new();
         for comp in Path::new(clean).components() {
@@ -415,6 +434,13 @@ impl LocalPosixStore {
 
     fn resolve(&self, rel: &str) -> Ldv2Result<PathBuf> {
         let safe = Self::validate_rel_path(rel, false)?;
+        let joined = self.root.join(safe);
+        self.verify_containment(&joined)?;
+        Ok(joined)
+    }
+
+    fn resolve_deletable(&self, rel: &str) -> Ldv2Result<PathBuf> {
+        let safe = Self::validate_rel_path_opts(rel, false, true)?;
         let joined = self.root.join(safe);
         self.verify_containment(&joined)?;
         Ok(joined)
@@ -553,14 +579,23 @@ impl LocalPosixStore {
         let nonce = uuid_to_hex(&generate_uuid_v4()?);
         let tmp = if rel.trim_start_matches('/').starts_with("refs/") {
             let tmp_dir = self.root.join("refs").join(".tmp");
+            self.verify_containment(&tmp_dir)?;
             fs::create_dir_all(&tmp_dir)?;
+            self.verify_containment(&tmp_dir)?;
             tmp_dir.join(format!("ref.{}.{nonce}", std::process::id()))
         } else {
             parent.join(format!(".tmp.{}.{nonce}", std::process::id()))
         };
 
         let write_res: Ldv2Result<()> = (|| {
-            let mut f = File::create(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts.open(&tmp)?;
             f.write_all(data)?;
             if sync {
                 f.sync_all()?;
@@ -787,7 +822,7 @@ impl LocalPosixStore {
 
     fn delete(&self, rel: &str) -> Ldv2Result<()> {
         let _lock = self.lock_commit()?;
-        let path = self.resolve(rel)?;
+        let path = self.resolve_deletable(rel)?;
         let parent = path.parent().unwrap_or(&self.root);
         check_local_fs_safety(parent, self.allow_unsafe_local_fs)?;
         match fs::remove_file(&path) {
@@ -809,9 +844,11 @@ impl LocalPosixStore {
             )));
         }
         let clean_prefix = prefix.trim_start_matches('/');
-        let trimmed_check = clean_prefix.trim_end_matches('/');
+        let trimmed_check = clean_prefix.strip_suffix('/').unwrap_or(clean_prefix);
+        let listing_refs_tmp =
+            trimmed_check == "refs/.tmp" || trimmed_check.starts_with("refs/.tmp/");
         if !trimmed_check.is_empty() {
-            Self::validate_rel_path(trimmed_check, false)?;
+            Self::validate_rel_path_opts(trimmed_check, false, true)?;
         }
         let search_root = if clean_prefix.is_empty() {
             self.root.clone()
@@ -850,8 +887,10 @@ impl LocalPosixStore {
                 let path = ent.path();
                 let name = ent.file_name();
                 let name_s = name.to_string_lossy();
-                // Skip internal staging / lock artifacts
-                if name_s == ".commit.lock" || name_s == ".tmp" || name_s.starts_with(".tmp.") {
+                // Skip internal staging / lock artifacts (except when explicitly sweeping refs/.tmp/)
+                if name_s == ".commit.lock"
+                    || (!listing_refs_tmp && (name_s == ".tmp" || name_s.starts_with(".tmp.")))
+                {
                     continue;
                 }
                 let Ok(rel_p) = path.strip_prefix(&self.root) else {
@@ -1141,12 +1180,21 @@ impl CloudObjectStore {
     }
 
     fn full_path(&self, rel: &str) -> Ldv2Result<ObjPath> {
+        self.full_path_opt(rel, false)
+    }
+
+    fn full_path_opt(&self, rel: &str, allow_empty: bool) -> Ldv2Result<ObjPath> {
         if rel.contains('\\') || rel.contains('\0') {
             return Err(Ldv2Error::InvalidArgument(format!(
                 "invalid relative store path: {rel:?}"
             )));
         }
         let clean = rel.trim_start_matches('/');
+        if clean.is_empty() && !allow_empty {
+            return Err(Ldv2Error::InvalidArgument(
+                "empty relative store path".into(),
+            ));
+        }
         if !clean.is_empty()
             && clean
                 .split('/')
@@ -1865,7 +1913,7 @@ impl CloudObjectStore {
             )));
         }
         let clean_prefix = prefix.trim_start_matches('/');
-        let trimmed = clean_prefix.trim_end_matches('/');
+        let trimmed = clean_prefix.strip_suffix('/').unwrap_or(clean_prefix);
         if !trimmed.is_empty()
             && trimmed
                 .split('/')
@@ -1886,7 +1934,7 @@ impl CloudObjectStore {
                 None => "",
             }
         };
-        let path = self.full_path(list_dir)?;
+        let path = self.full_path_opt(list_dir, true)?;
         let list_arg = if path.as_ref().is_empty() {
             None
         } else {
@@ -2168,7 +2216,7 @@ impl Ldv2Store {
     pub fn open_chunk_reader(
         &self,
         rel: &str,
-        cache_key: &str,
+        #[allow(unused_variables)] cache_key: &str,
         key_ring: Option<&KeyRing>,
         require_encryption: bool,
     ) -> Ldv2Result<ChunkReaderV2> {
@@ -2209,22 +2257,10 @@ impl Ldv2Store {
         }
     }
 
-    #[allow(dead_code)]
-    fn get_bytes(&self, rel: &str) -> Ldv2Result<(Bytes, ObjectSummary)> {
-        match &self.backend {
-            StoreBackend::Local(l) => {
-                let res = l.get(rel)?;
-                Ok((Bytes::from(res.data), res.meta))
-            }
-            #[cfg(feature = "cloud")]
-            StoreBackend::Cloud(c) => c.get_bytes(rel),
-        }
-    }
-
     fn get_bytes_with_size_hint(
         &self,
         rel: &str,
-        size_hint: Option<u64>,
+        #[allow(unused_variables)] size_hint: Option<u64>,
     ) -> Ldv2Result<(Bytes, usize)> {
         match &self.backend {
             StoreBackend::Local(l) => {
@@ -2240,7 +2276,7 @@ impl Ldv2Store {
         &self,
         rel: &str,
         data: Vec<u8>,
-        no_cache: bool,
+        #[allow(unused_variables)] no_cache: bool,
     ) -> Ldv2Result<PutResultMeta> {
         match &self.backend {
             StoreBackend::Local(l) => l.atomic_write_opts(rel, &data, false),
@@ -2586,21 +2622,21 @@ impl Ldv2Store {
             }
             fallback_names
                 .get(i)
+                .filter(|name| !name.is_empty())
                 .and_then(|name| reader.name_to_index.get(name).copied())
         };
         let decode_from_reader = |reader: &ChunkReaderV2| -> Ldv2Result<Vec<DecodedColumn>> {
             verify_identity(reader)?;
-            let names: Vec<&str> = col_flids
-                .iter()
-                .enumerate()
-                .map(|(i, &flid)| {
-                    if let Some(idx) = resolve_col_index(reader, i, flid) {
-                        reader.column_names[idx].as_str()
-                    } else {
-                        fallback_names.get(i).map(|s| s.as_str()).unwrap_or("")
-                    }
-                })
-                .collect();
+            let mut names: Vec<&str> = Vec::with_capacity(col_flids.len());
+            for (i, &flid) in col_flids.iter().enumerate() {
+                if let Some(idx) = resolve_col_index(reader, i, flid) {
+                    names.push(reader.column_names[idx].as_str());
+                } else {
+                    return Err(Ldv2Error::InvalidArgument(format!(
+                        "column_id {flid} not found in chunk '{rel}'"
+                    )));
+                }
+            }
             match row_indices {
                 Some(rows) => reader.take_columns_rows(&names, rows),
                 None => reader.read_columns(&names),
@@ -2843,6 +2879,11 @@ impl Ldv2Store {
                         Err(e @ (Ldv2Error::Corruption(_) | Ldv2Error::Crypto(_))) => {
                             return Err(e);
                         }
+                        Err(Ldv2Error::InvalidArgument(msg))
+                            if msg.contains("not found in chunk") =>
+                        {
+                            return Err(Ldv2Error::InvalidArgument(msg));
+                        }
                         Err(_) => {}
                     }
                     // If the hint was stale/incomplete (e.g. grouped column mismatch), fall through cleanly to standard discovery,
@@ -3015,6 +3056,10 @@ impl Ldv2Store {
         for (i, &flid) in col_flids.iter().enumerate() {
             if let Some(idx) = resolve_col_index(&header_reader, i, flid) {
                 resolved_indices.push(idx);
+            } else {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "column_id {flid} not found in chunk '{rel}'"
+                )));
             }
         }
 

@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::ldv2::codecs::{f16_to_f32, f64_to_bf16_rne, f64_to_f16_rne};
+use crate::ldv2::codecs::{decode_float_to_f64, f16_to_f32, f64_to_bf16_rne, f64_to_f16_rne};
 use crate::ldv2::crud::ops::{
     bf16_to_f32, build_sparse_patch_column, cmp_i128_f64, concat_decoded_columns,
     decoded_column_to_input, evaluate_pred, merge_sparse_overlay_column,
@@ -29,9 +29,9 @@ use crate::ldv2::format::{
     generate_uuid_v4, hex_to_uuid, uuid_to_hex, BlobRefTables, InitSegmentEntry, Ldv2Error,
     Ldv2Result, SidecarProvenance, CODEC_NONE, COL_FLAG_ALIGN_4K, ENC_PACKED_GROUP_MEMBER,
     FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_BF16, TYPE_BINARY, TYPE_BLOB_REF, TYPE_F16,
-    TYPE_F32, TYPE_F64, TYPE_FIXED_TENSOR, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8,
-    TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8, TYPE_UTF8,
-    TYPE_VIDEO_SEGMENT,
+    TYPE_F32, TYPE_F64, TYPE_FIXED_TENSOR, TYPE_FP8_E4M3FN, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2,
+    TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS,
+    TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8, TYPE_UTF8, TYPE_VIDEO_SEGMENT,
 };
 use crate::ldv2::ldv2_rayon_pool;
 use crate::ldv2::manifest::{
@@ -406,16 +406,12 @@ fn preload_base_cols_remote_batch(
     }
     let expected_id = parse_expected_identity(Some(hint.uuid_hex), hint.footer_auth_hex)?;
     let flids: Vec<usize> = requests.iter().map(|(_, f, _)| *f as usize).collect();
-    let fallback_names: Vec<String> = requests
-        .iter()
-        .map(|(cname, _, sp)| sp.map(|s| s.name.clone()).unwrap_or_else(|| cname.clone()))
-        .collect();
     match store.read_chunk_columns_remote_with_spans_verified(
         hint.rel,
         &format!("chunk:{}", hint.uuid_hex),
         hint.chunk_bytes,
         &flids,
-        &fallback_names,
+        &[],
         None,
         hint.spans,
         hint.footer_off,
@@ -470,15 +466,12 @@ fn read_base_col_projected(
         spec.is_some_and(|s| matches!(s.logical_type_id, TYPE_BLOB_REF | TYPE_VIDEO_SEGMENT));
     if !store.is_local() && !needs_blob_tables {
         let expected_id = parse_expected_identity(Some(hint.uuid_hex), hint.footer_auth_hex)?;
-        let fallback_names = spec
-            .map(|s| vec![s.name.clone()])
-            .unwrap_or_else(|| vec![String::new()]);
         match store.read_chunk_columns_remote_with_spans_verified(
             hint.rel,
             &format!("chunk:{}", hint.uuid_hex),
             hint.chunk_bytes,
             &[flid as usize],
-            &fallback_names,
+            &[],
             None,
             hint.spans,
             hint.footer_off,
@@ -488,7 +481,9 @@ fn read_base_col_projected(
             expected_id,
         ) {
             Ok((mut cols, _, _)) if !cols.is_empty() => return Ok(cols.remove(0)),
-            Err(Ldv2Error::InvalidArgument(_)) if spec.is_some() => {
+            Err(Ldv2Error::InvalidArgument(ref msg))
+                if spec.is_some() && msg.contains("not found in chunk") =>
+            {
                 return synthesize_default_column(spec.unwrap(), num_rows);
             }
             Err(e) => return Err(e),
@@ -1884,7 +1879,13 @@ pub fn execute_transform_chunks(
         .filter_map(|c| c.del_page_rel.clone())
         .collect();
     let del_pages_cache = load_deletion_pages_batch(store, &unique_del_rels, None)?;
-    let effective_workers = ram_capped_workers(plan.max_workers, 64 * 1024 * 1024);
+    let max_input_chunk_bytes = plan
+        .chunks
+        .iter()
+        .map(|c| c.chunk_bytes)
+        .max()
+        .unwrap_or(64 * 1024 * 1024);
+    let effective_workers = ram_capped_workers(plan.max_workers, max_input_chunk_bytes);
 
     let written_rels = Mutex::new(Vec::<String>::new());
 
@@ -2290,7 +2291,17 @@ pub fn execute_transform_chunks(
                         continue;
                     }
                     let layer_mutated = sl.cols.iter().any(|c| mutated_cols.contains(&c.name));
-                    if !present_set.contains(&sl.layer_id) && !layer_mutated {
+                    let layer_has_present_source = sl.cols.iter().any(|c| {
+                        matches!(
+                            task.col_sources.get(&c.name),
+                            Some(ColReadSource::Sidecar { layer_id, .. })
+                                if present_set.contains(layer_id)
+                        )
+                    });
+                    if !present_set.contains(&sl.layer_id)
+                        && !layer_mutated
+                        && !layer_has_present_source
+                    {
                         continue;
                     }
                     let mut s_inputs: Vec<ColumnInput> = Vec::with_capacity(sl.cols.len());
@@ -2449,12 +2460,7 @@ pub fn execute_transform_chunks(
                     let Some(new_uuid) = new_uuid_opt else {
                         continue; // Chunk dropped!
                     };
-                    let max_r = ch.bitmap.max().map(|m| m as usize + 1).unwrap_or(0);
-                    let lut_len = keep_indices
-                        .last()
-                        .map(|&m| m as usize + 1)
-                        .unwrap_or(0)
-                        .max(max_r);
+                    let lut_len = keep_indices.last().map(|&m| m as usize + 1).unwrap_or(0);
                     let mut lut = vec![-1i32; lut_len];
                     for (new_r, &old_r) in keep_indices.iter().enumerate() {
                         lut[old_r as usize] = new_r as i32;
@@ -2644,6 +2650,21 @@ fn canonicalize_raw_fixed_float_key(bytes: &[u8], elem_dtype_id: u16) -> Option<
                     out.extend_from_slice(&0u16.to_le_bytes());
                 } else {
                     out.extend_from_slice(chunk);
+                }
+            }
+            Some(out)
+        }
+        TYPE_FP8_E4M3FN | TYPE_FP8_E5M2 | TYPE_FP8_E4M3FNUZ | TYPE_FP8_E5M2FNUZ | TYPE_FP8_E8M0 => {
+            let mut out = Vec::with_capacity(bytes.len());
+            for &b in bytes {
+                let f = decode_float_to_f64(elem_dtype_id, &[b]);
+                if f.is_nan() {
+                    return None;
+                }
+                if f == 0.0 {
+                    out.push(0u8);
+                } else {
+                    out.push(b);
                 }
             }
             Some(out)
@@ -3297,18 +3318,20 @@ pub fn execute_compact(
     let written_rels = Mutex::new(Vec::<String>::new());
 
     // Share opened Arc<ChunkReaderV2> across bins ONLY for input chunks split across >1 bin
-    // so splitting a large chunk into K bins downloads & parses it once instead of K times!
+    // so splitting a large chunk into K bins downloads & parses it once instead of K times,
+    // releasing the cached Arc as soon as the final bin referencing that chunk has taken it.
     let mut in_idx_use_count = vec![0usize; plan.input_chunks.len()];
     for b in &bins {
         for s in b {
             in_idx_use_count[s.in_idx] += 1;
         }
     }
-    let shared_base_readers: Vec<Option<Mutex<Option<Arc<ChunkReaderV2>>>>> = in_idx_use_count
+    type SharedBaseReaderSlot = Mutex<(Option<Arc<ChunkReaderV2>>, usize)>;
+    let shared_base_readers: Vec<Option<SharedBaseReaderSlot>> = in_idx_use_count
         .iter()
         .map(|&cnt| {
             if cnt > 1 {
-                Some(Mutex::new(None))
+                Some(Mutex::new((None, cnt)))
             } else {
                 None
             }
@@ -3332,6 +3355,9 @@ pub fn execute_compact(
     let mut col_to_sc_layer: HashMap<&str, u32> = HashMap::new();
     if !plan.fold_sidecars {
         for sl in &plan.sidecar_layers {
+            if sl.is_base_overlay {
+                continue;
+            }
             for c in &sl.cols {
                 col_to_sc_layer.insert(c.name.as_str(), sl.layer_id);
             }
@@ -3352,6 +3378,9 @@ pub fn execute_compact(
                 let mut all_write_specs: Vec<&ColSchemaSpec> = plan.base_cols.iter().collect();
                 if !plan.fold_sidecars {
                     for sl in &plan.sidecar_layers {
+                        if sl.is_base_overlay {
+                            continue;
+                        }
                         for c in &sl.cols {
                             all_write_specs.push(c);
                         }
@@ -3388,8 +3417,8 @@ pub fn execute_compact(
                     let mut base_reader: Option<Arc<ChunkReaderV2>> = None;
                     if !plan.base_cols.is_empty() {
                         if let Some(ref cell) = shared_base_readers[sl.in_idx] {
-                            let mut guard = cell.lock().unwrap();
-                            if guard.is_none() {
+                            let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.0.is_none() {
                                 let expected_id = parse_expected_identity(
                                     Some(base_hint.uuid_hex),
                                     base_hint.footer_auth_hex,
@@ -3403,9 +3432,14 @@ pub fn execute_compact(
                                     require_encryption,
                                     expected_id,
                                 )?;
-                                *guard = Some(Arc::new(r));
+                                guard.0 = Some(Arc::new(r));
                             }
-                            base_reader = guard.as_ref().map(Arc::clone);
+                            guard.1 = guard.1.saturating_sub(1);
+                            base_reader = if guard.1 == 0 {
+                                guard.0.take()
+                            } else {
+                                guard.0.as_ref().map(Arc::clone)
+                            };
                         } else {
                             let _ = ensure_base_reader(
                                 store,
@@ -3628,7 +3662,7 @@ pub fn execute_compact(
                 let mut sidecars: HashMap<u32, Option<CrudSidecarDirEntryJson>> = HashMap::new();
                 if !plan.fold_sidecars {
                     for sl in &plan.sidecar_layers {
-                        if sl.cols.is_empty() {
+                        if sl.is_base_overlay || sl.cols.is_empty() {
                             sidecars.insert(sl.layer_id, None);
                             continue;
                         }

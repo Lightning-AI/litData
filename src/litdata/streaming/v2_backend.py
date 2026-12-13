@@ -113,6 +113,7 @@ class V2DatasetBackend(DatasetBackend):
                 global_rank=gr,
                 num_workers=nw,
                 worker_id=w,
+                drop_last=ds.drop_last,
             )
             total_rank_items += sum(end - start for _, start, end in slices)
         return total_rank_items
@@ -142,6 +143,7 @@ class V2DatasetBackend(DatasetBackend):
                 global_rank=gr,
                 num_workers=nw,
                 worker_id=w,
+                drop_last=ds.drop_last,
             )
             w_items = sum(end - start for _, start, end in slices)
             num_batches += (w_items // bs) if ds.drop_last else -(-w_items // bs)
@@ -300,6 +302,7 @@ class V2DatasetBackend(DatasetBackend):
             elastic_visits=elastic_visits,
             delegate=self._delegate,
             jpeg_intra_threads=int(getattr(ds, "_ldv2_jpeg_intra_threads", 1)),
+            drop_last=ds.drop_last,
         )
 
     def _has_custom_getitem(self) -> bool:
@@ -373,9 +376,12 @@ class V2DatasetBackend(DatasetBackend):
                     self._delegate._rows_yielded = 0
                     self._ds.reset_state_dict()
                     raise
+            self._delegate._rows_yielded += len(batch)
             return batch
         try:
-            return self._worker_iter.next_batch(batch_size, drop_last)
+            batch = self._worker_iter.next_batch(batch_size, drop_last)
+            self._delegate._rows_yielded += len(batch)
+            return batch
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
@@ -388,7 +394,10 @@ class V2DatasetBackend(DatasetBackend):
         if self._has_custom_getitem():
             return -1
         try:
-            return self._worker_iter.next_batch_into(slot, batch_size, drop_last)
+            n_written = self._worker_iter.next_batch_into(slot, batch_size, drop_last)
+            if n_written > 0:
+                self._delegate._rows_yielded += n_written
+            return n_written
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
@@ -404,10 +413,23 @@ class V2DatasetBackend(DatasetBackend):
     def next_batch_tensor(self, batch_size: int, drop_last: bool) -> Any:
         assert self._worker_iter is not None, "Call iter(dataset) before _next_batch_tensor()."
         try:
-            return self._worker_iter.next_batch_tensor(batch_size, drop_last)
+            out = self._worker_iter.next_batch_tensor(batch_size, drop_last)
+            if isinstance(out, dict) and out:
+                first_v = next(iter(out.values()))
+                n_out = int(first_v.shape[0]) if hasattr(first_v, "shape") and first_v.ndim > 0 else len(first_v)
+            elif isinstance(out, (tuple, list)) and out:
+                first_v = out[0]
+                n_out = int(first_v.shape[0]) if hasattr(first_v, "shape") and first_v.ndim > 0 else len(first_v)
+            elif hasattr(out, "shape") and out.ndim > 0:
+                n_out = int(out.shape[0])
+            else:
+                n_out = batch_size
+            self._delegate._rows_yielded += n_out
+            return out
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
+            self._delegate._rows_yielded = 0
             self._ds.reset_state_dict()
             raise
 

@@ -324,7 +324,7 @@ class _Ldv2StreamingDatasetBase:
                 schema_by_name[c["name"]] = c
 
         pytree_spec_json = snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}"
-        pytree_meta = parse_pytree_spec(pytree_spec_json)
+        pytree_meta = parse_pytree_spec(pytree_spec_json, allow_pickle=bool(getattr(self, "_allow_pickle", False)))
         has_pytree = pytree_meta is not None
 
         # Detect dynamic TokensLoader(block_size=B) over variable-length or non-matching fixed token tensors.
@@ -1124,7 +1124,11 @@ class _Ldv2StreamingDatasetBase:
             for cname, cmeta in schema_by_name.items()
             if cmeta.get("column_uuid")
         }
-        pytree_meta = parse_pytree_spec(pytree_spec_json) if has_pytree else None
+        pytree_meta = (
+            parse_pytree_spec(pytree_spec_json, allow_pickle=bool(getattr(self, "_allow_pickle", False)))
+            if has_pytree
+            else None
+        )
         resolved_codecs = resolve_column_codecs(pytree_meta, list(col_names), col_uuid_by_name) if pytree_meta else {}
         col_media_formats: dict[str, str] = {
             cn: str(cd["format"])
@@ -1213,10 +1217,15 @@ class _Ldv2StreamingDatasetBase:
                     mfmt = col_media_formats.get(c_img, "")
                     ci = schema_by_name.get(c_img)
                     cl = schema_by_name.get(c_lbl)
+                    lbl_codec = resolved_codecs.get(c_lbl)
+                    lbl_dtype_ok = lbl_codec is None or (
+                        lbl_codec.get("kind") == "torch" and lbl_codec.get("dtype") == "int64"
+                    )
                     dec = _resolve_media_serializer(mfmt, serializers) if mfmt else None
                     if (
                         mfmt in ("jpeg", "jpg", "image:jpg", "image:jpeg")
                         and dec is not None
+                        and lbl_dtype_ok
                         and ci is not None
                         and cl is not None
                         and int(ci["logical_type_id"]) == TYPE_BINARY
@@ -1983,6 +1992,7 @@ class Ldv2FastWorkerIter:
         elastic_visits: list[tuple[int, list[int]]] | None = None,
         delegate: Ldv2StreamingDataset | None = None,
         jpeg_intra_threads: int = 1,
+        drop_last: bool = False,
     ) -> None:
         self._plan = plan
         self._delegate = delegate
@@ -2014,6 +2024,7 @@ class Ldv2FastWorkerIter:
                 global_rank=self._global_rank,
                 num_workers=self._num_workers,
                 worker_id=worker_id,
+                drop_last=drop_last,
             )
         else:
             self._my_shards = []
@@ -2632,24 +2643,26 @@ class Ldv2FastWorkerIter:
                 img_col, lbl_col = plan.image_label_cols
                 dec = plan.jpeg_decoder
                 is_passthrough = _is_passthrough_bytes_decoder(dec)
+                wants_bytes = dec is not None and getattr(dec, "accepts_memoryview", True) is False
+                need_copy_bytes = is_passthrough or wants_bytes
                 pair = None
                 if reader is not None:
                     if hasattr(reader, "take_bytes_views_and_i64"):
-                        if not is_passthrough and self._chunk_mv is None and hasattr(reader, "raw_mmap_memoryview"):
+                        if not need_copy_bytes and self._chunk_mv is None and hasattr(reader, "raw_mmap_memoryview"):
                             self._chunk_mv = reader.raw_mmap_memoryview()
                         pair = reader.take_bytes_views_and_i64(
                             img_col,
                             lbl_col,
                             rows,
-                            is_passthrough,
-                            None if is_passthrough else self._chunk_mv,
+                            need_copy_bytes,
+                            None if need_copy_bytes else self._chunk_mv,
                         )
                     else:
                         raw_pair = reader.take_bytes_slices_and_i32(img_col, lbl_col, rows)
                         if raw_pair is not None:
                             raw_slices, raw_labels = raw_pair
                             pair = (
-                                [s.tobytes() if is_passthrough else memoryview(s) for s in raw_slices],
+                                [s.tobytes() if need_copy_bytes else memoryview(s) for s in raw_slices],
                                 [int(lbl) for lbl in raw_labels],
                             )
                 if pair is not None:
@@ -2685,7 +2698,8 @@ class Ldv2FastWorkerIter:
                     elif dec is not None:
                         deser = dec.deserialize
                         for r in rows:
-                            items.append(self._apply_transform((deser(memoryview(imgs_col[r])), int(lbls_col[r]))))
+                            raw_img = bytes(imgs_col[r]) if wants_bytes else memoryview(imgs_col[r])
+                            items.append(self._apply_transform((deser(raw_img), int(lbls_col[r]))))
                     else:
                         import io
 

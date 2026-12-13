@@ -99,7 +99,7 @@ def _build_dataset_b(repo_dir: Path, n_rows: int, chunk_size: int, blob_bytes: i
     return repo
 
 
-def _time_op(repo: DatasetRepo, base_dir: Path, fn) -> dict[str, Any]:
+def _time_op(base_dir: Path, fn) -> dict[str, Any]:
     b0 = _dir_bytes(base_dir)
     t0 = time.perf_counter()
     snap = fn()
@@ -152,29 +152,26 @@ def run_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
 
         # A1: Point update 1 row
         b = _branch("a1")
-        results["A"]["A1_point_update_1row"] = _time_op(
-            repo_a, dir_a, lambda: b.update({42: {"label": 9}}, strategy=strat)
-        )
+        results["A"]["A1_point_update_1row"] = _time_op(dir_a, lambda: b.update({42: {"label": 9}}, strategy=strat))
         print(f"  A1 point update (1 row):       {results['A']['A1_point_update_1row']}", flush=True)
 
         # A2: ZoneMap-pruned predicate update (10% chunks)
         b = _branch("a2")
         results["A"]["A2_pred_update_10pct"] = _time_op(
-            repo_a, dir_a, lambda: b.update({"label": 0}, where=col("index") < ten_pct, strategy=strat)
+            dir_a, lambda: b.update({"label": 0}, where=col("index") < ten_pct, strategy=strat)
         )
         print(f"  A2 pred update (10% chunks):   {results['A']['A2_pred_update_10pct']}", flush=True)
 
         # A3: Full-scan predicate update (all chunks, ~5% rows)
         b = _branch("a3")
         results["A"]["A3_pred_update_all_chunks"] = _time_op(
-            repo_a, dir_a, lambda: b.update({"label": 0}, where=col("quality_score") < 0.05, strategy=strat)
+            dir_a, lambda: b.update({"label": 0}, where=col("quality_score") < 0.05, strategy=strat)
         )
         print(f"  A3 pred update (all chunks):   {results['A']['A3_pred_update_all_chunks']}", flush=True)
 
         # A4: Sidecar-only update (10% chunks)
         b = _branch("a4")
         results["A"]["A4_sidecar_only_update"] = _time_op(
-            repo_a,
             dir_a,
             lambda: b.update({"qc_score": np.float32(1.0)}, where=col("index") < ten_pct, strategy=strat),
         )
@@ -184,14 +181,14 @@ def run_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
         del_ids = list(range(0, ten_pct, max(1, ten_pct // 2000)))[:2000]
         b = _branch("a5")
         results["A"]["A5_delete_2k_keys"] = _time_op(
-            repo_a, dir_a, lambda: b.delete(where=col("index").isin(del_ids), strategy=del_strat)
+            dir_a, lambda: b.delete(where=col("index").isin(del_ids), strategy=del_strat)
         )
         print(f"  A5 delete 2k keys:             {results['A']['A5_delete_2k_keys']}", flush=True)
 
         # A6: Full-scan predicate delete (~20% rows + view sync)
         b = _branch("a6")
         results["A"]["A6_delete_20pct_all_chunks"] = _time_op(
-            repo_a, dir_a, lambda: b.delete(where=col("quality_score") < 0.2, strategy=del_strat)
+            dir_a, lambda: b.delete(where=col("quality_score") < 0.2, strategy=del_strat)
         )
         print(f"  A6 delete 20% (all chunks):    {results['A']['A6_delete_20pct_all_chunks']}", flush=True)
 
@@ -218,9 +215,7 @@ def run_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
             for j in range(1000)
         ]
         b = _branch("a7")
-        results["A"]["A7_upsert_1k_1k"] = _time_op(
-            repo_a, dir_a, lambda: b.upsert(upsert_recs, on="index", strategy=strat)
-        )
+        results["A"]["A7_upsert_1k_1k"] = _time_op(dir_a, lambda: b.upsert(upsert_recs, on="index", strategy=strat))
         print(f"  A7 upsert (1k upd + 1k ins):   {results['A']['A7_upsert_1k_1k']}", flush=True)
 
         # A8: 3-step pipeline (update + delete + upsert) — both sequential and single-commit transaction!
@@ -231,7 +226,7 @@ def run_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
             b_seq.delete(where=col("index").isin(del_ids), strategy=del_strat)
             return b_seq.upsert(upsert_recs, on="index", strategy=strat)
 
-        results["A"]["A8_3step_sequential"] = _time_op(repo_a, dir_a, _run_a8_seq)
+        results["A"]["A8_3step_sequential"] = _time_op(dir_a, _run_a8_seq)
         print(f"  A8 3-step sequential:          {results['A']['A8_3step_sequential']}", flush=True)
 
         if strat == "auto":
@@ -245,13 +240,13 @@ def run_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
                 assert tx.snapshot is not None
                 return tx.snapshot
 
-            results["A"]["A8_3step_transaction"] = _time_op(repo_a, dir_a, _run_a8_tx)
+            results["A"]["A8_3step_transaction"] = _time_op(dir_a, _run_a8_tx)
             print(f"  A8 3-step transaction (1 tx):  {results['A']['A8_3step_transaction']}", flush=True)
 
         # A9: Compact (coalesce + fold sidecars + strip DVs)
         b_comp = repo_a.create_branch("a9", source="a8_tx" if strat == "auto" else "a8_seq")
         results["A"]["A9_compact_fold_sidecars"] = _time_op(
-            repo_a, dir_a, lambda: b_comp.compact(chunk_size=compact_cs, fold_sidecars=True)
+            dir_a, lambda: b_comp.compact(chunk_size=compact_cs, fold_sidecars=True)
         )
         print(f"  A9 compact (fold_sidecars):    {results['A']['A9_compact_fold_sidecars']}", flush=True)
 
@@ -268,20 +263,18 @@ def run_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
 
         b1 = repo_b.create_branch("b1", source="main")
         results["B"]["B1_meta_update_all_chunks"] = _time_op(
-            repo_b, dir_b, lambda: b1.update({"label": 0}, where=col("quality_score") < 0.1, strategy=strat)
+            dir_b, lambda: b1.update({"label": 0}, where=col("quality_score") < 0.1, strategy=strat)
         )
         print(f"  B1 meta update (all chunks):   {results['B']['B1_meta_update_all_chunks']}", flush=True)
 
         b2 = repo_b.create_branch("b2", source="main")
-        results["B"]["B2_point_update_1row"] = _time_op(
-            repo_b, dir_b, lambda: b2.update({42: {"label": 999}}, strategy=strat)
-        )
+        results["B"]["B2_point_update_1row"] = _time_op(dir_b, lambda: b2.update({42: {"label": 999}}, strategy=strat))
         print(f"  B2 point update (1 row):       {results['B']['B2_point_update_1row']}", flush=True)
 
         del_b_ids = list(range(0, min(rows_b, chunk_b * 5), max(1, (chunk_b * 5) // 500)))[:500]
         b3 = repo_b.create_branch("b3", source="main")
         results["B"]["B3_delete_500_keys"] = _time_op(
-            repo_b, dir_b, lambda: b3.delete(where=col("index").isin(del_b_ids), strategy=del_strat)
+            dir_b, lambda: b3.delete(where=col("index").isin(del_b_ids), strategy=del_strat)
         )
         print(f"  B3 delete 500 keys:            {results['B']['B3_delete_500_keys']}", flush=True)
 

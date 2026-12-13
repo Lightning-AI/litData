@@ -9,7 +9,13 @@ from typing import Any
 
 from litdata.ldv2._helpers import _ZERO_HASH, _uuid_list_to_hex
 from litdata.ldv2.exceptions import MergeConflictError
-from litdata.ldv2.types import COL_SCHEMA_FLAG_NULLABLE, COL_SCHEMA_FLAG_TOMBSTONED
+from litdata.ldv2.types import (
+    COL_SCHEMA_FLAG_HAS_DEFAULT,
+    COL_SCHEMA_FLAG_NULLABLE,
+    COL_SCHEMA_FLAG_TOMBSTONED,
+    COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL,
+    COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST,
+)
 
 
 def _compute_three_way_merge(
@@ -507,6 +513,12 @@ def _compute_three_way_merge(
                 # Propagate NULLABLE bit across branches (OR — once nullable on either side, stays nullable!)
                 dc["flags"] = int(dc["flags"]) | (int(sc["flags"]) & COL_SCHEMA_FLAG_NULLABLE)
 
+                # Resolve UNRESOLVED_ALL_NULL / UNRESOLVED_EMPTY_LIST flags across branches
+                unresolved_mask = COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL | COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
+                lca_unres = int(lc["flags"]) & unresolved_mask
+                dst_unres = int(dc["flags"]) & unresolved_mask
+                src_unres = int(sc["flags"]) & unresolved_mask
+
                 # Rename merge
                 if sc["name"] != lc["name"] and dc["name"] == lc["name"]:
                     dc["name"] = sc["name"]
@@ -514,14 +526,24 @@ def _compute_three_way_merge(
                     raise MergeConflictError(
                         f"Conflicting renames on column_uuid {cu}: {dc['name']!r} vs {sc['name']!r}"
                     )
-                # Widening cast / shape / list_depth merge (including TYPE_FIXED_TENSOR & TYPE_VAR_TENSOR!)
-                if src_type != lca_type and dst_type == lca_type:
+                # Widening cast / shape / list_depth / unresolved-type resolution merge
+                src_type_changed = src_type != lca_type or src_unres != lca_unres
+                dst_type_changed = dst_type != lca_type or dst_unres != lca_unres
+                if src_type_changed and not dst_type_changed:
                     dc["logical_type_id"] = sc["logical_type_id"]
                     dc["elem_dtype_id"] = sc.get("elem_dtype_id", 0)
                     dc["list_depth"] = sc.get("list_depth", 0)
                     dc["shape"] = list(sc.get("shape", []))
-                elif src_type != lca_type and dst_type != lca_type and src_type != dst_type:
+                    dc["flags"] = (int(dc["flags"]) & ~unresolved_mask) | src_unres
+                    if (int(sc["flags"]) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
+                        dc["flags"] = int(dc["flags"]) | COL_SCHEMA_FLAG_HAS_DEFAULT
+                        if "default_value_bytes" in sc:
+                            dc["default_value_bytes"] = list(sc["default_value_bytes"])
+                elif src_type_changed and dst_type_changed and (src_type != dst_type or src_unres != dst_unres):
                     raise MergeConflictError(f"Conflicting dtype casts on column {dc['name']!r}")
+                else:
+                    # If both sides agreed (or only dst resolved), clear any unresolved flag cleared on either side
+                    dc["flags"] = (int(dc["flags"]) & ~unresolved_mask) | (dst_unres & src_unres)
 
                 # Propagate sidecar layer resolution updates (skip tombstoned columns & remap fallback_layer_id!)
                 if (int(dc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:

@@ -219,8 +219,14 @@ def _extract_existing_pytree_codec_names(existing_pytree: str) -> set[str]:
         doc = json.loads(existing_pytree)
     except (ValueError, TypeError):
         return set()
-    codecs = doc.get("codecs", {}) if isinstance(doc, dict) else {}
-    return set(codecs.keys()) if isinstance(codecs, dict) else set()
+    if not isinstance(doc, dict):
+        return set()
+    names: set[str] = set()
+    for key in ("col_codecs", "codecs"):
+        cdict = doc.get(key)
+        if isinstance(cdict, dict):
+            names.update(str(k) for k in cdict)
+    return names
 
 
 def _preserve_existing_col_dtypes(
@@ -292,12 +298,20 @@ def _normalize_single_value_for_v2(
     existing_pytree_codecs: set[str] | None = None,
 ) -> Any:
     """Convert a single non-native value (e.g. `torch.Tensor`, `ld.Image`, `PIL.Image`) to LDV2 storage."""
+    if (
+        isinstance(val, (dict, list))
+        and _is_plain_json_struct(val)
+        and col_meta is not None
+        and int(col_meta.get("logical_type_id", 0)) == TYPE_UTF8
+        and (existing_pytree_codecs is None or col_name not in existing_pytree_codecs)
+    ):
+        return json.dumps(_to_json_plain(val))
     if _is_native_scalar_or_array(val):
         return val
     if (
         isinstance(val, (dict, list))
         and _is_plain_json_struct(val)
-        and (col_meta is None or int(col_meta.get("logical_type_id", 0)) == TYPE_UTF8)
+        and col_meta is None
         and (existing_pytree_codecs is None or col_name not in existing_pytree_codecs)
     ):
         return json.dumps(_to_json_plain(val))
@@ -327,10 +341,21 @@ def _normalize_column_for_v2(
         return values
     if not isinstance(values, list):
         return values
+    if (
+        col_meta is not None
+        and int(col_meta.get("logical_type_id", 0)) == TYPE_UTF8
+        and (existing_pytree_codecs is None or col_name not in existing_pytree_codecs)
+        and all(
+            v is None or isinstance(v, str) or (isinstance(v, (dict, list)) and _is_plain_json_struct(v))
+            for v in values
+        )
+        and any(isinstance(v, (dict, list)) for v in values)
+    ):
+        return [None if v is None else (v if isinstance(v, str) else json.dumps(_to_json_plain(v))) for v in values]
     if all(_is_native_scalar_or_array(v) for v in values):
         return values
     if (
-        (col_meta is None or int(col_meta.get("logical_type_id", 0)) == TYPE_UTF8)
+        col_meta is None
         and (existing_pytree_codecs is None or col_name not in existing_pytree_codecs)
         and all(
             v is None or isinstance(v, str) or (isinstance(v, (dict, list)) and _is_plain_json_struct(v))
@@ -2843,6 +2868,16 @@ def branch_compact(
                     res_doc["flags"] = 0
                     res_doc["fallback_layer_id"] = 0
                     res_doc["fallback_file_local_column_id"] = 0
+            # Also clear any tombstoned column resolution still referencing a removed overlay layer.
+            for res_doc in new_root.get("resolution", []):
+                if (
+                    int(res_doc.get("layer_id", 0)) in overlay_lids
+                    or int(res_doc.get("fallback_layer_id", 0)) in overlay_lids
+                ):
+                    res_doc["layer_id"] = 0
+                    res_doc["flags"] = 0
+                    res_doc["fallback_layer_id"] = 0
+                    res_doc["fallback_file_local_column_id"] = 0
             kept_layers = [
                 layer for layer in new_root.get("sidecar_layers", []) if int(layer["layer_id"]) not in overlay_lids
             ]
@@ -2885,11 +2920,13 @@ def branch_compact(
                 b_batch = {c: _coerce_buf_col(c, buf_rows[c]) for c in all_active_col_names}
                 b_cids = target_base_col_ids
             else:
-                b_batch = {c: _coerce_buf_col(c, buf_rows[c]) for c in base_only_col_names}
+                b_batch = {c: _coerce_buf_col(c, buf_rows[c]) for c in target_base_col_ids}
                 b_cids = target_base_col_ids
 
+            b_ts = _preserve_existing_col_dtypes(b_batch, active_cols)
             b_codecs = {c: v for c, v in (codecs or {}).items() if c in b_cids}
             n_b, b_rust_cols, b_sdescs = infer_and_pack_columns(b_batch, b_cids, codecs=b_codecs or None)
+            _apply_ts_overrides(b_rust_cols, b_sdescs, b_ts)
             _sanitize_bitpack_codecs(b_rust_cols)
             _validate_and_widen_schema(new_root, b_sdescs, active_cols)
 
@@ -2913,8 +2950,10 @@ def branch_compact(
                         new_sidecar_entries_by_lid[lid].append(None)
                         continue
                     s_batch = {c: _coerce_buf_col(c, buf_rows[c]) for c in l_cids}
+                    s_ts = _preserve_existing_col_dtypes(s_batch, active_cols)
                     s_codecs = {c: v for c, v in (codecs or {}).items() if c in l_cids}
                     n_s, s_rust_cols, s_sdescs = infer_and_pack_columns(s_batch, l_cids, codecs=s_codecs or None)
+                    _apply_ts_overrides(s_rust_cols, s_sdescs, s_ts)
                     _sanitize_bitpack_codecs(s_rust_cols)
                     _validate_and_widen_schema(new_root, s_sdescs, active_cols)
                     s_slot = _write_sidecar_chunk(

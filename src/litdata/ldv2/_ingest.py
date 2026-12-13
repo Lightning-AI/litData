@@ -23,7 +23,9 @@ from litdata.ldv2.types import (
     CODEC_ZSTD,
     TYPE_BF16,
     TYPE_FP8_E4M3FN,
+    TYPE_FP8_E4M3FNUZ,
     TYPE_FP8_E5M2,
+    TYPE_FP8_E5M2FNUZ,
     RawTypedTensor,
 )
 
@@ -91,8 +93,11 @@ def parse_compression(compression: str | tuple[int, int] | None) -> tuple[int, i
         cid, cparam = int(c0), int(c1)
         if cid not in _VALID_CODEC_IDS:
             raise ValueError(f"Unknown codec_id {cid} in compression tuple {compression!r}")
-        if cid == CODEC_ZSTD and not (1 <= cparam <= 22):
-            raise ValueError(f"zstd compression level must be in [1, 22], got {cparam}")
+        if cid == CODEC_ZSTD:
+            if not (1 <= cparam <= 22):
+                raise ValueError(f"zstd compression level must be in [1, 22], got {cparam}")
+        elif cparam != 0:
+            raise ValueError(f"compression parameter must be 0 for codec_id={cid}, got {cparam}")
         return (cid, cparam)
     if not isinstance(compression, str):
         raise TypeError(f"compression must be str, (codec_id, param), or None; got {type(compression).__name__}")
@@ -173,6 +178,18 @@ def _encode_torch_tensor(t: Any) -> tuple[Any, dict[str, Any]]:
             RawTypedTensor(elem_dtype_id=TYPE_FP8_E5M2, shape=tuple(int(d) for d in tc.shape), raw_bytes=raw_b),
             codec,
         )
+    if dt_name == "float8_e4m3fnuz":
+        raw_b = b"" if tc.numel() == 0 else tc.reshape(-1).view(torch.uint8).numpy().tobytes()
+        return (
+            RawTypedTensor(elem_dtype_id=TYPE_FP8_E4M3FNUZ, shape=tuple(int(d) for d in tc.shape), raw_bytes=raw_b),
+            codec,
+        )
+    if dt_name == "float8_e5m2fnuz":
+        raw_b = b"" if tc.numel() == 0 else tc.reshape(-1).view(torch.uint8).numpy().tobytes()
+        return (
+            RawTypedTensor(elem_dtype_id=TYPE_FP8_E5M2FNUZ, shape=tuple(int(d) for d in tc.shape), raw_bytes=raw_b),
+            codec,
+        )
     return tc.numpy(), codec
 
 
@@ -183,6 +200,8 @@ def _encode_litdata_media(val: Any) -> tuple[Any, dict[str, Any]]:
         inner = getattr(val, "data", None)
         if inner is None:
             inner = getattr(val, "tensor", None)
+        if inner is None:
+            inner = getattr(val, "array", None)
         if inner is not None:
             if _is_torch_tensor(inner):
                 return _encode_torch_tensor(inner)
@@ -227,23 +246,36 @@ def _needs_row_normalization(row: Mapping[str, Any]) -> bool:
 
 def _arrow_batch_to_dict(rb: Any) -> dict[str, Any]:
     """Convert a ``pyarrow.RecordBatch`` or ``pyarrow.Table`` to a columnar dict preserving numeric/timestamp dtypes."""
+    import pyarrow as pa
     import pyarrow.types as pat
 
     out: dict[str, Any] = {}
     for name in rb.column_names:
         col_arr = rb[name]
         t = col_arr.type
-        if col_arr.null_count == 0 and (
-            pat.is_integer(t)
-            or pat.is_floating(t)
-            or pat.is_boolean(t)
-            or (pat.is_timestamp(t) and t.unit in ("us", "ns") and t.tz is None)
-        ):
+        if pat.is_timestamp(t):
+            # Normalize any timestamp unit/tz cleanly into tz-naive us/ns np.datetime64 (or nullable int64/None).
+            target_unit = "ns" if t.unit == "ns" else "us"
+            if t.tz is not None:
+                col_arr = col_arr.cast(pa.timestamp(target_unit, tz="UTC")).cast(pa.timestamp(target_unit))
+            elif t.unit != target_unit:
+                col_arr = col_arr.cast(pa.timestamp(target_unit))
+            if col_arr.null_count == 0:
+                out[name] = col_arr.to_numpy(zero_copy_only=False)
+            elif target_unit == "ns":
+                out[name] = [
+                    None if v is None else np.datetime64(int(v), "ns") for v in col_arr.cast(pa.int64()).to_pylist()
+                ]
+            else:
+                out[name] = [
+                    None if v is None else np.datetime64(int(v), "us") for v in col_arr.cast(pa.int64()).to_pylist()
+                ]
+            continue
+        if col_arr.null_count == 0 and (pat.is_integer(t) or pat.is_floating(t) or pat.is_boolean(t)):
             out[name] = col_arr.to_numpy(zero_copy_only=False)
         elif pat.is_integer(t) or pat.is_floating(t):
             # Preserve narrow nullable Arrow dtypes (int8..uint64, float16, float32) via typed NumPy scalars!
-            np_dt = t.to_pandas_dtype()
-            scalar_cls = np.dtype(np_dt).type
+            scalar_cls = np.float16 if pat.is_float16(t) else np.dtype(t.to_pandas_dtype()).type
             out[name] = [None if v is None else scalar_cls(v) for v in col_arr.to_pylist()]
         else:
             out[name] = col_arr.to_pylist()
@@ -424,14 +456,42 @@ def normalize_ingest_source(
             return [], True, state
 
         def _iter_pandas() -> Iterator[dict[str, Any]]:
+            import pandas as pd
+
             col_dict: dict[str, Any] = {}
             for cname in data.columns:
                 ser = data[cname]
                 name_s = str(cname)
-                if ser.dtype.kind in ("i", "u", "f", "b") and not bool(ser.isna().any()):
+                dt = ser.dtype
+                if isinstance(dt, np.dtype) and dt.kind in ("i", "u", "f", "b"):
+                    # Standard NumPy float columns preserve IEEE-754 NaN faithfully (never rewrite NaN -> None!).
                     col_dict[name_s] = ser.to_numpy(copy=False)
+                elif isinstance(dt, np.dtype) and dt.kind == "M":
+                    arr = ser.to_numpy(copy=False)
+                    if not bool(np.isnat(arr).any()):
+                        unit, _ = np.datetime_data(arr.dtype)
+                        if unit in ("us", "ns"):
+                            col_dict[name_s] = arr
+                        else:
+                            col_dict[name_s] = arr.astype("datetime64[us]")
+                    else:
+                        arr_us = arr.astype("datetime64[us]")
+                        col_dict[name_s] = [None if np.isnat(v) else v for v in arr_us]
+                elif getattr(dt, "_is_numeric", False) or getattr(dt, "_is_boolean", False):
+                    # Pandas nullable extension dtypes (Int64, Float32, boolean, etc.): map pd.NA -> None.
+                    np_base = getattr(dt, "numpy_dtype", None)
+                    scalar_cls = np.dtype(np_base).type if np_base is not None else None
+                    raw_vals = [
+                        None if pd.isna(v) else (scalar_cls(v) if scalar_cls is not None else v) for v in ser.tolist()
+                    ]
+                    col_dict[name_s] = raw_vals
                 else:
-                    vals = [None if (isinstance(v, float) and np.isnan(v)) else v for v in ser.tolist()]
+                    vals = [
+                        None
+                        if (v is None or v is pd.NA or v is pd.NaT or (isinstance(v, float) and np.isnan(v)))
+                        else v
+                        for v in ser.tolist()
+                    ]
                     col_dict[name_s] = _normalize_col_seq(name_s, vals, state)
             yield col_dict
 
@@ -443,6 +503,15 @@ def normalize_ingest_source(
             return [], True, state
 
         def _iter_polars() -> Iterator[dict[str, Any]]:
+            try:
+                arrow_tbl = data.to_arrow()
+            except Exception:
+                arrow_tbl = None
+            if arrow_tbl is not None:
+                for rb in arrow_tbl.to_batches():
+                    if rb.num_rows > 0:
+                        yield _arrow_batch_to_dict(rb)
+                return
             col_dict: dict[str, Any] = {}
             for cname in data.columns:
                 ser = data[cname]
@@ -488,9 +557,15 @@ def normalize_ingest_source(
                     else:
                         norm_dict[ks] = arr_or_raw
                 elif isinstance(v, np.ndarray):
+                    if v.ndim == 0:
+                        raise ValueError(f"Columnar array for {ks!r} must be at least 1-D (got 0-D scalar)")
                     norm_dict[ks] = v
-                else:
+                elif isinstance(v, Iterable):
                     norm_dict[ks] = _normalize_col_seq(ks, list(v), state)
+                else:
+                    raise TypeError(
+                        f"Columnar dict value for {ks!r} must be a sequence or array, got {type(v).__name__!r}"
+                    )
             yield norm_dict
 
         return _iter_col_dict(), True, state

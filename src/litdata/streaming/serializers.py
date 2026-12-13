@@ -225,14 +225,9 @@ class JPEGSerializer(Serializer):
         raise TypeError(f"The provided item should be of type `JpegImageFile`. Found {item}.")
 
     def deserialize(self, data: bytes) -> torch.Tensor:
-        from litdata.streaming.decoders import _get_default_jpeg_decoder
-
-        dec = _get_default_jpeg_decoder()
-        if dec.is_native_available and _is_jpeg_soi(data):
-            try:
-                return dec(data)
-            except Exception:  # noqa: S110
-                pass
+        out = _try_default_jpeg_decode(data)
+        if out is not None:
+            return out
         return _decode_image_tensor(data)
 
     def can_serialize(self, item: Any) -> bool:
@@ -243,6 +238,19 @@ class JPEGSerializer(Serializer):
         from PIL.JpegImagePlugin import JpegImageFile
 
         return isinstance(item, JpegImageFile)
+
+
+def _try_default_jpeg_decode(data: bytes | bytearray | memoryview) -> torch.Tensor | None:
+    """Decode JPEG bytes via process-shared native ``FusedJPEGDecoder`` when available; return ``None`` on fallback."""
+    from litdata.streaming.decoders import _get_default_jpeg_decoder
+
+    dec = _get_default_jpeg_decoder()
+    if dec.is_native_available and _is_jpeg_soi(data):
+        try:
+            return dec(data)
+        except Exception:
+            return None
+    return None
 
 
 def _is_jpeg_soi(data: bytes | bytearray | memoryview) -> bool:
@@ -288,14 +296,9 @@ class ImageSerializer(Serializer):
         return data, f"image:{ext or _sniff_image_ext(data, 'jpg')}"
 
     def deserialize(self, data: bytes) -> torch.Tensor:
-        from litdata.streaming.decoders import _get_default_jpeg_decoder
-
-        dec = _get_default_jpeg_decoder()
-        if dec.is_native_available and _is_jpeg_soi(data):
-            try:
-                return dec(data)
-            except Exception:  # noqa: S110
-                pass
+        out = _try_default_jpeg_decode(data)
+        if out is not None:
+            return out
         return _decode_image_tensor(data)
 
     def can_serialize(self, item: Any) -> bool:
@@ -1045,7 +1048,7 @@ def _nested_loads(data: bytes | bytearray | memoryview) -> Any:
     raw = data if isinstance(data, (bytes, bytearray)) else _as_bytes(data)
     rs = _get_rust_module()
     if rs is not None and hasattr(rs, "nested_loads"):
-        with suppress(ValueError, TypeError):
+        with suppress(TypeError):
             return rs.nested_loads(data)
     if not raw:
         return _json_loads(raw)
@@ -1053,11 +1056,11 @@ def _nested_loads(data: bytes | bytearray | memoryview) -> Any:
     if tag > 0x20:
         return _json_loads(raw)
     # Disambiguate legacy JSON starting with `\t` (0x09 == _NEST_F64) whose body is 8-byte JSON (e.g. `{"a": 1}`)
-    if tag == _NEST_F64 and len(raw) == 9 and raw[1] in (0x7B, 0x5B, 0x22):
+    if tag == _NEST_F64 and len(raw) == 9 and raw[1] in (0x7B, 0x5B, 0x22, 0x20, 0x09, 0x0A, 0x0D):
         with suppress(Exception):
             return _json_loads(raw)
     try:
-        value, end_off = _nested_loads_at(raw, 0)
+        value, end_off = _nested_loads_at(raw, 0, 0)
         if end_off == len(raw):
             return value
     except (ValueError, IndexError, struct.error, UnicodeDecodeError):
@@ -1065,7 +1068,9 @@ def _nested_loads(data: bytes | bytearray | memoryview) -> Any:
     return _json_loads(raw)
 
 
-def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
+def _nested_loads_at(raw: bytes | bytearray, offset: int, depth: int = 0) -> tuple[Any, int]:
+    if depth > 128:
+        raise ValueError("Nested payload exceeds maximum depth (128)")
     raw_len = len(raw)
     tag = raw[offset]
     if tag == _NEST_JSON:
@@ -1107,7 +1112,12 @@ def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
         start = offset + 5
         if n > raw_len - start:
             raise ValueError("Truncated nested bool list")
-        return [bool(b) for b in raw[start : start + n]], start + n
+        bools: list[bool] = []
+        for b in raw[start : start + n]:
+            if b > 1:
+                raise ValueError(f"Invalid bool payload byte {b}")
+            bools.append(bool(b))
+        return bools, start + n
     if tag == _NEST_STR:
         text, end = _read_utf8(raw, offset + 1)
         return text, end
@@ -1130,7 +1140,7 @@ def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
         mapping: dict[str, Any] = {}
         for _ in range(n):
             key, offset = _read_utf8(raw, offset)
-            mapping[key], offset = _nested_loads_at(raw, offset)
+            mapping[key], offset = _nested_loads_at(raw, offset, depth + 1)
         return mapping, offset
     if tag == _NEST_RECS:
         n = _U32.unpack_from(raw, offset + 1)[0]
@@ -1161,11 +1171,16 @@ def _nested_loads_at(raw: bytes | bytearray, offset: int) -> tuple[Any, int]:
                     row[key] = _F64.unpack_from(raw, offset)[0]
                     offset += 8
                 elif kind == _REC_BOOL:
-                    row[key] = bool(raw[offset])
+                    b = raw[offset]
+                    if b > 1:
+                        raise ValueError(f"Invalid bool payload byte {b}")
+                    row[key] = bool(b)
                     offset += 1
                 else:
                     raise ValueError(f"Unknown nested record tag {kind}")
         return rows, offset
+    if depth > 0:
+        raise ValueError(f"Unknown nested payload tag {tag:#x} at depth {depth}")
     return _json_loads(raw), len(raw)
 
 
@@ -1567,21 +1582,29 @@ def _jpeg_has_exif_app1(data: bytes) -> bool:
     if len(data) < 4 or data[:2] != b"\xff\xd8":
         return False
     idx = 2
-    while idx + 4 <= len(data):
+    n = len(data)
+    while idx < n:
         if data[idx] != 0xFF:
             return False
-        marker = data[idx + 1]
+        # Skip 0xFF fill bytes per ITU-T T.81 B.1.1.2
+        while idx < n and data[idx] == 0xFF:
+            idx += 1
+        if idx >= n:
+            return False
+        marker = data[idx]
+        idx += 1
         if marker == 0xDA:  # SOS — image data
             return False
-        if marker in {0xD8, 0xD9} or 0xD0 <= marker <= 0xD7:
-            idx += 2
+        if marker in {0xD8, 0xD9} or 0xD0 <= marker <= 0xD7 or marker == 0x01:
             continue
-        if idx + 4 > len(data):
+        if idx + 2 > n:
             return False
-        length = int.from_bytes(data[idx + 2 : idx + 4], "big")
-        if marker == 0xE1 and data[idx + 4 : idx + 8] == b"Exif":
+        length = int.from_bytes(data[idx : idx + 2], "big")
+        if length < 2 or idx + length > n:
+            return False
+        if marker == 0xE1 and length >= 6 and data[idx + 2 : idx + 6] == b"Exif":
             return True
-        idx += 2 + length
+        idx += length
     return False
 
 
@@ -1628,9 +1651,11 @@ def _decode_image_tensor(data: bytes) -> torch.Tensor:
                 return torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w)
         if _PIL_AVAILABLE:
             from PIL import Image as PILImage
+            from PIL import ImageOps
 
             image = PILImage.open(io.BytesIO(data))
             image.load()
+            image = ImageOps.exif_transpose(image)
             return torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
         raise ImportError("torchvision.io is required to decode image bytes without Rust or PIL")
 
@@ -1643,13 +1668,18 @@ def _decode_image_tensor(data: bytes) -> torch.Tensor:
             buf, h, w = rs.decode_jpeg_chw(data)
             return torch.frombuffer(buf, dtype=torch.uint8).reshape(3, h, w)
     try:
-        return decode_image(array, mode=ImageReadMode.RGB)
+        try:
+            return decode_image(array, mode=ImageReadMode.RGB, apply_exif_orientation=True)
+        except TypeError:
+            return decode_image(array, mode=ImageReadMode.RGB)
     except RuntimeError:
         if _PIL_AVAILABLE:
             from PIL import Image as PILImage
+            from PIL import ImageOps
 
             image = PILImage.open(io.BytesIO(data))
             image.load()
+            image = ImageOps.exif_transpose(image)
             return torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
         raise
 
@@ -1719,8 +1749,11 @@ def _encode_image_ref(item: Any, default_format: str = "PNG", default_quality: i
             fmt = "JPEG"
         return _save_pil(pil, fmt, quality=encode_quality, mode=mode)
 
+    keep_original_ok = (
+        quality is None and mode is None and (explicit_format is None or explicit_format.upper() in ("JPEG", "JPG"))
+    )
     if image is not None or array is not None:
-        if max_quality is not None and image is not None:
+        if max_quality is not None and keep_original_ok and image is not None:
             original = _original_jpeg_bytes_from_pil(image)
             if original is not None and _keep_jpeg_under_max_quality(original, int(max_quality)):
                 return original, "jpg"
@@ -1730,7 +1763,7 @@ def _encode_image_ref(item: Any, default_format: str = "PNG", default_quality: i
     data, ext = _read_media_bytes(item)
     if quality is None and max_quality is None and mode is None and explicit_format is None:
         return data, ext or _sniff_image_ext(data, default_format.lower())
-    if max_quality is not None and _keep_jpeg_under_max_quality(data, int(max_quality)):
+    if max_quality is not None and keep_original_ok and _keep_jpeg_under_max_quality(data, int(max_quality)):
         return data, ext or _sniff_image_ext(data, "jpg")
     if not _PIL_AVAILABLE:
         raise ModuleNotFoundError("PIL is required. Run `pip install pillow`")

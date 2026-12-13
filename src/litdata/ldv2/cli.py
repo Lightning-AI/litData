@@ -101,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_cp = sub.add_parser("compact", help="Re-pack fragmented chunks (optionally fold sidecars or materialize a view)")
     s_cp.add_argument("uri")
     s_cp.add_argument("--branch", default="main")
-    s_cp.add_argument("--target-chunk-bytes", type=int, default=64 * 1024 * 1024)
+    s_cp.add_argument("--target-chunk-bytes", default="64MB", help="Target chunk size (bytes or e.g. 64MB)")
     s_cp.add_argument("--chunk-size", type=int, default=None)
     s_cp.add_argument("--fold-sidecars", action="store_true")
     s_cp.add_argument("--view", default=None)
@@ -229,7 +229,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     elif args.command == "inspect":
         snap = repo.ref(args.ref)
-        cols_arg = [c.strip() for c in args.columns.split(",") if c.strip()] if getattr(args, "columns", None) else None
+        cols_arg: list[str] | None = None
+        if getattr(args, "columns", None) is not None:
+            cols_arg = [c.strip() for c in args.columns.split(",") if c.strip()]
+            if not cols_arg:
+                parser.error("--columns must contain at least one non-empty column name")
         head = snap.head(args.limit, columns=cols_arg, view=args.view)
         if getattr(args, "table", False):
             col_names = list(head.keys())
@@ -257,8 +261,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(json.dumps({k: [str(v)[:80] for v in vs] for k, vs in head.items()}, indent=2))
     elif args.command == "compact":
+        from litdata.ldv2._ingest import parse_byte_size
+
         s = repo.branch(args.branch).compact(
-            target_chunk_bytes=args.target_chunk_bytes,
+            target_chunk_bytes=parse_byte_size(args.target_chunk_bytes),
             chunk_size=args.chunk_size,
             fold_sidecars=args.fold_sidecars,
             view=args.view,

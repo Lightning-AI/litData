@@ -549,7 +549,8 @@ def _load_native_lib() -> ctypes.CDLL | None:
 
 def _reset_native_cache_for_testing() -> None:
     """Reset the cached native handle (internal test helper)."""
-    global _NATIVE_INITIALIZED, _NATIVE_LIB, _NATIVE_INFO, _FALLBACK_WARNED, _DEFAULT_JPEG_DECODER
+    global _NATIVE_INITIALIZED, _NATIVE_LIB, _NATIVE_INFO, _FALLBACK_WARNED
+    global _DEFAULT_JPEG_DECODER, _DEFAULT_JPEG_DECODER_WANT_NATIVE
     with _NATIVE_LOCK:
         _NATIVE_INITIALIZED = False
         _NATIVE_LIB = None
@@ -557,6 +558,10 @@ def _reset_native_cache_for_testing() -> None:
         _FALLBACK_WARNED = False
     with _DEFAULT_JPEG_DECODER_LOCK:
         _DEFAULT_JPEG_DECODER = None
+        _DEFAULT_JPEG_DECODER_WANT_NATIVE = None
+
+
+_DEFAULT_JPEG_DECODER_WANT_NATIVE: bool | None = None
 
 
 def _is_native_disabled() -> bool:
@@ -566,16 +571,18 @@ def _is_native_disabled() -> bool:
 
 def _get_default_jpeg_decoder() -> FusedJPEGDecoder:
     """Return the process-shared default native-resolution ``FusedJPEGDecoder()`` (CHW RGB)."""
-    global _DEFAULT_JPEG_DECODER
+    global _DEFAULT_JPEG_DECODER, _DEFAULT_JPEG_DECODER_WANT_NATIVE
     want_native = not _is_native_disabled()
     dec = _DEFAULT_JPEG_DECODER
-    if dec is not None and (not want_native and not dec.is_native_available or want_native and dec.is_native_available):
+    if dec is not None and want_native == _DEFAULT_JPEG_DECODER_WANT_NATIVE:
         return dec
     with _DEFAULT_JPEG_DECODER_LOCK:
         dec = _DEFAULT_JPEG_DECODER
-        if dec is None or (want_native != dec.is_native_available):
-            _DEFAULT_JPEG_DECODER = FusedJPEGDecoder()
-        return _DEFAULT_JPEG_DECODER
+        if dec is None or want_native != _DEFAULT_JPEG_DECODER_WANT_NATIVE:
+            dec = FusedJPEGDecoder()
+            _DEFAULT_JPEG_DECODER = dec
+            _DEFAULT_JPEG_DECODER_WANT_NATIVE = want_native
+        return dec
 
 
 class _FastRng:

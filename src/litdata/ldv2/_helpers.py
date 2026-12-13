@@ -77,9 +77,13 @@ def _merge_schema_descs(
             accumulated.append(new_sd)
             by_name[sd["name"]] = new_sd
             continue
-        cur["flags"] = int(cur["flags"]) | int(sd["flags"])
-        cur_all_null = bool(cur.get("_all_null")) or (int(cur["flags"]) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) != 0
-        inc_all_null = bool(sd.get("_all_null")) or (int(sd["flags"]) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) != 0
+        cur_flags_before = int(cur["flags"])
+        inc_flags = int(sd["flags"])
+        cur_all_null = bool(cur.get("_all_null")) or (cur_flags_before & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) != 0
+        inc_all_null = bool(sd.get("_all_null")) or (inc_flags & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) != 0
+        cur_empty_list = bool(cur.get("_empty_list")) or (cur_flags_before & COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST) != 0
+        inc_empty_list = bool(sd.get("_empty_list")) or (inc_flags & COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST) != 0
+        cur["flags"] = cur_flags_before | inc_flags
         # If an earlier chunk was all-null and a later chunk has concrete non-null values, upgrade cleanly.
         if cur_all_null and not inc_all_null:
             cur["logical_type_id"] = sd["logical_type_id"]
@@ -88,7 +92,7 @@ def _merge_schema_descs(
             cur["shape"] = list(sd.get("shape", []))
             cur.pop("_all_null", None)
             cur["flags"] = int(cur["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL
-            if sd.get("_empty_list") or (int(sd["flags"]) & COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST) != 0:
+            if inc_empty_list:
                 cur["_empty_list"] = True
                 cur["flags"] = int(cur["flags"]) | COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
             else:
@@ -98,11 +102,9 @@ def _merge_schema_descs(
         if inc_all_null:
             if not cur_all_null:
                 cur["flags"] = int(cur["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL
+            if not cur_empty_list:
+                cur["flags"] = int(cur["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
             continue
-        cur_empty_list = (
-            bool(cur.get("_empty_list")) or (int(cur["flags"]) & COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST) != 0
-        )
-        inc_empty_list = bool(sd.get("_empty_list")) or (int(sd["flags"]) & COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST) != 0
         cur_tid = int(cur["logical_type_id"])
         inc_tid = int(sd["logical_type_id"])
         cur_ed = int(cur["elem_dtype_id"])
