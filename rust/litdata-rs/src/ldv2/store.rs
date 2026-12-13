@@ -2144,18 +2144,25 @@ impl Ldv2Store {
         }
         #[cfg(not(unix))]
         if let Some((full, expected_hash)) = cache.try_get_magic_checked_with_hash(cache_key)? {
-            match ChunkReaderV2::open_bytes_with_options(full, key_ring, require_encryption) {
+            let full = Bytes::from(full);
+            match ChunkReaderV2::open_bytes_shared_with_options(
+                full.clone(),
+                key_ring,
+                require_encryption,
+            ) {
                 Ok(reader) => {
                     if !reader.is_payload_integrity_protected()
-                        && xxhash_rust::xxh3::xxh3_64(reader.raw_bytes()) != expected_hash
+                        && xxhash_rust::xxh3::xxh3_64(&full) != expected_hash
                     {
                         drop(reader);
+                        drop(full);
                         cache.remove_exact(cache_key);
                         return Ok(None);
                     }
                     return Ok(Some(reader));
                 }
                 Err(ref e) if should_evict(e) => {
+                    drop(full);
                     cache.remove_exact(cache_key);
                     return Ok(None);
                 }
