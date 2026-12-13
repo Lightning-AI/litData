@@ -109,6 +109,22 @@ def test_drop_last_and_shuffle():
     dataset_mock_2.set_batch_size.assert_called()
 
 
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_weighted_combined_dataset_drops_partial_batches(prepare_combined_dataset, num_workers):
+    batch_size = 5
+
+    def batch_contents(drop_last):
+        streams = [StreamingDataset(path) for path in prepare_combined_dataset]
+        dataset = CombinedStreamingDataset(streams, seed=42, weights=[0.2, 0.8], iterate_over_all=False)
+        loader = StreamingDataLoader(dataset, batch_size=batch_size, num_workers=num_workers, drop_last=drop_last)
+        return [batch.tolist() for batch in loader]
+
+    batches = batch_contents(False)
+    full_batches = [batch for batch in batches if len(batch) == batch_size]
+    assert 0 < len(full_batches) < len(batches)
+    assert batch_contents(True) == full_batches
+
+
 class TestStatefulDataset:
     def __init__(self, size, step):
         self.size = size
