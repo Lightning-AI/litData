@@ -61,10 +61,13 @@ pub const fn stripe_size_for_shift(shift: u8) -> Option<usize> {
 pub const FLAG_ALIGN_4K: u16 = 1 << 0;
 pub const FLAG_ENCRYPTED_AES_256_GCM: u16 = 1 << 1;
 pub const FLAG_HAS_STRIPE_CRCS: u16 = 1 << 2;
+/// Sidecar `.col.ld2` carries `TLV_SPARSE_ROW_MAP` (RoaringBitmap of patched base row indices)
+/// and stores only those `K = sparse_row_map.len()` patched values (Xet-style sub-column dedup).
+pub const FLAG_SPARSE_PATCH: u16 = 1 << 3;
 pub const FILE_HEADER_INCOMPAT_MASK: u16 = 0x00FF;
 pub const FILE_HEADER_COMPAT_MASK: u16 = 0xFF00;
 pub const FILE_HEADER_KNOWN_FLAGS: u16 =
-    FLAG_ALIGN_4K | FLAG_ENCRYPTED_AES_256_GCM | FLAG_HAS_STRIPE_CRCS;
+    FLAG_ALIGN_4K | FLAG_ENCRYPTED_AES_256_GCM | FLAG_HAS_STRIPE_CRCS | FLAG_SPARSE_PATCH;
 
 // FileHeader.file_kind
 pub const FILE_KIND_BASE_CHUNK: u32 = 0;
@@ -178,6 +181,7 @@ pub const TLV_PYTREE_SPEC: u16 = 0x0005;
 pub const TLV_SIDECAR_PROVENANCE: u16 = 0x0006;
 pub const TLV_USER_METADATA: u16 = 0x0007;
 pub const TLV_BLOB_REF_TABLES: u16 = 0x0008;
+pub const TLV_SPARSE_ROW_MAP: u16 = 0x0009;
 
 // TlvRecordHeader.flags (M4: bits 0..8 = incompat, bits 8..16 = compat)
 pub const TLV_FLAG_REQUIRED: u16 = 1 << 0;
@@ -1516,11 +1520,17 @@ impl SidecarProvenance {
                 "non-zero reserved bytes in SIDECAR_PROVENANCE v1.0".into(),
             ));
         }
+        let base_num_rows = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+        if base_num_rows == u32::MAX {
+            return Err(Ldv2Error::InvalidFormat(
+                "SIDECAR_PROVENANCE base_num_rows == u32::MAX violates contract invariant".into(),
+            ));
+        }
         Ok(Self {
             base_chunk_uuid: buf[0..16].try_into().unwrap(),
             base_snapshot_hash: buf[16..32].try_into().unwrap(),
             base_schema_fp: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
-            base_num_rows: u32::from_le_bytes(buf[40..44].try_into().unwrap()),
+            base_num_rows,
             reserved,
         })
     }

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -77,9 +78,14 @@ CODEC_ADAPTIVE = 255
 COL_SCHEMA_FLAG_NULLABLE = 1 << 0
 COL_SCHEMA_FLAG_TOMBSTONED = 1 << 1
 COL_SCHEMA_FLAG_HAS_DEFAULT = 1 << 2
+COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL = 1 << 3
+COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST = 1 << 4
 
 # ColumnResolution.flags bitmask constants
 COL_RES_FLAG_FALLBACK_TO_BASE = 1 << 0
+
+# FileHeader.flags bitmask constant for sparse row-patch `.col.ld2` overlays
+FLAG_SPARSE_PATCH = 1 << 3
 
 # LDSV weights_codec constants
 LDSV_WEIGHTS_F32 = 0
@@ -359,6 +365,58 @@ class ColumnExpr:
     def __neg__(self) -> ColumnExpr:
         return UnaryExpr("-", self)
 
+    def __bool__(self) -> bool:
+        raise TypeError(
+            "Cannot evaluate ColumnExpr in a boolean context; use '&', '|', '~' instead of "
+            "'and', 'or', 'not', or col('x').between(lo, hi) for range comparisons."
+        )
+
+    def __repr__(self) -> str:
+        return self.describe()
+
+    def isin(self, values: Sequence[Any] | set[Any] | frozenset[Any]) -> ColumnExpr:
+        return IsInExpr(self, tuple(values))
+
+    def is_in(self, values: Sequence[Any] | set[Any] | frozenset[Any]) -> ColumnExpr:
+        """Alias for ``isin(...)`` (Polars-style naming)."""
+        return IsInExpr(self, tuple(values))
+
+    def between(self, low: Any, high: Any, *, inclusive: str = "both") -> ColumnExpr:
+        """Range predicate ``low <= col <= high`` (compiles to ZoneMap-pruned native Rust)."""
+        if inclusive == "both":
+            return (self >= low) & (self <= high)
+        if inclusive == "left":
+            return (self >= low) & (self < high)
+        if inclusive == "right":
+            return (self > low) & (self <= high)
+        if inclusive == "neither":
+            return (self > low) & (self < high)
+        raise ValueError(f"inclusive must be 'both', 'left', 'right', or 'neither'; got {inclusive!r}")
+
+    def abs(self) -> ColumnExpr:
+        """Element-wise absolute value."""
+        return FuncExpr("abs", self)
+
+    def clip(self, low: Any = None, high: Any = None) -> ColumnExpr:
+        """Clamp numeric values into ``[low, high]``."""
+        if low is None and high is None:
+            raise ValueError("clip() requires at least one of `low` or `high`")
+        return FuncExpr("clip", self, (low, high))
+
+    def fill_null(self, value: Any) -> ColumnExpr:
+        """Replace ``None`` / null entries with ``value``."""
+        return FuncExpr("fill_null", self, (value,))
+
+    def fillna(self, value: Any) -> ColumnExpr:
+        """Alias for ``fill_null(value)``."""
+        return self.fill_null(value)
+
+    def is_null(self) -> ColumnExpr:
+        return NullCheckExpr(self, check_null=True)
+
+    def is_not_null(self) -> ColumnExpr:
+        return NullCheckExpr(self, check_null=False)
+
     def referenced_columns(self) -> set[str]:
         raise NotImplementedError
 
@@ -377,8 +435,13 @@ class ColumnExpr:
         """Conservative ZoneMap pruning check (returns True ONLY if chunk is guaranteed 0 matches)."""
         return False
 
+    @property
+    def str(self) -> _StrAccessor:
+        """String accessor (``contains``, ``startswith``, ``endswith``, ``len``, ``lower``, ``upper``, ``strip``)."""
+        return _StrAccessor(self)
 
-@dataclass(frozen=True, eq=False)
+
+@dataclass(frozen=True, eq=False, repr=False)
 class ColRef(ColumnExpr):
     name: str
 
@@ -386,13 +449,22 @@ class ColRef(ColumnExpr):
         return {self.name}
 
     def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
-        return np.asarray(batch[self.name])
+        vals = batch[self.name]
+        if isinstance(vals, np.ndarray):
+            return vals
+        try:
+            return np.asarray(vals)
+        except ValueError:
+            seq = list(vals)
+            arr = np.empty(len(seq), dtype=object)
+            arr[:] = seq
+            return arr
 
     def describe(self) -> str:
         return f"col({self.name!r})"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True, eq=False, repr=False)
 class LiteralExpr(ColumnExpr):
     value: Any
 
@@ -406,6 +478,53 @@ class LiteralExpr(ColumnExpr):
         return repr(self.value)
 
 
+def _exact_py_compare(op: str, x: Any, y: Any) -> bool:
+    if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
+        if op == "==":
+            return bool(np.array_equal(x, y))
+        if op == "!=":
+            return not bool(np.array_equal(x, y))
+        raise TypeError(f"Ordering comparison {op!r} is unsupported for array values")
+    if isinstance(x, np.floating) and isinstance(y, float):
+        if isinstance(x, (np.float16, np.float32)) and math.isfinite(y):
+            with np.errstate(over="ignore"):
+                qy = np.asarray(y, dtype=type(x))
+            if np.isfinite(qy):
+                x = float(x)
+                y = float(qy)
+            else:
+                x = float(x)
+        else:
+            x = float(x)
+    elif isinstance(y, np.floating) and isinstance(x, float):
+        if isinstance(y, (np.float16, np.float32)) and math.isfinite(x):
+            with np.errstate(over="ignore"):
+                qx = np.asarray(x, dtype=type(y))
+            if np.isfinite(qx):
+                x = float(qx)
+                y = float(y)
+            else:
+                y = float(y)
+        else:
+            y = float(y)
+    else:
+        if isinstance(x, np.generic):
+            x = x.item()
+        if isinstance(y, np.generic):
+            y = y.item()
+    if op == "==":
+        return bool(x == y)
+    if op == "!=":
+        return bool(x != y)
+    if op == "<":
+        return bool(x < y)
+    if op == "<=":
+        return bool(x <= y)
+    if op == ">":
+        return bool(x > y)
+    return bool(x >= y)
+
+
 def _null_safe_compare(op: str, lv: np.ndarray, rv: np.ndarray) -> np.ndarray:
     a, b = np.broadcast_arrays(lv, rv)
     out = np.zeros(a.shape, dtype=np.bool_)
@@ -414,18 +533,7 @@ def _null_safe_compare(op: str, lv: np.ndarray, rv: np.ndarray) -> np.ndarray:
         x, y = flat_a[i], flat_b[i]
         if x is None or y is None:
             continue
-        if op == "==":
-            flat_out[i] = bool(x == y)
-        elif op == "!=":
-            flat_out[i] = bool(x != y)
-        elif op == "<":
-            flat_out[i] = bool(x < y)
-        elif op == "<=":
-            flat_out[i] = bool(x <= y)
-        elif op == ">":
-            flat_out[i] = bool(x > y)
-        elif op == ">=":
-            flat_out[i] = bool(x >= y)
+        flat_out[i] = _exact_py_compare(op, x, y)
     return out
 
 
@@ -450,7 +558,7 @@ def _null_safe_arith(op: str, lv: np.ndarray, rv: np.ndarray) -> np.ndarray:
     return out
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True, eq=False, repr=False)
 class UnaryExpr(ColumnExpr):
     op: str
     inner: ColumnExpr
@@ -486,7 +594,7 @@ class UnaryExpr(ColumnExpr):
         return False
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True, eq=False, repr=False)
 class BinaryExpr(ColumnExpr):
     op: str
     left: ColumnExpr
@@ -513,18 +621,94 @@ class BinaryExpr(ColumnExpr):
             return np.logical_or(lv, rv)
         if self.op in ("==", "!=", "<", "<=", ">", ">="):
             if has_obj:
-                return _null_safe_compare(self.op, lv, rv)
+                res = _null_safe_compare(self.op, lv, rv)
+                if res.ndim > 1:
+                    axes = tuple(range(1, res.ndim))
+                    return np.asarray(res.all(axis=axes) if self.op == "==" else res.any(axis=axes), dtype=np.bool_)
+                return res
+            # Preserve weak Python scalar literals for NumPy 2 NEP-50 (e.g., float32 == 0.1)
+            # and handle exact int64/uint64 vs float64 comparisons without >2^53 precision loss!
+            l_lit = self.left.value if isinstance(self.left, LiteralExpr) else None
+            r_lit = self.right.value if isinstance(self.right, LiteralExpr) else None
+            l_is_num = lv.dtype.kind in ("b", "i", "u", "f")
+            r_is_num = rv.dtype.kind in ("b", "i", "u", "f")
+            if l_is_num != r_is_num or (not l_is_num and not r_is_num and lv.dtype.kind != rv.dtype.kind):
+                bshape = np.broadcast_shapes(lv.shape, rv.shape)
+                out_shape = (bshape[0],) if len(bshape) >= 1 else ()
+                if self.op == "==":
+                    return np.zeros(out_shape, dtype=np.bool_)
+                if self.op == "!=":
+                    return np.ones(out_shape, dtype=np.bool_)
+                raise TypeError(f"Cannot order-compare incompatible dtypes {lv.dtype} and {rv.dtype}")
+            # Exact comparison when mixing 64-bit integers and floats (matches Rust `eval_binary`)
+            l_big_int = lv.dtype in (np.int64, np.uint64) or (
+                isinstance(l_lit, (int, np.integer))
+                and not isinstance(l_lit, (bool, np.bool_))
+                and abs(int(l_lit)) > (1 << 53)
+            )
+            r_big_int = rv.dtype in (np.int64, np.uint64) or (
+                isinstance(r_lit, (int, np.integer))
+                and not isinstance(r_lit, (bool, np.bool_))
+                and abs(int(r_lit)) > (1 << 53)
+            )
+            if (l_big_int and rv.dtype.kind == "f") or (r_big_int and lv.dtype.kind == "f"):
+                la = lv if not isinstance(self.left, LiteralExpr) else np.asarray(l_lit, dtype=object)
+                ra = rv if not isinstance(self.right, LiteralExpr) else np.asarray(r_lit, dtype=object)
+                res = _null_safe_compare(self.op, la, ra)
+                if res.ndim > 1:
+                    axes = tuple(range(1, res.ndim))
+                    return np.asarray(res.all(axis=axes) if self.op == "==" else res.any(axis=axes), dtype=np.bool_)
+                return res
+
+            # NEP-50 weak scalar preservation for narrow float arrays (float16 / float32) when finite literal fits;
+            # out-of-range finite literals compare in float64 so `f32(+inf) == 1e40` stays False (matching Rust)!
+            def _fits_narrow_float(lit: Any, dt: np.dtype[Any]) -> bool:
+                if not isinstance(lit, (int, float)) or isinstance(lit, bool):
+                    return False
+                try:
+                    fv = float(lit)
+                except OverflowError:
+                    return False
+                return (not np.isfinite(fv)) or abs(fv) <= float(np.finfo(dt).max)
+
+            l_arg: Any = (
+                l_lit
+                if (
+                    isinstance(self.left, LiteralExpr)
+                    and rv.dtype in (np.float16, np.float32)
+                    and _fits_narrow_float(l_lit, rv.dtype)
+                )
+                else lv
+            )
+            r_arg: Any = (
+                r_lit
+                if (
+                    isinstance(self.right, LiteralExpr)
+                    and lv.dtype in (np.float16, np.float32)
+                    and _fits_narrow_float(r_lit, lv.dtype)
+                )
+                else rv
+            )
             if self.op == "==":
-                return np.equal(lv, rv)
-            if self.op == "!=":
-                return np.not_equal(lv, rv)
-            if self.op == "<":
-                return np.less(lv, rv)
-            if self.op == "<=":
-                return np.less_equal(lv, rv)
-            if self.op == ">":
-                return np.greater(lv, rv)
-            return np.greater_equal(lv, rv)
+                res = np.equal(l_arg, r_arg)
+            elif self.op == "!=":
+                res = np.not_equal(l_arg, r_arg)
+            elif self.op == "<":
+                res = np.less(l_arg, r_arg)
+            elif self.op == "<=":
+                res = np.less_equal(l_arg, r_arg)
+            elif self.op == ">":
+                res = np.greater(l_arg, r_arg)
+            else:
+                res = np.greater_equal(l_arg, r_arg)
+            if res.ndim > 1:
+                axes = tuple(range(1, res.ndim))
+                if self.op == "==":
+                    return res.all(axis=axes)
+                if self.op == "!=":
+                    return res.any(axis=axes)
+                raise TypeError(f"Ordering comparison {self.op!r} is unsupported for multi-dimensional tensor columns")
+            return res
         if self.op in ("+", "-", "*", "/", "%"):
             if has_obj:
                 return _null_safe_arith(self.op, lv, rv)
@@ -591,6 +775,679 @@ class BinaryExpr(ColumnExpr):
         return False
 
 
+@dataclass(frozen=True, eq=False, repr=False)
+class IsInExpr(ColumnExpr):
+    inner: ColumnExpr
+    values: tuple[Any, ...]
+
+    def __post_init__(self) -> None:
+        non_null = [
+            v for v in self.values if v is not None and not (isinstance(v, (float, np.floating)) and np.isnan(v))
+        ]
+        is_numeric = bool(non_null) and all(isinstance(v, (bool, int, float, np.number, np.bool_)) for v in non_null)
+        num_sorted: list[Any] | None = None
+        lo: Any = None
+        hi: Any = None
+        if is_numeric:
+            try:
+                num_sorted = sorted(set(non_null))
+                lo = num_sorted[0]
+                hi = num_sorted[-1]
+            except TypeError:
+                is_numeric = False
+                num_sorted = None
+        object.__setattr__(self, "_zm_cache", (non_null, is_numeric, lo, hi, num_sorted))
+
+    def referenced_columns(self) -> set[str]:
+        return self.inner.referenced_columns()
+
+    def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
+        vals = self.inner.evaluate(batch)
+        non_null = [v for v in self.values if v is not None]
+        if not non_null:
+            return np.zeros(vals.shape, dtype=np.bool_)
+        if (
+            vals.dtype != object
+            and vals.dtype.kind in ("b", "i", "u", "f")
+            and all(isinstance(v, (bool, int, float, np.number, np.bool_)) for v in non_null)
+        ):
+            if vals.dtype.kind in ("i", "u"):
+                # Keep exact integer comparison (never promote int64/uint64 > 2^53 to float64!).
+                info = np.iinfo(vals.dtype)
+                lo_i, hi_i = int(info.min), int(info.max)
+                int_cands: list[int] = []
+                for v in non_null:
+                    if isinstance(v, (bool, np.bool_)):
+                        iv = 1 if bool(v) else 0
+                    elif isinstance(v, (int, np.integer)):
+                        iv = int(v)
+                    else:
+                        fv = float(v)
+                        if not np.isfinite(fv) or fv != int(fv):
+                            continue
+                        iv = int(fv)
+                    if lo_i <= iv <= hi_i:
+                        int_cands.append(iv)
+                if not int_cands:
+                    return np.zeros(vals.shape, dtype=np.bool_)
+                return np.isin(vals, np.asarray(int_cands, dtype=vals.dtype))
+            if vals.dtype.kind == "f":
+                # IEEE-754 NaN never matches anything; quantize finite candidates to narrow float
+                # dtypes (f16/f32) matching Rust `eval_isin` and NumPy NEP-50 without overflow!
+                finfo = np.finfo(vals.dtype)
+                f_cands: list[Any] = []
+                exact_big_ints: set[int] = set()
+                for v in non_null:
+                    if isinstance(v, (bool, np.bool_)):
+                        fv = 1.0 if bool(v) else 0.0
+                    elif isinstance(v, (int, np.integer)):
+                        iv = int(v)
+                        if abs(iv) > (1 << 53):
+                            # Check exact equality: an f16/f32/f64 >= 2^53 is an exact integer iff int(float(q)) == iv.
+                            try:
+                                fv_test = float(iv)
+                            except OverflowError:
+                                continue
+                            if not np.isfinite(fv_test):
+                                continue
+                            with np.errstate(over="ignore"):
+                                q_test = np.asarray(fv_test, dtype=vals.dtype)
+                            if np.isfinite(q_test) and int(float(q_test)) == iv:
+                                exact_big_ints.add(iv)
+                                f_cands.append(q_test.item())
+                            continue
+                        try:
+                            fv = float(iv)
+                        except OverflowError:
+                            continue
+                    else:
+                        fv = float(v)
+                    if np.isnan(fv):
+                        continue
+                    if vals.dtype in (np.float16, np.float32):
+                        with np.errstate(over="ignore"):
+                            q = np.asarray(fv, dtype=vals.dtype)
+                        if np.isfinite(fv) and not np.isfinite(q):
+                            continue
+                        f_cands.append(q.item())
+                    else:
+                        if (np.isfinite(fv) and abs(fv) <= float(finfo.max)) or np.isinf(fv):
+                            f_cands.append(fv)
+                if not f_cands:
+                    return np.zeros(vals.shape, dtype=np.bool_)
+                return np.isin(vals, np.asarray(f_cands, dtype=vals.dtype))
+            if vals.dtype == np.bool_:
+                bool_cands: list[bool] = []
+                for v in non_null:
+                    if isinstance(v, (bool, np.bool_)):
+                        bool_cands.append(bool(v))
+                    elif isinstance(v, (int, np.integer, float, np.floating)) and not isinstance(v, (bool, np.bool_)):
+                        if v == 0:
+                            bool_cands.append(False)
+                        elif v == 1:
+                            bool_cands.append(True)
+                if not bool_cands:
+                    return np.zeros(vals.shape, dtype=np.bool_)
+                return np.isin(vals, np.asarray(bool_cands, dtype=np.bool_))
+            return np.isin(vals, np.asarray(non_null, dtype=vals.dtype))
+        allowed = set(non_null)
+        return np.asarray([False if v is None else (v in allowed) for v in vals.ravel()], dtype=np.bool_).reshape(
+            vals.shape
+        )
+
+    def describe(self) -> str:
+        return f"({self.inner.describe()}.isin({len(self.values)} values))"
+
+    def zone_map_can_prune(
+        self,
+        zone_maps_by_col_name: dict[str, dict[str, Any]],
+        rust_prune_fn: Any,
+        negated: bool = False,
+    ) -> bool:
+        if negated:
+            return False
+        if not isinstance(self.inner, ColRef):
+            return False
+        zm = zone_maps_by_col_name.get(self.inner.name)
+        if zm is None:
+            return False
+        # Memoize parsed non-null, non-NaN bounds & sorted values per IsInExpr instance (eliminates
+        # O(|chunks| * |values|) = 900k+ PyO3 calls on large upsert/delete batches!).
+        cache = self.__dict__.get("_zm_cache")
+        if cache is None:
+            non_null = [
+                v for v in self.values if v is not None and not (isinstance(v, (float, np.floating)) and np.isnan(v))
+            ]
+            is_numeric = bool(non_null) and all(
+                isinstance(v, (bool, int, float, np.number, np.bool_)) for v in non_null
+            )
+            num_sorted: list[Any] | None = None
+            lo: Any = None
+            hi: Any = None
+            if is_numeric:
+                try:
+                    num_sorted = sorted(set(non_null))
+                    lo = num_sorted[0]
+                    hi = num_sorted[-1]
+                except TypeError:
+                    is_numeric = False
+                    num_sorted = None
+            cache = (non_null, is_numeric, lo, hi, num_sorted)
+            object.__setattr__(self, "_zm_cache", cache)
+        non_null, is_numeric, lo, hi, num_sorted = cache
+        if not non_null:
+            return True
+        if is_numeric and num_sorted is not None:
+            # 1. O(1) range-bound check: if chunk max < lo or chunk min > hi -> guaranteed 0 matches!
+            if BinaryExpr(">=", self.inner, LiteralExpr(lo)).zone_map_can_prune(
+                zone_maps_by_col_name, rust_prune_fn, False
+            ) or BinaryExpr("<=", self.inner, LiteralExpr(hi)).zone_map_can_prune(
+                zone_maps_by_col_name, rust_prune_fn, False
+            ):
+                return True
+            # 2. For small sets (<= 64), exact per-value check catches interior gaps cheaply.
+            if len(num_sorted) <= 64:
+                return all(
+                    BinaryExpr("==", self.inner, LiteralExpr(v)).zone_map_can_prune(
+                        zone_maps_by_col_name, rust_prune_fn, False
+                    )
+                    for v in num_sorted
+                )
+            # 3. For larger sorted numeric sets, O(log K) binary search using decoded chunk [min, max]!
+            # Check via bisect if the chunk's [min, max] falls strictly inside a gap between consecutive keys.
+            import bisect
+
+            c_tid = int(zm.get("physical_type_id", zm.get("logical_type_id", 0)))
+            min_b = bytes(zm.get("min", zm.get("min_bytes", ())))
+            max_b = bytes(zm.get("max", zm.get("max_bytes", ())))
+            if min_b and max_b and (int(zm.get("flags", 0)) & 2) == 0:
+                c_min = _decode_zone_scalar(c_tid, min_b)
+                c_max = _decode_zone_scalar(c_tid, max_b)
+                if (
+                    c_min is not None
+                    and c_max is not None
+                    and not (
+                        (isinstance(c_min, float) and np.isnan(c_min)) or (isinstance(c_max, float) and np.isnan(c_max))
+                    )
+                ):
+                    # First key >= c_min; if it is strictly > c_max (and also checked via rust_prune_fn
+                    # for exact float32/f16/bf16 rounding safety), the entire chunk lies in a gap!
+                    idx = bisect.bisect_left(num_sorted, c_min)
+                    if idx >= len(num_sorted):
+                        return BinaryExpr("<=", self.inner, LiteralExpr(num_sorted[-1])).zone_map_can_prune(
+                            zone_maps_by_col_name, rust_prune_fn, False
+                        )
+                    cand_hi = num_sorted[idx]
+                    if cand_hi > c_max:
+                        hi_pruned = BinaryExpr(">=", self.inner, LiteralExpr(cand_hi)).zone_map_can_prune(
+                            zone_maps_by_col_name, rust_prune_fn, False
+                        )
+                        if hi_pruned and (
+                            idx == 0
+                            or BinaryExpr("<=", self.inner, LiteralExpr(num_sorted[idx - 1])).zone_map_can_prune(
+                                zone_maps_by_col_name, rust_prune_fn, False
+                            )
+                        ):
+                            return True
+            return False
+        if len(non_null) > 64:
+            return False
+        return all(
+            BinaryExpr("==", self.inner, LiteralExpr(v)).zone_map_can_prune(zone_maps_by_col_name, rust_prune_fn, False)
+            for v in non_null
+        )
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class NullCheckExpr(ColumnExpr):
+    inner: ColumnExpr
+    check_null: bool = True
+
+    def referenced_columns(self) -> set[str]:
+        return self.inner.referenced_columns()
+
+    def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
+        vals = self.inner.evaluate(batch)
+        if vals.dtype == object:
+            return np.asarray(
+                [(v is None) if self.check_null else (v is not None) for v in vals.ravel()], dtype=np.bool_
+            ).reshape(vals.shape)
+        out_shape = (vals.shape[0],) if vals.ndim >= 1 else ()
+        return np.zeros(out_shape, dtype=np.bool_) if self.check_null else np.ones(out_shape, dtype=np.bool_)
+
+    def describe(self) -> str:
+        return f"({self.inner.describe()}.{'is_null' if self.check_null else 'is_not_null'}())"
+
+    def zone_map_can_prune(
+        self,
+        zone_maps_by_col_name: dict[str, dict[str, Any]],
+        rust_prune_fn: Any,
+        negated: bool = False,
+    ) -> bool:
+        if not isinstance(self.inner, ColRef):
+            return False
+        zm = zone_maps_by_col_name.get(self.inner.name)
+        if zm is None:
+            return False
+        flags = int(zm.get("flags", 0))
+        want_null = self.check_null ^ negated
+        if want_null:
+            return (flags & 3) == 0  # Neither HAS_NULLS nor ALL_NULL -> guaranteed no nulls
+        return (flags & 2) != 0  # ALL_NULL != 0 -> guaranteed no non-nulls
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class FuncExpr(ColumnExpr):
+    """Element-wise function expression (``abs``, ``clip``, ``fill_null``)."""
+
+    func: str
+    inner: ColumnExpr
+    args: tuple[Any, ...] = ()
+
+    def referenced_columns(self) -> set[str]:
+        return self.inner.referenced_columns()
+
+    def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
+        vals = self.inner.evaluate(batch)
+        if self.func == "abs":
+            if vals.dtype == object:
+                return np.asarray([None if v is None else abs(v) for v in vals.ravel()], dtype=object).reshape(
+                    vals.shape
+                )
+            return np.abs(vals)
+        if self.func == "clip":
+            lo, hi = self.args
+            if vals.dtype == object:
+                out = []
+                for v in vals.ravel():
+                    if v is None:
+                        out.append(None)
+                    else:
+                        if lo is not None and v < lo:
+                            v = lo
+                        if hi is not None and v > hi:
+                            v = hi
+                        out.append(v)
+                return np.asarray(out, dtype=object).reshape(vals.shape)
+            return np.clip(vals, lo, hi)
+        if self.func == "fill_null":
+            fill_v = self.args[0]
+            if vals.dtype == object:
+                replaced = [fill_v if v is None else v for v in vals.ravel()]
+                if any(isinstance(x, (list, tuple, dict, np.ndarray)) for x in replaced):
+                    out = np.empty(len(replaced), dtype=object)
+                    out[:] = replaced
+                    return out.reshape(vals.shape)
+                try:
+                    return np.asarray(replaced).reshape(vals.shape)
+                except Exception:
+                    out = np.empty(len(replaced), dtype=object)
+                    out[:] = replaced
+                    return out.reshape(vals.shape)
+            return vals
+        raise ValueError(f"Unsupported FuncExpr {self.func!r}")
+
+    def describe(self) -> str:
+        if not self.args:
+            return f"{self.inner.describe()}.{self.func}()"
+        arg_s = ", ".join(repr(a) for a in self.args)
+        return f"{self.inner.describe()}.{self.func}({arg_s})"
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class StrExpr(ColumnExpr):
+    """String operation expression (``contains``, ``startswith``, ``endswith``, ``len``, ``lower``, ``upper``)."""
+
+    op: str
+    inner: ColumnExpr
+    args: tuple[Any, ...] = ()
+
+    def referenced_columns(self) -> set[str]:
+        return self.inner.referenced_columns()
+
+    def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
+        vals = self.inner.evaluate(batch)
+        flat = vals.ravel().tolist()
+        if self.op == "contains":
+            pat, case, use_regex = self.args
+            if use_regex:
+                flags = 0 if case else re.IGNORECASE
+                rx = re.compile(str(pat), flags)
+                out_b = [False if v is None else bool(rx.search(str(v))) for v in flat]
+            else:
+                needle = str(pat) if case else str(pat).lower()
+                out_b = [False if v is None else (needle in (str(v) if case else str(v).lower())) for v in flat]
+            return np.asarray(out_b, dtype=np.bool_).reshape(vals.shape)
+        if self.op == "startswith":
+            prefix = str(self.args[0])
+            return np.asarray(
+                [False if v is None else str(v).startswith(prefix) for v in flat], dtype=np.bool_
+            ).reshape(vals.shape)
+        if self.op == "endswith":
+            suffix = str(self.args[0])
+            return np.asarray([False if v is None else str(v).endswith(suffix) for v in flat], dtype=np.bool_).reshape(
+                vals.shape
+            )
+        if self.op == "len":
+            if any(v is None for v in flat):
+                return np.asarray([None if v is None else len(str(v)) for v in flat], dtype=object).reshape(vals.shape)
+            return np.asarray([len(str(v)) for v in flat], dtype=np.int64).reshape(vals.shape)
+        if self.op == "lower":
+            return np.asarray([None if v is None else str(v).lower() for v in flat], dtype=object).reshape(vals.shape)
+        if self.op == "upper":
+            return np.asarray([None if v is None else str(v).upper() for v in flat], dtype=object).reshape(vals.shape)
+        if self.op == "strip":
+            chars = self.args[0]
+            return np.asarray([None if v is None else str(v).strip(chars) for v in flat], dtype=object).reshape(
+                vals.shape
+            )
+        raise ValueError(f"Unsupported StrExpr {self.op!r}")
+
+    def describe(self) -> str:
+        arg_s = ", ".join(repr(a) for a in self.args)
+        return f"{self.inner.describe()}.str.{self.op}({arg_s})"
+
+
+class _StrAccessor:
+    """Namespace returned by ``col('text').str``."""
+
+    def __init__(self, expr: ColumnExpr) -> None:
+        self._expr = expr
+
+    def contains(self, pat: str, *, case: bool = True, regex: bool = False) -> ColumnExpr:
+        return StrExpr("contains", self._expr, (pat, case, regex))
+
+    def startswith(self, prefix: str) -> ColumnExpr:
+        return StrExpr("startswith", self._expr, (prefix,))
+
+    def endswith(self, suffix: str) -> ColumnExpr:
+        return StrExpr("endswith", self._expr, (suffix,))
+
+    def len(self) -> ColumnExpr:
+        return StrExpr("len", self._expr)
+
+    def lower(self) -> ColumnExpr:
+        return StrExpr("lower", self._expr)
+
+    def upper(self) -> ColumnExpr:
+        return StrExpr("upper", self._expr)
+
+    def strip(self, chars: str | None = None) -> ColumnExpr:
+        return StrExpr("strip", self._expr, (chars,))
+
+
+TYPE_ID_TO_NAME: dict[int, str] = {
+    TYPE_BOOL: "bool",
+    TYPE_I8: "int8",
+    TYPE_I16: "int16",
+    TYPE_I32: "int32",
+    TYPE_I64: "int64",
+    TYPE_U8: "uint8",
+    TYPE_U16: "uint16",
+    TYPE_U32: "uint32",
+    TYPE_U64: "uint64",
+    TYPE_F16: "float16",
+    TYPE_BF16: "bfloat16",
+    TYPE_F32: "float32",
+    TYPE_F64: "float64",
+    TYPE_FP8_E4M3FN: "fp8_e4m3fn",
+    TYPE_FP8_E5M2: "fp8_e5m2",
+    TYPE_TIMESTAMP_US: "timestamp_us",
+    TYPE_TIMESTAMP_NS: "timestamp_ns",
+    TYPE_UTF8: "string",
+    TYPE_BINARY: "binary",
+    TYPE_FIXED_TENSOR: "tensor",
+    TYPE_VAR_TENSOR: "var_tensor",
+    TYPE_LIST: "list",
+    TYPE_BLOB_REF: "blob_ref",
+    TYPE_VIDEO_SEGMENT: "video_segment",
+    TYPE_TEMPORAL_ARRAY: "temporal_array",
+    TYPE_ARROW_PASSTHROUGH: "arrow",
+    TYPE_FP8_E4M3FNUZ: "fp8_e4m3fnuz",
+    TYPE_FP8_E5M2FNUZ: "fp8_e5m2fnuz",
+    TYPE_FP8_E8M0: "fp8_e8m0",
+    TYPE_FP4_E2M1: "fp4_e2m1",
+    TYPE_INT4: "int4",
+    TYPE_UINT4: "uint4",
+    TYPE_COMPLEX64: "complex64",
+    TYPE_COMPLEX128: "complex128",
+}
+
+
+def format_column_dtype(cmeta: dict[str, Any]) -> str:
+    """Format a manifest column schema entry into a clean human-readable dtype string."""
+    tid = int(cmeta["logical_type_id"])
+    ed = int(cmeta.get("elem_dtype_id", 0))
+    shape = [int(d) for d in (cmeta.get("shape") or [])]
+    depth = int(cmeta.get("list_depth", 0))
+    if tid == TYPE_FIXED_TENSOR:
+        ed_s = TYPE_ID_TO_NAME.get(ed, f"type({ed})")
+        sh_s = ", ".join(str(d) for d in shape)
+        return f"tensor<{ed_s}>[{sh_s}]"
+    if tid == TYPE_VAR_TENSOR:
+        ed_s = TYPE_ID_TO_NAME.get(ed, f"type({ed})")
+        sh_s = ", ".join("?" if d == 0 else str(d) for d in shape)
+        return f"var_tensor<{ed_s}>[{sh_s}]"
+    if tid == TYPE_LIST:
+        ed_s = TYPE_ID_TO_NAME.get(ed, f"type({ed})")
+        out = ed_s
+        for _ in range(max(1, depth)):
+            out = f"list<{out}>"
+        return out
+    return TYPE_ID_TO_NAME.get(tid, f"type({tid})")
+
+
+@dataclass(frozen=True)
+class ColumnSchema:
+    """Human-friendly metadata for one active column in an LDV2 ``Schema``."""
+
+    name: str
+    dtype: str
+    type_id: int
+    elem_dtype_id: int = 0
+    shape: tuple[int, ...] = ()
+    list_depth: int = 0
+    nullable: bool = False
+    has_default: bool = False
+    default: Any = None
+    layer: str = "base"
+    codec: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "name": self.name,
+            "dtype": self.dtype,
+            "nullable": self.nullable,
+            "layer": self.layer,
+        }
+        if self.shape:
+            d["shape"] = list(self.shape)
+        if self.has_default:
+            d["default"] = self.default
+        if self.codec:
+            d["codec"] = self.codec
+        return d
+
+
+class Schema:
+    """Inspectable column schema for a ``DatasetRepo``, ``Branch``, ``Snapshot``, or ``Tag``."""
+
+    def __init__(self, columns: Sequence[ColumnSchema]) -> None:
+        self._columns: tuple[ColumnSchema, ...] = tuple(columns)
+        self._by_name: dict[str, ColumnSchema] = {c.name: c for c in self._columns}
+
+    @property
+    def names(self) -> list[str]:
+        return [c.name for c in self._columns]
+
+    @property
+    def dtypes(self) -> dict[str, str]:
+        return {c.name: c.dtype for c in self._columns}
+
+    def __len__(self) -> int:
+        return len(self._columns)
+
+    def __iter__(self) -> Any:
+        return iter(self._columns)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._by_name
+
+    def __getitem__(self, name: str) -> ColumnSchema:
+        return self._by_name[name]
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return self._by_name.get(name, default)
+
+    def to_dict(self) -> dict[str, dict[str, Any]]:
+        return {c.name: c.to_dict() for c in self._columns}
+
+    def to_table(self) -> str:
+        if not self._columns:
+            return "(empty schema)"
+        headers = ("Column", "Dtype", "Nullable", "Layer", "Codec")
+        rows = [
+            (
+                c.name,
+                c.dtype,
+                "yes" if c.nullable else "no",
+                c.layer,
+                c.codec or "-",
+            )
+            for c in self._columns
+        ]
+        widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+        sep = "  ".join("-" * w for w in widths)
+        lines = [
+            "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)),
+            sep,
+            *("  ".join(r[i].ljust(widths[i]) for i, _ in enumerate(headers)) for r in rows),
+        ]
+        return "\n".join(lines)
+
+    def __repr__(self) -> str:
+        inner = ", ".join(f"{c.name}: {c.dtype}{'?' if c.nullable else ''}" for c in self._columns)
+        return f"Schema({inner})"
+
+    def __str__(self) -> str:
+        return self.to_table()
+
+
+def build_schema_from_root(root: dict[str, Any]) -> Schema:
+    """Build a human-readable ``Schema`` from an LDSM snapshot root document."""
+    from litdata.ldv2._helpers import _uuid_list_to_hex
+    from litdata.ldv2.pytree_codec import resolve_column_codecs
+
+    res_by_lcid = {int(r["logical_column_id"]): r for r in root.get("resolution", [])}
+    layers_by_id = {int(layer["layer_id"]): str(layer["layer_name"]) for layer in root.get("sidecar_layers", [])}
+    pt_json = str(root.get("schema", {}).get("pytree_spec_json", "") or "")
+    pt_meta: dict[str, Any] | None = None
+    if pt_json and pt_json != "{}":
+        try:
+            parsed_pt = json.loads(pt_json)
+            if isinstance(parsed_pt, dict) and parsed_pt.get("kind"):
+                pt_meta = parsed_pt
+        except (ValueError, TypeError):
+            pt_meta = None
+    raw_cols = root.get("schema", {}).get("columns", [])
+    active_names = [str(c["name"]) for c in raw_cols if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED) == 0]
+    uuid_by_name = {
+        str(c["name"]): _uuid_list_to_hex(c["column_uuid"])
+        for c in raw_cols
+        if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c.get("column_uuid")
+    }
+    col_codecs = resolve_column_codecs(pt_meta, active_names, uuid_by_name) if pt_meta else {}
+
+    out: list[ColumnSchema] = []
+    for c_doc in root.get("schema", {}).get("columns", []):
+        flags = int(c_doc.get("flags", 0))
+        if (flags & COL_SCHEMA_FLAG_TOMBSTONED) != 0:
+            continue
+        name = str(c_doc["name"])
+        lcid = int(c_doc["logical_column_id"])
+        res = res_by_lcid.get(lcid)
+        lid = int(res["layer_id"]) if res is not None else 0
+        layer_name = "base" if lid == 0 else layers_by_id.get(lid, f"layer_{lid}")
+        has_def = (flags & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0
+        def_val: Any = None
+        if has_def:
+            try:
+                dv0 = decode_default_value_bytes(c_doc, 1)[0]
+                def_val = dv0.item() if isinstance(dv0, np.generic) else dv0
+            except Exception:
+                def_val = None
+        codec_desc: str | None = None
+        c_ent = col_codecs.get(name)
+        if c_ent is None and "column_uuid" in c_doc:
+            # Check UUID-keyed codecs fallback if rename happened
+            cu_hex = _uuid_list_to_hex(c_doc["column_uuid"])
+            if pt_json and pt_json != "{}":
+                try:
+                    c_ent = (json.loads(pt_json).get("col_codecs_by_uuid") or {}).get(cu_hex)
+                except Exception:
+                    c_ent = None
+        if isinstance(c_ent, dict):
+            kind = c_ent.get("kind")
+            if kind == "media":
+                codec_desc = str(c_ent.get("format") or c_ent.get("tag") or "media")
+            elif kind == "torch":
+                codec_desc = f"torch.{c_ent.get('dtype', 'tensor')}"
+            elif kind:
+                codec_desc = str(kind)
+        out.append(
+            ColumnSchema(
+                name=name,
+                dtype=format_column_dtype(c_doc),
+                type_id=int(c_doc["logical_type_id"]),
+                elem_dtype_id=int(c_doc.get("elem_dtype_id", 0)),
+                shape=tuple(int(d) for d in (c_doc.get("shape") or [])),
+                list_depth=int(c_doc.get("list_depth", 0)),
+                nullable=bool(flags & COL_SCHEMA_FLAG_NULLABLE),
+                has_default=has_def,
+                default=def_val,
+                layer=layer_name,
+                codec=codec_desc,
+            )
+        )
+    return Schema(out)
+
+
+def _decode_zone_scalar(logical_type_id: int, raw: bytes) -> int | float | None:
+    """Decodes 8-byte little-endian ZoneMap min/max slot into a Python scalar for O(log K) bisect."""
+    import struct
+
+    if len(raw) < 8:
+        return None
+    if logical_type_id == TYPE_BOOL:
+        return int(raw[0] != 0)
+    if logical_type_id == TYPE_I8:
+        return struct.unpack_from("<b", raw, 0)[0]
+    if logical_type_id == TYPE_I16:
+        return struct.unpack_from("<h", raw, 0)[0]
+    if logical_type_id == TYPE_I32:
+        return struct.unpack_from("<i", raw, 0)[0]
+    if logical_type_id in (TYPE_I64, TYPE_TIMESTAMP_US, TYPE_TIMESTAMP_NS):
+        return struct.unpack_from("<q", raw, 0)[0]
+    if logical_type_id == TYPE_U8:
+        return raw[0]
+    if logical_type_id == TYPE_U16:
+        return struct.unpack_from("<H", raw, 0)[0]
+    if logical_type_id == TYPE_U32:
+        return struct.unpack_from("<I", raw, 0)[0]
+    if logical_type_id == TYPE_U64:
+        return struct.unpack_from("<Q", raw, 0)[0]
+    if logical_type_id == TYPE_F16:
+        return float(struct.unpack_from("<e", raw, 0)[0])
+    if logical_type_id == TYPE_BF16:
+        u16 = struct.unpack_from("<H", raw, 0)[0]
+        return float(struct.unpack("<f", struct.pack("<I", u16 << 16))[0])
+    if logical_type_id == TYPE_F32:
+        return float(struct.unpack_from("<f", raw, 0)[0])
+    if logical_type_id == TYPE_F64:
+        return float(struct.unpack_from("<d", raw, 0)[0])
+    return None
+
+
 def _wrap_expr(v: Any) -> ColumnExpr:
     return v if isinstance(v, ColumnExpr) else LiteralExpr(v)
 
@@ -598,6 +1455,170 @@ def _wrap_expr(v: Any) -> ColumnExpr:
 def col(name: str) -> ColRef:
     """Creates a column reference for `create_view(where=..., weights=...)`."""
     return ColRef(name)
+
+
+def encode_scalar_for_rust(val: Any, logical_type_id: int | None = None) -> dict[str, Any] | None:
+    """Encodes a Python/NumPy scalar or fixed tensor into Rust `ScalarValue` JSON dict.
+
+    Returns ``None`` for values that require Python-side packing (e.g. ragged lists, var tensors).
+    """
+    import base64
+
+    if val is None:
+        return {"kind": "Null"}
+    if isinstance(val, (bool, np.bool_)):
+        return {"kind": "Bool", "val": bool(val)}
+    if isinstance(val, (int, np.integer)):
+        iv = int(val)
+        # Preserve exact i64/u64 representation even on float columns so Rust `eval_cmp_scalar`
+        # can compare >2^53 integers losslessly via `cmp_i128_f64`.
+        if -(1 << 63) <= iv < (1 << 63):
+            return {"kind": "I64", "val": iv}
+        if 0 <= iv < (1 << 64):
+            return {"kind": "U64", "val": iv}
+        return None
+    if isinstance(val, (float, np.floating)):
+        fv = float(val)
+        if np.isnan(fv) or np.isinf(fv):
+            return None
+        return {"kind": "F64", "val": fv}
+    if isinstance(val, str):
+        return {"kind": "Utf8", "val": val}
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        b = bytes(val)
+        b64 = base64.b64encode(b).decode("ascii")
+        if logical_type_id == TYPE_FIXED_TENSOR:
+            return {"kind": "RawFixed", "val": b64}
+        return {"kind": "Binary", "val": b64}
+    if isinstance(val, np.ndarray) and logical_type_id == TYPE_FIXED_TENSOR:
+        b64 = base64.b64encode(np.ascontiguousarray(val).tobytes()).decode("ascii")
+        return {"kind": "RawFixed", "val": b64}
+    return None
+
+
+_CMP_TO_RUST = {
+    "==": "Eq",
+    "!=": "Ne",
+    "<": "Lt",
+    "<=": "Le",
+    ">": "Gt",
+    ">=": "Ge",
+}
+_CMP_FLIP = {
+    "==": "==",
+    "!=": "!=",
+    "<": ">",
+    "<=": ">=",
+    ">": "<",
+    ">=": "<=",
+}
+
+
+_RUST_SCALAR_CMP_TYPES = frozenset(
+    {
+        TYPE_BOOL,
+        TYPE_I8,
+        TYPE_I16,
+        TYPE_I32,
+        TYPE_I64,
+        TYPE_TIMESTAMP_US,
+        TYPE_TIMESTAMP_NS,
+        TYPE_U8,
+        TYPE_U16,
+        TYPE_U32,
+        TYPE_U64,
+        TYPE_F16,
+        TYPE_BF16,
+        TYPE_F32,
+        TYPE_F64,
+        TYPE_UTF8,
+        TYPE_BINARY,
+    }
+)
+_RUST_CMP_COLS_TYPES = _RUST_SCALAR_CMP_TYPES | {TYPE_FIXED_TENSOR}
+
+
+def try_compile_pred_to_rust(
+    expr: ColumnExpr,
+    active_cols: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Compiles a declarative `ColumnExpr` AST into Rust `CrudPred` JSON.
+
+    Returns ``None`` if `expr` contains arithmetic ops, non-scalar literals, or column types
+    unsupported by the Rust CRUD predicate evaluator so callers seamlessly fall back to Python.
+    """
+    if isinstance(expr, UnaryExpr):
+        if expr.op == "~":
+            inner = try_compile_pred_to_rust(expr.inner, active_cols)
+            if inner is None:
+                return None
+            return {"op": "Not", "inner": inner}
+        return None
+    if isinstance(expr, NullCheckExpr):
+        if isinstance(expr.inner, ColRef):
+            return {"op": "IsNull" if expr.check_null else "IsNotNull", "col": expr.inner.name}
+        return None
+    if isinstance(expr, IsInExpr):
+        if not isinstance(expr.inner, ColRef):
+            return None
+        if active_cols is not None:
+            cmeta = active_cols.get(expr.inner.name)
+            if cmeta is not None and int(cmeta["logical_type_id"]) not in _RUST_SCALAR_CMP_TYPES:
+                return None
+        enc_vals: list[dict[str, Any]] = []
+        for v in expr.values:
+            if v is None:
+                continue
+            ev = encode_scalar_for_rust(v)
+            if ev is None:
+                return None
+            enc_vals.append(ev)
+        return {"op": "IsIn", "col": expr.inner.name, "vals": enc_vals}
+    if isinstance(expr, BinaryExpr):
+        if expr.op == "&":
+            l_rust = try_compile_pred_to_rust(expr.left, active_cols)
+            r_rust = try_compile_pred_to_rust(expr.right, active_cols)
+            if l_rust is None or r_rust is None:
+                return None
+            return {"op": "And", "left": l_rust, "right": r_rust}
+        if expr.op == "|":
+            l_rust = try_compile_pred_to_rust(expr.left, active_cols)
+            r_rust = try_compile_pred_to_rust(expr.right, active_cols)
+            if l_rust is None or r_rust is None:
+                return None
+            return {"op": "Or", "left": l_rust, "right": r_rust}
+        if expr.op in _CMP_TO_RUST:
+            if isinstance(expr.left, ColRef) and isinstance(expr.right, LiteralExpr):
+                if active_cols is not None:
+                    cmeta = active_cols.get(expr.left.name)
+                    if cmeta is not None and int(cmeta["logical_type_id"]) not in _RUST_SCALAR_CMP_TYPES:
+                        return None
+                ev = encode_scalar_for_rust(expr.right.value)
+                if ev is None:
+                    return None
+                return {"op": "Cmp", "col": expr.left.name, "cmp": _CMP_TO_RUST[expr.op], "val": ev}
+            if isinstance(expr.left, LiteralExpr) and isinstance(expr.right, ColRef):
+                if active_cols is not None:
+                    cmeta = active_cols.get(expr.right.name)
+                    if cmeta is not None and int(cmeta["logical_type_id"]) not in _RUST_SCALAR_CMP_TYPES:
+                        return None
+                ev = encode_scalar_for_rust(expr.left.value)
+                if ev is None:
+                    return None
+                return {"op": "Cmp", "col": expr.right.name, "cmp": _CMP_TO_RUST[_CMP_FLIP[expr.op]], "val": ev}
+            if isinstance(expr.left, ColRef) and isinstance(expr.right, ColRef):
+                if active_cols is not None:
+                    lm = active_cols.get(expr.left.name)
+                    rm = active_cols.get(expr.right.name)
+                    if lm is not None and int(lm["logical_type_id"]) not in _RUST_CMP_COLS_TYPES:
+                        return None
+                    if rm is not None and int(rm["logical_type_id"]) not in _RUST_CMP_COLS_TYPES:
+                        return None
+                return {"op": "CmpCols", "left": expr.left.name, "cmp": _CMP_TO_RUST[expr.op], "right": expr.right.name}
+        return None
+    if isinstance(expr, LiteralExpr) and isinstance(expr.value, (bool, np.bool_)):
+        return {"op": "AlwaysTrue" if bool(expr.value) else "AlwaysFalse"}
+    return None
 
 
 # =============================================================================
@@ -659,6 +1680,46 @@ def infer_and_pack_columns(
         if isinstance(raw, np.ndarray) and raw.dtype.kind not in ("U", "S", "O"):
             if raw.ndim == 0:
                 raise ValueError(f"Column {name!r} ndarray must be at least 1-D (got 0-D scalar)")
+            if (
+                raw.dtype.kind == "M"
+                and raw.ndim == 1
+                and raw.dtype in (np.dtype("datetime64[us]"), np.dtype("datetime64[ns]"))
+            ):
+                tid = TYPE_TIMESTAMP_US if raw.dtype == np.dtype("datetime64[us]") else TYPE_TIMESTAMP_NS
+                nat_mask = np.isnat(raw)
+                has_nat = bool(np.any(nat_mask))
+                if has_nat:
+                    arr = np.where(nat_mask, np.int64(0), raw.view(np.int64)).astype("<i8", copy=False)
+                    ts_validity = _pack_validity_bitmap((~nat_mask).tolist())
+                    ts_flags = COL_SCHEMA_FLAG_NULLABLE
+                else:
+                    arr = np.ascontiguousarray(raw.view(np.int64), dtype="<i8")
+                    ts_validity = None
+                    ts_flags = 0
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "scalar",
+                        "logical_type_id": tid,
+                        "data": arr,
+                        "validity": ts_validity,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": tid,
+                        "elem_dtype_id": 0,
+                        "flags": ts_flags,
+                        "list_depth": 0,
+                        "shape": [],
+                    }
+                )
+                continue
             tid = NP_DTYPE_TO_TYPE_ID.get(raw.dtype.newbyteorder("="))
             if tid is None:
                 raise ValueError(f"Unsupported NumPy dtype {raw.dtype} for column {name!r}")
@@ -748,10 +1809,53 @@ def infer_and_pack_columns(
                     "logical_column_id": cid,
                     "logical_type_id": TYPE_UTF8,
                     "elem_dtype_id": 0,
-                    "flags": COL_SCHEMA_FLAG_NULLABLE,
+                    "flags": COL_SCHEMA_FLAG_NULLABLE | COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL,
                     "list_depth": 0,
                     "shape": [],
                     "_all_null": True,
+                }
+            )
+        elif isinstance(sample, np.datetime64):
+            if not all(isinstance(v, np.datetime64) for v in non_null):
+                raise ValueError(
+                    f"Mixed types in timestamp column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
+            unit = np.datetime_data(sample.dtype)[0]
+            if unit not in ("us", "ns"):
+                raise ValueError(
+                    f"Unsupported numpy datetime64 unit {unit!r} in column {name!r} (supported: 'us', 'ns')"
+                )
+            target_dt = np.dtype(f"datetime64[{unit}]")
+            if any(np.datetime_data(v.dtype)[0] != unit for v in non_null):
+                raise ValueError(f"Mixed datetime64 units in column {name!r}")
+            tid = TYPE_TIMESTAMP_US if unit == "us" else TYPE_TIMESTAMP_NS
+            ts_valid = [v is not None and not bool(np.isnat(v)) for v in raw_list]
+            ts_has_nulls = not all(ts_valid)
+            ts_vals = np.array(
+                [0 if (v is None or bool(np.isnat(v))) else int(v.astype(target_dt).view(np.int64)) for v in raw_list],
+                dtype="<i8",
+            )
+            rust_inputs.append(
+                {
+                    "column_id": cid,
+                    "name": name,
+                    "kind": "scalar",
+                    "logical_type_id": tid,
+                    "data": ts_vals,
+                    "validity": _pack_validity_bitmap(ts_valid) if ts_has_nulls else None,
+                    "codec_id": codec_id,
+                    "codec_param": codec_param,
+                }
+            )
+            schema_descs.append(
+                {
+                    "name": name,
+                    "logical_column_id": cid,
+                    "logical_type_id": tid,
+                    "elem_dtype_id": 0,
+                    "flags": COL_SCHEMA_FLAG_NULLABLE if ts_has_nulls else 0,
+                    "list_depth": 0,
+                    "shape": [],
                 }
             )
         elif isinstance(sample, (bool, np.bool_)):
@@ -802,7 +1906,12 @@ def infer_and_pack_columns(
             if sample_cls in int_type_map and all(type(v) is sample_cls for v in non_null):
                 tid, np_dt = int_type_map[sample_cls]
             else:
-                tid, np_dt = TYPE_I64, "<i8"
+                iv_vals = [int(v) for v in non_null]
+                min_iv, max_iv = min(iv_vals), max(iv_vals)
+                if min_iv >= 0 and max_iv > (1 << 63) - 1 and max_iv <= (1 << 64) - 1:
+                    tid, np_dt = TYPE_U64, "<u8"
+                else:
+                    tid, np_dt = TYPE_I64, "<i8"
             arr = np.asarray([0 if v is None else int(v) for v in raw_list], dtype=np_dt)
             rust_inputs.append(
                 {
@@ -835,9 +1944,11 @@ def infer_and_pack_columns(
                 raise ValueError(
                     f"Mixed types in numeric column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
                 )
-            is_f32 = all(isinstance(v, np.float32) for v in non_null)
-            tid = TYPE_F32 if is_f32 else TYPE_F64
-            arr = np.asarray([0.0 if v is None else float(v) for v in raw_list], dtype="<f4" if is_f32 else "<f8")
+            is_f16 = all(isinstance(v, np.float16) for v in non_null)
+            is_f32 = not is_f16 and all(isinstance(v, np.float32) for v in non_null)
+            tid = TYPE_F16 if is_f16 else (TYPE_F32 if is_f32 else TYPE_F64)
+            arr_dtype = "<f2" if is_f16 else ("<f4" if is_f32 else "<f8")
+            arr = np.asarray([0.0 if v is None else float(v) for v in raw_list], dtype=arr_dtype)
             rust_inputs.append(
                 {
                     "column_id": cid,
@@ -943,8 +2054,42 @@ def infer_and_pack_columns(
                     f"{sorted({int(v.elem_dtype_id) for v in non_null})}"
                 )
             shapes = [v.shape for v in non_null]
+            if all(len(s) == 0 for s in shapes):
+                # 0-D BF16 / FP8 per-row scalars -> pack natively as scalar column!
+                row_nbytes = len(sample.raw_bytes)
+                if any(len(v.raw_bytes) != row_nbytes for v in non_null):
+                    raise ValueError(f"Inconsistent raw_bytes lengths in scalar column {name!r}")
+                zero_row = b"\x00" * row_nbytes
+                buf = bytearray(row_nbytes * num_rows)
+                for i, v in enumerate(raw_list):
+                    chunk = zero_row if v is None else v.raw_bytes
+                    buf[i * row_nbytes : (i + 1) * row_nbytes] = chunk
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "scalar",
+                        "logical_type_id": elem_tid,
+                        "data": buf,
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": elem_tid,
+                        "elem_dtype_id": 0,
+                        "flags": schema_flags,
+                        "list_depth": 0,
+                        "shape": [],
+                    }
+                )
+                continue
             if any(len(s) == 0 for s in shapes):
-                raise ValueError(f"RawTypedTensor column {name!r} requires at least 1-D shapes (got 0-D shape)")
+                raise ValueError(f"Mixed 0-D and multi-D shapes in RawTypedTensor column {name!r}")
             if len(set(shapes)) == 1 and bool(shapes[0]) and all(d > 0 for d in shapes[0]):
                 fixed_shape = [int(d) for d in shapes[0]]
                 row_nbytes = len(sample.raw_bytes)
@@ -1365,6 +2510,7 @@ def infer_and_pack_columns(
                 if not non_none_elems:
                     # All rows had empty lists `[]` — allow subsequent list chunks to lock the real element type.
                     sd_entry["_empty_list"] = True
+                    sd_entry["flags"] = int(sd_entry["flags"]) | COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
                 schema_descs.append(sd_entry)
             else:
                 raise ValueError(
@@ -1571,26 +2717,25 @@ def decode_rust_column(
             return raw_col["py_values"]
         edtype = raw_col["elem_dtype_id"]
         levels = raw_col["offset_levels"]
-        offsets = levels[0]
         data = raw_col["data"]
         if edtype in (TYPE_BINARY, TYPE_UTF8) and len(levels) >= 2:
-            byte_offs = levels[1]
+            byte_offs = levels[-1]
             is_utf8 = edtype == TYPE_UTF8
-            out = []
-            for i in range(num_rows):
-                if validity is not None and not validity[i]:
-                    out.append(None)
-                else:
-                    row_items = []
-                    for j in range(offsets[i], offsets[i + 1]):
-                        raw_item = data[byte_offs[j] : byte_offs[j + 1]]
-                        row_items.append(raw_item.decode("utf-8") if is_utf8 else raw_item)
-                    out.append(row_items)
-            return out
-        flat_list = _decode_fixed_array(edtype, data).tolist()
+            cur: list[Any] = [
+                data[byte_offs[j] : byte_offs[j + 1]].decode("utf-8")
+                if is_utf8
+                else data[byte_offs[j] : byte_offs[j + 1]]
+                for j in range(len(byte_offs) - 1)
+            ]
+            for offs in reversed(levels[:-1]):
+                cur = [cur[offs[k] : offs[k + 1]] for k in range(len(offs) - 1)]
+        else:
+            cur = _decode_fixed_array(edtype, data).tolist()
+            for offs in reversed(levels):
+                cur = [cur[offs[k] : offs[k + 1]] for k in range(len(offs) - 1)]
         if validity is None:
-            return [flat_list[offsets[i] : offsets[i + 1]] for i in range(num_rows)]
-        return [flat_list[offsets[i] : offsets[i + 1]] if validity[i] else None for i in range(num_rows)]
+            return cur
+        return [cur[i] if validity[i] else None for i in range(num_rows)]
 
     if kind == "var_tensor":
         edtype = raw_col["elem_dtype_id"]

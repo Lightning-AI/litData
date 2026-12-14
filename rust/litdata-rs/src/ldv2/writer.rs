@@ -34,16 +34,16 @@ use crate::ldv2::format::{
     ENC_LIST_VARLEN, ENC_PACKED_GROUP_MEMBER, ENC_TEMPORAL_ARRAY, ENC_VARLEN, ENC_VAR_TENSOR,
     ENC_VIDEO_SEGMENT, FILE_HEADER_MAGIC, FILE_HEADER_SIZE, FILE_KIND_BASE_CHUNK,
     FILE_KIND_SIDECAR_CHUNK, FILE_TRAILER_MAGIC, FILE_TRAILER_SIZE, FLAG_ALIGN_4K,
-    FLAG_ENCRYPTED_AES_256_GCM, FLAG_HAS_STRIPE_CRCS, FOOTER_VERSION, FORMAT_MAJOR, FORMAT_MINOR,
-    FORMAT_VERSION_U16, GROUP_FLAG_ALIGN_4K, GROUP_FLAG_ENCRYPTED, GROUP_FLAG_HAS_STRIPE_CRCS,
-    MAX_FOOTER_BYTES, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT, STRIPE_SHIFT_INLINE,
-    TLV_BLOB_REF_TABLES, TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED, TLV_GROUP_DESCRIPTORS,
-    TLV_PYTREE_SPEC, TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE, TLV_STRING_TABLE, TLV_USER_METADATA,
-    TRAILER_FLAG_HAS_FOOTER_AUTH_TAG, TYPE_ARROW_PASSTHROUGH, TYPE_BINARY, TYPE_BLOB_REF,
-    TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_TEMPORAL_ARRAY, TYPE_UTF8, TYPE_VAR_TENSOR,
-    TYPE_VIDEO_SEGMENT, VIDEO_SEGMENT_ROW_SIZE,
+    FLAG_ENCRYPTED_AES_256_GCM, FLAG_HAS_STRIPE_CRCS, FLAG_SPARSE_PATCH, FOOTER_VERSION,
+    FORMAT_MAJOR, FORMAT_MINOR, FORMAT_VERSION_U16, GROUP_FLAG_ALIGN_4K, GROUP_FLAG_ENCRYPTED,
+    GROUP_FLAG_HAS_STRIPE_CRCS, MAX_FOOTER_BYTES, MAX_FRAME_COUNT, MAX_USER_METADATA_COUNT,
+    STRIPE_SHIFT_INLINE, TLV_BLOB_REF_TABLES, TLV_COLUMN_DESCRIPTORS, TLV_FLAG_REQUIRED,
+    TLV_GROUP_DESCRIPTORS, TLV_PYTREE_SPEC, TLV_SHAPE_TABLE, TLV_SIDECAR_PROVENANCE,
+    TLV_SPARSE_ROW_MAP, TLV_STRING_TABLE, TLV_USER_METADATA, TRAILER_FLAG_HAS_FOOTER_AUTH_TAG,
+    TYPE_ARROW_PASSTHROUGH, TYPE_BINARY, TYPE_BLOB_REF, TYPE_BOOL, TYPE_FIXED_TENSOR, TYPE_LIST,
+    TYPE_TEMPORAL_ARRAY, TYPE_UTF8, TYPE_VAR_TENSOR, TYPE_VIDEO_SEGMENT, VIDEO_SEGMENT_ROW_SIZE,
 };
-use crate::ldv2::ldv2_rayon_pool;
+use crate::ldv2::install_or_run_in_ldv2_pool;
 
 /// Payload data for a single column in a chunk.
 #[derive(Clone, Debug)]
@@ -183,6 +183,10 @@ pub struct ChunkWriteOptions {
     pub blob_ref_tables: Option<BlobRefTables>,
     /// Optional extra TLVs (e.g., for testing forward-compatibility with unknown tags).
     pub extra_tlvs: Vec<(u16, u16, Vec<u8>)>,
+    /// Optional sorted unique base-chunk row indices for sparse `.col.ld2` row-patch overlays
+    /// (`FLAG_SPARSE_PATCH` + `TLV_SPARSE_ROW_MAP`). Must have `len == num_rows` and all entries
+    /// `< sidecar_provenance.base_num_rows`.
+    pub sparse_row_indices: Option<Vec<u32>>,
     /// Whether `write_chunk_to_file` calls `fsync()` per shard before rename (default `true`;
     /// set `false` during bulk parallel ingest where durability is committed at manifest publish).
     pub sync_file: bool,
@@ -206,6 +210,7 @@ impl Default for ChunkWriteOptions {
             user_metadata: Vec::new(),
             blob_ref_tables: None,
             extra_tlvs: Vec::new(),
+            sparse_row_indices: None,
             sync_file: true,
         }
     }
@@ -236,6 +241,7 @@ impl fmt::Debug for ChunkWriteOptions {
             .field("user_metadata", &self.user_metadata)
             .field("blob_ref_tables", &self.blob_ref_tables)
             .field("extra_tlvs", &self.extra_tlvs)
+            .field("sparse_row_indices", &self.sparse_row_indices)
             .field("sync_file", &self.sync_file)
             .finish()
     }
@@ -277,6 +283,8 @@ pub struct WrittenChunk {
     pub groups: Vec<ColumnGroupDescriptor>,
     pub columns: Vec<ColumnDescriptor>,
     pub shape_table: Vec<u32>,
+    /// Present for `.col.ld2` sidecar chunks (`SidecarProvenance.base_num_rows`).
+    pub sidecar_base_num_rows: Option<u32>,
 }
 
 /// Writes an `.ld2` or `.col.ld2` chunk to an in-memory `WrittenChunk`.
@@ -303,6 +311,52 @@ pub fn write_chunk_to_vec(
             "SIDECAR_CHUNK requires sidecar_provenance".into(),
         ));
     }
+    let sparse_row_map_bytes: Option<Vec<u8>> = if let Some(ref srows) = opts.sparse_row_indices {
+        if opts.file_kind != FILE_KIND_SIDECAR_CHUNK {
+            return Err(Ldv2Error::InvalidArgument(
+                "sparse_row_indices requires FILE_KIND_SIDECAR_CHUNK".into(),
+            ));
+        }
+        let prov = opts.sidecar_provenance.as_ref().ok_or_else(|| {
+            Ldv2Error::InvalidArgument("sparse_row_indices requires sidecar_provenance".into())
+        })?;
+        if prov.base_num_rows == u32::MAX {
+            return Err(Ldv2Error::InvalidArgument(
+                "sidecar_provenance.base_num_rows == u32::MAX violates contract invariant".into(),
+            ));
+        }
+        if srows.len() != num_rows as usize {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "sparse_row_indices len {} != num_rows {num_rows}",
+                srows.len()
+            )));
+        }
+        let mut bm = roaring::RoaringBitmap::new();
+        let mut prev: Option<u32> = None;
+        for &r in srows {
+            if r >= prov.base_num_rows {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "sparse_row_indices entry {r} >= base_num_rows {}",
+                    prov.base_num_rows
+                )));
+            }
+            if let Some(p) = prev {
+                if r <= p {
+                    return Err(Ldv2Error::InvalidArgument(
+                        "sparse_row_indices must be strictly ascending and unique".into(),
+                    ));
+                }
+            }
+            prev = Some(r);
+            bm.insert(r);
+        }
+        let mut buf = Vec::with_capacity(bm.serialized_size());
+        bm.serialize_into(&mut buf)
+            .map_err(|e| Ldv2Error::Io(format!("RoaringBitmap serialize failed: {e}")))?;
+        Some(buf)
+    } else {
+        None
+    };
     if opts.user_metadata.len() > MAX_USER_METADATA_COUNT as usize {
         return Err(Ldv2Error::InvalidArgument(
             "user_metadata exceeds 4096 entries".into(),
@@ -922,9 +976,12 @@ pub fn write_chunk_to_vec(
             Ldv2Error::InvalidArgument("packed group member_count exceeds u32".into())
         })?;
 
-        // Populate member ZoneMaps (when num_rows > 0 and (!encrypted || allow_plaintext_zone_maps)).
+        // Populate member ZoneMaps (when num_rows > 0, not a sparse partial patch, and (!encrypted || allow_plaintext_zone_maps)).
         for &(col_idx, _, _) in &member_layouts {
-            if num_rows > 0 && (!encrypted || opts.allow_plaintext_zone_maps) {
+            if num_rows > 0
+                && sparse_row_map_bytes.is_none()
+                && (!encrypted || opts.allow_plaintext_zone_maps)
+            {
                 if let ColumnPayload::Scalar {
                     logical_type_id,
                     data,
@@ -1004,6 +1061,14 @@ pub fn write_chunk_to_vec(
             let encode_one = |&(fid, frow, rc): &(u32, u32, u32)| -> Ldv2Result<EncodedFrame> {
                 let slice =
                     &packed[(frow as usize) * row_stride..((frow + rc) as usize) * row_stride];
+                if slice.len() > DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize {
+                    return Err(Ldv2Error::InvalidArgument(format!(
+                        "group {} frame {} uncompressed size {} exceeds 64 MiB wire cap",
+                        gid_u32,
+                        fid,
+                        slice.len()
+                    )));
+                }
                 let (fc, fp, mut stored) =
                     compress_frame(group_codec_id, group_codec_param, None, slice)?;
                 let slice_u32 = u32::try_from(slice.len())
@@ -1037,7 +1102,7 @@ pub fn write_chunk_to_vec(
             };
             let encoded_frames: Vec<EncodedFrame> =
                 if frame_specs.len() >= 2 && total_uncomp >= 64 * 1024 {
-                    ldv2_rayon_pool().install(|| {
+                    install_or_run_in_ldv2_pool(|| {
                         frame_specs
                             .par_iter()
                             .map(encode_one)
@@ -1191,8 +1256,9 @@ pub fn write_chunk_to_vec(
             d.validity_crc32c = val_crc;
         }
 
-        // Compute scalar ZoneMap for standalone scalar columns
-        if !encrypted || opts.allow_plaintext_zone_maps {
+        // Compute scalar ZoneMap for standalone scalar columns (omit on sparse partial patches
+        // since K-row min/max cannot soundly bound all N logical rows in the base chunk).
+        if sparse_row_map_bytes.is_none() && (!encrypted || opts.allow_plaintext_zone_maps) {
             if let ColumnPayload::Scalar {
                 logical_type_id,
                 data,
@@ -1344,7 +1410,7 @@ pub fn write_chunk_to_vec(
                         })?;
                         let mut encoded = vec![0u8; total_packed];
                         if total_packed >= 256 * 1024 && n_rows >= 4 {
-                            ldv2_rayon_pool().install(|| {
+                            install_or_run_in_ldv2_pool(|| {
                                 encoded
                                     .par_chunks_exact_mut(packed_row)
                                     .enumerate()
@@ -1507,7 +1573,7 @@ pub fn write_chunk_to_vec(
 
             let encoded_frames: Vec<EncodedFrame> =
                 if raw_frames.len() >= 2 && total_raw_bytes >= 64 * 1024 {
-                    ldv2_rayon_pool().install(|| {
+                    install_or_run_in_ldv2_pool(|| {
                         raw_frames
                             .par_iter()
                             .enumerate()
@@ -1588,6 +1654,9 @@ pub fn write_chunk_to_vec(
     }
     if any_stripe_crcs {
         header_flags |= FLAG_HAS_STRIPE_CRCS;
+    }
+    if sparse_row_map_bytes.is_some() {
+        header_flags |= FLAG_SPARSE_PATCH;
     }
 
     let mut header = FileHeader {
@@ -1689,6 +1758,9 @@ pub fn write_chunk_to_vec(
     if let Some(bt) = &opts.blob_ref_tables {
         tlvs.push((TLV_BLOB_REF_TABLES, TLV_FLAG_REQUIRED, bt.encode()?));
     }
+    if let Some(smap) = sparse_row_map_bytes {
+        tlvs.push((TLV_SPARSE_ROW_MAP, TLV_FLAG_REQUIRED, smap));
+    }
     for extra in &opts.extra_tlvs {
         tlvs.push(extra.clone());
     }
@@ -1785,6 +1857,7 @@ pub fn write_chunk_to_vec(
         groups: group_descs,
         columns: col_descs,
         shape_table,
+        sidecar_base_num_rows: opts.sidecar_provenance.as_ref().map(|p| p.base_num_rows),
     })
 }
 
@@ -1797,7 +1870,16 @@ pub fn write_chunk_to_file(
 ) -> Ldv2Result<WrittenChunk> {
     let written = write_chunk_to_vec(num_rows, columns, opts)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut created_dirs: Vec<std::path::PathBuf> = Vec::new();
     if let Some(p) = parent {
+        let mut cur = p.to_path_buf();
+        while !cur.as_os_str().is_empty() && !cur.exists() {
+            created_dirs.push(cur.clone());
+            match cur.parent() {
+                Some(up) if up != cur => cur = up.to_path_buf(),
+                _ => break,
+            }
+        }
         std::fs::create_dir_all(p)?;
     }
     let nonce = crate::ldv2::format::uuid_to_hex(&generate_uuid_v4()?);
@@ -1822,14 +1904,42 @@ pub fn write_chunk_to_file(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
+    if let Err(e) = crate::ldv2::cache::atomic_rename_replace(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
     if opts.sync_file {
+        let fsync_dir_strict = |dir: &Path| -> Ldv2Result<()> {
+            #[cfg(unix)]
+            {
+                let d = std::fs::File::open(dir).map_err(|e| {
+                    Ldv2Error::Io(format!(
+                        "open dir '{}' for fsync failed: {e}",
+                        dir.display()
+                    ))
+                })?;
+                if let Err(e) = d.sync_all() {
+                    let raw = e.raw_os_error();
+                    if raw != Some(libc::EINVAL) && raw != Some(libc::EROFS) {
+                        return Err(Ldv2Error::Io(format!(
+                            "fsync dir '{}' failed: {e}",
+                            dir.display()
+                        )));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = dir;
+            }
+            Ok(())
+        };
         if let Some(p) = parent {
-            if let Ok(d) = std::fs::File::open(p) {
-                let _ = d.sync_all();
+            fsync_dir_strict(p)?;
+        }
+        for cd in &created_dirs {
+            if let Some(anc) = cd.parent().filter(|a| !a.as_os_str().is_empty()) {
+                fsync_dir_strict(anc)?;
             }
         }
     }
@@ -2043,10 +2153,20 @@ fn effective_frame_bytes(opts: &ChunkWriteOptions, encrypted: bool, codec_id: u8
 }
 
 fn compute_fixed_rows_per_frame(max_rows: u32, max_bytes: usize, row_stride: usize) -> u32 {
+    let max_rows = max_rows.max(1);
     let by_bytes = max_bytes
         .checked_div(row_stride)
         .map_or(max_rows, |q| q.max(1).min(u32::MAX as usize) as u32);
-    max_rows.max(1).min(by_bytes)
+    // Avoid fragmenting narrow fixed-width scalar columns (e.g. 4-byte f32/i32) into tiny
+    // 4 KiB compressed frames under the default 1024-row cap, while honoring explicit
+    // `max_frame_rows` overrides verbatim.
+    let target_rows = if max_rows == 1024 && row_stride > 0 && row_stride < 64 {
+        let min_rows_for_64k = ((64 * 1024) / row_stride).min(u32::MAX as usize) as u32;
+        max_rows.max(min_rows_for_64k)
+    } else {
+        max_rows
+    };
+    target_rows.min(by_bytes).max(1)
 }
 
 struct EncodedFrame {
@@ -2327,4 +2447,17 @@ fn encode_list_frame(
     pad_to(&mut buf, 8);
     buf.extend_from_slice(&data[lo * elem_w..hi * elem_w]);
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_fixed_rows_per_frame_clamps_zero_and_respects_custom_max() {
+        assert_eq!(compute_fixed_rows_per_frame(0, 1024, 8), 1);
+        assert_eq!(compute_fixed_rows_per_frame(16, 1024, 8), 16);
+        assert_eq!(compute_fixed_rows_per_frame(1024, 65536, 8), 8192);
+        assert_eq!(compute_fixed_rows_per_frame(1024, 64, 1_000_000_000), 1);
+    }
 }

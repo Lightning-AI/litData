@@ -149,11 +149,18 @@ def time_hot(fn: Callable[[], Any], *, warmup: int = 1, repeats: int = 5) -> dic
     }
 
 
-def time_cold(fn: Callable[[], Any], *, repeats: int = 3) -> dict[str, Any]:
+def time_cold(
+    fn: Callable[[], Any],
+    *,
+    repeats: int = 3,
+    before_drop: Callable[[], None] | None = None,
+) -> dict[str, Any]:
     times: list[float] = []
     io_reads: list[int] = []
     last = None
     for _ in range(repeats):
+        if before_drop is not None:
+            before_drop()
         gc.collect()
         dropped = drop_os_caches()
         r0 = proc_io_read_bytes()
@@ -556,6 +563,11 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
             )
 
     # Helper closures for W2 / W3 / W4
+    def _release_ldv2_mmaps() -> None:
+        for s in snaps.values():
+            if hasattr(s, "close"):
+                s.close()
+
     def _ldv2_scan(key: str, columns: list[str] | None = None, fresh: bool = False) -> tuple[int, float]:
         t0 = time.perf_counter()
         if fresh:
@@ -565,11 +577,15 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
             snap = snaps[key]
         ttfb = None
         n = 0
-        for b in snap.iter_batches(columns=columns):
-            if ttfb is None:
-                ttfb = time.perf_counter() - t0
-            first_col = next(iter(b.values()))
-            n += len(first_col)
+        try:
+            for b in snap.iter_batches(columns=columns):
+                if ttfb is None:
+                    ttfb = time.perf_counter() - t0
+                first_col = next(iter(b.values()))
+                n += len(first_col)
+        finally:
+            if fresh and hasattr(snap, "close"):
+                snap.close()
         assert n == n_rows, f"expected {n_rows}, got {n}"
         return n, (ttfb or 0.0) * 1000.0
 
@@ -673,7 +689,7 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
 
     def _v1_scan(columns: list[str] | None = None) -> tuple[int, float]:
         t0 = time.perf_counter()
-        ds_v1 = ld.StreamingDataset(str(paths["litdata_v1"]), shuffle=False)
+        ds_v1 = ld.StreamingDataset(str(paths["litdata_v1"]), shuffle=False, allow_pickle=True)
         n_total = len(ds_v1)
         ttfb = None
         n = 0
@@ -730,7 +746,10 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
 
         reps_cold = 1 if name == "LitData v1" else 3
         r_cold = safe_run(
-            f"W2-cold:{name}", lambda fn=fn, reps_cold=reps_cold: time_cold(lambda: fn(None, True), repeats=reps_cold)
+            f"W2-cold:{name}",
+            lambda fn=fn, reps_cold=reps_cold: time_cold(
+                lambda: fn(None, True), repeats=reps_cold, before_drop=_release_ldv2_mmaps
+            ),
         )
         if "median_s" in r_cold:
             dt = r_cold["median_s"]
@@ -785,7 +804,7 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
             r_cold = safe_run(
                 f"W3-cold:{proj_key}:{name}",
                 lambda fn=fn, proj_cols=proj_cols, reps_cold=reps_cold: time_cold(
-                    lambda: fn(proj_cols, True), repeats=reps_cold
+                    lambda: fn(proj_cols, True), repeats=reps_cold, before_drop=_release_ldv2_mmaps
                 ),
             )
             if "median_s" in r_cold:
@@ -814,18 +833,25 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
     import lance as lance_mod
     import vortex as vortex_mod
 
-    _v1_hot = ld.StreamingDataset(str(paths["litdata_v1"]), shuffle=False)
+    _v1_hot = ld.StreamingDataset(str(paths["litdata_v1"]), shuffle=False, allow_pickle=True)
     _ = len(_v1_hot)
 
-    hot_handles = {
-        "ldv2_none": snaps["ldv2_none"],
-        "ldv2_bp_lz4": snaps["ldv2_bp_lz4"],
-        "vortex_def": vortex_mod.open(str(paths["vortex_default"]), memory_map=True),
-        "vortex_cmp": vortex_mod.open(str(paths["vortex_compact"]), memory_map=True),
-        "lance": lance_mod.dataset(str(paths["lance"])),
-        "hf": hf_ds.load_from_disk(str(paths["hf_datasets"])),
-        "v1": _v1_hot,
-    }
+    def _open_w4_hot_handles() -> dict[str, Any]:
+        return {
+            "ldv2_none": snaps["ldv2_none"],
+            "ldv2_bp_lz4": snaps["ldv2_bp_lz4"],
+            "vortex_def": vortex_mod.open(str(paths["vortex_default"]), memory_map=True),
+            "vortex_cmp": vortex_mod.open(str(paths["vortex_compact"]), memory_map=True),
+            "lance": lance_mod.dataset(str(paths["lance"])),
+            "hf": hf_ds.load_from_disk(str(paths["hf_datasets"])),
+            "v1": _v1_hot,
+        }
+
+    hot_handles: dict[str, Any] = {}
+
+    def _release_w4_mmaps() -> None:
+        _release_ldv2_mmaps()
+        hot_handles.clear()
 
     def _make_take_arms(k: int) -> list[tuple[str, Callable[[bool], int]]]:
         idxs = take_indices[k]
@@ -834,8 +860,12 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
 
         def _ldv2_take(key: str, cold: bool) -> int:
             s = ld.DatasetRepo(str(paths[key])).branch("main").snapshot() if cold else hot_handles[key]
-            got = s.take(idxs_u)
-            assert len(got["id"]) == k
+            try:
+                got = s.take(idxs_u)
+                assert len(got["id"]) == k
+            finally:
+                if cold and hasattr(s, "close"):
+                    s.close()
             return k
 
         def _vortex_take(key: str, hkey: str, cold: bool) -> int:
@@ -894,7 +924,7 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
 
         def _v1_take(cold: bool) -> int:
             if cold:
-                ds_v1 = ld.StreamingDataset(str(paths["litdata_v1"]), shuffle=False)
+                ds_v1 = ld.StreamingDataset(str(paths["litdata_v1"]), shuffle=False, allow_pickle=True)
                 _ = len(ds_v1)
             else:
                 ds_v1 = hot_handles["v1"]
@@ -917,8 +947,21 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
     for k in take_ks:
         print(f"  [take k={k}]", flush=True)
         for name, fn in _make_take_arms(k):
-            r_hot = safe_run(f"W4-hot:k={k}:{name}", lambda fn=fn: time_hot(lambda: fn(False), warmup=1, repeats=7))
-            r_cold = safe_run(f"W4-cold:k={k}:{name}", lambda fn=fn: time_cold(lambda: fn(True), repeats=3))
+            if name == "LitData v1" and k >= 1000:
+                continue
+            warm = 0 if (name == "LitData v1" and k >= 256) else 1
+            reps_h = 1 if (name == "LitData v1" and k >= 256) else 7
+            reps_c = 1 if (name == "LitData v1" and k >= 256) else 3
+            hot_handles.clear()
+            hot_handles.update(_open_w4_hot_handles())
+            r_hot = safe_run(
+                f"W4-hot:k={k}:{name}",
+                lambda fn=fn, warm=warm, reps_h=reps_h: time_hot(lambda: fn(False), warmup=warm, repeats=reps_h),
+            )
+            r_cold = safe_run(
+                f"W4-cold:k={k}:{name}",
+                lambda fn=fn, reps_c=reps_c: time_cold(lambda: fn(True), repeats=reps_c, before_drop=_release_w4_mmaps),
+            )
             if "median_s" in r_hot:
                 out["take_hot"][str(k)][name] = {"time_ms": round(r_hot["median_s"] * 1000, 3)}
             else:
@@ -956,20 +999,22 @@ def run_suite_storage(work_dir: Path, n_rows: int = 500_000, chunk_size: int = 1
         arms: list[tuple[str, Callable[[], int]]] = [
             (
                 "LDV2 (Roaring LDSV)",
-                lambda: sum(len(b["id"]) for b in snap_v.view(view_name).iter_batches(columns=["id", "score"])),
+                lambda: sum(len(b["id"]) for b in snap_v.iter_batches(columns=["id", "score"], view=view_name)),
             ),
             (
                 "LDV2 (live ZoneMap+filter)",
                 lambda: sum(
                     len(b["id"])
-                    for b in snaps["ldv2_none"].filter(col(col_name) < thresh).iter_batches(columns=["id", "score"])
+                    for b in snaps["ldv2_none"].iter_batches(columns=["id", "score"], where=col(col_name) < thresh)
                 ),
             ),
             (
                 "Vortex (default, pushdown)",
                 lambda: _materialize_arrow_table(
                     vortex_mod.open(str(paths["vortex_default"]), memory_map=True)
-                    .scan(projection=["id", "score"], expr=ve.column(col_name) < thresh)
+                    .scan(
+                        projection=["id", "score"], expr=ve.column(col_name) < ve.literal(vortex_mod.int_(32), thresh)
+                    )
                     .read_all()
                     .to_arrow_table()
                 ),
@@ -1132,8 +1177,25 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
     except ImportError:
         decode_dlpack_view = None
     has_dlpack = decode_dlpack_view is not None and hasattr(Ldv2StreamingDataset, "read_chunk_columns_dlpack")
-    from safetensors import safe_open
-    from safetensors.torch import save_file as st_save_file
+    try:
+        from safetensors import safe_open
+        from safetensors.torch import save_file as st_save_file
+
+        has_safetensors = True
+    except ImportError:
+        safe_open = None
+        st_save_file = None
+        has_safetensors = False
+
+    try:
+        import vortex
+    except ImportError:
+        vortex = None
+
+    try:
+        import lance
+    except ImportError:
+        lance = None
 
     has_cuda = torch.cuda.is_available()
     out: dict[str, Any] = {"cuda": has_cuda, "workloads": {}}
@@ -1181,14 +1243,15 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
 
         # Write Safetensors (sharded identically into n_chunks files for fair chunked streaming, plus single file!)
         p_st_single = wdir / "single.safetensors"
-        st_save_file({"x": src_t}, str(p_st_single))
-        p_st_dir = wdir / "st_shards"
-        p_st_dir.mkdir()
-        st_files = []
-        for ci in range(n_chunks):
-            fp = p_st_dir / f"shard_{ci:04d}.safetensors"
-            st_save_file({"x": src_t[ci * chunk_rows : (ci + 1) * chunk_rows].contiguous()}, str(fp))
-            st_files.append(fp)
+        st_files: list[Path] = []
+        if has_safetensors:
+            st_save_file({"x": src_t}, str(p_st_single))
+            p_st_dir = wdir / "st_shards"
+            p_st_dir.mkdir()
+            for ci in range(n_chunks):
+                fp = p_st_dir / f"shard_{ci:04d}.safetensors"
+                st_save_file({"x": src_t[ci * chunk_rows : (ci + 1) * chunk_rows].contiguous()}, str(fp))
+                st_files.append(fp)
 
         # Write Arrow IPC & Parquet & Vortex & Lance (for native NumPy/Arrow dtypes; for bf16/fp8 store raw u16/u8!)
         if td == torch.bfloat16:
@@ -1205,15 +1268,18 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
                 wr.write_batch(b)
         p_pq = wdir / "data.parquet"
         pq.write_table(pa_tbl, p_pq, compression="snappy", row_group_size=chunk_rows)
-        import lance
-        import vortex
-
         p_vtx = wdir / "data.vortex"
-        vortex.io.VortexWriteOptions.default().write(pa_tbl, str(p_vtx))
+        if vortex is not None:
+            vortex.io.VortexWriteOptions.default().write(pa_tbl, str(p_vtx))
         p_lance = wdir / "data.lance"
-        lance.write_dataset(
-            pa_tbl, str(p_lance), max_rows_per_file=n_rows, max_rows_per_group=chunk_rows, data_storage_version="stable"
-        )
+        if lance is not None:
+            lance.write_dataset(
+                pa_tbl,
+                str(p_lance),
+                max_rows_per_file=n_rows,
+                max_rows_per_group=chunk_rows,
+                data_storage_version="stable",
+            )
 
         def _arrow_col_to_torch(arr: pa.FixedSizeListArray) -> torch.Tensor:
             np_flat = arr.values.to_numpy(zero_copy_only=False)
@@ -1228,64 +1294,150 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
             if to_gpu:
                 g = t.to("cuda", non_blocking=True)
                 return int(g.shape[0])
-            # Touch first and last byte so OS pages/views are real without compute-bounding
+            # Read 100% of tensor bytes uniformly across f32/u16/bf16/fp8 so both hot RAM
+            # bandwidth and cold NVMe page faulting are genuinely exercised.
+            raw_u8 = t.view(torch.uint8).reshape(-1)
+            _ = int(raw_u8.view(torch.int64).sum().item()) if raw_u8.numel() % 8 == 0 else int(raw_u8.sum().item())
             return int(t.shape[0])
 
-        # Arm definitions returning total rows delivered
-        def _arm_ldv2_dlpack(to_gpu: bool) -> int:
+        hot_st_sharded: list[Any] = []
+        hot_st_single: list[Any] = []
+        hot_ipc: list[Any] = []
+        hot_vtx: list[Any] = []
+        hot_lance: list[Any] = []
+
+        def _release_dlpack_mmaps() -> None:
+            if hasattr(snap, "close"):
+                snap.close()
+            if hasattr(ds_stream, "_row_reader_lru"):
+                ds_stream._row_reader_lru.clear()
+            for f in hot_st_sharded:
+                f.__exit__(None, None, None)
+            hot_st_sharded.clear()
+            for f in hot_st_single:
+                f.__exit__(None, None, None)
+            hot_st_single.clear()
+            for src, _rd in hot_ipc:
+                src.close()
+            hot_ipc.clear()
+            hot_vtx.clear()
+            hot_lance.clear()
+
+        def _ensure_hot_st_sharded() -> list[Any]:
+            if not hot_st_sharded:
+                for fp in st_files:
+                    ctx = safe_open(str(fp), framework="pt", device="cpu")
+                    ctx.__enter__()
+                    hot_st_sharded.append(ctx)
+            return hot_st_sharded
+
+        def _ensure_hot_st_single() -> Any:
+            if not hot_st_single:
+                ctx = safe_open(str(p_st_single), framework="pt", device="cpu")
+                ctx.__enter__()
+                hot_st_single.append(ctx)
+            return hot_st_single[0]
+
+        def _ensure_hot_ipc() -> Any:
+            if not hot_ipc:
+                src = pa.memory_map(str(p_ipc), "rb")
+                rd = pa_ipc.open_file(src)
+                hot_ipc.append((src, rd))
+            return hot_ipc[0][1]
+
+        def _ensure_hot_vtx() -> Any:
+            if not hot_vtx:
+                hot_vtx.append(vortex.open(str(p_vtx), memory_map=True))
+            return hot_vtx[0]
+
+        def _ensure_hot_lance() -> Any:
+            if not hot_lance:
+                hot_lance.append(lance.dataset(str(p_lance)))
+            return hot_lance[0]
+
+        # Arm definitions returning total rows delivered; `cold=True` opens fresh handles & closes them.
+        def _arm_ldv2_dlpack(to_gpu: bool, cold: bool) -> int:
             tot = 0
-            for ci in range(n_chunks):
-                views = ds_stream.read_chunk_columns_dlpack(ci, columns=["x"])
-                t = torch.from_dlpack(views["x"])
-                assert t.dtype == td
-                assert tuple(t.shape) == (chunk_rows, dim)
-                tot += _consume(t, to_gpu)
-            if to_gpu:
-                torch.cuda.synchronize()
+            try:
+                for ci in range(n_chunks):
+                    views = ds_stream.read_chunk_columns_dlpack(ci, columns=["x"])
+                    t = torch.from_dlpack(views["x"])
+                    assert t.dtype == td
+                    assert tuple(t.shape) == (chunk_rows, dim)
+                    tot += _consume(t, to_gpu)
+                if to_gpu:
+                    torch.cuda.synchronize()
+            finally:
+                if cold and hasattr(ds_stream, "_row_reader_lru"):
+                    ds_stream._row_reader_lru.clear()
             return tot
 
-        def _arm_ldv2_rust_dlpack_direct(to_gpu: bool) -> int:
-            # Direct ChunkReaderV2 mmap -> decode_dlpack_view (zero Python StreamingDataset wrapper overhead)
+        def _arm_ldv2_rust_dlpack_direct(to_gpu: bool, cold: bool) -> int:
+            # Direct ChunkReaderV2 mmap -> zero-copy read_columns_dlpack (no StreamingDataset wrapper)
             tot = 0
-            for ci in range(n_chunks):
-                _, _, ent, _, local_path = ds_stream._chunk_index_cache["entries"][ci]
-                reader = ds_stream._get_reader(local_path, ent)
-                raw = reader.read_columns(["x"], fast_py=False)
-                v = decode_dlpack_view(raw[0], snap._root["schema"]["columns"][0])
-                t = torch.from_dlpack(v)
-                assert t.dtype == td
-                tot += _consume(t, to_gpu)
-            if to_gpu:
-                torch.cuda.synchronize()
+            entries = ds_stream._ensure_chunk_index()["entries"]
+            try:
+                for ci in range(n_chunks):
+                    _, _, ent, _, local_path = entries[ci]
+                    reader = ds_stream._get_open_reader_for_chunk(ci, local_path)
+                    if hasattr(reader, "read_columns_dlpack"):
+                        v = reader.read_columns_dlpack(["x"])[0]
+                    else:
+                        raw = reader.read_columns(["x"], fast_py=False)
+                        v = decode_dlpack_view(raw[0])
+                    t = torch.from_dlpack(v)
+                    assert t.dtype == td
+                    tot += _consume(t, to_gpu)
+                if to_gpu:
+                    torch.cuda.synchronize()
+            finally:
+                if cold and hasattr(ds_stream, "_row_reader_lru"):
+                    ds_stream._row_reader_lru.clear()
             return tot
 
-        def _arm_ldv2_numpy(to_gpu: bool) -> int:
+        def _arm_ldv2_numpy(to_gpu: bool, cold: bool) -> int:
             tot = 0
-            for b in snap.iter_batches(columns=["x"]):
-                arr = b["x"]
-                t = torch.from_numpy(arr) if isinstance(arr, np.ndarray) else torch.from_numpy(np.asarray(arr))
-                if td == torch.bfloat16 and t.dtype != torch.bfloat16:
-                    t = t.view(torch.bfloat16)
-                elif td == torch.float8_e4m3fn and t.dtype != torch.float8_e4m3fn:
-                    t = t.view(torch.float8_e4m3fn)
-                tot += _consume(t, to_gpu)
-            if to_gpu:
-                torch.cuda.synchronize()
+            try:
+                for b in snap.iter_batches(columns=["x"]):
+                    arr = b["x"]
+                    t = torch.from_numpy(arr) if isinstance(arr, np.ndarray) else torch.from_numpy(np.asarray(arr))
+                    if td == torch.bfloat16 and t.dtype != torch.bfloat16:
+                        t = t.view(torch.bfloat16)
+                    elif td == torch.float8_e4m3fn and t.dtype != torch.float8_e4m3fn:
+                        t = t.view(torch.float8_e4m3fn)
+                    tot += _consume(t, to_gpu)
+                if to_gpu:
+                    torch.cuda.synchronize()
+            finally:
+                if cold and hasattr(snap, "close"):
+                    snap.close()
             return tot
 
-        def _arm_safetensors_sharded(to_gpu: bool) -> int:
+        def _arm_safetensors_sharded(to_gpu: bool, cold: bool) -> int:
             tot = 0
-            for fp in st_files:
-                with safe_open(str(fp), framework="pt", device="cpu") as f:
+            if cold:
+                for fp in st_files:
+                    with safe_open(str(fp), framework="pt", device="cpu") as f:
+                        t = f.get_tensor("x")
+                        tot += _consume(t, to_gpu)
+            else:
+                for f in _ensure_hot_st_sharded():
                     t = f.get_tensor("x")
                     tot += _consume(t, to_gpu)
             if to_gpu:
                 torch.cuda.synchronize()
             return tot
 
-        def _arm_safetensors_single(to_gpu: bool) -> int:
+        def _arm_safetensors_single(to_gpu: bool, cold: bool) -> int:
             tot = 0
-            with safe_open(str(p_st_single), framework="pt", device="cpu") as f:
+            if cold:
+                with safe_open(str(p_st_single), framework="pt", device="cpu") as f:
+                    sl = f.get_slice("x")
+                    for ci in range(n_chunks):
+                        t = sl[ci * chunk_rows : (ci + 1) * chunk_rows]
+                        tot += _consume(t, to_gpu)
+            else:
+                f = _ensure_hot_st_single()
                 sl = f.get_slice("x")
                 for ci in range(n_chunks):
                     t = sl[ci * chunk_rows : (ci + 1) * chunk_rows]
@@ -1294,10 +1446,16 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
                 torch.cuda.synchronize()
             return tot
 
-        def _arm_arrow_ipc(to_gpu: bool) -> int:
+        def _arm_arrow_ipc(to_gpu: bool, cold: bool) -> int:
             tot = 0
-            with pa.memory_map(str(p_ipc), "rb") as src:
-                rd = pa_ipc.open_file(src)
+            if cold:
+                with pa.memory_map(str(p_ipc), "rb") as src:
+                    rd = pa_ipc.open_file(src)
+                    for i in range(rd.num_record_batches):
+                        t = _arrow_col_to_torch(rd.get_batch(i).column(0))
+                        tot += _consume(t, to_gpu)
+            else:
+                rd = _ensure_hot_ipc()
                 for i in range(rd.num_record_batches):
                     t = _arrow_col_to_torch(rd.get_batch(i).column(0))
                     tot += _consume(t, to_gpu)
@@ -1305,7 +1463,7 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
                 torch.cuda.synchronize()
             return tot
 
-        def _arm_parquet(to_gpu: bool) -> int:
+        def _arm_parquet(to_gpu: bool, cold: bool) -> int:
             tot = 0
             pf = pq.ParquetFile(p_pq)
             for rg in range(pf.num_row_groups):
@@ -1315,9 +1473,9 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
                 torch.cuda.synchronize()
             return tot
 
-        def _arm_vortex(to_gpu: bool) -> int:
+        def _arm_vortex(to_gpu: bool, cold: bool) -> int:
             tot = 0
-            vf = vortex.open(str(p_vtx), memory_map=True)
+            vf = vortex.open(str(p_vtx), memory_map=True) if cold else _ensure_hot_vtx()
             for batch in vf.scan(projection=["x"]).to_arrow():
                 t = _arrow_col_to_torch(batch.column(0))
                 tot += _consume(t, to_gpu)
@@ -1325,9 +1483,9 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
                 torch.cuda.synchronize()
             return tot
 
-        def _arm_lance(to_gpu: bool) -> int:
+        def _arm_lance(to_gpu: bool, cold: bool) -> int:
             tot = 0
-            ds_l = lance.dataset(str(p_lance))
+            ds_l = lance.dataset(str(p_lance)) if cold else _ensure_hot_lance()
             for batch in ds_l.to_batches(columns=["x"], batch_size=chunk_rows):
                 t = _arrow_col_to_torch(batch.column(0))
                 tot += _consume(t, to_gpu)
@@ -1335,7 +1493,7 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
                 torch.cuda.synchronize()
             return tot
 
-        arms: list[tuple[str, Callable[[bool], int]]] = []
+        arms: list[tuple[str, Callable[[bool, bool], int]]] = []
         if has_dlpack:
             arms.extend(
                 [
@@ -1343,22 +1501,29 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
                     ("LDV2 DLPack (dataset)", _arm_ldv2_dlpack),
                 ]
             )
+        arms.append(("LDV2 NumPy/PEP3118", _arm_ldv2_numpy))
+        if has_safetensors:
+            arms.extend(
+                [
+                    ("Safetensors (sharded)", _arm_safetensors_sharded),
+                    ("Safetensors (single)", _arm_safetensors_single),
+                ]
+            )
         arms.extend(
             [
-                ("LDV2 NumPy/PEP3118", _arm_ldv2_numpy),
-                ("Safetensors (sharded)", _arm_safetensors_sharded),
-                ("Safetensors (single)", _arm_safetensors_single),
                 ("Arrow IPC (mmap)", _arm_arrow_ipc),
                 ("Parquet (Snappy)", _arm_parquet),
-                ("Vortex (mmap)", _arm_vortex),
-                ("Lance (v2)", _arm_lance),
             ]
         )
+        if vortex is not None:
+            arms.append(("Vortex (mmap)", _arm_vortex))
+        if lance is not None:
+            arms.append(("Lance (v2)", _arm_lance))
 
         w_res: dict[str, Any] = {"mib": round(mib, 2), "cpu_hot": {}, "cpu_cold": {}, "gpu_h2d_hot": {}}
         for aname, afn in arms:
             r_cpu = safe_run(
-                f"DLPack-CPU:{wname}:{aname}", lambda afn=afn: time_hot(lambda: afn(False), warmup=2, repeats=7)
+                f"DLPack-CPU:{wname}:{aname}", lambda afn=afn: time_hot(lambda: afn(False, False), warmup=2, repeats=7)
             )
             if "median_s" in r_cpu:
                 assert r_cpu["result"] == n_rows
@@ -1367,16 +1532,25 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
             else:
                 w_res["cpu_hot"][aname] = r_cpu
 
-            r_cold = safe_run(f"DLPack-Cold:{wname}:{aname}", lambda afn=afn: time_cold(lambda: afn(False), repeats=3))
+            r_cold = safe_run(
+                f"DLPack-Cold:{wname}:{aname}",
+                lambda afn=afn: time_cold(lambda: afn(False, True), repeats=3, before_drop=_release_dlpack_mmaps),
+            )
             if "median_s" in r_cold:
                 dt = r_cold["median_s"]
-                w_res["cpu_cold"][aname] = {"gib_s": round((mib / 1024.0) / dt, 2), "time_ms": round(dt * 1000, 2)}
+                io_mib = r_cold["median_io_read_bytes"] / (1024 * 1024)
+                w_res["cpu_cold"][aname] = {
+                    "gib_s": round((mib / 1024.0) / dt, 2),
+                    "time_ms": round(dt * 1000, 2),
+                    "os_read_mib": round(io_mib, 1),
+                }
             else:
                 w_res["cpu_cold"][aname] = r_cold
 
             if has_cuda:
                 r_gpu = safe_run(
-                    f"DLPack-GPU:{wname}:{aname}", lambda afn=afn: time_hot(lambda: afn(True), warmup=2, repeats=7)
+                    f"DLPack-GPU:{wname}:{aname}",
+                    lambda afn=afn: time_hot(lambda: afn(True, False), warmup=2, repeats=7),
                 )
                 if "median_s" in r_gpu:
                     dt = r_gpu["median_s"]
@@ -1389,12 +1563,14 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
 
             c_g = w_res["cpu_hot"][aname].get("gib_s", "ERR")
             cd_g = w_res["cpu_cold"][aname].get("gib_s", "ERR")
+            cd_io = w_res["cpu_cold"][aname].get("os_read_mib", -1)
             g_g = w_res["gpu_h2d_hot"].get(aname, {}).get("gib_s", "-")
             print(
-                f"  {aname:24s}  CPU hot: {str(c_g):>7} GiB/s | CPU cold: {str(cd_g):>6} GiB/s | H200 H2D: {str(g_g):>6} GiB/s",
+                f"  {aname:24s}  CPU hot: {str(c_g):>7} GiB/s | CPU cold: {str(cd_g):>6} GiB/s (OS: {cd_io:5.1f} MiB) | H200 H2D: {str(g_g):>6} GiB/s",
                 flush=True,
             )
 
+        _release_dlpack_mmaps()
         ds_stream.close()
         out["workloads"][wname] = w_res
 
@@ -1404,6 +1580,22 @@ def run_suite_dlpack(work_dir: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # SUITE 3: ML TRAINING DATALOADERS (LLM Tokens & Multimodal VLM JPEGs)
 # ---------------------------------------------------------------------------
+
+
+def _wds_dec_tok(raw: bytes) -> torch.Tensor:
+    return torch.frombuffer(bytearray(raw), dtype=torch.uint16)
+
+
+def _wds_identity(x: Any) -> Any:
+    return x
+
+
+def _wds_decode_utf8(c: bytes) -> str:
+    return c.decode("utf-8")
+
+
+def _wds_to_int(y: Any) -> int:
+    return int(y)
 
 
 def _make_synthetic_jpegs(count: int, size: int = 256) -> list[bytes]:
@@ -1692,10 +1884,7 @@ def run_suite_loaders(work_dir: Path, workers_list: list[int] | None = None) -> 
         def _run_wds_tok(nw: int = nw) -> dict[str, Any]:
             import webdataset as wds
 
-            def _dec(raw: bytes) -> torch.Tensor:
-                return torch.frombuffer(bytearray(raw), dtype=torch.uint16)
-
-            ds = wds.WebDataset(wds_shards, shardshuffle=False).to_tuple("bin").map_tuple(_dec).batched(tok_bs)
+            ds = wds.WebDataset(wds_shards, shardshuffle=False).to_tuple("bin").map_tuple(_wds_dec_tok).batched(tok_bs)
             dl = DataLoader(ds, batch_size=None, num_workers=nw)
             return _measure_loader(lambda: iter(dl), n_tok, lambda b: len(b[0]), tok_mib)
 
@@ -2110,7 +2299,7 @@ def run_suite_loaders(work_dir: Path, workers_list: list[int] | None = None) -> 
             ds = (
                 wds.WebDataset(vlm_wds_shards, shardshuffle=False)
                 .to_tuple("jpg", "txt", "cls")
-                .map_tuple(lambda x: x, lambda c: c.decode("utf-8"), lambda y: int(y))
+                .map_tuple(_wds_identity, _wds_decode_utf8, _wds_to_int)
                 .batched(vlm_bs)
             )
             dl = DataLoader(ds, batch_size=None, num_workers=nw)

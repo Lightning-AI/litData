@@ -49,47 +49,55 @@ fn cache_key_hash16(bytes: &[u8]) -> [u8; 16] {
 pub(crate) fn atomic_rename_replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lpExistingFileName: *const u16,
+                lpNewFileName: *const u16,
+                dwFlags: u32,
+            ) -> i32;
+        }
         let is_transient = |e: &std::io::Error| {
             matches!(
                 e.kind(),
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
             ) || matches!(e.raw_os_error(), Some(5 | 32 | 33))
         };
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let mut last_err = None;
         for attempt in 0..8u32 {
-            match fs::rename(tmp, dst) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    match fs::remove_file(dst) {
-                        Ok(()) => {}
-                        Err(re) if re.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(re) if is_transient(&re) => {
-                            last_err = Some(re);
-                            std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
-                            continue;
-                        }
-                        Err(re) => return Err(re),
-                    }
-                    match fs::rename(tmp, dst) {
-                        Ok(()) => return Ok(()),
-                        Err(re)
-                            if re.kind() == std::io::ErrorKind::AlreadyExists
-                                || is_transient(&re) =>
-                        {
-                            last_err = Some(re);
-                            std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
-                        }
-                        Err(re) => return Err(re),
-                    }
-                }
-                Err(e) if is_transient(&e) => {
-                    last_err = Some(e);
-                    std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
-                }
-                Err(e) => return Err(e),
+            // SAFETY: both pointers reference NUL-terminated UTF-16 buffers valid for the call.
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
             }
+            let err = std::io::Error::last_os_error();
+            if is_transient(&err) {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+                continue;
+            }
+            return Err(err);
         }
-        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
     }
     #[cfg(not(windows))]
     {

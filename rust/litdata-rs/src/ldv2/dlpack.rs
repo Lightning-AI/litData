@@ -435,6 +435,17 @@ impl AlignedBuffer {
         }
     }
 
+    /// Take ownership of `v` zero-copy when its data pointer already satisfies `min_align`,
+    /// otherwise copy into a fresh 64-byte aligned buffer for strict DLPack alignment.
+    pub fn from_vec_aligned(v: Vec<u8>, min_align: usize) -> Result<Self, DlpackError> {
+        let align = min_align.max(1);
+        if v.is_empty() || (v.as_ptr() as usize).is_multiple_of(align) {
+            Ok(Self::from_vec(v))
+        } else {
+            Self::from_slice_aligned(&v)
+        }
+    }
+
     /// Allocate a fresh 64-byte aligned buffer initialized from `src`.
     pub fn from_slice_aligned(src: &[u8]) -> Result<Self, DlpackError> {
         if src.is_empty() {

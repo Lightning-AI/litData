@@ -518,12 +518,10 @@ def resolve_column_codecs(
     out: dict[str, dict[str, Any]] = {}
     for cn in col_names:
         codec = None
-        if by_uuid and col_uuid_by_name:
-            cu = col_uuid_by_name.get(cn)
-            if cu is not None:
-                codec = by_uuid.get(cu)
-        if codec is None:
-            codec = by_name.get(cn)
+        cu = col_uuid_by_name.get(cn) if col_uuid_by_name else None
+        # When immutable column_uuid bindings exist, treat them as authoritative so a newly
+        # added column reusing a dropped/renamed name never inherits the old column's codec.
+        codec = by_uuid.get(cu) if by_uuid and cu is not None else by_name.get(cn)
         if isinstance(codec, dict):
             out[cn] = codec
     return out
@@ -689,14 +687,54 @@ def pack_samples_for_v2(
     return {"__pt_raw": raw_col}, json.dumps(spec_doc, separators=(",", ":"), sort_keys=True)
 
 
-def parse_pytree_spec(pytree_spec_json: str | None) -> dict[str, Any] | None:
+_SAFE_PYTREE_NODE_TYPES = frozenset(
+    {
+        None,
+        "builtins.tuple",
+        "builtins.list",
+        "builtins.dict",
+        "collections.OrderedDict",
+        "collections.deque",
+    }
+)
+
+
+def _validate_safe_treespec_json(tree_spec_str: str) -> None:
+    """Reject arbitrary module-importing PyTree node types (e.g. ``defaultdict``) when ``allow_pickle=False``."""
+    parsed = json.loads(tree_spec_str)
+    if not isinstance(parsed, list) or len(parsed) != 2:
+        raise ValueError("Invalid serialized PyTree spec format")
+    _proto, root_node = parsed
+
+    def _walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            raise ValueError("Invalid PyTree spec node")
+        ntype = node.get("type")
+        if ntype not in _SAFE_PYTREE_NODE_TYPES:
+            raise ValueError(
+                f"PyTree node type {ntype!r} is disallowed when allow_pickle=False "
+                "(may dynamically import callables); pass allow_pickle=True only for trusted datasets."
+            )
+        children = node.get("children_spec", [])
+        if not isinstance(children, list):
+            raise ValueError("Invalid PyTree spec children_spec")
+        for ch in children:
+            _walk(ch)
+
+    _walk(root_node)
+
+
+def parse_pytree_spec(pytree_spec_json: str | None, *, allow_pickle: bool = False) -> dict[str, Any] | None:
     """Parse ``LDSM.schema.pytree_spec_json``; return ``None`` for native flat dicts."""
     if not pytree_spec_json or pytree_spec_json == "{}":
         return None
     doc = json.loads(pytree_spec_json)
     if not isinstance(doc, dict) or not doc.get("kind"):
         return None
-    if doc["kind"] == "pytree" and "_parsed_tree_spec" not in doc:
+    doc.pop("_parsed_tree_spec", None)
+    if doc["kind"] == "pytree":
+        if not allow_pickle:
+            _validate_safe_treespec_json(doc["tree_spec"])
         from litdata.utilities._pytree import treespec_loads
 
         doc["_parsed_tree_spec"] = treespec_loads(doc["tree_spec"])
@@ -829,7 +867,7 @@ class PyTreeRowDecoder:
         allow_pickle: bool = False,
         col_uuid_by_name: dict[str, str] | None = None,
     ) -> None:
-        self.meta = parse_pytree_spec(pytree_spec_json)
+        self.meta = parse_pytree_spec(pytree_spec_json, allow_pickle=allow_pickle)
         self._serializers = serializers
         self._allow_pickle = allow_pickle
         self._ser_map: dict[str, Serializer] | None = None
@@ -952,10 +990,10 @@ class PyTreeRowDecoder:
             return None
         torch_mod = _TORCH_MOD if _TORCH_MOD is not None else _get_torch()
 
-        arr = np.asarray(val)
-        if not arr.flags.writeable:
-            arr = arr.copy()
         if dtype_str == "bfloat16":
+            arr = np.asarray(val)
+            if not arr.flags.writeable:
+                arr = arr.copy()
             if arr.dtype == np.uint16:
                 return torch_mod.from_numpy(arr.view(np.int16)).view(torch_mod.bfloat16)
             # Native TYPE_BF16 decoded to float32 via (u16 << 16).view(f32): reverse shift is 100% bit-exact!
@@ -964,7 +1002,16 @@ class PyTreeRowDecoder:
                 return torch_mod.from_numpy(i16).view(torch_mod.bfloat16)
             return torch_mod.from_numpy(arr).to(torch_mod.bfloat16)
         if dtype_str in _TORCH_RAW_TYPED_DTYPES and hasattr(torch_mod, dtype_str):
-            return torch_mod.from_numpy(arr.view(np.uint8)).view(getattr(torch_mod, dtype_str))
+            arr = np.asarray(val)
+            if arr.dtype != np.uint8:
+                arr = arr.view(np.uint8) if arr.dtype.itemsize == 1 else arr.astype(np.uint8)
+            if not arr.flags.writeable:
+                arr = arr.copy()
+            return torch_mod.from_numpy(arr).view(getattr(torch_mod, dtype_str))
+        target_np_dtype = getattr(np, dtype_str, None)
+        arr = np.asarray(val, dtype=target_np_dtype) if isinstance(target_np_dtype, type) else np.asarray(val)
+        if not arr.flags.writeable:
+            arr = arr.copy()
         return torch_mod.from_numpy(arr)
 
     def _decode_cell(
@@ -975,12 +1022,8 @@ class PyTreeRowDecoder:
         col_codecs_by_uuid: dict[str, dict[str, Any]] | None = None,
     ) -> Any:
         codec = None
-        if col_codecs_by_uuid and self._col_uuid_by_name:
-            cu = self._col_uuid_by_name.get(cname)
-            if cu is not None:
-                codec = col_codecs_by_uuid.get(cu)
-        if codec is None:
-            codec = col_codecs.get(cname)
+        cu = self._col_uuid_by_name.get(cname) if self._col_uuid_by_name else None
+        codec = col_codecs_by_uuid.get(cu) if col_codecs_by_uuid and cu is not None else col_codecs.get(cname)
         if codec is None or val is None:
             return val
         ck = codec["kind"]

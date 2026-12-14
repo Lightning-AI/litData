@@ -40,6 +40,8 @@ from litdata.ldv2.repo import (
     Tag,
     Transaction,
     VerifyReport,
+    create_dataset,
+    open_dataset,
 )
 from litdata.ldv2.types import (
     CODEC_ADAPTIVE,
@@ -48,15 +50,21 @@ from litdata.ldv2.types import (
     CODEC_NONE,
     CODEC_ZSTD,
     ColumnExpr,
+    ColumnSchema,
+    Schema,
     col,
 )
 
 __all__ = [
     "DatasetRepo",
+    "create_dataset",
+    "open_dataset",
     "Branch",
     "Tag",
     "Snapshot",
     "Transaction",
+    "Schema",
+    "ColumnSchema",
     "DiffReport",
     "VerifyReport",
     "GcReport",

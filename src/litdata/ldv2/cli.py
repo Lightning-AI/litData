@@ -18,6 +18,19 @@ def build_parser() -> argparse.ArgumentParser:
     s_info = sub.add_parser("info", help="Show dataset summary for a ref")
     s_info.add_argument("uri")
     s_info.add_argument("--ref", default="main")
+    s_info.add_argument("--table", action="store_true", help="Print human-readable summary instead of JSON")
+
+    # schema
+    s_sch = sub.add_parser("schema", help="Show typed column schema for a ref")
+    s_sch.add_argument("uri")
+    s_sch.add_argument("--ref", default="main")
+    s_sch.add_argument("--table", action="store_true", help="Print formatted ASCII table instead of JSON")
+
+    # views
+    s_vw = sub.add_parser("views", help="List selection views and their row counts for a ref")
+    s_vw.add_argument("uri")
+    s_vw.add_argument("--ref", default="main")
+    s_vw.add_argument("--table", action="store_true", help="Print formatted ASCII table instead of JSON")
 
     # log
     s_log = sub.add_parser("log", help="Show commit log for a ref")
@@ -80,7 +93,19 @@ def build_parser() -> argparse.ArgumentParser:
     s_in.add_argument("uri")
     s_in.add_argument("--ref", default="main")
     s_in.add_argument("--view", default=None)
+    s_in.add_argument("--columns", default=None, help="Comma-separated list of columns to display")
     s_in.add_argument("--limit", type=int, default=5)
+    s_in.add_argument("--table", action="store_true", help="Print aligned table instead of JSON")
+
+    # compact
+    s_cp = sub.add_parser("compact", help="Re-pack fragmented chunks (optionally fold sidecars or materialize a view)")
+    s_cp.add_argument("uri")
+    s_cp.add_argument("--branch", default="main")
+    s_cp.add_argument("--target-chunk-bytes", default="64MB", help="Target chunk size (bytes or e.g. 64MB)")
+    s_cp.add_argument("--chunk-size", type=int, default=None)
+    s_cp.add_argument("--fold-sidecars", action="store_true")
+    s_cp.add_argument("--view", default=None)
+    s_cp.add_argument("--message", default="")
 
     return p
 
@@ -94,23 +119,59 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "info":
         snap = repo.ref(args.ref)
-        print(
-            json.dumps(
-                {
-                    "uri": repo.uri,
-                    "snapshot_id": snap.id,
-                    "seq": snap.seq,
-                    "total_rows": snap.total_rows,
-                    "total_chunks": snap.total_chunks,
-                    "columns": snap.columns,
-                    "sidecar_layers": snap.sidecar_layers,
-                    "views": snap.views,
-                    "message": snap.message,
-                    "author": snap.author,
-                },
-                indent=2,
+        if getattr(args, "table", False):
+            print(snap.info())
+        else:
+            print(
+                json.dumps(
+                    {
+                        "uri": repo.uri,
+                        "snapshot_id": snap.id,
+                        "seq": snap.seq,
+                        "total_rows": snap.total_rows,
+                        "deleted_rows": snap.deleted_rows,
+                        "total_chunks": snap.total_chunks,
+                        "total_bytes": snap.total_bytes,
+                        "columns": snap.columns,
+                        "sidecar_layers": snap.sidecar_layers,
+                        "views": snap.views,
+                        "message": snap.message,
+                        "author": snap.author,
+                    },
+                    indent=2,
+                )
             )
-        )
+    elif args.command == "schema":
+        snap = repo.ref(args.ref)
+        if getattr(args, "table", False):
+            print(snap.schema.to_table())
+        else:
+            print(json.dumps(snap.schema.to_dict(), indent=2))
+    elif args.command == "views":
+        snap = repo.ref(args.ref)
+        infos = [snap.view_info(v) for v in snap.views]
+        if getattr(args, "table", False):
+            if not infos:
+                print("(no views)")
+            else:
+                headers = ["name", "rows", "has_weights", "total_weight", "description"]
+                str_rows = [
+                    [
+                        str(inf["name"]),
+                        str(inf["rows"]),
+                        str(inf["has_weights"]),
+                        f"{float(inf['total_weight']):.4g}",
+                        " ".join(str(inf.get("description", "")).split())[:60],
+                    ]
+                    for inf in infos
+                ]
+                widths = [max([len(h)] + [len(r[j]) for r in str_rows]) for j, h in enumerate(headers)]
+                print("  ".join(h.ljust(w) for h, w in zip(headers, widths)))
+                print("  ".join("-" * w for w in widths))
+                for r in str_rows:
+                    print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
+        else:
+            print(json.dumps(infos, indent=2))
     elif args.command == "log":
         for s in repo.log(args.ref, limit=args.limit):
             print(f"{s.id}  seq={s.seq}  rows={s.total_rows}  chunks={s.total_chunks}  {s.message}")
@@ -168,8 +229,61 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     elif args.command == "inspect":
         snap = repo.ref(args.ref)
-        head = snap.head(args.limit, view=args.view)
-        print(json.dumps({k: [str(v)[:80] for v in vs] for k, vs in head.items()}, indent=2))
+        cols_arg: list[str] | None = None
+        if getattr(args, "columns", None) is not None:
+            cols_arg = [c.strip() for c in args.columns.split(",") if c.strip()]
+            if not cols_arg:
+                parser.error("--columns must contain at least one non-empty column name")
+        head = snap.head(args.limit, columns=cols_arg, view=args.view)
+        if getattr(args, "table", False):
+            col_names = list(head.keys())
+            n_rows = len(head[col_names[0]]) if col_names else 0
+            if not col_names or n_rows == 0:
+                print("(empty)")
+            else:
+                import numpy as np
+
+                def _fmt_cell(v: object) -> str:
+                    if isinstance(v, np.ndarray):
+                        return f"ndarray{tuple(v.shape)}[{v.dtype}]"
+                    if isinstance(v, (bytes, bytearray, memoryview)):
+                        return f"<{len(v)} bytes>"
+                    return " ".join(str(v).split())[:40]
+
+                str_rows = [[_fmt_cell(head[c][i]) for c in col_names] for i in range(n_rows)]
+                widths = [max([len(c)] + [len(r[j]) for r in str_rows]) for j, c in enumerate(col_names)]
+                header = "  ".join(c.ljust(w) for c, w in zip(col_names, widths))
+                sep = "  ".join("-" * w for w in widths)
+                print(header)
+                print(sep)
+                for r in str_rows:
+                    print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
+        else:
+            print(json.dumps({k: [str(v)[:80] for v in vs] for k, vs in head.items()}, indent=2))
+    elif args.command == "compact":
+        from litdata.ldv2._ingest import parse_byte_size
+
+        s = repo.branch(args.branch).compact(
+            target_chunk_bytes=parse_byte_size(args.target_chunk_bytes),
+            chunk_size=args.chunk_size,
+            fold_sidecars=args.fold_sidecars,
+            view=args.view,
+            message=args.message,
+        )
+        print(
+            json.dumps(
+                {
+                    "snapshot_id": s.id,
+                    "seq": s.seq,
+                    "total_rows": s.total_rows,
+                    "total_chunks": s.total_chunks,
+                    "sidecar_layers": s.sidecar_layers,
+                    "views": s.views,
+                    "message": s.message,
+                },
+                indent=2,
+            )
+        )
     return 0
 
 

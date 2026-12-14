@@ -13,7 +13,14 @@ import numpy as np
 
 from litdata._rust import require_ldv2_rs
 from litdata.ldv2.exceptions import SchemaEvolutionError, VerificationError
-from litdata.ldv2.types import SNAPSHOT_ID_RE, TYPE_FIXED_TENSOR, TYPE_LIST, TYPE_VAR_TENSOR
+from litdata.ldv2.types import (
+    COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL,
+    COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST,
+    SNAPSHOT_ID_RE,
+    TYPE_FIXED_TENSOR,
+    TYPE_LIST,
+    TYPE_VAR_TENSOR,
+)
 
 
 class _LazyLdv2Rs:
@@ -70,9 +77,13 @@ def _merge_schema_descs(
             accumulated.append(new_sd)
             by_name[sd["name"]] = new_sd
             continue
-        cur["flags"] = int(cur["flags"]) | int(sd["flags"])
-        cur_all_null = bool(cur.get("_all_null"))
-        inc_all_null = bool(sd.get("_all_null"))
+        cur_flags_before = int(cur["flags"])
+        inc_flags = int(sd["flags"])
+        cur_all_null = bool(cur.get("_all_null")) or (cur_flags_before & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) != 0
+        inc_all_null = bool(sd.get("_all_null")) or (inc_flags & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) != 0
+        cur_empty_list = bool(cur.get("_empty_list")) or (cur_flags_before & COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST) != 0
+        inc_empty_list = bool(sd.get("_empty_list")) or (inc_flags & COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST) != 0
+        cur["flags"] = cur_flags_before | inc_flags
         # If an earlier chunk was all-null and a later chunk has concrete non-null values, upgrade cleanly.
         if cur_all_null and not inc_all_null:
             cur["logical_type_id"] = sd["logical_type_id"]
@@ -80,15 +91,20 @@ def _merge_schema_descs(
             cur["list_depth"] = sd["list_depth"]
             cur["shape"] = list(sd.get("shape", []))
             cur.pop("_all_null", None)
-            if sd.get("_empty_list"):
+            cur["flags"] = int(cur["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL
+            if inc_empty_list:
                 cur["_empty_list"] = True
+                cur["flags"] = int(cur["flags"]) | COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
             else:
                 cur.pop("_empty_list", None)
+                cur["flags"] = int(cur["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
             continue
         if inc_all_null:
+            if not cur_all_null:
+                cur["flags"] = int(cur["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL
+            if not cur_empty_list:
+                cur["flags"] = int(cur["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
             continue
-        cur_empty_list = bool(cur.get("_empty_list"))
-        inc_empty_list = bool(sd.get("_empty_list"))
         cur_tid = int(cur["logical_type_id"])
         inc_tid = int(sd["logical_type_id"])
         cur_ed = int(cur["elem_dtype_id"])
@@ -103,6 +119,7 @@ def _merge_schema_descs(
                 cur["elem_dtype_id"] = inc_ed
                 cur["shape"] = inc_shape
                 cur.pop("_empty_list", None)
+                cur["flags"] = int(cur["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
                 continue
             raise SchemaEvolutionError(
                 f"Incompatible column schema across chunks for {sd['name']!r}: "
@@ -111,6 +128,7 @@ def _merge_schema_descs(
             )
         if inc_empty_list and not cur_empty_list:
             if cur_tid == TYPE_LIST and cur_ld == inc_ld:
+                cur["flags"] = int(cur["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
                 continue
             raise SchemaEvolutionError(
                 f"Incompatible column schema across chunks for {sd['name']!r}: "
@@ -202,6 +220,8 @@ def _build_ref_json(
 
 
 def _validate_ref_doc(doc: dict[str, Any], expected_kind: str, expected_name: str) -> dict[str, Any]:
+    if not isinstance(doc, dict):
+        raise VerificationError(f"Ref {expected_name!r} is not a JSON object")
     if doc.get("ref_kind") != expected_kind or doc.get("ref_name") != expected_name:
         raise VerificationError(
             f"Ref mismatch: expected ({expected_kind!r}, {expected_name!r}), "
@@ -209,8 +229,17 @@ def _validate_ref_doc(doc: dict[str, Any], expected_kind: str, expected_name: st
         )
     sid = doc.get("snapshot_id", "")
     expected_uri = f"snapshots/{sid}.ldm"
-    if doc.get("snapshot_uri") != expected_uri or ".." in sid or "/" in sid:
+    if not isinstance(sid, str) or not sid or doc.get("snapshot_uri") != expected_uri or ".." in sid or "/" in sid:
         raise VerificationError(f"Unsafe snapshot_uri in ref {expected_name!r}: {doc.get('snapshot_uri')!r}")
+    crc = doc.get("snapshot_crc32c")
+    if not isinstance(crc, int) or isinstance(crc, bool) or crc < 0 or crc > 0xFFFFFFFF:
+        raise VerificationError(f"Missing or invalid snapshot_crc32c in ref {expected_name!r}: {crc!r}")
+    seq = doc.get("seq")
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+        raise VerificationError(f"Missing or invalid seq in ref {expected_name!r}: {seq!r}")
+    parents = doc.get("parent_snapshot_ids")
+    if not isinstance(parents, list) or not all(isinstance(p, str) for p in parents):
+        raise VerificationError(f"Missing or invalid parent_snapshot_ids in ref {expected_name!r}")
     return doc
 
 
@@ -240,6 +269,7 @@ class VerifyReport:
     pages_checked: int = 0
     sidecar_pages_checked: int = 0
     view_pages_checked: int = 0
+    deletion_pages_checked: int = 0
     chunks_checked: int = 0
     sidecar_chunks_checked: int = 0
     ok: bool = True

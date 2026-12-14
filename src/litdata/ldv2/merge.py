@@ -9,7 +9,13 @@ from typing import Any
 
 from litdata.ldv2._helpers import _ZERO_HASH, _uuid_list_to_hex
 from litdata.ldv2.exceptions import MergeConflictError
-from litdata.ldv2.types import COL_SCHEMA_FLAG_NULLABLE, COL_SCHEMA_FLAG_TOMBSTONED
+from litdata.ldv2.types import (
+    COL_SCHEMA_FLAG_HAS_DEFAULT,
+    COL_SCHEMA_FLAG_NULLABLE,
+    COL_SCHEMA_FLAG_TOMBSTONED,
+    COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL,
+    COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST,
+)
 
 
 def _compute_three_way_merge(
@@ -17,6 +23,12 @@ def _compute_three_way_merge(
     dst: dict[str, Any],
     src: dict[str, Any],
 ) -> dict[str, Any]:
+    if dst["meta"]["snapshot_id"] == lca["meta"]["snapshot_id"]:
+        # Destination has not diverged from LCA: adopt source state directly (covers CoW
+        # update/delete/upsert/compact on feature branches) while Branch.merge() still
+        # writes a 2-parent merge commit so first-parent rollback (~1) stays intact.
+        return json.loads(json.dumps(src))
+
     merged = json.loads(json.dumps(dst))
 
     # 1. Base page appends: check whether both sides only appended pages after LCA
@@ -136,11 +148,29 @@ def _compute_three_way_merge(
         while len(dl["sidecar_page_hashes"]) < total_pages:
             dl["sidecar_page_hashes"].append(_ZERO_HASH)
 
-    # 3. Merge selection views strictly by `view_name`
+    # 3. Merge selection views strictly by `view_name` (including drops and drop-vs-modify conflicts!)
     lca_views = {v["view_name"]: v for v in lca.get("selection_views", [])}
+    dst_views_orig_doc = {v["view_name"]: v for v in dst.get("selection_views", [])}
     dst_views_orig = {v["view_name"]: list(v["view_page_hashes"]) for v in dst.get("selection_views", [])}
     dst_views = {v["view_name"]: v for v in merged.get("selection_views", [])}
     src_views = {v["view_name"]: v for v in src.get("selection_views", [])}
+
+    def _view_matches_lca(v_doc: dict[str, Any], lca_doc: dict[str, Any]) -> bool:
+        if not _hashes_match_lca(v_doc["view_page_hashes"], lca_doc["view_page_hashes"]):
+            return False
+        if int(v_doc.get("total_selected_rows", 0)) != int(lca_doc.get("total_selected_rows", 0)):
+            return False
+        if (v_doc.get("predicate_desc") or "") != (lca_doc.get("predicate_desc") or ""):
+            return False
+        if (v_doc.get("parent_view") or "") != (lca_doc.get("parent_view") or ""):
+            return False
+        lwp = [float(x) for x in (lca_doc.get("view_page_weight_prefix") or [])]
+        vwp = [float(x) for x in (v_doc.get("view_page_weight_prefix") or [])]
+        if bool(lwp) != bool(vwp):
+            return False
+        if lwp and (len(vwp) < len(lwp) or any(abs(vwp[i] - lwp[i]) > 1e-6 for i in range(len(lwp)))):
+            return False
+        return not (lwp and any(abs(vwp[i] - vwp[len(lwp) - 1]) > 1e-6 for i in range(len(lwp), len(vwp))))
 
     def _align_src_view_prefix(prefix: list[Any] | None, *, is_float: bool = False) -> list[Any]:
         if not prefix:
@@ -161,8 +191,14 @@ def _compute_three_way_merge(
             out.append(out[-1] + d)
         return out
 
-    for vname, sv in src_views.items():
-        if vname in dst_views:
+    dropped_views: set[str] = set()
+    for vname in sorted(set(lca_views) | set(dst_views) | set(src_views)):
+        in_lca = vname in lca_views
+        in_dst = vname in dst_views
+        in_src = vname in src_views
+        if in_dst and in_src:
+            sv = src_views[vname]
+            orig_dst_doc = dst_views_orig_doc[vname]
             orig_dst_vh = dst_views_orig[vname]
             src_vh = sv["view_page_hashes"]
             src_has_appended_vpages = (
@@ -171,8 +207,15 @@ def _compute_three_way_merge(
                 and len(src_vh) > n_lca
                 and any(h != _ZERO_HASH for h in src_vh[n_lca:])
             )
-            if src_vh != orig_dst_vh or src_has_appended_vpages:
-                if vname in lca_views and _hashes_match_lca(orig_dst_vh, lca_views[vname]["view_page_hashes"]):
+            meta_differs = (
+                int(sv.get("total_selected_rows", 0)) != int(orig_dst_doc.get("total_selected_rows", 0))
+                or (sv.get("predicate_desc") or "") != (orig_dst_doc.get("predicate_desc") or "")
+                or (sv.get("parent_view") or "") != (orig_dst_doc.get("parent_view") or "")
+                or list(sv.get("view_page_weight_prefix") or [])
+                != list(orig_dst_doc.get("view_page_weight_prefix") or [])
+            )
+            if src_vh != orig_dst_vh or src_has_appended_vpages or meta_differs:
+                if in_lca and _view_matches_lca(orig_dst_doc, lca_views[vname]):
                     dst_views[vname]["view_page_hashes"] = _align_src_page_hashes(src_vh)
                     dst_views[vname]["total_selected_rows"] = sv["total_selected_rows"]
                     dst_views[vname]["predicate_desc"] = sv.get("predicate_desc", "")
@@ -183,14 +226,31 @@ def _compute_three_way_merge(
                     dst_views[vname]["view_page_weight_prefix"] = _align_src_view_prefix(
                         sv.get("view_page_weight_prefix"), is_float=True
                     )
-                elif vname not in lca_views or not _hashes_match_lca(src_vh, lca_views[vname]["view_page_hashes"]):
+                elif not in_lca or not _view_matches_lca(sv, lca_views[vname]):
                     raise MergeConflictError(f"Both branches modified selection view {vname!r}")
-        else:
+        elif in_src and not in_dst:
+            sv = src_views[vname]
+            if in_lca:
+                # dst dropped this view since LCA!
+                if _view_matches_lca(sv, lca_views[vname]):
+                    continue  # Honor dst's drop!
+                raise MergeConflictError(f"Concurrent drop vs modify on selection view {vname!r}")
             new_v = json.loads(json.dumps(sv))
             new_v["view_page_hashes"] = _align_src_page_hashes(sv["view_page_hashes"])
             new_v["view_page_row_prefix"] = _align_src_view_prefix(sv.get("view_page_row_prefix"), is_float=False)
             new_v["view_page_weight_prefix"] = _align_src_view_prefix(sv.get("view_page_weight_prefix"), is_float=True)
             merged["selection_views"].append(new_v)
+        elif in_dst and not in_src and in_lca:
+            # src dropped this view since LCA!
+            if _view_matches_lca(dst_views_orig_doc[vname], lca_views[vname]):
+                dropped_views.add(vname)
+            else:
+                raise MergeConflictError(f"Concurrent drop vs modify on selection view {vname!r}")
+
+    if dropped_views:
+        merged["selection_views"] = [
+            dv for dv in merged.get("selection_views", []) if dv["view_name"] not in dropped_views
+        ]
 
     for dv in merged.get("selection_views", []):
         while len(dv["view_page_hashes"]) < total_pages:
@@ -203,6 +263,102 @@ def _compute_three_way_merge(
         if vwp:
             while len(vwp) < total_pages + 1:
                 vwp.append(float(vwp[-1]))
+
+    # 3b. Merge deletion vector (LDSM_TLV_DELETION_VECTOR) per base page
+    lca_dv = lca.get("deletion_vector")
+    dst_dv = dst.get("deletion_vector")
+    src_dv = src.get("deletion_vector")
+    if lca_dv is not None or dst_dv is not None or src_dv is not None:
+        lca_dh = list(lca_dv["del_page_hashes"]) if lca_dv else [_ZERO_HASH] * n_lca
+        lca_dp = [int(x) for x in lca_dv["del_page_row_prefix"]] if lca_dv else [0] * (n_lca + 1)
+        dst_dh = list(dst_dv["del_page_hashes"]) if dst_dv else [_ZERO_HASH] * len(dst["base_pages"]["page_hashes"])
+        dst_dp = (
+            [int(x) for x in dst_dv["del_page_row_prefix"]]
+            if dst_dv
+            else [0] * (len(dst["base_pages"]["page_hashes"]) + 1)
+        )
+        src_dh_raw = list(src_dv["del_page_hashes"]) if src_dv else [_ZERO_HASH] * len(src["base_pages"]["page_hashes"])
+        src_dp_raw = (
+            [int(x) for x in src_dv["del_page_row_prefix"]]
+            if src_dv
+            else [0] * (len(src["base_pages"]["page_hashes"]) + 1)
+        )
+
+        aligned_src_dh = _align_src_page_hashes(src_dh_raw)
+        aligned_src_dp = _align_src_view_prefix(src_dp_raw, is_float=False)
+        if len(aligned_src_dp) != total_pages + 1:
+            aligned_src_dp = [0] * (total_pages + 1)
+
+        while len(dst_dh) < total_pages:
+            dst_dh.append(_ZERO_HASH)
+        while len(dst_dp) < total_pages + 1:
+            dst_dp.append(dst_dp[-1])
+        while len(lca_dh) < total_pages:
+            lca_dh.append(_ZERO_HASH)
+        while len(lca_dp) < total_pages + 1:
+            lca_dp.append(lca_dp[-1])
+
+        merged_dh: list[list[int]] = []
+        merged_dp: list[int] = [0]
+        for p in range(total_pages):
+            lh = lca_dh[p]
+            dh = dst_dh[p]
+            sh = aligned_src_dh[p]
+            dd = dst_dp[p + 1] - dst_dp[p]
+            sd = aligned_src_dp[p + 1] - aligned_src_dp[p]
+            if sh == lh:
+                merged_dh.append(dh)
+                merged_dp.append(merged_dp[-1] + dd)
+            elif dh == lh:
+                merged_dh.append(sh)
+                merged_dp.append(merged_dp[-1] + sd)
+            elif dh == sh:
+                merged_dh.append(dh)
+                merged_dp.append(merged_dp[-1] + dd)
+            else:
+                raise MergeConflictError(f"Both branches modified deletion vector on base page {p}")
+
+        total_del = merged_dp[-1]
+        if total_del > 0:
+            merged["deletion_vector"] = {
+                "total_deleted_rows": total_del,
+                "del_page_hashes": merged_dh,
+                "del_page_row_prefix": merged_dp,
+            }
+            # Guard against view-vs-DV resurrection: if one branch modified DV on page `p`
+            # while the other branch created or modified a selection view selecting rows on `p`
+            # (or kept a view that never subtracted the other branch's new deletes), raise conflict!
+            for mv in merged.get("selection_views", []):
+                vname = str(mv["view_name"])
+                mvh = mv.get("view_page_hashes") or []
+                dvh = dst_views_orig.get(vname, [])
+                svh = _align_src_page_hashes(src_views[vname]["view_page_hashes"]) if vname in src_views else []
+                for p in range(total_pages):
+                    if p >= len(mvh) or mvh[p] == _ZERO_HASH:
+                        continue
+                    lh = lca_dh[p]
+                    dh = dst_dh[p]
+                    sh = aligned_src_dh[p]
+                    dv_changed_dst = dh != lh
+                    dv_changed_src = sh != lh
+                    if not (dv_changed_dst or dv_changed_src):
+                        continue
+                    # Determine which side supplied this view page hash:
+                    # - if dst changed DV on `p`, view must not come from src/unchanged-src!
+                    # - if src changed DV on `p`, view must not come from dst/unchanged-dst!
+                    dst_h = dvh[p] if p < len(dvh) else _ZERO_HASH
+                    src_h = svh[p] if p < len(svh) else _ZERO_HASH
+                    if dv_changed_dst and mvh[p] != dst_h:
+                        raise MergeConflictError(
+                            f"Selection view {vname!r} conflicts with concurrent deletion vector on base page {p}"
+                        )
+                    if dv_changed_src and mvh[p] != src_h:
+                        raise MergeConflictError(
+                            f"Selection view {vname!r} conflicts with concurrent deletion vector on base page {p}"
+                        )
+        else:
+            merged["deletion_vector"] = None
+        merged["meta"]["total_rows"] = int(merged["base_pages"]["page_row_prefix"][-1]) - total_del
 
     # 4. Merge logical columns strictly by immutable `column_uuid`!
     lca_layer_id_to_name: dict[int, str] = {0: ""}
@@ -314,19 +470,54 @@ def _compute_three_way_merge(
                 )
 
                 if src_tomb != dst_tomb:
+                    lres_chk = lca_res_by_id.get(int(lc["logical_column_id"]))
+                    dres_chk = dst_res_by_id.get(int(dc["logical_column_id"]))
+                    sres_chk = src_res_by_id.get(int(sc["logical_column_id"]))
                     if dst_tomb == lca_tomb:
-                        # Only src changed tombstone state
-                        if dc["name"] != lc["name"] or dst_type != lca_type:
+                        # Only src changed tombstone state -> check if dst modified column name/type/data/overlay!
+                        dst_layer_changed = False
+                        if lres_chk is not None and dres_chk is not None:
+                            l_ln = lca_layer_id_to_name.get(int(lres_chk["layer_id"]), "")
+                            d_ln = dst_layer_id_to_name.get(int(dres_chk["layer_id"]), "")
+                            if d_ln != l_ln or (
+                                d_ln
+                                and d_ln in dst_layers_orig
+                                and d_ln in lca_layers
+                                and not _hashes_match_lca(
+                                    dst_layers_orig[d_ln], lca_layers[d_ln]["sidecar_page_hashes"]
+                                )
+                            ):
+                                dst_layer_changed = True
+                        if dc["name"] != lc["name"] or dst_type != lca_type or dst_layer_changed:
                             raise MergeConflictError(f"Concurrent drop vs modify on column {dc['name']!r}")
                         dc["flags"] = sc["flags"]
                     elif src_tomb == lca_tomb:
-                        # Only dst changed tombstone state
-                        if sc["name"] != lc["name"] or src_type != lca_type:
+                        # Only dst changed tombstone state -> check if src modified column name/type/data/overlay!
+                        src_layer_changed = False
+                        if lres_chk is not None and sres_chk is not None:
+                            l_ln = lca_layer_id_to_name.get(int(lres_chk["layer_id"]), "")
+                            s_ln = src_layer_id_to_name.get(int(sres_chk["layer_id"]), "")
+                            if s_ln != l_ln or (
+                                s_ln
+                                and s_ln in src_layers
+                                and s_ln in lca_layers
+                                and not _hashes_match_lca(
+                                    src_layers[s_ln]["sidecar_page_hashes"], lca_layers[s_ln]["sidecar_page_hashes"]
+                                )
+                            ):
+                                src_layer_changed = True
+                        if sc["name"] != lc["name"] or src_type != lca_type or src_layer_changed:
                             raise MergeConflictError(f"Concurrent drop vs modify on column {dc['name']!r}")
                     else:
                         raise MergeConflictError(f"Concurrent drop conflict on column {dc['name']!r}")
                 # Propagate NULLABLE bit across branches (OR — once nullable on either side, stays nullable!)
                 dc["flags"] = int(dc["flags"]) | (int(sc["flags"]) & COL_SCHEMA_FLAG_NULLABLE)
+
+                # Resolve UNRESOLVED_ALL_NULL / UNRESOLVED_EMPTY_LIST flags across branches
+                unresolved_mask = COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL | COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
+                lca_unres = int(lc["flags"]) & unresolved_mask
+                dst_unres = int(dc["flags"]) & unresolved_mask
+                src_unres = int(sc["flags"]) & unresolved_mask
 
                 # Rename merge
                 if sc["name"] != lc["name"] and dc["name"] == lc["name"]:
@@ -335,14 +526,24 @@ def _compute_three_way_merge(
                     raise MergeConflictError(
                         f"Conflicting renames on column_uuid {cu}: {dc['name']!r} vs {sc['name']!r}"
                     )
-                # Widening cast / shape / list_depth merge (including TYPE_FIXED_TENSOR & TYPE_VAR_TENSOR!)
-                if src_type != lca_type and dst_type == lca_type:
+                # Widening cast / shape / list_depth / unresolved-type resolution merge
+                src_type_changed = src_type != lca_type or src_unres != lca_unres
+                dst_type_changed = dst_type != lca_type or dst_unres != lca_unres
+                if src_type_changed and not dst_type_changed:
                     dc["logical_type_id"] = sc["logical_type_id"]
                     dc["elem_dtype_id"] = sc.get("elem_dtype_id", 0)
                     dc["list_depth"] = sc.get("list_depth", 0)
                     dc["shape"] = list(sc.get("shape", []))
-                elif src_type != lca_type and dst_type != lca_type and src_type != dst_type:
+                    dc["flags"] = (int(dc["flags"]) & ~unresolved_mask) | src_unres
+                    if (int(sc["flags"]) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0:
+                        dc["flags"] = int(dc["flags"]) | COL_SCHEMA_FLAG_HAS_DEFAULT
+                        if "default_value_bytes" in sc:
+                            dc["default_value_bytes"] = list(sc["default_value_bytes"])
+                elif src_type_changed and dst_type_changed and (src_type != dst_type or src_unres != dst_unres):
                     raise MergeConflictError(f"Conflicting dtype casts on column {dc['name']!r}")
+                else:
+                    # If both sides agreed (or only dst resolved), clear any unresolved flag cleared on either side
+                    dc["flags"] = (int(dc["flags"]) & ~unresolved_mask) | (dst_unres & src_unres)
 
                 # Propagate sidecar layer resolution updates (skip tombstoned columns & remap fallback_layer_id!)
                 if (int(dc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
@@ -410,8 +611,31 @@ def _compute_three_way_merge(
                 raise MergeConflictError(f"Post-merge duplicate active column name: {c['name']!r}")
             seen_active_names.add(c["name"])
 
+    # If any sidecar layer has missing (`_ZERO_HASH`) pages after padding/alignment and a column
+    # backed by that layer has no fallback layer covering missing pages, mark the column nullable
+    # so readers and schema validators agree with the implicit NULLs on uncovered pages.
+    sparse_sidecar_layer_ids = {
+        int(layer["layer_id"])
+        for layer in merged.get("sidecar_layers", [])
+        if any(h == _ZERO_HASH for h in layer.get("sidecar_page_hashes", []))
+    }
+    if sparse_sidecar_layer_ids:
+        res_by_lcid = {int(r["logical_column_id"]): r for r in merged.get("resolution", [])}
+        for c in merged["schema"]["columns"]:
+            if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0:
+                continue
+            r = res_by_lcid.get(int(c["logical_column_id"]))
+            if r is None:
+                continue
+            lid = int(r["layer_id"])
+            fb_lid = int(r.get("fallback_layer_id", 0))
+            res_flags = int(r.get("flags", 0))
+            # Overlay/fallback columns (`res_flags != 0` or `fb_lid > 0`) fall back to base/fallback.
+            if lid in sparse_sidecar_layer_ids and fb_lid == 0 and res_flags == 0:
+                c["flags"] = int(c["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+
     # Reconcile schema-level JSON specs:
-    # - pytree_spec_json: standard 3-way check
+    # - pytree_spec_json: structural 3-way merge of per-column codec maps when non-codec fields agree
     # - group_layouts_json: union disjoint schema_fingerprint entries so parallel appends merge cleanly!
     lca_pt = lca["schema"].get("pytree_spec_json", "")
     dst_pt = merged["schema"].get("pytree_spec_json", "")
@@ -420,7 +644,46 @@ def _compute_three_way_merge(
         if dst_pt == lca_pt:
             merged["schema"]["pytree_spec_json"] = src_pt
         elif dst_pt != src_pt:
-            raise MergeConflictError("Both branches modified schema.pytree_spec_json incompatibly")
+            merged_pt_str: str | None = None
+            try:
+                lca_d = json.loads(lca_pt) if lca_pt else {}
+                dst_d = json.loads(dst_pt) if dst_pt else {}
+                src_d = json.loads(src_pt) if src_pt else {}
+                if isinstance(lca_d, dict) and isinstance(dst_d, dict) and isinstance(src_d, dict):
+                    codec_keys = {"col_codecs", "col_codecs_by_uuid"}
+                    dst_base = {k: v for k, v in dst_d.items() if k not in codec_keys}
+                    src_base = {k: v for k, v in src_d.items() if k not in codec_keys}
+                    lca_base = {k: v for k, v in lca_d.items() if k not in codec_keys}
+                    if dst_base in (src_base, lca_base) or src_base == lca_base:
+                        out_pt = dict(src_base if dst_base == lca_base else dst_base)
+                        for ck in ("col_codecs", "col_codecs_by_uuid"):
+                            lm = lca_d.get(ck) or {}
+                            dm = dict(dst_d.get(ck) or {})
+                            sm = src_d.get(ck) or {}
+                            if not isinstance(lm, dict) or not isinstance(dm, dict) or not isinstance(sm, dict):
+                                raise MergeConflictError("Both branches modified schema.pytree_spec_json incompatibly")
+                            for key in set(lm) | set(dm) | set(sm):
+                                lv = lm.get(key)
+                                dv = dm.get(key)
+                                sv = sm.get(key)
+                                if sv != lv:
+                                    if dv == lv:
+                                        if sv is None:
+                                            dm.pop(key, None)
+                                        else:
+                                            dm[key] = sv
+                                    elif dv != sv:
+                                        raise MergeConflictError(f"Conflicting pytree_spec_json {ck} entry for {key!r}")
+                            if dm:
+                                out_pt[ck] = dm
+                        merged_pt_str = json.dumps(out_pt, separators=(",", ":"), sort_keys=True) if out_pt else "{}"
+            except MergeConflictError:
+                raise
+            except Exception:
+                merged_pt_str = None
+            if merged_pt_str is None:
+                raise MergeConflictError("Both branches modified schema.pytree_spec_json incompatibly")
+            merged["schema"]["pytree_spec_json"] = merged_pt_str
 
     lca_gl_raw = lca["schema"].get("group_layouts_json", "{}") or "{}"
     dst_gl_raw = merged["schema"].get("group_layouts_json", "{}") or "{}"

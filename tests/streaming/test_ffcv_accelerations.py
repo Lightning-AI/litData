@@ -2224,3 +2224,119 @@ def test_cuda_zero_workers_ckpt_sparse_record_stream_and_process_multi_epoch(tmp
         finally:
             if persistent and proc_loader._iterator is not None:
                 proc_loader._iterator._shutdown_workers()
+
+
+def test_nested_loads_depth_bool_and_exif_fill_bytes_and_batch_sample_count() -> None:
+    """Regression coverage for nested payload bounds, JPEG EXIF 0xFF fill bytes, and batch sample counting."""
+    import struct
+
+    from litdata.streaming.dataloader import _infer_batch_sample_count
+    from litdata.streaming.serializers import (
+        _NEST_BOOL,
+        _NEST_BOOLS,
+        _NEST_DICT,
+        _jpeg_has_exif_app1,
+        _nested_loads,
+        _nested_loads_at,
+    )
+
+    # Invalid bool byte > 1 in _NEST_BOOL and _NEST_BOOLS must raise ValueError.
+    with pytest.raises(ValueError, match="bool"):
+        _nested_loads_at(bytes([_NEST_BOOL, 2]), 0, 0)
+    with pytest.raises(ValueError, match="bool"):
+        _nested_loads_at(bytes([_NEST_BOOLS]) + struct.pack("<I", 1) + bytes([2]), 0, 0)
+
+    # Excessive nesting depth (> 128) must raise ValueError rather than RecursionError.
+    deep = bytearray()
+    for _ in range(135):
+        deep.append(_NEST_DICT)
+        deep.extend(struct.pack("<II", 1, 1))
+        deep.extend(b"k")
+    deep.append(0x0B)  # _NEST_NONE
+    with pytest.raises(ValueError, match="depth|JSON"):
+        _nested_loads(bytes(deep))
+
+    # Unknown tag inside nested container (depth > 0) must raise ValueError.
+    bad_nested = bytes([_NEST_DICT]) + struct.pack("<II", 1, 1) + b"k" + bytes([0xFE])
+    with pytest.raises(ValueError, match="Unknown nested payload tag"):
+        _nested_loads_at(bad_nested, 0, 0)
+
+    # JPEG EXIF APP1 scanner must skip 0xFF fill bytes per ITU-T T.81 B.1.1.2.
+    exif_payload = b"Exif\x00\x00MM"
+    app1_len = struct.pack(">H", len(exif_payload) + 2)
+    jpeg_with_fill = b"\xff\xd8\xff\xff\xff\xe1" + app1_len + exif_payload + b"\xff\xda"
+    assert _jpeg_has_exif_app1(jpeg_with_fill) is True
+
+    # _infer_batch_sample_count must handle partial tail batches, 0-D tensors, and dict/list batches.
+    assert _infer_batch_sample_count({"x": torch.zeros(3, 4)}, 8) == 3
+    assert _infer_batch_sample_count(torch.tensor(42), 8) == 1
+    assert _infer_batch_sample_count({"scalar": torch.tensor(42)}, 8) == 8
+    assert _infer_batch_sample_count({"nested": {"x": torch.zeros(3, 4)}}, 8) == 3
+    assert _infer_batch_sample_count([["a", "b", "c"], torch.zeros(3)], 8) == 3
+    assert _infer_batch_sample_count([torch.zeros(5, 2), torch.zeros(5)], 8) == 5
+    assert _infer_batch_sample_count((torch.zeros(0, 2),), 8) == 0
+
+
+def test_jpeg_pixel_limit_not_bypassed_multi_app1_exif_and_extreme_crop_ratio() -> None:
+    """Pixel-limit errors must not bypass into torchvision; multi-APP1 EXIF & extreme ratios are safe."""
+    import struct
+
+    from litdata.streaming.decoders import (
+        _compute_crop_box_py,
+        _ImagePixelLimitError,
+        _jpeg_exif_orientation,
+    )
+    from litdata.streaming.serializers import _decode_image_tensor, _jpeg_has_exif_app1, _try_default_jpeg_decode
+
+    # Empty buffer to _decode_image_tensor must raise ValueError, not IndexError.
+    with pytest.raises(ValueError, match="[Ee]mpty"):
+        _decode_image_tensor(b"")
+
+    # EOI before any EXIF must return False cleanly.
+    assert _jpeg_has_exif_app1(b"\xff\xd8\xff\xd9") is False
+
+    # Multi-APP1 EXIF: first APP1 Exif has no orientation tag, second APP1 Exif has orientation=6 (BYTE type).
+    def _make_exif_app1(tag_entries: bytes) -> bytes:
+        tiff = (
+            b"MM"
+            + struct.pack(">HI", 42, 8)
+            + struct.pack(">H", len(tag_entries) // 12)
+            + tag_entries
+            + b"\x00\x00\x00\x00"
+        )
+        payload = b"Exif\x00\x00" + tiff
+        return b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
+
+    app1_no_orient = _make_exif_app1(struct.pack(">HHII", 0x0100, 4, 1, 64))
+    app1_byte_orient6 = _make_exif_app1(struct.pack(">HHI", 0x0112, 1, 1) + bytes([6, 0, 0, 0]))
+    jpeg_multi_app1 = b"\xff\xd8" + app1_no_orient + app1_byte_orient6 + b"\xff\xda"
+    assert _jpeg_exif_orientation(jpeg_multi_app1) == 6
+
+    # Extreme aspect ratio in _compute_crop_box_py must not raise OverflowError.
+    cx, cy, cw, ch = _compute_crop_box_py(64, 64, "rrc", (0.5, 1.0), (1e-300, 1e300), 0.875, None, 12345)
+    assert 0 <= cx < 64
+    assert 0 <= cy < 64
+    assert 1 <= cw <= 64
+    assert 1 <= ch <= 64
+
+    # Decompression bomb (real JPEG with SOF0 patched to 10000 x 10000 = 100M > 90M pixel limit)
+    # must raise _ImagePixelLimitError directly out of _try_default_jpeg_decode rather than falling
+    # back to unguarded torchvision.
+    import io
+
+    from PIL import Image as PILImage
+
+    from litdata.streaming.decoders import _get_default_jpeg_decoder
+
+    buf = io.BytesIO()
+    PILImage.new("RGB", (8, 8)).save(buf, format="JPEG")
+    bomb_raw = bytearray(buf.getvalue())
+    sof0_idx = bomb_raw.index(b"\xff\xc0")
+    bomb_raw[sof0_idx + 5 : sof0_idx + 9] = struct.pack(">HH", 10000, 10000)
+    bomb_jpeg = bytes(bomb_raw)
+    if _get_default_jpeg_decoder().is_native_available:
+        with pytest.raises(_ImagePixelLimitError):
+            _try_default_jpeg_decode(bomb_jpeg)
+    else:
+        with pytest.raises(_ImagePixelLimitError):
+            _get_default_jpeg_decoder()(bomb_jpeg)

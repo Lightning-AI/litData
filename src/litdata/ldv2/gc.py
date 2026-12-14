@@ -33,6 +33,7 @@ LDV2_SCOPED_PREFIXES = (
     "sidecars/",
     "sidecar_pages/",
     "selections/",
+    "deletions/",
 )
 
 
@@ -150,17 +151,32 @@ def _evaluate_reader_leases(
     """Returns `(pinned_snapshot_ids, expired_reader_lease_paths)`."""
     pinned: set[str] = set()
     expired: list[str] = []
-    for ent in reader_entries:
+    valid_entries = [ent for ent in reader_entries if len(ent["path"].split("/")) >= 4]
+    if not valid_entries:
+        return pinned, expired
+
+    # Batch reader lease GETs via `get_many` on remote stores when >1 lease exists.
+    prefetched: dict[str, bytes] = {}
+    if len(valid_entries) > 1 and hasattr(store, "get_many") and not store.is_local():
+        try:
+            paths_batch = [e["path"] for e in valid_entries]
+            prefetched = dict(zip(paths_batch, store.get_many(paths_batch, 32)))
+        except Exception:
+            prefetched = {}
+
+    for ent in valid_entries:
         path = ent["path"]
         parts = path.split("/")
         # Expected: leases/readers/<snapshot_id>/<job_id>.json
-        if len(parts) < 4:
-            continue
         snap_id = parts[2]
         ttl_ms = DEFAULT_READER_TTL_MS
         get_mtime_ms = 0
         try:
-            raw, meta_json = store.get(path)
+            if path in prefetched:
+                raw = prefetched[path]
+                meta_json = ""
+            else:
+                raw, meta_json = store.get(path)
             doc = json.loads(raw.decode("utf-8"))
             if "ttl_secs" in doc:
                 ttl_ms = int(float(doc["ttl_secs"]) * 1000)
@@ -383,6 +399,15 @@ def _compute_live_snapshots_and_keys(
                     continue
                 live_keys.add(f"selections/{vname}/{h_hex}.lds")
 
+        # Deletion vector pages (LDSV tombstones)
+        dv = snap.get("deletion_vector")
+        if dv:
+            for h_bytes in dv.get("del_page_hashes", []):
+                h_hex = bytes(h_bytes).hex()
+                if h_hex == _ZERO_HASH_HEX:
+                    continue
+                live_keys.add(f"deletions/{h_hex}.ldsv")
+
     return (
         live_snapshots,
         live_keys,
@@ -488,7 +513,7 @@ def run_gc(
                     if p.startswith("snapshots/") and p.endswith(".ldm"):
                         report.candidate_snapshots.append(p[len("snapshots/") : -len(".ldm")])
                         report.deleted_snapshots.append(p)
-                    elif p.startswith(("pages/", "sidecar_pages/", "selections/")):
+                    elif p.startswith(("pages/", "sidecar_pages/", "selections/", "deletions/")):
                         report.deleted_pages.append(p)
                     else:
                         report.deleted_chunks.append(p)
@@ -619,7 +644,7 @@ def run_gc(
                 continue
             if path.startswith("snapshots/"):
                 snaps_to_del.append((path, sz_1))
-            elif path.startswith(("pages/", "sidecar_pages/", "selections/")):
+            elif path.startswith(("pages/", "sidecar_pages/", "selections/", "deletions/")):
                 pages_to_del.append((path, sz_1))
             else:
                 chunks_to_del.append((path, sz_1))

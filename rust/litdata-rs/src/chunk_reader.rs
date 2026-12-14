@@ -18,6 +18,7 @@
 //! - GIL-free parallel PyTree item deserialization across all 9 built-in serializers
 //!   plus raw-bytes pass-through for custom fields
 
+#[cfg(not(windows))]
 use memmap2::Mmap;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -116,7 +117,17 @@ fn metadata_to_identity(meta: &std::fs::Metadata) -> FileIdentity {
         use std::os::unix::fs::MetadataExt;
         (meta.ctime(), meta.ctime_nsec(), meta.dev(), meta.ino())
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let (ctime_sec, ctime_nsec, dev, ino) = {
+        use std::os::windows::fs::MetadataExt;
+        (
+            meta.creation_time() as i64,
+            meta.last_write_time() as i64,
+            0u64,
+            0u64,
+        )
+    };
+    #[cfg(not(any(unix, windows)))]
     let (ctime_sec, ctime_nsec, dev, ino) = (0i64, 0i64, 0u64, 0u64);
     FileIdentity {
         len: meta.len(),
@@ -170,7 +181,10 @@ pub enum ChunkHeader {
 
 pub struct CachedChunk {
     identity: FileIdentity,
+    #[cfg(not(windows))]
     mmap: Mmap,
+    #[cfg(windows)]
+    data: Vec<u8>,
     header: RwLock<Option<Arc<ChunkHeader>>>,
     last_stat_ms: AtomicU64,
 }
@@ -178,7 +192,14 @@ pub struct CachedChunk {
 impl CachedChunk {
     #[inline]
     pub fn bytes(&self) -> &[u8] {
-        &self.mmap
+        #[cfg(not(windows))]
+        {
+            &self.mmap
+        }
+        #[cfg(windows)]
+        {
+            &self.data
+        }
     }
 
     pub fn ensure_header(&self) -> Result<Arc<ChunkHeader>, ChunkError> {
@@ -188,7 +209,7 @@ impl CachedChunk {
                 return Ok(Arc::clone(h));
             }
         }
-        let parsed = Arc::new(parse_chunk_header(&self.mmap)?);
+        let parsed = Arc::new(parse_chunk_header(self.bytes())?);
         let mut wr = self.header.write().unwrap_or_else(|p| p.into_inner());
         *wr = Some(Arc::clone(&parsed));
         Ok(parsed)
@@ -699,31 +720,61 @@ impl ChunkCache {
         if identity.len == 0 {
             return Err(ChunkError::Corrupt(format!("chunk file {path} is empty")));
         }
-        // SAFETY: Read-only mapping of an immutable chunk file; validated against fstat identity.
-        let mmap =
-            unsafe { Mmap::map(&file).map_err(|e| ChunkError::Io(format!("mmap {path}: {e}")))? };
-        if (mmap.len() as u64) != identity.len {
-            return Err(ChunkError::Io(format!(
-                "chunk file {path} size changed during mmap ({} != {})",
-                mmap.len(),
-                identity.len
-            )));
-        }
-        #[cfg(unix)]
-        unsafe {
-            let _ = libc::madvise(
-                mmap.as_ptr() as *mut libc::c_void,
-                mmap.len(),
-                libc::MADV_SEQUENTIAL,
-            );
-        }
+        // On Windows an active file mapping prevents atomic rename/replace or unlinking of the
+        // underlying chunk file (ERROR_ACCESS_DENIED / os error 5). Read into an owned buffer so
+        // the file handle closes immediately while preserving stat-based rewrite invalidation.
+        #[cfg(windows)]
+        let entry = {
+            let mut file = file;
+            let cap = usize::try_from(identity.len)
+                .map_err(|_| ChunkError::Io(format!("chunk file {path} exceeds address space")))?;
+            let mut data = Vec::with_capacity(cap);
+            file.read_to_end(&mut data)
+                .map_err(|e| ChunkError::Io(format!("read {path}: {e}")))?;
+            if (data.len() as u64) != identity.len {
+                return Err(ChunkError::Io(format!(
+                    "chunk file {path} size changed during read ({} != {})",
+                    data.len(),
+                    identity.len
+                )));
+            }
+            Arc::new(CachedChunk {
+                identity,
+                data,
+                header: RwLock::new(None),
+                last_stat_ms: AtomicU64::new(now_ms),
+            })
+        };
 
-        let entry = Arc::new(CachedChunk {
-            identity,
-            mmap,
-            header: RwLock::new(None),
-            last_stat_ms: AtomicU64::new(now_ms),
-        });
+        #[cfg(not(windows))]
+        let entry = {
+            // SAFETY: Read-only mapping of an immutable chunk file; validated against fstat identity.
+            let mmap = unsafe {
+                Mmap::map(&file).map_err(|e| ChunkError::Io(format!("mmap {path}: {e}")))?
+            };
+            if (mmap.len() as u64) != identity.len {
+                return Err(ChunkError::Io(format!(
+                    "chunk file {path} size changed during mmap ({} != {})",
+                    mmap.len(),
+                    identity.len
+                )));
+            }
+            #[cfg(unix)]
+            unsafe {
+                let _ = libc::madvise(
+                    mmap.as_ptr() as *mut libc::c_void,
+                    mmap.len(),
+                    libc::MADV_SEQUENTIAL,
+                );
+            }
+
+            Arc::new(CachedChunk {
+                identity,
+                mmap,
+                header: RwLock::new(None),
+                last_stat_ms: AtomicU64::new(now_ms),
+            })
+        };
 
         let prev_id = {
             let mut wr = self.chunks.write().unwrap_or_else(|p| p.into_inner());
