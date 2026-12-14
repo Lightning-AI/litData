@@ -565,6 +565,8 @@ class Pipeline:
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
         flush_every_k_chunks: int = 8,
         virtual_chunk_size: int | None = None,
+        item_loader: Any | None = None,
+        dataset_kwargs: Mapping[str, Any] | None = None,
         num_workers: int = 1,
         runner: RunnerMode = "inline",
         world_size: int | None = None,
@@ -572,7 +574,7 @@ class Pipeline:
         lane_policy: LaneAssignmentPolicy = "contiguous",
         prefetch_factor: int = 2,
     ) -> Pipeline:
-        """Create a Pipeline from a ``StreamingDataset``, indexable sequence, or iterable."""
+        """Create a Pipeline from a ``StreamingDataset``, LDV2 handle/view, indexable sequence, or iterable."""
         source = DatasetLaneSource(
             dataset,
             name=name,
@@ -582,6 +584,8 @@ class Pipeline:
             chunk_assignment=chunk_assignment,
             flush_every_k_chunks=flush_every_k_chunks,
             virtual_chunk_size=virtual_chunk_size,
+            item_loader=item_loader,
+            dataset_kwargs=dataset_kwargs,
         )
         return cls(
             source,
@@ -620,6 +624,8 @@ class Pipeline:
         shuffle: bool = True,
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
         flush_every_k_chunks: int = 8,
+        item_loader: Any | None = None,
+        dataset_kwargs: Mapping[str, Any] | None = None,
         num_workers: int = 1,
         runner: RunnerMode = "inline",
         world_size: int | None = None,
@@ -645,6 +651,8 @@ class Pipeline:
             shuffle=shuffle,
             chunk_assignment=chunk_assignment,
             flush_every_k_chunks=flush_every_k_chunks,
+            item_loader=item_loader,
+            dataset_kwargs=dataset_kwargs,
         )
         return cls(
             mix,
