@@ -69,7 +69,16 @@ if TYPE_CHECKING:
     from litdata.ldv2.stream import Ldv2StreamingDataset
 
 
-_SNAPSHOT_LOCK_INIT_GUARD = threading.Lock()
+_SNAPSHOT_LOCK_INIT_GUARD = threading.RLock()
+
+
+def _reset_snapshot_init_guard_in_child() -> None:
+    global _SNAPSHOT_LOCK_INIT_GUARD
+    _SNAPSHOT_LOCK_INIT_GUARD = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_snapshot_init_guard_in_child)
 
 
 class Snapshot:
@@ -87,7 +96,7 @@ class Snapshot:
         self._sidecar_layer_by_id_cache: dict[int, dict[str, Any]] = {
             int(layer["layer_id"]): layer for layer in root.get("sidecar_layers", [])
         }
-        self._cache_lock = threading.Lock()
+        self._cache_lock = threading.RLock()
         self._cache_pid = os.getpid()
         self._base_page_cache: dict[int, list[dict[str, Any]]] = {}
         self._base_page_row_offsets_cache: dict[int, list[int]] = {}
@@ -115,7 +124,7 @@ class Snapshot:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
-        self._cache_lock = threading.Lock()
+        self._cache_lock = threading.RLock()
         self._cache_pid = os.getpid()
         if not hasattr(self, "_deletion_native_cache") or self._deletion_native_cache is None:
             self._deletion_native_cache = {}
@@ -125,7 +134,7 @@ class Snapshot:
         if callable(reg):
             reg(self)
 
-    def _lock(self) -> threading.Lock:
+    def _lock(self) -> Any:
         pid = os.getpid()
         lock = getattr(self, "_cache_lock", None)
         if getattr(self, "_cache_pid", None) == pid and lock is not None:
@@ -133,7 +142,7 @@ class Snapshot:
         with _SNAPSHOT_LOCK_INIT_GUARD:
             lock = getattr(self, "_cache_lock", None)
             if getattr(self, "_cache_pid", None) != pid or lock is None:
-                lock = threading.Lock()
+                lock = threading.RLock()
                 # Drop inherited mmap readers after fork so child workers open fresh mappings.
                 self._local_reader_cache = OrderedDict()
                 self._cache_lock = lock

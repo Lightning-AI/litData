@@ -679,3 +679,47 @@ def test_streaming_v2_drop_last_resume_and_repo_kwargs_validation(tmp_path: Path
     resumed_ids = first["id"].tolist() + [v for b in rest for v in b["id"].tolist()]
     expected_ids = [v for b in batches for v in b["id"].tolist()]
     assert resumed_ids == expected_ids
+
+
+def test_worker_clone_gc_reentrancy_and_snapshot_ownership(tmp_path: Path) -> None:
+    """Worker clones initialize their own lock, do not close shared snapshots, and never deadlock on GC re-entrancy."""
+    import gc
+
+    from litdata.ldv2 import snapshot as snapshot_mod
+    from litdata.ldv2 import stream as stream_mod
+
+    repo = DatasetRepo(str(tmp_path / "clone_gc"))
+    repo.optimize([{"id": i, "v": i * 2} for i in range(12)], chunk_size=4)
+
+    ds = repo.snapshot().stream(shuffle=False)
+    meta = ds._ensure_chunk_index()
+    snap = meta["snap"]
+    _ = snap.take([0])
+    assert len(snap._local_reader_cache) > 0
+
+    clone = ds.clone_for_worker()
+    assert clone._reader_lru_lock is not None
+    assert clone._reader_lru_lock is not ds._reader_lru_lock
+    assert clone._owns_snapshot is False
+
+    # Closing a worker clone must NOT wipe the parent's shared Snapshot reader cache.
+    clone.close()
+    assert len(snap._local_reader_cache) > 0
+
+    # Finalizing cyclic clones while the same thread holds init/cache locks must never self-deadlock
+    # (guards against Python 3.13 incremental GC triggering __del__ mid-lock).
+    clones = [ds.clone_for_worker() for _ in range(4)]
+    for c in clones:
+        c._cycle_ref = c  # type: ignore[attr-defined]
+    del clones
+    with (
+        stream_mod._STREAM_LOCK_INIT_GUARD,
+        snapshot_mod._SNAPSHOT_LOCK_INIT_GUARD,
+        snap._lock(),
+        ds._lru_lock(),
+    ):
+        gc.collect()
+
+    # Closing the owning dataset releases the shared Snapshot reader cache cleanly.
+    ds.close()
+    assert snap._local_reader_cache == {}

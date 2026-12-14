@@ -103,7 +103,7 @@ class ReaderLease:
         self._background_heartbeat = background_heartbeat
         self.path = f"leases/readers/{snapshot_id}/{self.job_id}.json"
         self._owner_pid = os.getpid()
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self._last_ack_mono = 0.0
         self._etag: str | None = None
         self._version: str | None = None
@@ -290,7 +290,7 @@ class WriterLease:
         self.born_path = f"leases/writers/{self.tx_id}.born"
         self.hb_path = f"leases/writers/{self.tx_id}.hb"
         self._owner_pid = os.getpid()
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self._last_hb_ack_mono = 0.0
         self._hb_etag: str | None = None
         self._hb_version: str | None = None

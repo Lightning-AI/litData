@@ -49,8 +49,17 @@ from litdata.ldv2.types import (
 if TYPE_CHECKING:
     from litdata.ldv2.repo import DatasetRepo
 
-_STREAM_LOCK_INIT_GUARD = threading.Lock()
+_STREAM_LOCK_INIT_GUARD = threading.RLock()
 _BUILD_DATASET_CLS_LOCK = threading.Lock()
+
+
+def _reset_stream_init_guard_in_child() -> None:
+    global _STREAM_LOCK_INIT_GUARD
+    _STREAM_LOCK_INIT_GUARD = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_stream_init_guard_in_child)
 
 
 class _Ldv2StreamingDatasetBase:
@@ -101,8 +110,9 @@ class _Ldv2StreamingDatasetBase:
 
         self._reader_lease: ReaderLease | None = None
         self._owner_pid = os.getpid()
-        self._reader_lru_lock = threading.Lock()
+        self._reader_lru_lock = threading.RLock()
         self._reader_lru_pid = os.getpid()
+        self._owns_snapshot = True
         self._chunk_index_cache: tuple[str, str | None, dict[str, Any]] | None = None
         self._row_reader_lru: OrderedDict[int, Any] = OrderedDict()
         self._row_decoded_lru: OrderedDict[int, dict[str, Any]] = OrderedDict()
@@ -112,7 +122,7 @@ class _Ldv2StreamingDatasetBase:
         self._phys_matches_cache: dict[tuple[int, tuple[str, ...]], bool] = {}
         self._maybe_acquire_reader_lease()
 
-    def _lru_lock(self) -> threading.Lock:
+    def _lru_lock(self) -> Any:
         pid = os.getpid()
         lock = getattr(self, "_reader_lru_lock", None)
         if getattr(self, "_reader_lru_pid", None) == pid and lock is not None:
@@ -120,7 +130,7 @@ class _Ldv2StreamingDatasetBase:
         with _STREAM_LOCK_INIT_GUARD:
             lock = getattr(self, "_reader_lru_lock", None)
             if getattr(self, "_reader_lru_pid", None) != pid or lock is None:
-                lock = threading.Lock()
+                lock = threading.RLock()
                 # Drop inherited mmap readers after fork so child workers open fresh mappings.
                 self._row_reader_lru = OrderedDict()
                 self._row_decoded_lru = OrderedDict()
@@ -232,25 +242,43 @@ class _Ldv2StreamingDatasetBase:
     def set_epoch(self, epoch: int) -> None:
         self._epoch = int(epoch)
 
-    def close_readers(self) -> None:
-        with self._lru_lock():
-            self._row_reader_lru.clear()
-            self._row_decoded_lru.clear()
-            if hasattr(self, "_flat_tokens_lru"):
-                self._flat_tokens_lru.clear()
-            self._sidecar_page_cache.clear()
-            if hasattr(self, "_phys_matches_cache"):
-                self._phys_matches_cache.clear()
-        cached = getattr(self, "_chunk_index_cache", None)
-        if cached is not None:
-            snap = cached[2].get("snap") if isinstance(cached[2], dict) else None
-            if snap is not None and hasattr(snap, "close"):
-                snap.close()
+    def close_readers(self, *, _from_del: bool = False) -> None:
+        pid = os.getpid()
+        lock = getattr(self, "_reader_lru_lock", None)
+        if _from_del and (lock is None or getattr(self, "_reader_lru_pid", None) != pid):
+            # Finalizing an unreachable (or partially initialized / post-fork) instance:
+            # clear caches directly without acquiring `_STREAM_LOCK_INIT_GUARD` or allocating during GC.
+            for attr in (
+                "_row_reader_lru",
+                "_row_decoded_lru",
+                "_flat_tokens_lru",
+                "_sidecar_page_cache",
+                "_phys_matches_cache",
+            ):
+                d = getattr(self, attr, None)
+                if d is not None:
+                    d.clear()
+        else:
+            with self._lru_lock():
+                self._row_reader_lru.clear()
+                self._row_decoded_lru.clear()
+                if hasattr(self, "_flat_tokens_lru"):
+                    self._flat_tokens_lru.clear()
+                self._sidecar_page_cache.clear()
+                if hasattr(self, "_phys_matches_cache"):
+                    self._phys_matches_cache.clear()
+        if getattr(self, "_owns_snapshot", True):
+            cached = getattr(self, "_chunk_index_cache", None)
+            if cached is not None:
+                snap = cached[2].get("snap") if isinstance(cached[2], dict) else None
+                if snap is not None and hasattr(snap, "close"):
+                    snap.close()
 
-    def close(self) -> None:
-        self.close_readers()
-        if self._reader_lease is not None and os.getpid() == self._owner_pid:
-            self._reader_lease.release()
+    def close(self, *, _from_del: bool = False) -> None:
+        self.close_readers(_from_del=_from_del)
+        lease = getattr(self, "_reader_lease", None)
+        if lease is not None and os.getpid() == getattr(self, "_owner_pid", None):
+            lease.release()
             self._reader_lease = None
 
     def __enter__(self) -> _Ldv2StreamingDatasetBase:
@@ -261,7 +289,7 @@ class _Ldv2StreamingDatasetBase:
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
-            self.close()
+            self.close(_from_del=True)
 
     def __getstate__(self) -> dict[str, Any]:
         # PyTorch DataLoader spawn/fork pickling: workers NEVER own reader leases or open mmaps!
@@ -281,8 +309,10 @@ class _Ldv2StreamingDatasetBase:
         self.__dict__.update(state)
         self._reader_lease = None
         self._owner_pid = os.getpid()
-        self._reader_lru_lock = threading.Lock()
+        self._reader_lru_lock = threading.RLock()
         self._reader_lru_pid = os.getpid()
+        if not hasattr(self, "_owns_snapshot"):
+            self._owns_snapshot = True
         if not hasattr(self, "_chunk_index_cache"):
             self._chunk_index_cache = None
         if not hasattr(self, "_row_reader_lru"):
@@ -325,6 +355,9 @@ class _Ldv2StreamingDatasetBase:
         clone._snapshot_id = self._snapshot_id
         clone._reader_lease = None
         clone._owner_pid = os.getpid()
+        clone._reader_lru_lock = threading.RLock()
+        clone._reader_lru_pid = clone._owner_pid
+        clone._owns_snapshot = False
         clone._chunk_index_cache = self._chunk_index_cache
         clone._row_reader_lru = OrderedDict()
         clone._row_decoded_lru = OrderedDict()
@@ -596,6 +629,7 @@ class _Ldv2StreamingDatasetBase:
             "total_rows": cursor,
         }
         self._chunk_index_cache = (self._snapshot_id, self._view, meta)
+        self._owns_snapshot = True
         return meta
 
     def get_chunk_intervals(self) -> list[list[int]]:

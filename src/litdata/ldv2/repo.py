@@ -143,10 +143,10 @@ class DatasetRepo:
         # Single atomic tuple `(store, refresh_at, hard_expiry)` eliminates torn lock-free reads.
         self._store_state: tuple[Any, float | None, float | None] = (None, None, None)
         self._store_pid: int | None = os.getpid()
-        self._store_lock: threading.Lock = threading.Lock()
+        self._store_lock: Any = threading.RLock()
         self._cas_verified = False
         self._live_snapshots: weakref.WeakSet[Snapshot] = weakref.WeakSet()
-        self._live_snapshots_lock: threading.Lock = threading.Lock()
+        self._live_snapshots_lock: Any = threading.RLock()
 
     @classmethod
     def create(
@@ -365,9 +365,9 @@ class DatasetRepo:
         self.__dict__.update(state)
         self._store_state = (None, None, None)
         self._store_pid = os.getpid()
-        self._store_lock = threading.Lock()
+        self._store_lock = threading.RLock()
         self._live_snapshots = weakref.WeakSet()
-        self._live_snapshots_lock = threading.Lock()
+        self._live_snapshots_lock = threading.RLock()
 
     def _register_snapshot(self, snap: Snapshot) -> None:
         lock = getattr(self, "_live_snapshots_lock", None)
@@ -393,7 +393,7 @@ class DatasetRepo:
         pid = os.getpid()
         if self._store_pid != pid or self._store_lock is None:
             # Post-fork child starts single-threaded; allocate a fresh lock to avoid inheriting a locked parent mutex.
-            self._store_lock = threading.Lock()
+            self._store_lock = threading.RLock()
             self._store_state = (None, None, None)
             self._store_pid = pid
 
