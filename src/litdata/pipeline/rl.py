@@ -502,6 +502,9 @@ class ReplayBuffer:
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Restore buffer contents from a checkpoint dict produced by :meth:`state_dict`."""
         with self._lock:
+            raw_kf = state.get("key_field")
+            if raw_kf is not None:
+                self._key_field = str(raw_kf)
             raw_items = [(decode_checkpoint_value(it), float(p)) for it, p in state.get("items", [])]
             if self._prioritized:
                 self._tree = []

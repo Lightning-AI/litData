@@ -2915,6 +2915,14 @@ class Snapshot:
             **dataloader_kwargs,
         )
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Snapshot):
+            return NotImplemented
+        return self.id == other.id and self.seq == other.seq and self._repo.uri == other._repo.uri
+
+    def __hash__(self) -> int:
+        return hash((self._repo.uri, self.id, self.seq))
+
     def __repr__(self) -> str:
         return f"Snapshot(id={self.id!r}, seq={self.seq}, rows={self.total_rows}, chunks={self.total_chunks})"
 
@@ -3235,6 +3243,61 @@ class DatasetView:
 
     def __len__(self) -> int:
         return self.total_rows
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        return self.iter_rows()
+
+    def __getitem__(self, key: Any) -> Any:
+        """Data-first indexing for view rows, slices, and projected columns.
+
+        - ``view[0]`` / ``view[-1]`` -> single row ``dict``
+        - ``view[10:20]`` -> ``list[dict]`` of rows
+        - ``view[[0, 5, 9]]`` -> ``list[dict]`` of rows
+        - ``view["col"]`` -> ``list`` of all values in column ``"col"``
+        - ``view[["col1", "col2"]]`` -> columnar ``dict[str, list]`` projection
+        """
+        snap = self.snapshot()
+        proj_cols = self._resolve_columns(None)
+        if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
+            return snap.take(int(key), columns=proj_cols, view=self.name)
+        if isinstance(key, slice):
+            start, stop, step = key.indices(snap.view_rows(self.name))
+            return snap.take(range(start, stop, step), columns=proj_cols, view=self.name, orient="rows")
+        available = list(self._columns) if self._columns is not None else snap.columns
+        if isinstance(key, str):
+            if key not in available:
+                raise KeyError(f"Column {key!r} not found in view {self.name!r} (available: {available})")
+            out: list[Any] = []
+            for batch in snap.iter_batches(columns=[key], view=self.name):
+                vals = batch[key]
+                if isinstance(vals, np.ndarray):
+                    out.extend(v.item() if isinstance(v, np.generic) else v for v in vals)
+                else:
+                    out.extend(vals)
+            return out
+        if isinstance(key, (list, tuple, np.ndarray)):
+            items = list(key)
+            if not items:
+                return []
+            if all(isinstance(x, str) for x in items):
+                cols = list(dict.fromkeys(items))
+                missing = [c for c in cols if c not in available]
+                if missing:
+                    raise KeyError(f"Columns {missing!r} not found in view {self.name!r}")
+                proj: dict[str, list[Any]] = {c: [] for c in cols}
+                for batch in snap.iter_batches(columns=cols, view=self.name):
+                    for c in cols:
+                        vals = batch[c]
+                        if isinstance(vals, np.ndarray):
+                            proj[c].extend(v.item() if isinstance(v, np.generic) else v for v in vals)
+                        else:
+                            proj[c].extend(vals)
+                return proj
+            if all(isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in items):
+                return snap.take([int(x) for x in items], columns=proj_cols, view=self.name, orient="rows")
+        raise TypeError(
+            f"Unsupported index key type {type(key).__name__!r}; expected int, slice, str, list[int], or list[str]"
+        )
 
     def take(
         self,

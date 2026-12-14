@@ -394,6 +394,8 @@ def test_create_view_exist_ok_and_empty_repo_auto_refresh(tmp_path: Path) -> Non
     commits_before = len(repo.log("rollouts"))
     snap_v1_again = branch.create_view("high_quality", where=col("reward") >= 0.8, exist_ok=True)
     assert snap_v1_again.id == snap_v1.id
+    assert snap_v1_again == snap_v1
+    assert hash(snap_v1_again) == hash(snap_v1)
     assert len(repo.log("rollouts")) == commits_before
 
     # Repo-level wrapper also forwards exist_ok=True cleanly
@@ -434,6 +436,34 @@ def test_create_view_exist_ok_and_empty_repo_auto_refresh(tmp_path: Path) -> Non
     hq_view_2 = branch.view("high_quality")
     assert len(hq_view_2) == 3
     assert sorted(r["trajectory_id"] for r in hq_view_2.iter_rows()) == ["t0", "t1", "t2"]
+
+    # BranchView and SnapshotView support __iter__ and __getitem__ (int, neg int, slice, list[int], col, list[str])
+    for v_handle in (hq_view_2, branch.snapshot().view("high_quality")):
+        rows_iter = list(v_handle)
+        assert len(rows_iter) == 3
+        assert v_handle[0] == rows_iter[0]
+        assert v_handle[-1] == rows_iter[-1]
+        assert v_handle[0:2] == rows_iter[0:2]
+        assert v_handle[[2, 0]] == [rows_iter[2], rows_iter[0]]
+        assert v_handle["trajectory_id"] == [r["trajectory_id"] for r in rows_iter]
+        assert v_handle[["trajectory_id", "reward"]] == {
+            "trajectory_id": [r["trajectory_id"] for r in rows_iter],
+            "reward": [r["reward"] for r in rows_iter],
+        }
+        proj_view = v_handle.select(["trajectory_id"])
+        assert list(proj_view[0].keys()) == ["trajectory_id"]
+        with pytest.raises(KeyError, match="reward"):
+            _ = proj_view["reward"]
+
+    # Snapshot value equality and hashing work across distinct Snapshot instances and commits
+    snap_a = branch.snapshot()
+    snap_b = branch.snapshot()
+    assert snap_a is not snap_b
+    assert snap_a == snap_b
+    assert hash(snap_a) == hash(snap_b)
+    assert snap_a != snap_v1
+    assert snap_a != "not-a-snapshot"
+    assert len({snap_a, snap_b, snap_v1}) == 2
 
     # 5. Non-empty repo STILL rejects unknown columns on create_view so typos fail fast
     with pytest.raises(KeyError, match="nonexistent_col"):

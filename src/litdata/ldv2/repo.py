@@ -156,7 +156,7 @@ class DatasetRepo:
         self._store_pid: int | None = os.getpid()
         self._store_lock: Any = threading.RLock()
         self._cas_verified = False
-        self._live_snapshots: weakref.WeakSet[Snapshot] = weakref.WeakSet()
+        self._live_snapshots: weakref.WeakValueDictionary[int, Snapshot] = weakref.WeakValueDictionary()
         self._live_snapshots_lock: Any = threading.RLock()
 
     @classmethod
@@ -497,7 +497,7 @@ class DatasetRepo:
         self._store_state = (None, None, None)
         self._store_pid = os.getpid()
         self._store_lock = threading.RLock()
-        self._live_snapshots = weakref.WeakSet()
+        self._live_snapshots = weakref.WeakValueDictionary()
         self._live_snapshots_lock = threading.RLock()
 
     def _ensure_fork_safe_locks(self) -> None:
@@ -520,7 +520,7 @@ class DatasetRepo:
                 # parent-held mutex and synchronize concurrent post-fork threads via `_REPO_LOCK_INIT_GUARD`.
                 self._store_lock = threading.RLock()
                 self._store_state = (None, None, None)
-                self._live_snapshots = weakref.WeakSet()
+                self._live_snapshots = weakref.WeakValueDictionary()
                 self._live_snapshots_lock = threading.RLock()
                 self._store_pid = pid
 
@@ -529,7 +529,7 @@ class DatasetRepo:
         lock = self._live_snapshots_lock
         live = self._live_snapshots
         with lock:
-            live.add(snap)
+            live[id(snap)] = snap
 
     def close_open_readers(self) -> None:
         """Close cached local chunk readers held by live snapshots opened from this repo."""
@@ -537,7 +537,7 @@ class DatasetRepo:
         lock = self._live_snapshots_lock
         live = self._live_snapshots
         with lock:
-            snaps = list(live)
+            snaps = list(live.values())
         for snap in snaps:
             with contextlib.suppress(Exception):
                 snap.close()

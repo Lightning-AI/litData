@@ -1566,3 +1566,113 @@ def test_replay_buffer_key_field_deduplication_and_merge() -> None:
         "p2": (0, 1.0),
         "p3": (1, 5.0),
     }
+
+    # 4. load_state_dict() restores key_field even if the resumed buffer omitted key_field in __init__
+    rb_resumed = ReplayBuffer(capacity=3, prioritized=True)
+    assert rb_resumed.key_field is None
+    rb_resumed.load_state_dict(rb.state_dict())
+    assert rb_resumed.key_field == "prompt_id"
+    rb_resumed.push({"prompt_id": "p_frontier", "step": 100}, priority=12.0)
+    assert len(rb_resumed) == 3
+    assert {it["prompt_id"]: (it["step"], p) for it, p in rb_resumed.state_dict()["items"]}["p_frontier"] == (
+        100,
+        12.0,
+    )
+
+    # Same for uniform (prioritized=False) ReplayBuffer
+    rb_u_resumed = ReplayBuffer(capacity=3, prioritized=False)
+    rb_u_resumed.load_state_dict(rb_u.state_dict())
+    assert rb_u_resumed.key_field == "prompt_id"
+    rb_u_resumed.push({"prompt_id": "a", "v": 99})
+    assert len(rb_u_resumed) == 3
+    assert [(it["prompt_id"], it["v"]) for it, _ in rb_u_resumed.state_dict()["items"]] == [
+        ("c", 1),
+        ("d", 1),
+        ("a", 99),
+    ]
+
+
+def test_checkpoint_encoding_torch_tensors_nan_inf_and_byte_arrays(tmp_path) -> None:
+    """encode_checkpoint_value/decode_checkpoint_value handles torch.Tensor, NaN/Inf, and dtype='S'."""
+    import json
+    import random
+
+    import numpy as np
+    import torch
+
+    from litdata.pipeline.types import decode_checkpoint_value, encode_checkpoint_value
+
+    payload = {
+        "prompt_id": "p0",
+        "prompt_ids": torch.tensor([[10, 20, 30]], dtype=torch.int64),
+        "old_logprobs": torch.tensor([-0.5, float("nan"), float("inf"), float("-inf")], dtype=torch.bfloat16),
+        "advantages": torch.tensor([1.25, -0.75], dtype=torch.float32, requires_grad=True),
+        "scalar_t": torch.tensor(3.5, dtype=torch.float16),
+        "empty_t": torch.empty((0, 4), dtype=torch.float32),
+        "mask_t": torch.tensor([True, False], dtype=torch.bool),
+        "nan_arr": np.array([1.0, np.nan, np.inf, -np.inf], dtype=np.float32),
+        "bytes_arr": np.array([b"abc", b"x\x00y"], dtype="S4"),
+    }
+
+    rb = ReplayBuffer(capacity=4, prioritized=True, key_field="prompt_id")
+    rb.push(payload, priority=3.0)
+    sd = rb.state_dict()
+
+    # Must succeed under strict JSON (allow_nan=False) AND torch.load(..., weights_only=True)
+    strict_json_str = json.dumps(sd, allow_nan=False)
+    sd_json = json.loads(strict_json_str)
+
+    pt_path = tmp_path / "tensor_replay.pt"
+    torch.save({"replay_state": sd}, pt_path)
+    sd_pt = torch.load(pt_path, weights_only=True)["replay_state"]
+
+    for restored_sd in (sd_json, sd_pt):
+        rb_out = ReplayBuffer(capacity=4, prioritized=True)
+        rb_out.load_state_dict(restored_sd)
+        assert rb_out.key_field == "prompt_id"
+        ok, item = rb_out.sample(random.Random(0))  # noqa: S311
+        assert ok
+        assert isinstance(item["prompt_ids"], torch.Tensor)
+        assert item["prompt_ids"].dtype == torch.int64
+        assert torch.equal(item["prompt_ids"], payload["prompt_ids"])
+
+        assert isinstance(item["old_logprobs"], torch.Tensor)
+        assert item["old_logprobs"].dtype == torch.bfloat16
+        assert torch.isnan(item["old_logprobs"][1])
+        assert torch.isposinf(item["old_logprobs"][2])
+        assert torch.isneginf(item["old_logprobs"][3])
+        assert float(item["old_logprobs"][0]) == pytest.approx(-0.5)
+
+        assert isinstance(item["advantages"], torch.Tensor)
+        assert item["advantages"].dtype == torch.float32
+        assert torch.allclose(item["advantages"], payload["advantages"].detach())
+
+        assert isinstance(item["scalar_t"], torch.Tensor)
+        assert item["scalar_t"].shape == ()
+        assert item["scalar_t"].dtype == torch.float16
+        assert float(item["scalar_t"]) == pytest.approx(3.5)
+
+        assert isinstance(item["empty_t"], torch.Tensor)
+        assert item["empty_t"].shape == (0, 4)
+        assert item["empty_t"].dtype == torch.float32
+
+        assert isinstance(item["mask_t"], torch.Tensor)
+        assert item["mask_t"].dtype == torch.bool
+        assert torch.equal(item["mask_t"], payload["mask_t"])
+
+        assert isinstance(item["nan_arr"], np.ndarray)
+        assert item["nan_arr"].dtype == np.float32
+        assert np.isnan(item["nan_arr"][1])
+        assert np.isposinf(item["nan_arr"][2])
+        assert np.isneginf(item["nan_arr"][3])
+        assert item["nan_arr"][0] == pytest.approx(1.0)
+
+        assert isinstance(item["bytes_arr"], np.ndarray)
+        assert item["bytes_arr"].dtype == np.dtype("S4")
+        assert item["bytes_arr"].tolist() == [b"abc", b"x\x00y"]
+
+    # Idempotency check & invalid dtype guard
+    enc1 = encode_checkpoint_value(payload)
+    assert encode_checkpoint_value(enc1) == enc1
+    with pytest.raises(ValueError, match="Unsupported checkpoint torch dtype"):
+        decode_checkpoint_value({"__litdata_torch_tensor__": True, "dtype": "load", "shape": [1], "data": [1]})
