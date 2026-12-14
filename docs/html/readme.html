@@ -1,0 +1,1149 @@
+
+
+
+<!DOCTYPE html>
+<!--[if IE 8]><html class="no-js lt-ie9" lang="en" > <![endif]-->
+<!--[if gt IE 8]><!--> <html class="no-js" lang="en" > <!--<![endif]-->
+<head>
+  <!-- Google Tag Manager -->
+  <script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+  new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+  j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+  'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+  })(window,document,'script','dataLayer','GTM-PQBQ3CV');
+  </script>
+  <!-- End Google Tag Manager -->
+
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="google-site-verification" content="okUst94cAlWSsUsGZTB4xSS4UKTtRV8Nu5XZ9pdd3Aw" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  
+  <title>Install &mdash; litdata 0.2.79 documentation</title>
+  
+
+  
+  
+  
+  
+    <link rel="canonical" href="https://github.com/Lightning-AI/litdata/readme.html"/>
+  
+
+  
+
+  
+  
+    
+
+  
+
+  <link rel="stylesheet" href="_static/pytorch" type="text/css" />
+  <!-- <link rel="stylesheet" href="_static/pygments.css" type="text/css" /> -->
+  <link rel="stylesheet" href="_static/pygments.css" type="text/css" />
+  <link rel="stylesheet" href="_static/css/theme.css" type="text/css" />
+  <link rel="stylesheet" href="_static/sphinx_paramlinks.css" type="text/css" />
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="prev" title="lit-data" href="index.html" />
+  <!-- Google Analytics -->
+  
+  <!-- End Google Analytics -->
+  
+
+  
+  <script src="_static/js/modernizr.min.js"></script>
+
+  <!-- Preload the theme fonts -->
+
+<link rel="preload" href="_static/fonts/FreightSans/freight-sans-book.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="_static/fonts/FreightSans/freight-sans-medium.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="_static/fonts/IBMPlexMono/IBMPlexMono-Medium.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="_static/fonts/FreightSans/freight-sans-bold.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="_static/fonts/FreightSans/freight-sans-medium-italic.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="_static/fonts/IBMPlexMono/IBMPlexMono-SemiBold.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="_static/fonts/UCity/UCity-Light.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="_static/fonts/UCity/UCity-Regular.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="_static/fonts/UCity/UCity-Semibold.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="_static/fonts/Inconsolata/Inconsolata.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+
+<!-- Preload the katex fonts -->
+
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.10.0/dist/fonts/KaTeX_Math-Italic.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.10.0/dist/fonts/KaTeX_Main-Regular.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.10.0/dist/fonts/KaTeX_Main-Bold.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.10.0/dist/fonts/KaTeX_Size1-Regular.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.10.0/dist/fonts/KaTeX_Size4-Regular.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.10.0/dist/fonts/KaTeX_Size2-Regular.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.10.0/dist/fonts/KaTeX_Size3-Regular.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.10.0/dist/fonts/KaTeX_Caligraphic-Regular.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+  <script defer src="https://use.fontawesome.com/releases/v6.1.1/js/all.js" integrity="sha384-xBXmu0dk1bEoiwd71wOonQLyH+VpgR1XcDH3rtxrLww5ajNTuMvBdL5SOiFZnNdp" crossorigin="anonymous"></script>
+
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <script src="https://unpkg.com/babel-standalone@6/babel.min.js"></script>
+  <script src="_static/js/react/react.jsx" type="text/babel"></script>
+</head>
+
+<div class="container-fluid header-holder tutorials-header" id="header-holder">
+  <div class="container">
+    <div class="header-container">
+      <a class="header-logo" href="https://lightning-ai.github.io/lit-data/" aria-label="PyTorch Lightning">
+      <!--  <img class="call-to-action-img" src="_static/images/logo-lightning-icon.png"/> -->
+      </a>
+
+      <div class="main-menu">
+        <ul>
+          <li>
+            <a href="https://lightning.ai">Get Started</a>
+          </li>
+
+          <li>
+            <a href="https://www.Lightning.ai/blog">Blog</a>
+          </li>
+
+          <li>
+            <div id="resourcesDropdownButton" data-toggle="resources-dropdown" class="resources-dropdown">
+              <a class="resource-option with-down-orange-arrow">
+                Docs
+              </a>
+              <div class="resources-dropdown-menu">
+                <a class="doc-dropdown-option nav-dropdown-item" href="https://lightning.ai/docs/pytorch/stable/">
+                  <span class="dropdown-title">PyTorch Lightning</span>
+                </a>
+                <a class="doc-dropdown-option nav-dropdown-item" href="https://lightning.ai/docs/fabric/stable/">
+                  <span class="dropdown-title">Lightning Fabric</span>
+                </a>
+                <a class="doc-dropdown-option nav-dropdown-item" href="https://torchmetrics.readthedocs.io/en/stable/">
+                  <span class="dropdown-title">TorchMetrics</span>
+                </a>
+                <a class="doc-dropdown-option nav-dropdown-item" href="https://lightning-flash.readthedocs.io/en/stable/">
+                  <span class="dropdown-title">Lightning Flash</span>
+                </a>
+                <a class="doc-dropdown-option nav-dropdown-item" href="https://lightning-bolts.readthedocs.io/en/stable/">
+                  <span class="dropdown-title">Lightning Bolts</span>
+                </a>
+            </div>
+          </li>
+
+          <!--<li>
+            <div id="resourcesDropdownButton" data-toggle="resources-dropdown" class="resources-dropdown">
+              <a class="resource-option with-down-arrow">
+                Resources
+              </a>
+              <div class="resources-dropdown-menu">
+                <a class="nav-dropdown-item" href="">
+                  <span class="dropdown-title">Community</span>
+                  <p>Join the PyTorch developer community to contribute, learn, and get your questions answered.</p>
+                </a>
+                <a class="nav-dropdown-item" href="https://lightning.ai">
+                  <span class="dropdown-title">Developer Resources</span>
+                  <p>Find resources and get questions answered</p>
+                </a>
+                <a class="nav-dropdown-item" href="" target="_blank">
+                  <span class="dropdown-title">Forums</span>
+                  <p>A place to discuss PyTorch code, issues, install, research</p>
+                </a>
+                <a class="nav-dropdown-item" href="">
+                  <span class="dropdown-title">Models (Beta)</span>
+                  <p>Discover, publish, and reuse pre-trained models</p>
+                </a>
+              </div>
+            </div>
+          </li>-->
+
+          
+
+          <li>
+            <a href="https://github.com/Lightning-AI/lit-data">GitHub</a>
+          </li>
+
+          <li>
+            <a href="https://www.lightning.ai/">Lightning AI</a>
+          </li>
+
+        </ul>
+      </div>
+
+      <a class="main-menu-open-button" href="#" data-behavior="open-mobile-menu"></a>
+    </div>
+  </div>
+</div>
+
+<body class="pytorch-body">
+
+   
+
+    
+
+    <div class="table-of-contents-link-wrapper">
+      <span>Table of Contents</span>
+      <a href="#" class="toggle-table-of-contents" data-behavior="toggle-table-of-contents"></a>
+    </div>
+
+    <nav data-toggle="wy-nav-shift" class="pytorch-left-menu" id="pytorch-left-menu">
+      <div class="pytorch-side-scroll">
+        <div class="pytorch-menu pytorch-menu-vertical" data-spy="affix" role="navigation" aria-label="main navigation">
+          <div class="pytorch-left-menu-search">
+            
+
+            
+              
+              
+                <div class="version">
+                  0.2.79
+                </div>
+              
+            
+
+            
+
+
+  
+
+
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search Docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+
+            
+          </div>
+
+          
+            
+            
+              
+            
+            
+              <p class="caption" role="heading"><span class="caption-text">Start here</span></p>
+<ul class="current">
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Install</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#quick-start">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#branch-without-copying-data">Branch without copying data</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#attach-new-columns-without-rewriting-existing-chunks">Attach new columns without rewriting existing chunks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#native-rust-mvcc-curation-sparse-dense-column-overlays-roaring-deletion-vectors-zero-base-chunk-rewrite">Native Rust MVCC curation: sparse/dense column overlays + Roaring Deletion Vectors (zero base-chunk rewrite!)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#or-batch-multiple-curation-ops-into-a-single-atomic-mvcc-snapshot-commit">Or batch multiple curation ops into a single atomic MVCC snapshot commit</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#save-a-zero-copy-filtered-view-zonemaps-skip-non-matching-chunks">Save a zero-copy filtered view (ZoneMaps skip non-matching chunks)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#stream-only-the-columns-and-rows-you-need-http-range-projection-on-cloud-storage">Stream only the columns and rows you need (HTTP Range projection on cloud storage)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#merge-back-to-main-tag-a-release-compact-shards-or-roll-back-non-destructively">Merge back to main, tag a release, compact shards, or roll back non-destructively</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#pytorch-lr-scheduler-style-curriculum-saved-automatically-in-pipe-state-dict">PyTorch lr_scheduler-style curriculum (saved automatically in pipe.state_dict())</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#elastic-o-num-lanes-checkpoint-merge-across-ranks-and-resume-on-any-gpu-worker-count">Elastic O(num_lanes) checkpoint — merge across ranks and resume on any GPU/worker count</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#push-live-trajectories-and-steer-the-curriculum-mid-epoch-without-restarting-workers">Push live trajectories and steer the curriculum mid-epoch without restarting workers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#or-steer-directly-rl-pipe-set-weights-easy-0-3-hard-0-7">Or steer directly: rl_pipe.set_weights({“easy”: 0.3, “hard”: 0.7})</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#hugging-face-datasets">Hugging Face Datasets</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#stream-directly-from-hugging-face-hub">Stream directly from Hugging Face Hub</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#or-optimize-once-into-local-cloud-chunks">Or optimize once into local/cloud chunks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#modalities">Modalities</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#benchmarks">Benchmarks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#guides">Guides</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#start-from-a-template">Start from a template</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#used-by">Used by</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#coding-agent-skill">Coding agent skill</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#community">Community</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#governance">Governance</a></li>
+</ul>
+
+            
+          
+        </div>
+      </div>
+    </nav>
+
+    <div class="pytorch-container">
+      <div class="pytorch-page-level-bar" id="pytorch-page-level-bar">
+        <div class="pytorch-breadcrumbs-wrapper">
+          
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<div role="navigation" aria-label="breadcrumbs navigation">
+
+  <ul class="pytorch-breadcrumbs">
+    
+      <li>
+        <a href="index.html">
+          
+            Docs
+          
+        </a> &gt;
+      </li>
+
+        
+      <li>Install</li>
+    
+    
+      <li class="pytorch-breadcrumbs-aside">
+        
+            
+            <a href="_sources/readme.md.txt" rel="nofollow"><img src="_static/images/view-page-source-icon.svg"></a>
+          
+        
+      </li>
+    
+  </ul>
+
+  
+</div>
+        </div>
+
+        <div class="pytorch-shortcuts-wrapper" id="pytorch-shortcuts-wrapper">
+          Shortcuts
+        </div>
+      </div>
+
+      <section data-toggle="wy-nav-shift" id="pytorch-content-wrap" class="pytorch-content-wrap">
+        <div class="pytorch-content-left">
+
+        
+          
+          <div class="rst-content">
+          
+            <div role="main" class="main-content" itemscope="itemscope" itemtype="http://schema.org/Article">
+             <article itemprop="articleBody" id="pytorch-article" class="pytorch-article">
+              
+  <p>.. container::</p>
+<p>.. raw:: html</p>
+<div class="highlight-none notranslate"><div class="highlight"><pre><span></span>  &lt;h3&gt;
+</pre></div>
+</div>
+<p>Fast data streaming, versioning, and preprocessing for PyTorch</p>
+<p>.. raw:: html</p>
+<div class="highlight-none notranslate"><div class="highlight"><pre><span></span>  &lt;/h3&gt;
+</pre></div>
+</div>
+<p>.. raw:: html</p>
+<div class="highlight-none notranslate"><div class="highlight"><pre><span></span>  &lt;p&gt;
+</pre></div>
+</div>
+<p>.. raw:: html</p>
+<div class="highlight-none notranslate"><div class="highlight"><pre><span></span>  &lt;/p&gt;
+</pre></div>
+</div>
+<p>.. raw:: html</p>
+<div class="highlight-none notranslate"><div class="highlight"><pre><span></span>  &lt;p&gt;
+</pre></div>
+</div>
+<p>Install · Quick start · DatasetRepo · Pipeline · Hugging Face ·
+Benchmarks · Guides · Community</p>
+<p>.. raw:: html</p>
+<div class="highlight-none notranslate"><div class="highlight"><pre><span></span>  &lt;/p&gt;
+</pre></div>
+</div>
+<hr class="docutils" />
+<p>LitData streams training data from cloud object storage (S3, GCS, R2,
+Azure, Hugging Face Hub) or local disks directly into PyTorch without
+downloading the full dataset first.</p>
+<p>Use it to stream existing files as-is, pack raw data into fast chunked
+datasets, version and filter datasets without rewriting them, run
+elastic pretraining and RL pipelines, or transform data across multiple
+machines. It works with any PyTorch training loop and requires no
+framework wrapper.</p>
+<section id="install">
+<h1>Install<a class="headerlink" href="#install" title="Link to this heading">¶</a></h1>
+<p>.. code:: bash</p>
+<p>pip install litdata</p>
+<p>.. raw:: html</p>
+   <!-- torch-support -->
+<p>LitData supports the two most recent PyTorch minor releases, currently
+<strong>2.14</strong> and <strong>2.13</strong>; and requires <strong>PyTorch 2.4 or newer</strong>. CI
+exercises all three. Those versions are declared in
+```.github/torch-support.json`` &lt;.github/torch-support.json&gt;`__, which
+drives the CI matrix.</p>
+<p>For cloud storage extras, Parquet, Hugging Face Hub, or <code class="docutils literal notranslate"><span class="pre">uvloop</span></code>,
+install <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">'litdata[extras]'</span></code>.</p>
+</section>
+<hr class="docutils" />
+<section id="quick-start">
+<h1>Quick start<a class="headerlink" href="#quick-start" title="Link to this heading">¶</a></h1>
+<ol class="arabic simple">
+<li><p>Stream existing files as-is</p></li>
+</ol>
+<hr class="docutils" />
+<p>If your files already live on disk or in object storage and you want to
+start training immediately, use <code class="docutils literal notranslate"><span class="pre">StreamingRawDataset</span></code> with zero
+preprocessing:</p>
+<p>.. code:: python</p>
+<p>import litdata as ld</p>
+<p>dataset = ld.StreamingRawDataset(
+input_dir=”s3://my-bucket/images”,  # or local dir, gs://, r2://, az://
+cache_dir=”/tmp/raw_cache”,
+)
+dataloader = ld.StreamingDataLoader(dataset, batch_size=64, num_workers=4)</p>
+<p>for batch in dataloader:
+…</p>
+<ol class="arabic simple" start="2">
+<li><p>Optimize once, stream fast</p></li>
+</ol>
+<hr class="docutils" />
+<p>For repeated training runs, run <code class="docutils literal notranslate"><span class="pre">optimize()</span></code> once to pack samples into
+chunked datasets on local disk or cloud storage, then stream them with
+<code class="docutils literal notranslate"><span class="pre">StreamingDataset</span></code> and <code class="docutils literal notranslate"><span class="pre">StreamingDataLoader</span></code>:</p>
+<p>.. code:: python</p>
+<p>import numpy as np
+import litdata as ld</p>
+<p>def prepare_sample(index):
+arr = np.random.randint(0, 255, (256, 256, 3), dtype=np.uint8)
+return {
+“index”: index,
+“image”: ld.Image(array=arr, quality=95, format=”jpeg”),
+“label”: index % 10,
+}</p>
+<p>ld.optimize(
+fn=prepare_sample,
+inputs=list(range(10_000)),
+output_dir=”s3://my-bucket/my-dataset”,  # or a local directory
+chunk_bytes=”64MB”,
+)</p>
+<p>Then stream from anywhere in your training script:</p>
+<p>.. code:: python</p>
+<p>import litdata as ld</p>
+<p>dataset = ld.StreamingDataset(
+input_dir=”s3://my-bucket/my-dataset”,
+shuffle=True,
+drop_last=True,
+)
+dataloader = ld.StreamingDataLoader(dataset, batch_size=64, num_workers=4)</p>
+<p>for batch in dataloader:
+images, labels = batch[“image”], batch[“label”]</p>
+<p><code class="docutils literal notranslate"><span class="pre">StreamingDataLoader</span></code> automatically shards across distributed ranks,
+prefetches chunks in the background, manages local cache eviction, and
+supports exact mid-epoch resume via <code class="docutils literal notranslate"><span class="pre">state_dict()</span></code> /
+<code class="docutils literal notranslate"><span class="pre">load_state_dict()</span></code>.</p>
+<ol class="arabic simple" start="3">
+<li><p>Version, curate, and filter datasets</p></li>
+</ol>
+<hr class="docutils" />
+<p>Any optimized dataset can be opened as a versioned <code class="docutils literal notranslate"><span class="pre">DatasetRepo</span></code>.
+Branch experiments without copying data, attach new columns as
+zero-rewrite sidecars, run native Rust MVCC curation (<code class="docutils literal notranslate"><span class="pre">append</span></code>,
+<code class="docutils literal notranslate"><span class="pre">update</span></code>, <code class="docutils literal notranslate"><span class="pre">delete</span></code>, <code class="docutils literal notranslate"><span class="pre">upsert</span></code>, <code class="docutils literal notranslate"><span class="pre">compact</span></code>, and atomic multi-op
+<code class="docutils literal notranslate"><span class="pre">branch.transaction()</span></code>), save filtered views with ZoneMap chunk
+pruning, and stream only the columns your training job needs:</p>
+<p>.. code:: python</p>
+<p>import numpy as np
+import litdata as ld</p>
+<p>repo = ld.DatasetRepo(“s3://my-bucket/my-dataset”)</p>
+</section>
+<section id="branch-without-copying-data">
+<h1>Branch without copying data<a class="headerlink" href="#branch-without-copying-data" title="Link to this heading">¶</a></h1>
+<p>exp = repo.create_branch(“exp-quality-filter”)</p>
+</section>
+<section id="attach-new-columns-without-rewriting-existing-chunks">
+<h1>Attach new columns without rewriting existing chunks<a class="headerlink" href="#attach-new-columns-without-rewriting-existing-chunks" title="Link to this heading">¶</a></h1>
+<p>def score_batch(batch):
+return {“quality_score”: np.random.rand(len(batch[“index”])).astype(np.float32)}</p>
+<p>exp.add_columns(score_batch, input_columns=[“index”], max_workers=16)</p>
+</section>
+<section id="native-rust-mvcc-curation-sparse-dense-column-overlays-roaring-deletion-vectors-zero-base-chunk-rewrite">
+<h1>Native Rust MVCC curation: sparse/dense column overlays + Roaring Deletion Vectors (zero base-chunk rewrite!)<a class="headerlink" href="#native-rust-mvcc-curation-sparse-dense-column-overlays-roaring-deletion-vectors-zero-base-chunk-rewrite" title="Link to this heading">¶</a></h1>
+<p>exp.update({“label”: 0}, where=ld.col(“quality_score”) &lt; 0.2)
+exp.delete(where=ld.col(“index”).isin(corrupt_ids) | ld.col(“quality_score”).is_null())
+exp.upsert(corrected_and_new_rows, on=”index”)  # atomic update + append in one commit</p>
+</section>
+<section id="or-batch-multiple-curation-ops-into-a-single-atomic-mvcc-snapshot-commit">
+<h1>Or batch multiple curation ops into a single atomic MVCC snapshot commit<a class="headerlink" href="#or-batch-multiple-curation-ops-into-a-single-atomic-mvcc-snapshot-commit" title="Link to this heading">¶</a></h1>
+<p>with exp.transaction(message=”clean and relabel batch”) as tx:
+tx.update({“label”: 0}, where=ld.col(“quality_score”) &lt; 0.2)
+tx.delete(where=ld.col(“index”).isin(corrupt_ids))
+tx.upsert(corrected_and_new_rows, on=”index”)</p>
+</section>
+<section id="save-a-zero-copy-filtered-view-zonemaps-skip-non-matching-chunks">
+<h1>Save a zero-copy filtered view (ZoneMaps skip non-matching chunks)<a class="headerlink" href="#save-a-zero-copy-filtered-view-zonemaps-skip-non-matching-chunks" title="Link to this heading">¶</a></h1>
+<p>exp.create_view(“hq”, where=ld.col(“quality_score”) &gt;= 0.85)</p>
+</section>
+<section id="stream-only-the-columns-and-rows-you-need-http-range-projection-on-cloud-storage">
+<h1>Stream only the columns and rows you need (HTTP Range projection on cloud storage)<a class="headerlink" href="#stream-only-the-columns-and-rows-you-need-http-range-projection-on-cloud-storage" title="Link to this heading">¶</a></h1>
+<p>dataset = ld.StreamingDataset(
+“s3://my-bucket/my-dataset”,
+branch=”exp-quality-filter”,
+view=”hq”,
+columns=[“image”, “label”],
+shuffle=True,
+)
+for batch in ld.StreamingDataLoader(dataset, batch_size=64, num_workers=4):
+…</p>
+</section>
+<section id="merge-back-to-main-tag-a-release-compact-shards-or-roll-back-non-destructively">
+<h1>Merge back to main, tag a release, compact shards, or roll back non-destructively<a class="headerlink" href="#merge-back-to-main-tag-a-release-compact-shards-or-roll-back-non-destructively" title="Link to this heading">¶</a></h1>
+<p>repo.branch(“main”).merge(“exp-quality-filter”)
+repo.branch(“main”).compact(fold_sidecars=True)
+repo.create_tag(“v1.0”, ref=”main”)</p>
+<p>You can also inspect and manage repositories from the terminal:</p>
+<p>.. code:: bash</p>
+<p>litdata repo info s3://my-bucket/my-dataset
+litdata repo log s3://my-bucket/my-dataset –limit 10
+litdata repo diff s3://my-bucket/my-dataset main exp-quality-filter
+litdata repo compact s3://my-bucket/my-dataset –branch main –fold-sidecars</p>
+<ol class="arabic simple" start="4">
+<li><p>Mix datasets and run elastic pipelines</p></li>
+</ol>
+<hr class="docutils" />
+<p><code class="docutils literal notranslate"><span class="pre">Pipeline</span></code> is LitData’s composable, elastically deterministic
+streaming engine for <strong>LLM/VLM pretraining, post-training, and RL</strong>.
+Built on fixed logical lanes (<code class="docutils literal notranslate"><span class="pre">num_lanes</span></code>), per-lane output is
+bit-for-bit invariant to <code class="docutils literal notranslate"><span class="pre">world_size</span></code>, <code class="docutils literal notranslate"><span class="pre">num_workers</span></code>, and execution
+<code class="docutils literal notranslate"><span class="pre">runner</span></code> (<code class="docutils literal notranslate"><span class="pre">&quot;inline&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;thread&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;process&quot;</span></code>). Checkpoints are
+strictly <code class="docutils literal notranslate"><span class="pre">O(num_lanes)</span></code> (~KB), so you can pause on 8 GPUs and resume
+on 32 GPUs mid-epoch with zero duplicates and zero skips.</p>
+<p><strong>Pretraining — mix datasets, schedule weights, tokenize, pack
+(<code class="docutils literal notranslate"><span class="pre">cu_seqlens</span></code>), and checkpoint elastically:</strong></p>
+<p>.. code:: python</p>
+<p>import litdata as ld</p>
+<p>pipe = (
+ld.Pipeline.from_mixture(  # alias: ld.Pipeline.mix(…)
+{“web”: web_ds, “code”: code_ds, “math”: math_ds},
+weights={“web”: 0.7, “code”: 0.2, “math”: 0.1},
+weight_mode=”tokens”,  # mix by token budget or “samples”
+exhaustion_policy=”reshuffle_on_repeat”,
+num_lanes=64,
+)
+.filter(lambda x: len(x[“text”]) &gt; 200)
+.tokenize(tokenizer, field=”text”, output_field=”input_ids”, parallelism=4)
+.pack(seq_len=4096, strategy=”best_fit”, flat=True)  # emits FlashAttention cu_seqlens
+.shuffle(buffer_size=1024)
+.batch(batch_size=8)
+.with_runtime(runner=”thread”, num_workers=4)  # exact parity across “inline” | “thread” | “process”
+)</p>
+</section>
+<section id="pytorch-lr-scheduler-style-curriculum-saved-automatically-in-pipe-state-dict">
+<h1>PyTorch lr_scheduler-style curriculum (saved automatically in pipe.state_dict())<a class="headerlink" href="#pytorch-lr-scheduler-style-curriculum-saved-automatically-in-pipe-state-dict" title="Link to this heading">¶</a></h1>
+<p>scheduler = ld.MultiStepWeightScheduler(
+pipe,
+milestones={
+10_000: {“web”: 0.4, “code”: 0.4, “math”: 0.2},
+30_000: {“web”: 0.2, “code”: 0.4, “math”: 0.4},
+},
+interpolation=”cosine”,
+)</p>
+<p>print(pipe.explain())  # topology, stages, parallelism, and estimated memory</p>
+<p>for batch in pipe:
+train_step(batch)
+scheduler.step()</p>
+</section>
+<section id="elastic-o-num-lanes-checkpoint-merge-across-ranks-and-resume-on-any-gpu-worker-count">
+<h1>Elastic O(num_lanes) checkpoint — merge across ranks and resume on any GPU/worker count<a class="headerlink" href="#elastic-o-num-lanes-checkpoint-merge-across-ranks-and-resume-on-any-gpu-worker-count" title="Link to this heading">¶</a></h1>
+<p>ckpt = ld.Pipeline.merge_state_dicts(all_rank_ckpts)  # each rank calls pipe.state_dict()
+pipe.load_state_dict(ckpt)</p>
+<ul class="simple">
+<li><p><strong>Mixtures &amp; ratio guarantees:</strong> Scale to 50+ named datasets with
+<code class="docutils literal notranslate"><span class="pre">WeightSchedule.cooldown(...)</span></code>, <code class="docutils literal notranslate"><span class="pre">MultiStepWeightScheduler</span></code>,
+<code class="docutils literal notranslate"><span class="pre">CosineAnnealingWeightScheduler</span></code>, <code class="docutils literal notranslate"><span class="pre">LossAdaptiveWeightScheduler</span></code>,
+live <code class="docutils literal notranslate"><span class="pre">pipe.set_weights(...)</span></code>, and <code class="docutils literal notranslate"><span class="pre">.ensure_mixture(...)</span></code> (online
+SWRR buffer restoring exact ratios after aggressive filtering or
+length-skewed packing).</p></li>
+<li><p><strong>Accelerated tokenization &amp; packing:</strong> <code class="docutils literal notranslate"><span class="pre">.tokenize()</span></code>
+auto-accelerates <code class="docutils literal notranslate"><span class="pre">fastokens</span></code>, <code class="docutils literal notranslate"><span class="pre">tuetoken</span></code>, <code class="docutils literal notranslate"><span class="pre">tiktoken</span></code>, and
+HuggingFace <code class="docutils literal notranslate"><span class="pre">tokenizers</span></code>; <code class="docutils literal notranslate"><span class="pre">.pack()</span></code> supports <code class="docutils literal notranslate"><span class="pre">&quot;wrap&quot;</span></code>,
+<code class="docutils literal notranslate"><span class="pre">&quot;first_fit&quot;</span></code>, and <code class="docutils literal notranslate"><span class="pre">&quot;best_fit&quot;</span></code> bin packing with FlashAttention
+<code class="docutils literal notranslate"><span class="pre">cu_seqlens</span></code>, <code class="docutils literal notranslate"><span class="pre">position_ids</span></code>, and resumable segment buffers.</p></li>
+</ul>
+<p><strong>Post-training &amp; RL — GRPO/RLOO group rollouts, live replay buffers,
+and reward-driven curricula:</strong></p>
+<p>.. code:: python</p>
+<p>import litdata as ld
+from litdata.pipeline import DynamicMixtureController, ReplayBuffer</p>
+<p>controller = DynamicMixtureController({“easy”: 0.8, “hard”: 0.2})
+replay = ReplayBuffer(capacity=10_000, prioritized=True)</p>
+<p>rl_pipe = (
+ld.Pipeline.from_mixture({“easy”: easy_ds, “hard”: hard_ds}, controller=controller, num_lanes=64)
+.mix_replay(replay, replay_ratio=0.2)              # interleave live actor prompts before group expansion
+.group_repeat(group_size=8, id_field=”prompt_id”)  # deterministic GRPO / RLOO expansion for fresh &amp; replay prompts
+.batch(batch_size=16)
+.with_runtime(runner=”thread”, num_workers=4)
+)</p>
+</section>
+<section id="push-live-trajectories-and-steer-the-curriculum-mid-epoch-without-restarting-workers">
+<h1>Push live trajectories and steer the curriculum mid-epoch without restarting workers<a class="headerlink" href="#push-live-trajectories-and-steer-the-curriculum-mid-epoch-without-restarting-workers" title="Link to this heading">¶</a></h1>
+<p>replay.push(trajectory, priority=2.0)
+controller.update_from_rewards({“easy”: 0.95, “hard”: 0.15}, mode=”inverse_reward”)</p>
+</section>
+<section id="or-steer-directly-rl-pipe-set-weights-easy-0-3-hard-0-7">
+<h1>Or steer directly: rl_pipe.set_weights({“easy”: 0.3, “hard”: 0.7})<a class="headerlink" href="#or-steer-directly-rl-pipe-set-weights-easy-0-3-hard-0-7" title="Link to this heading">¶</a></h1>
+<p>If you only need weighted dataset mixing inside a standard
+<code class="docutils literal notranslate"><span class="pre">StreamingDataLoader</span></code> without online transforms or packing, use
+<code class="docutils literal notranslate"><span class="pre">ld.CombinedStreamingDataset</span></code> with any <code class="docutils literal notranslate"><span class="pre">WeightScheduler</span></code>. See the
+<code class="docutils literal notranslate"><span class="pre">streaming,</span> <span class="pre">mixtures,</span> <span class="pre">and</span> <span class="pre">pipelines</span> <span class="pre">guide</span> <span class="pre">&lt;/home/runner/work/litData/litData/docs/guides/streaming-and-mixtures.md#pipeline-and-threads&gt;</span></code>__
+for the full operator table and multi-GPU recipes.</p>
+<ol class="arabic simple" start="5">
+<li><p>Transform datasets</p></li>
+</ol>
+<hr class="docutils" />
+<p>Run <code class="docutils literal notranslate"><span class="pre">map()</span></code> to resize images, tokenize text, or compute embeddings in
+parallel across CPU cores or multiple cloud machines:</p>
+<p>.. code:: python</p>
+<p>import os
+import litdata as ld
+from PIL import Image</p>
+<p>def resize(idx, output_dir):
+img = Image.open(f”images/{idx}.jpg”).resize((224, 224))
+img.save(os.path.join(output_dir, f”{idx}.jpg”))</p>
+<p>ld.map(fn=resize, inputs=list(range(10_000)), output_dir=”s3://my-bucket/resized”)</p>
+<p>To scale <code class="docutils literal notranslate"><span class="pre">map()</span></code> or <code class="docutils literal notranslate"><span class="pre">optimize()</span></code> across multiple machines on
+<code class="docutils literal notranslate"><span class="pre">Lightning</span> <span class="pre">Studios</span> <span class="pre">&lt;https://lightning.ai/?utm_source=litdata&amp;utm_medium=referral&amp;utm_campaign=litdata&gt;</span></code><strong>,
+pass <code class="docutils literal notranslate"><span class="pre">num_nodes=</span></code> and <code class="docutils literal notranslate"><span class="pre">machine=ld.Machine.DATA_PREP</span></code>. See the
+<code class="docutils literal notranslate"><span class="pre">multi-node</span> <span class="pre">processing</span> <span class="pre">guide</span> <span class="pre">&lt;/home/runner/work/litData/litData/docs/guides/processing-and-debugging.md#distributed-optimization&gt;</span></code></strong>.</p>
+</section>
+<hr class="docutils" />
+<section id="hugging-face-datasets">
+<h1>Hugging Face Datasets<a class="headerlink" href="#hugging-face-datasets" title="Link to this heading">¶</a></h1>
+<p>Stream any Hugging Face Hub Parquet dataset directly with <code class="docutils literal notranslate"><span class="pre">hf://</span></code>, or
+run <code class="docutils literal notranslate"><span class="pre">optimize_hf()</span></code> once to convert it into LitData chunks for faster
+repeated epochs:</p>
+<p>.. code:: bash</p>
+<p>pip install ‘litdata[extras]’ huggingface_hub</p>
+<p>.. code:: python</p>
+<p>import litdata as ld</p>
+</section>
+<section id="stream-directly-from-hugging-face-hub">
+<h1>Stream directly from Hugging Face Hub<a class="headerlink" href="#stream-directly-from-hugging-face-hub" title="Link to this heading">¶</a></h1>
+<p>dataset = ld.StreamingDataset(“hf://datasets/HuggingFaceH4/ultrachat_200k/data/train_sft-*.parquet”)
+loader = ld.StreamingDataLoader(dataset, batch_size=4, num_workers=4, multiprocessing_context=”spawn”)</p>
+</section>
+<section id="or-optimize-once-into-local-cloud-chunks">
+<h1>Or optimize once into local/cloud chunks<a class="headerlink" href="#or-optimize-once-into-local-cloud-chunks" title="Link to this heading">¶</a></h1>
+<p>ld.optimize_hf(“stanfordnlp/imdb”, output_dir=”imdb-opt”, split=”train”)
+dataset = ld.StreamingDataset(“imdb-opt”, shuffle=True, drop_last=True)</p>
+<p>Set <code class="docutils literal notranslate"><span class="pre">HF_TOKEN</span></code> for gated datasets. See
+```benchmarks/RESULTS.md`` &lt;/home/runner/work/litData/litData/benchmarks/RESULTS.md&gt;`__
+for Hub streaming numbers.</p>
+<p>.. raw:: html</p>
+   <details>
+<p>.. raw:: html</p>
+   <summary>
+<p>How to find the Hub dataset URL</p>
+<p>.. raw:: html</p>
+   </summary>
+<p>https://github.com/user-attachments/assets/3ba9e2ef-bf6b-41fc-a578-e4b4113a0e72</p>
+<p>.. raw:: html</p>
+   </details>
+</section>
+<hr class="docutils" />
+<section id="modalities">
+<h1>Modalities<a class="headerlink" href="#modalities" title="Link to this heading">¶</a></h1>
+<p>LitData supports text, token arrays (<code class="docutils literal notranslate"><span class="pre">TokensLoader</span></code>), images
+(<code class="docutils literal notranslate"><span class="pre">Image</span></code>, <code class="docutils literal notranslate"><span class="pre">Jpeg</span></code>, <code class="docutils literal notranslate"><span class="pre">JpegArray</span></code>, <code class="docutils literal notranslate"><span class="pre">Pil</span></code>, <code class="docutils literal notranslate"><span class="pre">Tiff</span></code>), audio, video,
+NumPy arrays, PyTorch tensors, PyG graphs, PDFs, 3D meshes, NIfTI
+volumes, Parquet files, MosaicML MDS, and windowed temporal arrays.</p>
+<p>See
+```examples/modality`` &lt;/home/runner/work/litData/litData/examples/modality&gt;<code class="docutils literal notranslate"><span class="pre">__</span> <span class="pre">for</span> <span class="pre">runnable</span> <span class="pre">scripts</span> <span class="pre">and</span> <span class="pre">the</span> </code>formats and modalities
+guide &lt;/home/runner/work/litData/litData/docs/guides/formats-and-modalities.md&gt;`__
+for the full type reference.</p>
+</section>
+<hr class="docutils" />
+<section id="benchmarks">
+<h1>Benchmarks<a class="headerlink" href="#benchmarks" title="Link to this heading">¶</a></h1>
+<p>Benchmarks were run on real ext4 NVMe and live Cloudflare R2 (1.28M
+ImageNet-1K JPEGs, 137 GiB) on NVIDIA H200 machines using Python 3.13
+and free-threaded Python 3.14t with default settings.</p>
+<p>.. figure::
+/home/runner/work/litData/litData/docs/source/_static/images/benchmarks/svg/01_llm_dataloaders.svg
+:alt: LLM Token Pretraining DataLoaders</p>
+<p>LLM Token Pretraining DataLoaders</p>
+<p>.. figure::
+/home/runner/work/litData/litData/docs/source/_static/images/benchmarks/svg/04_r2_imagenet1m_raw_streaming.svg
+:alt: ImageNet-1K Cloud Streaming on Live Cloudflare R2</p>
+<p>ImageNet-1K Cloud Streaming on Live Cloudflare R2</p>
+<p>.. figure::
+/home/runner/work/litData/litData/docs/source/_static/images/benchmarks/svg/08_h200_gpu_tensor_h2d.svg
+:alt: NVIDIA H200 GPU Tensor Loading Host-to-Device Throughput</p>
+<p>NVIDIA H200 GPU Tensor Loading Host-to-Device Throughput</p>
+<p>See
+```benchmarks/RESULTS.md`` &lt;/home/runner/work/litData/litData/benchmarks/RESULTS.md&gt;`__
+for all 12 charts, full tables (VLM JPEGs, elastic checkpoint resume,
+decoded 224×224 vision, NVMe scans, R2 random access, 1×–8× H200
+scaling, and Hugging Face Hub), raw JSON outputs, and reproduction
+commands.</p>
+</section>
+<hr class="docutils" />
+<section id="guides">
+<h1>Guides<a class="headerlink" href="#guides" title="Link to this heading">¶</a></h1>
+<p>+——————————————————————————————+———————————–+
+| Guide                                                                                    | Covers                            |
++==========================================================================================+===================================+
+| <code class="docutils literal notranslate"><span class="pre">Streaming,</span> <span class="pre">mixtures,</span> <span class="pre">and</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">``StreamingDataset``</span> <span class="pre">/</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">pipelines</span> <span class="pre">&lt;/home/runner/work/litData/litData/docs/guides/streaming-and-mixtures.md&gt;</span></code>__   | <code class="docutils literal notranslate"><span class="pre">StreamingDataLoader</span></code> options,  |
+|                                                                                          | multi-GPU, pause/resume,          |
+|                                                                                          | <code class="docutils literal notranslate"><span class="pre">WeightScheduler</span></code>,              |
+|                                                                                          | <code class="docutils literal notranslate"><span class="pre">Pipeline</span></code>, LLM token packing,  |
+|                                                                                          | pinned ring / CUDA prefetch,      |
+|                                                                                          | <code class="docutils literal notranslate"><span class="pre">DatasetRepo</span></code> CLI, and          |
+|                                                                                          | <code class="docutils literal notranslate"><span class="pre">torchdata</span></code> comparison          |
++——————————————————————————————+———————————–+
+| <code class="docutils literal notranslate"><span class="pre">Formats</span> <span class="pre">and</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Typed</span> <span class="pre">media</span> <span class="pre">wrappers,</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">modalities</span> <span class="pre">&lt;/home/runner/work/litData/litData/docs/guides/formats-and-modalities.md&gt;</span></code>__  | <code class="docutils literal notranslate"><span class="pre">StreamingRawDataset</span></code>, Parquet, |
+|                                                                                          | MDS, PyG graphs, JPEG encoding,   |
+|                                                                                          | custom serializers, compression,  |
+|                                                                                          | temporal arrays                   |
++——————————————————————————————+———————————–+
+| <code class="docutils literal notranslate"><span class="pre">Cloud</span> <span class="pre">storage</span> <span class="pre">and</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">S3,</span> <span class="pre">GCS,</span> <span class="pre">Azure,</span> <span class="pre">R2</span> <span class="pre">credentials,</span>&#160;&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">caching</span> <span class="pre">&lt;/home/runner/work/litData/litData/docs/guides/cloud-and-caching.md&gt;</span></code>__          | path resolution, cache limits,    |
+|                                                                                          | async prefetch env vars,          |
+|                                                                                          | networked drives, Linux NFS       |
+|                                                                                          | <code class="docutils literal notranslate"><span class="pre">O_DIRECT</span></code>                      |
++——————————————————————————————+———————————–+
+| <code class="docutils literal notranslate"><span class="pre">Processing,</span> <span class="pre">security,</span> <span class="pre">and</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">``map()``,</span> <span class="pre">``optimize()``</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">debugging</span> <span class="pre">&lt;/home/runner/work/litData/litData/docs/guides/processing-and-debugging.md&gt;</span></code>__ | options, multi-node jobs, updates |
+|                                                                                          | and filtering, encryption,        |
+|                                                                                          | Chrome/Perfetto profiling,        |
+|                                                                                          | Litracer                          |
++——————————————————————————————+———————————–+</p>
+</section>
+<hr class="docutils" />
+<section id="start-from-a-template">
+<h1>Start from a template<a class="headerlink" href="#start-from-a-template" title="Link to this heading">¶</a></h1>
+<p>Runnable end-to-end templates on Lightning Studios:</p>
+<p>+—————————————————————————————————–+—————–+—————–+—————–+
+| Studio                                                                                              | Task            | Data            | Scale           |
++=====================================================================================================+=================+=================+=================+
+| <code class="docutils literal notranslate"><span class="pre">Download</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Transform</span>&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Image</span> <span class="pre">&amp;</span> <span class="pre">text</span>&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">32</span> <span class="pre">machines</span> <span class="pre">·</span>&#160;&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">LAION-400M</span> <span class="pre">&lt;https://lightning.ai/lightning-ai/studios/use-or-explore-laion-400million-dataset&gt;</span></code>__   |                 |                 | 120 min         |
++—————————————————————————————————–+—————–+—————–+—————–+
+| <code class="docutils literal notranslate"><span class="pre">Tokenize</span> <span class="pre">2M</span> <span class="pre">Swedish</span> <span class="pre">Wikipedia</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Transform</span>&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Text</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">4</span> <span class="pre">machines</span> <span class="pre">·</span> <span class="pre">7</span>&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">articles</span> <span class="pre">&lt;https://lightning.ai/lightning-ai/studios/tokenize-2m-swedish-wikipedia-articles&gt;</span></code>__      |                 |                 | min             |
++—————————————————————————————————–+—————–+—————–+—————–+
+| <code class="docutils literal notranslate"><span class="pre">Embed</span> <span class="pre">English</span> <span class="pre">Wikipedia</span> <span class="pre">under</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Transform</span>&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Text</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">3</span> <span class="pre">machines</span> <span class="pre">·</span> <span class="pre">15</span> <span class="pre">|</span> <span class="pre">|</span> <span class="pre">$5</span> <span class="pre">&lt;https://lightning.ai/lightning-ai/studios/embed-english-wikipedia-under-5-dollars&gt;</span></code>__           |                 |                 | min             |
++—————————————————————————————————–+—————–+—————–+—————–+
+| <code class="docutils literal notranslate"><span class="pre">Benchmark</span> <span class="pre">cloud</span> <span class="pre">data-loading</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Stream</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">ImageNet-1M</span>&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">1</span> <span class="pre">machine</span> <span class="pre">·</span> <span class="pre">10</span>&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">libraries</span> <span class="pre">&lt;https://lightning.ai/lightning-ai/studios/benchmark-cloud-data-loading-libraries&gt;</span></code>__     |                 |                 | min             |
++—————————————————————————————————–+—————–+—————–+—————–+
+| <code class="docutils literal notranslate"><span class="pre">Optimize</span> <span class="pre">geospatial</span> <span class="pre">data</span> <span class="pre">for</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Optimize</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Image</span> <span class="pre">&amp;</span> <span class="pre">mask</span>&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">32</span> <span class="pre">machines</span> <span class="pre">·</span>&#160;&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">training</span> <span class="pre">&lt;https://lightning.ai/lightning-ai/studios/convert-spatial-data-to-lightning-streaming&gt;</span></code>__ |                 |                 | 120 min         |
++—————————————————————————————————–+—————–+—————–+—————–+
+| <code class="docutils literal notranslate"><span class="pre">Optimize</span> <span class="pre">TinyLlama</span> <span class="pre">1T</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Optimize</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">SlimPajama</span> <span class="pre">&amp;</span>&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">32</span> <span class="pre">machines</span> <span class="pre">·</span>&#160;&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">dataset</span> <span class="pre">&lt;https://lightning.ai/lightning-ai/studios/prepare-the-tinyllama-1t-token-dataset&gt;</span></code>__       |                 | StarCoder       | 240 min         |
++—————————————————————————————————–+—————–+—————–+—————–+
+| <code class="docutils literal notranslate"><span class="pre">Optimize</span> <span class="pre">Parquet</span> <span class="pre">files</span> <span class="pre">for</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Optimize</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">Parquet</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">|</span> <span class="pre">16</span> <span class="pre">machines</span> <span class="pre">·</span>&#160;&#160; <span class="pre">|</span> <span class="pre">|</span> <span class="pre">training</span> <span class="pre">&lt;https://lightning.ai/lightning-ai/studios/convert-parquets-to-lightning-streaming&gt;</span></code>__     |                 |                 | 12 min          |
++—————————————————————————————————–+—————–+—————–+—————–+</p>
+</section>
+<hr class="docutils" />
+<section id="used-by">
+<h1>Used by<a class="headerlink" href="#used-by" title="Link to this heading">¶</a></h1>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">PyHealth</span> <span class="pre">&lt;https://github.com/sunlabuiuc/PyHealth&gt;</span></code>__: clinical
+prediction toolkit streaming chunked EHR datasets</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">LBSTER</span> <span class="pre">&lt;https://github.com/prescient-design/lobster&gt;</span></code>__: biological
+sequence language models from Prescient Design (Genentech)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">OpenSynth</span> <span class="pre">&lt;https://github.com/OpenSynth-energy/OpenSynth&gt;</span></code>__:
+synthetic smart-meter and energy time-series toolkit</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">biomed-multi-view</span> <span class="pre">&lt;https://github.com/BiomedSciAI/biomed-multi-view&gt;</span></code>__:
+IBM BiomedSciAI multi-view biomedical models</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">DEM</span> <span class="pre">&lt;https://github.com/cma2015/DEM&gt;</span></code>__: genomic phenotype and
+gene-mining pipelines</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">deeptan</span> <span class="pre">&lt;https://pypi.org/project/deeptan/&gt;</span></code>__: multi-omics graph
+neural networks</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">datarax</span> <span class="pre">&lt;https://github.com/avitai/datarax&gt;</span></code>__: data tooling with
+optional cloud streaming backed by LitData</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">fasr</span> <span class="pre">&lt;https://pypi.org/project/fasr/&gt;</span></code>__: speech ASR training with
+streamed audio and transcripts</p></li>
+</ul>
+</section>
+<hr class="docutils" />
+<section id="coding-agent-skill">
+<h1>Coding agent skill<a class="headerlink" href="#coding-agent-skill" title="Link to this heading">¶</a></h1>
+<p>To give coding agents (Cursor, Claude Code, etc.) the current LitData
+API and conventions:</p>
+<p>.. code:: bash</p>
+<p>npx skills add Lightning-AI/litData</p>
+<p>Skill files live in
+<code class="docutils literal notranslate"><span class="pre">.claude/skills/litdata/``</span> <span class="pre">&lt;.claude/skills/litdata/&gt;`__.</span> <span class="pre">The</span> <span class="pre">offline</span> <span class="pre">streaming</span> <span class="pre">simulator</span> <span class="pre">(``litsim``)</span> <span class="pre">lives</span> <span class="pre">in</span> </code>simulator/`` &lt;/home/runner/work/litData/litData/simulator/&gt;`__.</p>
+</section>
+<hr class="docutils" />
+<section id="community">
+<h1>Community<a class="headerlink" href="#community" title="Link to this heading">¶</a></h1>
+<p>LitData is open source under the <code class="docutils literal notranslate"><span class="pre">Apache</span> <span class="pre">2.0</span> <span class="pre">License</span> <span class="pre">&lt;LICENSE&gt;</span></code><strong>.
+Contributions are welcome; join us on
+<code class="docutils literal notranslate"><span class="pre">Discord</span> <span class="pre">&lt;https://discord.com/invite/XncpTy7DSt&gt;</span></code></strong>.</p>
+<section id="citation">
+<h2>Citation<a class="headerlink" href="#citation" title="Link to this heading">¶</a></h2>
+<p>.. code:: bibtex</p>
+<p>&#64;misc{litdata2023,
+author       = {Thomas Chaton and Lightning AI},
+title        = {LitData: Transform datasets at scale. Optimize datasets for fast AI model training.},
+year         = {2023},
+howpublished = {\url{https://github.com/Lightning-AI/litdata}}
+}</p>
+</section>
+<section id="papers-using-litdata">
+<h2>Papers using LitData<a class="headerlink" href="#papers-using-litdata" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">Towards</span> <span class="pre">Interpretable</span> <span class="pre">Protein</span> <span class="pre">Structure</span> <span class="pre">Prediction</span> <span class="pre">with</span> <span class="pre">Sparse</span> <span class="pre">Autoencoders</span> <span class="pre">&lt;https://arxiv.org/abs/2503.08764&gt;</span></code>__
+(<code class="docutils literal notranslate"><span class="pre">code</span> <span class="pre">&lt;https://github.com/johnyang101/reticular-sae&gt;</span></code>__), ICLR 2025
+GEM</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TinyLlama:</span> <span class="pre">An</span> <span class="pre">Open-Source</span> <span class="pre">Small</span> <span class="pre">Language</span> <span class="pre">Model</span> <span class="pre">&lt;https://arxiv.org/abs/2401.02385&gt;</span></code>__
+(<code class="docutils literal notranslate"><span class="pre">code</span> <span class="pre">&lt;https://github.com/jzhang38/TinyLlama&gt;</span></code>__), arXiv 2024</p></li>
+</ul>
+</section>
+</section>
+<hr class="docutils" />
+<section id="governance">
+<h1>Governance<a class="headerlink" href="#governance" title="Link to this heading">¶</a></h1>
+<section id="maintainers">
+<h2>Maintainers<a class="headerlink" href="#maintainers" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p>Thomas Chaton (<code class="docutils literal notranslate"><span class="pre">tchaton</span> <span class="pre">&lt;https://github.com/tchaton&gt;</span></code>__)</p></li>
+<li><p>Bhimraj Yadav (<code class="docutils literal notranslate"><span class="pre">bhimrazy</span> <span class="pre">&lt;https://github.com/bhimrazy&gt;</span></code>__)</p></li>
+<li><p>Deependu (<code class="docutils literal notranslate"><span class="pre">deependujha</span> <span class="pre">&lt;https://github.com/deependujha&gt;</span></code>__)</p></li>
+<li><p>Peyton Gardipee (<code class="docutils literal notranslate"><span class="pre">pwgardipee</span> <span class="pre">&lt;https://github.com/pwgardipee&gt;</span></code>__)</p></li>
+<li><p>David Edey (<code class="docutils literal notranslate"><span class="pre">dhedey</span> <span class="pre">&lt;https://github.com/dhedey&gt;</span></code>__)</p></li>
+</ul>
+</section>
+<section id="emeritus-maintainers">
+<h2>Emeritus maintainers<a class="headerlink" href="#emeritus-maintainers" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p>Luca Antiga (<code class="docutils literal notranslate"><span class="pre">lantiga</span> <span class="pre">&lt;https://github.com/lantiga&gt;</span></code>__)</p></li>
+<li><p>Justus Perillieux
+(<code class="docutils literal notranslate"><span class="pre">justusperillieux</span> <span class="pre">&lt;https://github.com/justusperillieux&gt;</span></code>__)</p></li>
+<li><p>Jirka Borda (<code class="docutils literal notranslate"><span class="pre">Borda</span> <span class="pre">&lt;https://github.com/Borda&gt;</span></code>__)</p></li>
+</ul>
+<p>.. raw:: html</p>
+   <details>
+<p>.. raw:: html</p>
+   <summary>
+<p>Alumni</p>
+<p>.. raw:: html</p>
+   </summary>
+<ul class="simple">
+<li><p>Adrian Wälchli (<code class="docutils literal notranslate"><span class="pre">awaelchli</span> <span class="pre">&lt;https://github.com/awaelchli&gt;</span></code>__)</p></li>
+</ul>
+<p>.. raw:: html</p>
+   </details>
+</section>
+</section>
+
+
+             </article>
+             
+            </div>
+            <footer>
+  
+    <div class="rst-footer-buttons" role="navigation" aria-label="footer navigation">
+      
+      
+        <a href="index.html" class="btn btn-neutral" title="lit-data" accesskey="p" rel="prev"><img src="_static/images/chevron-right-orange.svg" class="previous-page"> Previous</a>
+      
+    </div>
+  
+
+  
+
+    <hr>
+
+  
+
+  <div role="contentinfo">
+    <p>
+        &copy; Copyright Copyright (c) 2023-2026, Lightning AI et al...
+
+    </p>
+  </div>
+    
+      <div>
+        Built with <a href="http://sphinx-doc.org/">Sphinx</a> using a <a href="https://github.com/rtfd/sphinx_rtd_theme">theme</a> provided by <a href="https://readthedocs.org">Read the Docs</a>.
+      </div>
+     
+
+</footer>
+          </div>
+        </div>
+
+        <div class="pytorch-content-right" id="pytorch-content-right">
+          <div class="pytorch-right-menu" id="pytorch-right-menu">
+            <div class="pytorch-side-scroll" id="pytorch-side-scroll-right">
+              <ul>
+<li><a class="reference internal" href="#">Install</a></li>
+<li><a class="reference internal" href="#quick-start">Quick start</a></li>
+<li><a class="reference internal" href="#branch-without-copying-data">Branch without copying data</a></li>
+<li><a class="reference internal" href="#attach-new-columns-without-rewriting-existing-chunks">Attach new columns without rewriting existing chunks</a></li>
+<li><a class="reference internal" href="#native-rust-mvcc-curation-sparse-dense-column-overlays-roaring-deletion-vectors-zero-base-chunk-rewrite">Native Rust MVCC curation: sparse/dense column overlays + Roaring Deletion Vectors (zero base-chunk rewrite!)</a></li>
+<li><a class="reference internal" href="#or-batch-multiple-curation-ops-into-a-single-atomic-mvcc-snapshot-commit">Or batch multiple curation ops into a single atomic MVCC snapshot commit</a></li>
+<li><a class="reference internal" href="#save-a-zero-copy-filtered-view-zonemaps-skip-non-matching-chunks">Save a zero-copy filtered view (ZoneMaps skip non-matching chunks)</a></li>
+<li><a class="reference internal" href="#stream-only-the-columns-and-rows-you-need-http-range-projection-on-cloud-storage">Stream only the columns and rows you need (HTTP Range projection on cloud storage)</a></li>
+<li><a class="reference internal" href="#merge-back-to-main-tag-a-release-compact-shards-or-roll-back-non-destructively">Merge back to main, tag a release, compact shards, or roll back non-destructively</a></li>
+<li><a class="reference internal" href="#pytorch-lr-scheduler-style-curriculum-saved-automatically-in-pipe-state-dict">PyTorch lr_scheduler-style curriculum (saved automatically in pipe.state_dict())</a></li>
+<li><a class="reference internal" href="#elastic-o-num-lanes-checkpoint-merge-across-ranks-and-resume-on-any-gpu-worker-count">Elastic O(num_lanes) checkpoint — merge across ranks and resume on any GPU/worker count</a></li>
+<li><a class="reference internal" href="#push-live-trajectories-and-steer-the-curriculum-mid-epoch-without-restarting-workers">Push live trajectories and steer the curriculum mid-epoch without restarting workers</a></li>
+<li><a class="reference internal" href="#or-steer-directly-rl-pipe-set-weights-easy-0-3-hard-0-7">Or steer directly: rl_pipe.set_weights({“easy”: 0.3, “hard”: 0.7})</a></li>
+<li><a class="reference internal" href="#hugging-face-datasets">Hugging Face Datasets</a></li>
+<li><a class="reference internal" href="#stream-directly-from-hugging-face-hub">Stream directly from Hugging Face Hub</a></li>
+<li><a class="reference internal" href="#or-optimize-once-into-local-cloud-chunks">Or optimize once into local/cloud chunks</a></li>
+<li><a class="reference internal" href="#modalities">Modalities</a></li>
+<li><a class="reference internal" href="#benchmarks">Benchmarks</a></li>
+<li><a class="reference internal" href="#guides">Guides</a></li>
+<li><a class="reference internal" href="#start-from-a-template">Start from a template</a></li>
+<li><a class="reference internal" href="#used-by">Used by</a></li>
+<li><a class="reference internal" href="#coding-agent-skill">Coding agent skill</a></li>
+<li><a class="reference internal" href="#community">Community</a><ul>
+<li><a class="reference internal" href="#citation">Citation</a></li>
+<li><a class="reference internal" href="#papers-using-litdata">Papers using LitData</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#governance">Governance</a><ul>
+<li><a class="reference internal" href="#maintainers">Maintainers</a></li>
+<li><a class="reference internal" href="#emeritus-maintainers">Emeritus maintainers</a></li>
+</ul>
+</li>
+</ul>
+
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+  
+
+  
+
+     
+       <script type="text/javascript" id="documentation_options" data-url_root="./" src="_static/documentation_options.js"></script>
+         <script src="_static/documentation_options.js?v=8b8acad1"></script>
+         <script src="_static/doctools.js?v=9bcbadda"></script>
+         <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+         <script src="_static/copybutton.js?v=2c7f364d"></script>
+     
+
+  
+
+  <script type="text/javascript" src="_static/js/vendor/popper.min.js"></script>
+  <script type="text/javascript" src="_static/js/vendor/bootstrap.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/list.js/1.5.0/list.min.js"></script>
+  <script type="text/javascript" src="_static/js/theme.js"></script>
+
+  <script type="text/javascript">
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+  <!-- Begin Footer -->
+
+  <!-- <div class="container-fluid docs-tutorials-resources" id="docs-tutorials-resources"> -->
+    <!-- <div class="container"> -->
+      <!-- <div class="row"> -->
+        <!--
+        <div class="col-md-4 text-center">
+          <h2>Docs</h2>
+          <p>Access comprehensive developer documentation for PyTorch</p>
+          <a class="with-right-arrow" href="https://lightning-ai.github.io/lit-data/">View Docs</a>
+        </div>
+
+        <div class="col-md-4 text-center">
+          <h2>Tutorials</h2>
+          <p>Get in-depth tutorials for beginners and advanced developers</p>
+          <a class="with-right-arrow" href="https://lightning.ai">View Tutorials</a>
+        </div>
+
+        <div class="col-md-4 text-center">
+          <h2>Resources</h2>
+          <p>Find development resources and get your questions answered</p>
+          <a class="with-right-arrow" href="https://lightning.ai">View Resources</a>
+        </div>
+        -->
+      <!-- </div> -->
+    <!-- </div> -->
+  <!-- </div> -->
+
+  <!--
+  <footer class="site-footer">
+    <div class="container footer-container">
+      <div class="footer-logo-wrapper">
+        <a href="https://lightning-ai.github.io/lit-data/" class="footer-logo"></a>
+      </div>
+
+      <div class="footer-links-wrapper">
+        <div class="footer-links-col">
+          <ul>
+            <li class="list-title"><a href="https://lightning-ai.github.io/lit-data/">PyTorch</a></li>
+            <li><a href="https://lightning.ai">Get Started</a></li>
+            <li><a href="https://lightning-ai.github.io/lit-data/">Features</a></li>
+            <li><a href="">Ecosystem</a></li>
+            <li><a href="https://www.Lightning.ai/blog">Blog</a></li>
+            <li><a href="https://github.com/Lightning-AI/lightning/blob/master/CONTRIBUTING.md">Contributing</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-links-col">
+          <ul>
+            <li class="list-title"><a href="https://lightning.ai">Resources</a></li>
+            <li><a href="https://lightning.ai">Tutorials</a></li>
+            <li><a href="https://lightning-ai.github.io/lit-data/">Docs</a></li>
+            <li><a href="https://discord.com/invite/tfXFetEZxv" target="_blank">Discuss</a></li>
+            <li><a href="https://github.com/Lightning-AI/lit-data/issues" target="_blank">Github Issues</a></li>
+            <li><a href="" target="_blank">Brand Guidelines</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-links-col follow-us-col">
+          <ul>
+            <li class="list-title">Stay Connected</li>
+            <li>
+              <div id="mc_embed_signup">
+                <form
+                  action="https://twitter.us14.list-manage.com/subscribe/post?u=75419c71fe0a935e53dfa4a3f&id=91d0dccd39"
+                  method="post"
+                  id="mc-embedded-subscribe-form"
+                  name="mc-embedded-subscribe-form"
+                  class="email-subscribe-form validate"
+                  target="_blank"
+                  novalidate>
+                  <div id="mc_embed_signup_scroll" class="email-subscribe-form-fields-wrapper">
+                    <div class="mc-field-group">
+                      <label for="mce-EMAIL" style="display:none;">Email Address</label>
+                      <input type="email" value="" name="EMAIL" class="required email" id="mce-EMAIL" placeholder="Email Address">
+                    </div>
+
+                    <div id="mce-responses" class="clear">
+                      <div class="response" id="mce-error-response" style="display:none"></div>
+                      <div class="response" id="mce-success-response" style="display:none"></div>
+                    </div>
+
+                    <div style="position: absolute; left: -5000px;" aria-hidden="true"><input type="text" name="b_75419c71fe0a935e53dfa4a3f_91d0dccd39" tabindex="-1" value=""></div>
+
+                    <div class="clear">
+                      <input type="submit" value="" name="subscribe" id="mc-embedded-subscribe" class="button email-subscribe-button">
+                    </div>
+                  </div>
+                </form>
+              </div>
+
+            </li>
+          </ul>
+
+          <div class="footer-social-icons">
+            <a href="" target="_blank" class="facebook"></a>
+            <a href="https://twitter.com/LightningAI" target="_blank" class="twitter"></a>
+            <a href="" target="_blank" class="youtube"></a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </footer>
+  -->
+
+  <div class="cookie-banner-wrapper">
+  <div class="container">
+    <p class="gdpr-notice">To analyze traffic and optimize your experience, we serve cookies on this site. By clicking or navigating, you agree to allow our usage of cookies. Read PyTorch Lightning's <a href="https://pytorchlightning.ai/privacy-policy">Privacy Policy</a>.</p>
+    <img class="close-button" src="_static/images/pytorch-x.svg">
+  </div>
+</div>
+
+  <!-- End Footer -->
+
+  <!-- Begin Mobile Menu -->
+
+  <div class="mobile-main-menu">
+    <div class="container-fluid">
+      <div class="container">
+        <div class="mobile-main-menu-header-container">
+          <a class="header-logo" href="https://lightning-ai.github.io/lit-data/" aria-label="PyTorch Lightning"></a>
+          <a class="main-menu-close-button" href="#" data-behavior="close-mobile-menu"></a>
+        </div>
+      </div>
+    </div>
+
+    <div class="mobile-main-menu-links-container">
+      <div class="main-menu">
+        <ul>
+          <li>
+            <a href="https://lightning.ai">Get Started</a>
+          </li>
+
+          <li>
+            <a href="https://www.Lightning.ai/blog">Blog</a>
+          </li>
+
+          <li class="resources-mobile-menu-title">
+            Ecosystem
+          </li>
+
+          <ul class="resources-mobile-menu-items">
+            <li>
+              <a href="https://lightning.ai/docs/pytorch/stable/">PyTorch Lightning</a>
+            </li>
+
+            <li>
+              <a href="https://lightning.ai/docs/fabric/stable/">Lightning Fabric</a>
+            </li>
+
+            <li>
+              <a href="https://torchmetrics.readthedocs.io/en/stable/">TorchMetrics</a>
+            </li>
+
+            <li>
+              <a href="https://lightning.ai/docs/fabric/stable/">Fabric</a>
+            </li>
+          </ul>
+
+          <!--<li class="resources-mobile-menu-title">
+            Resources
+          </li>
+
+          <ul class="resources-mobile-menu-items">
+            <li>
+              <a href="https://lightning.ai">Developer Resources</a>
+            </li>
+
+            <li>
+              <a href="https://lightning-ai.github.io/lit-data/">About</a>
+            </li>
+
+            <li>
+              <a href="">Models (Beta)</a>
+            </li>
+
+            <li>
+              <a href="">Community</a>
+            </li>
+
+            <li>
+              <a href="">Forums</a>
+            </li>
+          </ul>-->
+
+          <li>
+            <a href="https://github.com/Lightning-AI/lit-data">Github</a>
+          </li>
+
+          <li>
+            <a href="https://www.lightning.ai/">Lightning.ai</a>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- End Mobile Menu -->
+
+  <script type="text/javascript" src="_static/js/vendor/anchor.min.js"></script>
+
+  <script type="text/javascript">
+    $(document).ready(function() {
+      mobileMenu.bind();
+      mobileTOC.bind();
+      pytorchAnchors.bind();
+      sideMenus.bind();
+      scrollToAnchor.bind();
+      highlightNavigation.bind();
+      mainMenuDropdown.bind();
+      filterTags.bind();
+
+      // Add class to links that have code blocks, since we cannot create links in code blocks
+      $("article.pytorch-article a span.pre").each(function(e) {
+        $(this).closest("a").addClass("has-code");
+      });
+    })
+  </script>
+
+  <!-- Google Tag Manager (noscript) -->
+  <noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-PQBQ3CV"
+  height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
+  <!-- End Google Tag Manager (noscript) -->
+ </body>
+</html>
