@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import base64
+import sys
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -23,19 +25,49 @@ from typing import Any
 import numpy as np
 
 _NDARRAY_MARKER = "__litdata_ndarray__"
+_TENSOR_MARKER = "__litdata_torch_tensor__"
 
 
 def encode_checkpoint_value(value: Any) -> Any:
-    """Recursively convert NumPy arrays/scalars into JSON- and ``torch.load(weights_only=True)``-safe structures."""
+    """Recursively convert NumPy arrays/scalars and PyTorch tensors into strict-JSON / ``weights_only=True`` dicts."""
     if value is None or type(value) in (bool, int, float, str):
         return value
     if isinstance(value, np.ndarray):
-        if value.dtype.kind in ("b", "i", "u", "f", "U"):
+        kind = value.dtype.kind
+        if kind in ("b", "i", "u", "f", "U", "S"):
+            if kind == "S" or (kind == "f" and value.size > 0 and not bool(np.isfinite(value).all())):
+                raw_bytes = np.ascontiguousarray(value).tobytes()
+                return {
+                    _NDARRAY_MARKER: True,
+                    "dtype": value.dtype.str,
+                    "shape": list(value.shape),
+                    "data_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                }
             return {
                 _NDARRAY_MARKER: True,
                 "dtype": value.dtype.str,
                 "shape": list(value.shape),
                 "data": value.tolist(),
+            }
+        return deepcopy(value)
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and isinstance(value, torch_mod.Tensor):
+        if not value.is_complex() and not value.is_sparse and not value.is_quantized:
+            t_cpu = value.detach().cpu().contiguous()
+            dtype_name = str(t_cpu.dtype).removeprefix("torch.")
+            if t_cpu.is_floating_point() and t_cpu.numel() > 0 and not bool(torch_mod.isfinite(t_cpu).all()):
+                raw_bytes = t_cpu.reshape(-1).view(torch_mod.uint8).numpy().tobytes()
+                return {
+                    _TENSOR_MARKER: True,
+                    "dtype": dtype_name,
+                    "shape": list(t_cpu.shape),
+                    "data_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                }
+            return {
+                _TENSOR_MARKER: True,
+                "dtype": dtype_name,
+                "shape": list(t_cpu.shape),
+                "data": t_cpu.tolist(),
             }
         return deepcopy(value)
     if isinstance(value, np.bool_):
@@ -60,9 +92,29 @@ def decode_checkpoint_value(value: Any) -> Any:
     if value is None or type(value) in (bool, int, float, str):
         return value
     if isinstance(value, Mapping):
-        if value.get(_NDARRAY_MARKER) is True and "dtype" in value and "shape" in value and "data" in value:
+        if value.get(_NDARRAY_MARKER) is True and "dtype" in value and "shape" in value:
             shape = tuple(int(d) for d in value["shape"])
-            return np.asarray(value["data"], dtype=np.dtype(value["dtype"])).reshape(shape)
+            dtype = np.dtype(value["dtype"])
+            if "data_b64" in value:
+                raw = base64.b64decode(str(value["data_b64"]))
+                return np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
+            if "data" in value:
+                return np.asarray(value["data"], dtype=dtype).reshape(shape)
+        if value.get(_TENSOR_MARKER) is True and "dtype" in value and "shape" in value:
+            import torch
+
+            dtype_name = str(value["dtype"]).removeprefix("torch.")
+            dtype_obj = getattr(torch, dtype_name, None)
+            if not isinstance(dtype_obj, torch.dtype):
+                raise ValueError(f"Unsupported checkpoint torch dtype: {value['dtype']!r}")
+            shape = tuple(int(d) for d in value["shape"])
+            if "data_b64" in value:
+                raw = base64.b64decode(str(value["data_b64"]))
+                if not raw:
+                    return torch.empty(shape, dtype=dtype_obj)
+                return torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(dtype_obj).reshape(shape).clone()
+            if "data" in value:
+                return torch.tensor(value["data"], dtype=dtype_obj).reshape(shape)
         return {k: decode_checkpoint_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [decode_checkpoint_value(v) for v in value]
