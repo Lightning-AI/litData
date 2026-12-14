@@ -1122,3 +1122,200 @@ def test_pipeline_state_dict_persists_and_merges_replay_buffer():
     )
     p_proc_restored.load_state_dict(proc_ckpt)
     assert [it["prompt_id"] for it, _ in rb_proc_restored.state_dict()["items"]] == ["mid_epoch_proc"]
+
+
+def test_pipeline_state_dict_json_and_torch_weights_only_roundtrip(tmp_path):
+    """Pipeline.state_dict() is JSON-serializable and torch.load(weights_only=True)-safe across stateful ops."""
+    import json
+
+    import numpy as np
+    import torch
+
+    from litdata.pipeline.operators import BatchOp, EnsureMixtureOp, ShuffleOp, _EnsureBufferedItem
+    from litdata.pipeline.rl import BatchGroupsOp
+    from litdata.pipeline.types import PipelineRecord
+
+    def _assert_nested_equal(a, b) -> None:
+        if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+            assert isinstance(a, np.ndarray)
+            assert isinstance(b, np.ndarray)
+            assert a.dtype == b.dtype
+            assert a.shape == b.shape
+            assert np.array_equal(a, b)
+        elif isinstance(a, dict) and isinstance(b, dict):
+            assert set(a.keys()) == set(b.keys())
+            for k in a:
+                _assert_nested_equal(a[k], b[k])
+        elif isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+            assert len(a) == len(b)
+            for x, y in zip(a, b):
+                _assert_nested_equal(x, y)
+        else:
+            assert a == b
+
+    # 1. RL pipeline: group_repeat + mix_replay (with ndarray items) + batch_groups (mid-group & ready_groups)
+    records = [{"prompt_id": f"p{i}", "x": i, "vec": np.array([i, i + 1], dtype=np.int32)} for i in range(24)]
+
+    def _make_rl_pipe(rb: ReplayBuffer) -> Pipeline:
+        return (
+            Pipeline.from_dataset(records, num_lanes=4, shuffle=False)
+            .group_repeat(3)
+            .mix_replay(rb, replay_ratio=0.35, seed=19)
+            .batch_groups(2, group_size=3, drop_last=False)
+        )
+
+    rb_ref = ReplayBuffer(capacity=16, prioritized=True)
+    rb_ref.push({"prompt_id": "r0", "x": 100, "vec": np.array([100, 101], dtype=np.int32)}, priority=5.0)
+    rb_ref.push({"prompt_id": "r1", "x": 101, "vec": np.array([101, 102], dtype=np.int32)}, priority=1.0)
+    p_ref = _make_rl_pipe(rb_ref)
+    it_ref = iter(p_ref)
+    _ = [next(it_ref) for _ in range(3)]
+    ckpt_rl = p_ref.state_dict()
+    expected_tail_rl = list(it_ref)
+    assert expected_tail_rl
+
+    # JSON round-trip
+    ckpt_rl_json = json.loads(json.dumps(ckpt_rl))
+    rb_json = ReplayBuffer(capacity=16, prioritized=True)
+    p_json = _make_rl_pipe(rb_json)
+    p_json.load_state_dict(ckpt_rl_json)
+    _assert_nested_equal(list(p_json), expected_tail_rl)
+    assert rb_json.state_dict()["items"][0][0]["vec"].dtype == np.int32
+
+    # PyTorch weights_only=True round-trip
+    pt_path_rl = tmp_path / "pipe_rl.pt"
+    torch.save(ckpt_rl, pt_path_rl)
+    ckpt_rl_pt = torch.load(pt_path_rl, weights_only=True)
+    rb_pt = ReplayBuffer(capacity=16, prioritized=True)
+    p_pt = _make_rl_pipe(rb_pt)
+    p_pt.load_state_dict(ckpt_rl_pt)
+    _assert_nested_equal(list(p_pt), expected_tail_rl)
+
+    # 2. Pretraining/mixture pipeline: shuffle + ensure_mixture + batch (buffers populated mid-epoch)
+    src_a = [{"src": "a", "val": i} for i in range(40)]
+    src_b = [{"src": "b", "val": i} for i in range(40)]
+
+    def _make_mix_pipe() -> Pipeline:
+        return (
+            Pipeline.from_mixture(
+                {"a": src_a, "b": src_b},
+                weights={"a": 0.7, "b": 0.3},
+                num_lanes=2,
+                shuffle=False,
+            )
+            .shuffle(buffer_size=5, seed=7)
+            .ensure_mixture({"a": 0.5, "b": 0.5}, max_buffer_size=8, weight_by="samples")
+            .batch(3, drop_last=False)
+        )
+
+    p_mix = _make_mix_pipe()
+    it_mix = iter(p_mix)
+    _ = [next(it_mix) for _ in range(4)]
+    ckpt_mix = p_mix.state_dict()
+    expected_tail_mix = list(it_mix)
+    assert expected_tail_mix
+
+    ckpt_mix_json = json.loads(json.dumps(ckpt_mix))
+    p_mix_json = _make_mix_pipe()
+    p_mix_json.load_state_dict(ckpt_mix_json)
+    _assert_nested_equal(list(p_mix_json), expected_tail_mix)
+
+    pt_path_mix = tmp_path / "pipe_mix.pt"
+    torch.save(ckpt_mix, pt_path_mix)
+    ckpt_mix_pt = torch.load(pt_path_mix, weights_only=True)
+    p_mix_pt = _make_mix_pipe()
+    p_mix_pt.load_state_dict(ckpt_mix_pt)
+    _assert_nested_equal(list(p_mix_pt), expected_tail_mix)
+
+    # 3. Direct operator unit checks (JSON + legacy PipelineRecord / _EnsureBufferedItem backwards compatibility)
+    rec = PipelineRecord(
+        payload={"prompt_id": "p0", "group_id": "p0", "group_idx": 0, "group_size": 2},
+        lane_id=0,
+        seq_id=7,
+        source_id=1,
+        source_name="code",
+        chunk_id=2,
+        item_id=3,
+        component_weights={0: 0.25, 1: 0.75},
+        source_cursor_after={"seq_id": 7},
+    )
+
+    # ShuffleOp
+    shuf = ShuffleOp(buffer_size=4, seed=1)
+    shuf.restore_lane_state(0, {"buffer": [rec]})
+    shuf_st = json.loads(json.dumps(shuf.lane_state(0)))
+    shuf2 = ShuffleOp(buffer_size=4, seed=1)
+    shuf2.restore_lane_state(0, shuf_st)
+    assert shuf2._buffers[0][0].component_weights == {0: 0.25, 1: 0.75}
+
+    # BatchOp
+    bop = BatchOp(batch_size=3)
+    bop.restore_lane_state(0, {"buffer": [rec]})
+    bop_st = json.loads(json.dumps(bop.lane_state(0)))
+    bop2 = BatchOp(batch_size=3)
+    bop2.restore_lane_state(0, bop_st)
+    assert bop2._buffers[0][0].payload == rec.payload
+
+    # BatchGroupsOp
+    bgop = BatchGroupsOp(num_groups=2, group_size=2)
+    bgop.restore_lane_state(0, {"current_group": [rec], "ready_groups": [[rec]]})
+    bgop_st = json.loads(json.dumps(bgop.lane_state(0)))
+    bgop2 = BatchGroupsOp(num_groups=2, group_size=2)
+    bgop2.restore_lane_state(0, bgop_st)
+    assert len(bgop2._current_group[0]) == 1
+    assert len(bgop2._ready_groups[0]) == 1
+    assert bgop2._ready_groups[0][0][0].seq_id == 7
+
+    # EnsureMixtureOp
+    emop = EnsureMixtureOp([0.5, 0.5], max_buffer_size=8)
+    emop.bind_source_names(["a", "b"])
+    legacy_item = _EnsureBufferedItem(record=rec, contributions={0: 0.25, 1: 0.75})
+    base_swrr = emop.lane_state(0)["swrr"]
+    emop.restore_lane_state(0, {"swrr": base_swrr, "singles": {"1": [legacy_item]}, "multis": [legacy_item]})
+    emop_st = json.loads(json.dumps(emop.lane_state(0)))
+    emop2 = EnsureMixtureOp([0.5, 0.5], max_buffer_size=8)
+    emop2.bind_source_names(["a", "b"])
+    emop2.restore_lane_state(0, emop_st)
+    emop2_lane = emop2._ensure_lane(0)
+    assert emop2_lane["singles"][1][0].contributions == {0: 0.25, 1: 0.75}
+    assert emop2_lane["multis"][0].record.component_weights == {0: 0.25, 1: 0.75}
+
+
+def test_merge_replay_buffer_states_preserves_top_priority_and_recency_ties():
+    """Prioritized multi-rank replay merge retains top-priority items (with recency tie-breaking) up to capacity."""
+    from litdata.pipeline import merge_replay_buffer_states
+
+    # Rank 0 holds high-priority frontier prompts; rank 1 holds low-priority items; union (6) > capacity (3).
+    rb0 = ReplayBuffer(capacity=3, prioritized=True)
+    rb0.push({"id": "r0_high_a"}, priority=10.0)
+    rb0.push({"id": "r0_mid_old"}, priority=5.0)
+    rb0.push({"id": "r0_low"}, priority=1.0)
+
+    rb1 = ReplayBuffer(capacity=3, prioritized=True)
+    rb1.push({"id": "r1_high_b"}, priority=9.0)
+    rb1.push({"id": "r1_mid_new"}, priority=5.0)
+    rb1.push({"id": "r1_tiny"}, priority=0.5)
+
+    merged_prio = merge_replay_buffer_states([rb0.state_dict(), rb1.state_dict()])
+    assert merged_prio is not None
+    assert merged_prio["prioritized"] is True
+    assert len(merged_prio["items"]) == 3
+    # Keeps 10.0 (r0_high_a), 9.0 (r1_high_b), and breaks the 5.0 tie in favor of recency (r1_mid_new over r0_mid_old),
+    # preserving relative insertion order.
+    assert [(it["id"], p) for it, p in merged_prio["items"]] == [
+        ("r0_high_a", 10.0),
+        ("r1_high_b", 9.0),
+        ("r1_mid_new", 5.0),
+    ]
+
+    # Non-prioritized merge continues to evict oldest items by recency.
+    rb_u0 = ReplayBuffer(capacity=3, prioritized=False)
+    rb_u0.push({"id": "u0"}, priority=10.0)
+    rb_u0.push({"id": "u1"}, priority=9.0)
+    rb_u1 = ReplayBuffer(capacity=3, prioritized=False)
+    rb_u1.push({"id": "u2"}, priority=1.0)
+    rb_u1.push({"id": "u3"}, priority=1.0)
+
+    merged_uniform = merge_replay_buffer_states([rb_u0.state_dict(), rb_u1.state_dict()])
+    assert merged_uniform is not None
+    assert [it["id"] for it, _ in merged_uniform["items"]] == ["u1", "u2", "u3"]

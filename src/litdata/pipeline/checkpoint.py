@@ -90,7 +90,19 @@ def merge_replay_buffer_states(states: Sequence[Mapping[str, Any] | None]) -> di
                 merged_items.append((deepcopy(item), prio))
 
     if capacity > 0 and len(merged_items) > capacity:
-        merged_items = merged_items[-capacity:]
+        if prioritized:
+            # Keep top-capacity items by priority; break ties in favor of recency (higher index)
+            # while preserving relative insertion order among retained items.
+            top_indices = set(
+                sorted(
+                    range(len(merged_items)),
+                    key=lambda idx: (merged_items[idx][1], idx),
+                    reverse=True,
+                )[:capacity]
+            )
+            merged_items = [item for idx, item in enumerate(merged_items) if idx in top_indices]
+        else:
+            merged_items = merged_items[-capacity:]
 
     total_pushed = max(max(int(s.get("total_pushed", 0)) for s in valid), len(merged_items))
     return {

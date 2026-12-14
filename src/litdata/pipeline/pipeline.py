@@ -60,7 +60,14 @@ from litdata.pipeline.operators import (
 )
 from litdata.pipeline.packing import PackingHomogeneity, PackingStrategy, PackOp
 from litdata.pipeline.rl import BatchGroupsOp, GroupRepeatOp, MixReplayOp, ReplayBuffer
-from litdata.pipeline.types import CursorAdvance, FlushSentinel, LaneEndSentinel, PipelineRecord
+from litdata.pipeline.types import (
+    CursorAdvance,
+    FlushSentinel,
+    LaneEndSentinel,
+    PipelineRecord,
+    decode_checkpoint_value,
+    encode_checkpoint_value,
+)
 from litdata.streaming.elastic import _balanced_slice
 from litdata.utilities.env import _DistributedEnv
 
@@ -222,7 +229,9 @@ class _LaneExecutor:
             "lane_id": self.lane_id,
             "source": self._committed_source_cursor,
             "ops": [op.lane_state(self.lane_id) for op in self.ops],
-            "ready_payloads": list(self._ready_payloads) if self._ready_payloads else [],
+            "ready_payloads": (
+                [encode_checkpoint_value(p) for p in self._ready_payloads] if self._ready_payloads else []
+            ),
             "outputs_yielded": int(self._outputs_yielded),
             "source_ended": bool(self._source_ended),
             "exhausted": bool(self._exhausted),
@@ -237,7 +246,7 @@ class _LaneExecutor:
         for op, op_st in zip(self.ops, saved_ops):
             if isinstance(op_st, Mapping):
                 op.restore_lane_state(self.lane_id, op_st)
-        self._ready_payloads = deque(deepcopy(state.get("ready_payloads", [])))
+        self._ready_payloads = deque(decode_checkpoint_value(p) for p in state.get("ready_payloads", []))
         self._outputs_yielded = int(state.get("outputs_yielded", 0))
         self._source_ended = bool(state.get("source_ended", False))
         self._exhausted = bool(state.get("exhausted", False))
@@ -1107,7 +1116,7 @@ class Pipeline:
         ctrl_state = self._source.controller.state_dict() if isinstance(self._source, MixtureLaneSource) else None
         ws = self._get_weight_scheduler()
         replay_ops = self._get_replay_ops()
-        replay_state = replay_ops[0][1].replay_buffer.state_dict() if replay_ops else None
+        replay_state = encode_checkpoint_value(replay_ops[0][1].replay_buffer.state_dict()) if replay_ops else None
         if self._pending_checkpoint is not None and not self._active_lane_states:
             rr_by_key = deepcopy(dict(self._pending_checkpoint.get("rr_by_key", {})))
             if self._topology_key(owned) not in rr_by_key:
@@ -1131,7 +1140,9 @@ class Pipeline:
             "lanes": lanes_out,
         }
         if len(replay_ops) > 1:
-            out["replay_buffers"] = {str(idx): op.replay_buffer.state_dict() for idx, op in replay_ops}
+            out["replay_buffers"] = {
+                str(idx): encode_checkpoint_value(op.replay_buffer.state_dict()) for idx, op in replay_ops
+            }
         return out
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
@@ -1163,12 +1174,12 @@ class Pipeline:
                     if rb_st is None and idx in multi_rb:
                         rb_st = multi_rb.get(idx)
                     if isinstance(rb_st, Mapping) and id(op.replay_buffer) not in restored_ids:
-                        op.replay_buffer.load_state_dict(rb_st)
+                        op.replay_buffer.load_state_dict(decode_checkpoint_value(rb_st))
                         restored_ids.add(id(op.replay_buffer))
             else:
                 rb_st = state.get("replay_buffer")
                 if isinstance(rb_st, Mapping):
-                    replay_ops[0][1].replay_buffer.load_state_dict(rb_st)
+                    replay_ops[0][1].replay_buffer.load_state_dict(decode_checkpoint_value(rb_st))
         self._pending_checkpoint = deepcopy(dict(state))
         self._active_lane_states.clear()
         self._active_rr_pos = 0
