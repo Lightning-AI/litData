@@ -1377,3 +1377,72 @@ def test_merge_replay_buffer_states_preserves_top_priority_and_recency_ties():
     merged_uniform = merge_replay_buffer_states([rb_u0.state_dict(), rb_u1.state_dict()])
     assert merged_uniform is not None
     assert [it["id"] for it, _ in merged_uniform["items"]] == ["u1", "u2", "u3"]
+
+
+def test_prioritized_replay_buffer_sumtree_eviction_and_update_priorities():
+    """Prioritized ReplayBuffer uses O(log N) SumTree sampling, priority-consistent eviction, and atomic updates."""
+    import pickle
+    import random
+
+    # 1. Priority-consistent eviction (ties broken in favor of recency) + chronological state_dict ordering
+    rb = ReplayBuffer(capacity=3, prioritized=True)
+    rb.push({"id": "a"}, priority=10.0)
+    rb.push({"id": "b"}, priority=5.0)
+    rb.push({"id": "c"}, priority=1.0)
+    # Lower priority than current min (1.0) is ignored while total_pushed increments
+    rb.push({"id": "drop_me"}, priority=0.5)
+    assert len(rb) == 3
+    assert rb.total_pushed == 4
+    assert [it["id"] for it, _ in rb.state_dict()["items"]] == ["a", "b", "c"]
+    # Higher priority evicts lowest-priority ("c")
+    rb.push({"id": "d"}, priority=8.0)
+    assert [it["id"] for it, _ in rb.state_dict()["items"]] == ["a", "b", "d"]
+    # Equal to current min (5.0) breaks tie in favor of recency ("e" replaces "b")
+    rb.push({"id": "e"}, priority=5.0)
+    assert [(it["id"], p) for it, p in rb.state_dict()["items"]] == [("a", 10.0), ("d", 8.0), ("e", 5.0)]
+
+    # 2. SumTree sampling matches analytical probability weights
+    rng = random.Random(123)  # noqa: S311
+    counts = {"a": 0, "d": 0, "e": 0}
+    draws = 4600
+    for _ in range(draws):
+        ok, item = rb.sample(rng)
+        assert ok
+        counts[item["id"]] += 1
+    assert abs(counts["a"] / draws - 10.0 / 23.0) < 0.03
+    assert abs(counts["d"] / draws - 8.0 / 23.0) < 0.03
+    assert abs(counts["e"] / draws - 5.0 / 23.0) < 0.03
+
+    # 3. update_priorities is atomic on invalid priority and updates SumTree + eviction heap cleanly
+    with pytest.raises(ValueError, match="priority"):
+        rb.update_priorities(lambda item, p: -1.0 if item["id"] == "d" else 20.0)
+    assert {it["id"]: p for it, p in rb.state_dict()["items"]} == {"a": 10.0, "d": 8.0, "e": 5.0}
+
+    updated = rb.update_priorities(lambda item, p: 100.0 if item["id"] == "e" else None)
+    assert updated == 1
+    # Now "d" (8.0) is the minimum, so pushing priority 9.0 evicts "d" and keeps "e" (100.0)
+    rb.push({"id": "f"}, priority=9.0)
+    assert [it["id"] for it, _ in rb.state_dict()["items"]] == ["a", "e", "f"]
+
+    # 4. consume=True removes sampled items and frees slots cleanly
+    consumed_ids = set()
+    for _ in range(3):
+        ok, item = rb.sample(rng, consume=True)
+        assert ok
+        consumed_ids.add(item["id"])
+    assert consumed_ids == {"a", "e", "f"}
+    assert len(rb) == 0
+    assert rb.sample(rng) == (False, None)
+
+    # 5. Overflow fallback (~1e308 priorities) + compact pickle / state_dict round-trip
+    rb_big = ReplayBuffer(capacity=16384, prioritized=True)
+    assert len(pickle.dumps(rb_big)) < 1024  # empty large-capacity buffer pickles compactly
+    rb_big.push({"id": "huge_a"}, priority=1e308)
+    rb_big.push({"id": "huge_b"}, priority=1e308)
+    ok, big_item = rb_big.sample(rng)
+    assert ok
+    assert big_item["id"] in {"huge_a", "huge_b"}
+
+    restored = pickle.loads(pickle.dumps(rb_big))  # noqa: S301
+    assert len(restored) == 2
+    assert [it["id"] for it, _ in restored.state_dict()["items"]] == ["huge_a", "huge_b"]

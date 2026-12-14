@@ -25,7 +25,7 @@ Because `StreamingDataset` is a PyTorch `IterableDataset`, you can also wrap it 
   &nbsp;
 
 - **Default columnar storage (`format="v2"`):** `optimize()` and `optimize_hf()` write columnar `.ld2` chunks with BLAKE3-256 content-addressed manifests (`LDSM`/`LDPG`), native AI/sub-byte dtypes (`bf16`, `fp8_e4m3fn`, `fp8_e5m2`, `fp4_e2m1`, `int4`, `uint4`, `complex64`/`complex128`), `CODEC_ADAPTIVE` + SWAR SIMD `BITPACK`/`LZ4`/`ZSTD` compression, per-stripe CRC32C 1-RTT remote sparse `take()`, AnyBlob split parallel range GETs (>16 MiB) with bounded concurrency and TTFB-only hedging, progressive slow-start `iter_batches()` remote prefetch, zero-copy `to_arrow()` string/bytes export, and automatic boto3 `storage_options` normalization for Cloudflare R2 / MinIO / S3. Pass `format="v1"` for legacy `.bin` chunks; `StreamingDataset` auto-detects both transparently.
-- **Git-like versioning &amp; CRUD (`ld.DatasetRepo` &amp; `ld.col`):** Create branches (`create_branch`), attach computed columns as zero-rewrite `.col.ld2` sidecars (`add_columns`), run native Rust MVCC data curation (`append`, `update` via adaptive sparse/dense column overlays, `delete` via O(deleted) RoaringBitmap Deletion Vectors, `upsert`, parallel `compact`, and atomic multi-op `branch.transaction()`, with optional `strategy="rewrite"` for immediate physical CoW), materialize Roaring selection views (`LDSV`) with ZoneMap chunk pruning (`create_view(..., where=ld.col(...))`, supporting `.isin()`, `.is_null()`, `.is_not_null()`), evolve schemas instantly (`rename_columns`, `drop_columns`, `cast_columns`), 3-way DAG `merge()`, immutable release `create_tag()`, non-destructive `rollback()`, `diff()`, `log()`, `verify(deep=True)`, and two-phase lease-safe `gc()`.
+- **Git-like versioning &amp; CRUD (`ld.DatasetRepo`, `ld.open_or_create_dataset`, &amp; `ld.col`):** Initialize repos idempotently (including empty 0-row step-0 repos via `open_or_create_dataset` / `DatasetRepo.create(uri)`), create branches (`create_branch(..., exist_ok=True)`), attach computed columns as zero-rewrite `.col.ld2` sidecars (`add_columns`), run native Rust MVCC data curation (`append`, `update` via adaptive sparse/dense column overlays including `ColumnExpr` expressions inside `on=` patches, `delete` via O(deleted) RoaringBitmap Deletion Vectors, `upsert(..., allow_new_columns=True)`, parallel `compact`, and full atomic multi-op `branch.transaction()` supporting schema widening, callables, and `strategy="rewrite"`), materialize auto-refreshing Roaring selection views (`LDSV`) with ZoneMap chunk pruning and column projection (`create_view(..., where=ld.col(...))`, `branch.view(..., columns=...)`, `DatasetView.select(...)`), evolve schemas instantly (`rename_columns`, `drop_columns`, `cast_columns`), 3-way DAG `merge()`, immutable or movable release tags (`create_tag(..., exist_ok=True, force=True)`), non-destructive `rollback()`, `diff()`, `log()`, `verify(deep=True)`, and two-phase lease-safe `gc()`.
 - **Authenticated encryption:** Native hardware-accelerated `AES-256-GCM` + domain-separated `HKDF-SHA256` with `require_encryption=True` and key rings (`dek_map={key_id: dek_bytes}`).
 - **Bundled Rust engine (`litdata._litdata_rs`):** Compiled directly into `litdata` prebuilt wheels for Linux (`x86_64`, `aarch64`), macOS (Apple Silicon &amp; Intel), and Windows (`x64`) across CPython `3.10–3.14` and free-threaded `3.14t` (`LITDATA_USE_RUST=auto|1|0`).
 - **Terminal CLI (`litdata repo`):** `info`, `log`, `diff`, `branches`, `tags`, `branch`, `tag`, `rollback`, `compact`, `verify`, `gc`, `inspect` (lazy imports — never loads `torch`/CUDA). See [Option 3 (`DatasetRepo`)](../../README.md#dataset-repo) and [`rust/litdata-rs/README.md`](../../rust/litdata-rs/README.md).
@@ -103,30 +103,36 @@ from litdata.pipeline import DynamicMixtureController, ReplayBuffer
 controller = DynamicMixtureController({"easy": 0.8, "hard": 0.2})
 replay = ReplayBuffer(capacity=10_000, prioritized=True)
 rl_pipe = (
-    Pipeline.from_mixture({"easy": easy_ds, "hard": hard_ds}, controller=controller, num_lanes=64)
+    Pipeline.from_mixture(
+        {"easy": easy_ds, "hard": hard_ds},
+        controller=controller,
+        num_lanes=64,
+        align_lanes=True,  # round num_lanes up to a multiple of world_size in DDP
+    )
     .group_repeat(group_size=8, id_field="prompt_id")
     .mix_replay(replay, replay_ratio=0.2)
-    .batch(batch_size=16)
+    .batch_groups(num_groups=2)  # never splits a prompt group across batch boundaries
     .with_runtime(runner="thread", num_workers=4)
 )
 replay.push(trajectory, priority=2.0)
-controller.update_from_rewards({"easy": 0.95, "hard": 0.15}, mode="inverse_reward")
+replay.update_priorities(lambda item, p: p * 0.9)  # O(log N) prioritized SumTree
+controller.sync_distributed({"easy": (0.95, 64), "hard": (0.15, 64)}, mode="inverse_reward")
 ```
 
 **`Pipeline` operators at a glance:**
 
 | Stage / method | Purpose |
 | --- | --- |
-| `Pipeline.from_path` / `from_dataset` / `from_mixture` (`mix`) | Single-source or 50+ source named lane pipelines (`weight_mode="samples" \| "tokens"`, `schedule=`, `controller=`, `exhaustion_policy=`) |
+| `Pipeline.from_path` / `from_dataset` / `from_mixture` (`mix`) | Single-source or 50+ source named lane pipelines (`weight_mode="samples" \| "tokens"`, `schedule=`, `controller=`, `exhaustion_policy=`, `align_lanes=True`, `dataset_kwargs=`) |
 | `.map(fn, parallelism=..., ordered=True)` / `.filter(predicate)` | Parallel stateless transforms with ordered reordering and lineage-preserving filtering |
 | `.tokenize(tokenizer, field="text", parallelism=...)` | Auto-accelerates `fastokens`, `tuetoken`, `tiktoken`, HuggingFace `tokenizers`, or any callable |
 | `.pack(seq_len, strategy="wrap" \| "first_fit" \| "best_fit", flat=True)` | Online bin packing emitting FlashAttention `cu_seqlens`, `position_ids`, and `attention_mask` with resumable buffers |
 | `.ensure_mixture(target_weights, max_buffer_size=4096)` | Online SWRR buffer that restores exact target mixture ratios after filtering or length-skewed packing |
 | `.shuffle(buffer_size=1024)` / `.batch(batch_size)` | Deterministic lane-aware reservoir shuffle and PyTree/ragged-key collation |
-| `.group_repeat(group_size)` / `.mix_replay(ReplayBuffer)` | Deterministic GRPO/RLOO rollout expansion and thread-safe prioritized/uniform live replay interleaving |
-| `.dynamic_mixture(controller)` / `.set_weights(...)` / `WeightScheduler` | Live mid-epoch curriculum steering and auto-checkpointed weight schedules without restarting workers |
-| `.with_runtime(runner=..., num_workers=...)` / `.explain()` | Switch `"inline"` / `"thread"` / `"process"` without changing per-lane output; inspect plan &amp; memory |
-| `.state_dict()` / `.load_state_dict()` / `Pipeline.merge_state_dicts()` | Strictly `O(num_lanes)` (~KB) checkpoints with exact parity across GPU/worker resizes |
+| `.group_repeat(group_size)` / `.mix_replay(ReplayBuffer)` / `.batch_groups(num_groups)` | Deterministic GRPO/RLOO rollout expansion, thread-safe O(log N) prioritized SumTree / uniform live replay mixing, and group-aligned batching |
+| `.dynamic_mixture(controller)` / `.set_weights(...)` / `WeightScheduler` | Live mid-epoch curriculum steering (`sync_distributed` sample-weighted reductions) and auto-checkpointed weight schedules without restarting workers |
+| `.with_runtime(runner=..., num_workers=...)` / `.explain()` | Switch `"inline"` / `"thread"` / `"process"` without changing per-lane output; inspect plan, DDP lane skew warnings &amp; memory |
+| `.state_dict()` / `.load_state_dict()` / `Pipeline.merge_state_dicts()` | Strictly `O(num_lanes)` (~KB) JSON- and `torch.load(..., weights_only=True)`-safe checkpoints (including priority-preserving `ReplayBuffer` merge) with exact parity across GPU/worker resizes |
 
 </details>
 

@@ -443,6 +443,42 @@ def test_execute(phase, monkeypatch, lightning_sdk_mock):
     assert generated_kwargs == {"project_id": "teamspace_id", "id": "job_id"}
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
+@pytest.mark.parametrize(("status", "should_fail"), [("Completed", False), ("Stopped", False), ("Failed", True)])
+def test_execute_lightning_sdk_v2(status, should_fail, monkeypatch, lightning_sdk_mock):
+    """`_execute` launches and waits via `lightning_sdk.Job.run` when `Studio._studio_api` is absent."""
+    studio = SimpleNamespace(machine="CPU_X_16", cloud_account="aws-account-1")
+    job = SimpleNamespace(
+        name="job_v2",
+        link="https://lightning.ai/org/teamspace/jobs/job_v2?app_id=mmt",
+        status=status,
+        wait=mock.MagicMock(),
+    )
+    job_cls = mock.MagicMock()
+    job_cls.run.return_value = job
+
+    monkeypatch.setattr(resolver, "_LIGHTNING_SDK_AVAILABLE", True)
+    lightning_sdk_mock.Studio = mock.MagicMock(return_value=studio)
+    lightning_sdk_mock.Job = job_cls
+    monkeypatch.setattr(sys, "argv", ["prep.py", "--fast"])
+
+    if should_fail:
+        with pytest.raises(RuntimeError, match="job job_v2 failed!"):
+            resolver._execute("my-job", 4, interruptible=True)
+    else:
+        resolver._execute("my-job", 4, interruptible=True)
+
+    job.wait.assert_called_once_with()
+    run_kwargs = job_cls.run.call_args.kwargs
+    assert run_kwargs["name"] == "my-job"
+    assert "&& python prep.py --fast" in run_kwargs["command"]
+    assert run_kwargs["machine"] == "CPU_X_16"
+    assert run_kwargs["studio"] is studio
+    assert run_kwargs["num_machines"] == 4
+    assert run_kwargs["cloud_account"] == "aws-account-1"
+    assert run_kwargs["interruptible"] is True
+
+
 def test_assert_dir_is_empty(monkeypatch):
     fs_provider = mock.MagicMock()
     fs_provider.is_empty = mock.MagicMock(return_value=False)
