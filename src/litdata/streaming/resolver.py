@@ -581,35 +581,64 @@ def _execute(
     if lightning_branch:
         lightning_branch = f" LIGHTNING_BRANCH={lightning_branch} "
 
-    studio = Studio()
-    job = studio._studio_api.create_data_prep_machine_job(
-        command or f"cd {os.getcwd()} &&{lightning_skip_install}{lightning_branch} python {' '.join(sys.argv)}",
-        name=name,
-        num_instances=num_nodes,
-        studio_id=studio._studio.id,
-        teamspace_id=studio._teamspace.id,
-        cloud_account=studio._studio.cluster_id,
-        machine=machine or studio._studio_api.get_machine(studio._studio.id, studio._teamspace.id),
-        interruptible=interruptible,
+    resolved_command = (
+        command or f"cd {os.getcwd()} &&{lightning_skip_install}{lightning_branch} python {' '.join(sys.argv)}"
     )
 
-    has_printed = False
-
-    while True:
-        curr_job = studio._studio_api._client.lightningapp_instance_service_get_lightningapp_instance(
-            project_id=studio._teamspace.id, id=job.id
+    studio = Studio()
+    if hasattr(studio, "_studio_api"):
+        job = studio._studio_api.create_data_prep_machine_job(
+            resolved_command,
+            name=name,
+            num_instances=num_nodes,
+            studio_id=studio._studio.id,
+            teamspace_id=studio._teamspace.id,
+            cloud_account=studio._studio.cluster_id,
+            machine=machine or studio._studio_api.get_machine(studio._studio.id, studio._teamspace.id),
+            interruptible=interruptible,
         )
-        if not has_printed:
-            cloud_url = os.getenv("LIGHTNING_CLOUD_URL", "https://lightning.ai").replace(":443", "")
-            job_url = f"{cloud_url}/{studio.owner.name}/{studio._teamspace.name}"
-            job_url += f"/studios/{studio.name}/app?app_id=litdata&app_tab=Runs&job_name={curr_job.name}"
-            print(f"Find your job at {job_url}")
-            has_printed = True
 
-        if curr_job.status.phase == "LIGHTNINGAPP_INSTANCE_STATE_FAILED":
-            raise RuntimeError(f"job {curr_job.name} failed!")
+        has_printed = False
 
-        if curr_job.status.phase in ["LIGHTNINGAPP_INSTANCE_STATE_STOPPED", "LIGHTNINGAPP_INSTANCE_STATE_COMPLETED"]:
-            break
+        while True:
+            curr_job = studio._studio_api._client.lightningapp_instance_service_get_lightningapp_instance(
+                project_id=studio._teamspace.id, id=job.id
+            )
+            if not has_printed:
+                cloud_url = os.getenv("LIGHTNING_CLOUD_URL", "https://lightning.ai").replace(":443", "")
+                job_url = f"{cloud_url}/{studio.owner.name}/{studio._teamspace.name}"
+                job_url += f"/studios/{studio.name}/app?app_id=litdata&app_tab=Runs&job_name={curr_job.name}"
+                print(f"Find your job at {job_url}")
+                has_printed = True
 
-        sleep(1)
+            if curr_job.status.phase == "LIGHTNINGAPP_INSTANCE_STATE_FAILED":
+                raise RuntimeError(f"job {curr_job.name} failed!")
+
+            if curr_job.status.phase in (
+                "LIGHTNINGAPP_INSTANCE_STATE_STOPPED",
+                "LIGHTNINGAPP_INSTANCE_STATE_COMPLETED",
+            ):
+                break
+
+            sleep(1)
+        return
+
+    # lightning-sdk >= 2026.12 removed `Studio._studio_api`; launch and wait via `Job.run(...)`.
+    from lightning_sdk import Job
+
+    job_v2 = Job.run(
+        name=name,
+        command=resolved_command,
+        machine=machine or studio.machine,
+        studio=studio,
+        num_machines=num_nodes,
+        cloud_account=studio.cloud_account,
+        interruptible=interruptible,
+    )
+    with suppress(Exception):
+        print(f"Find your job at {job_v2.link}")
+
+    job_v2.wait()
+    final_status = str(getattr(job_v2, "status", "")).lower()
+    if "fail" in final_status:
+        raise RuntimeError(f"job {getattr(job_v2, 'name', name)} failed!")

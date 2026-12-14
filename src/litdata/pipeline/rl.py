@@ -15,10 +15,10 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import random
 import threading
-from bisect import bisect_right
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
@@ -32,8 +32,9 @@ class ReplayBuffer:
     """Thread-safe bounded online replay buffer for RL rollouts & trajectories.
 
     Safe to push from live actor/rollout threads while training workers stream concurrently
-    (including under Python 3.14t free-threading). Supports uniform and prioritized sampling
-    as well as checkpoint serialization.
+    (including under Python 3.14t free-threading). Supports O(1) uniform FIFO ring sampling,
+    O(log N) prioritized SumTree sampling with priority-consistent eviction (ties broken in
+    favor of recency), in-place priority updates, and checkpoint serialization.
     """
 
     def __init__(self, capacity: int = 16384, *, prioritized: bool = False) -> None:
@@ -44,16 +45,106 @@ class ReplayBuffer:
         self._lock = threading.RLock()
         self._items: deque[tuple[Any, float]] = deque(maxlen=self._capacity)
         self._total_pushed: int = 0
+        # Prioritized O(log N) SumTree + lazy min-heap eviction storage (allocated lazily on first push).
+        self._tree_size: int = 1 << (self._capacity - 1).bit_length()
+        self._tree: list[float] = []
+        self._slots: list[Any] = []
+        self._priorities: list[float] = []
+        self._seqs: list[int] = []
+        self._free_slots: list[int] = []
+        self._min_heap: list[tuple[float, int, int]] = []
+        self._next_seq: int = 0
+        self._size: int = 0
+
+    def _ensure_prioritized_storage(self) -> None:
+        if not self._tree:
+            self._tree = [0.0] * (2 * self._tree_size)
+            self._slots = [None] * self._capacity
+            self._priorities = [0.0] * self._capacity
+            self._seqs = [0] * self._capacity
+            self._free_slots = list(range(self._capacity - 1, -1, -1))
+            self._min_heap = []
+
+    def _tree_set(self, slot: int, weight: float) -> None:
+        tree = self._tree
+        i = slot + self._tree_size
+        tree[i] = weight
+        i >>= 1
+        while i >= 1:
+            tree[i] = tree[i << 1] + tree[(i << 1) | 1]
+            i >>= 1
+
+    def _compact_min_heap_if_needed(self) -> None:
+        if len(self._min_heap) > max(64, 4 * self._capacity):
+            self._min_heap = [
+                (self._priorities[s], self._seqs[s], s) for s in range(self._capacity) if self._priorities[s] > 0.0
+            ]
+            heapq.heapify(self._min_heap)
+
+    def _peek_min_slot(self) -> tuple[float, int, int] | None:
+        heap = self._min_heap
+        prios = self._priorities
+        seqs = self._seqs
+        while heap:
+            p, seq, slot = heap[0]
+            if prios[slot] == p and seqs[slot] == seq and p > 0.0:
+                return (p, seq, slot)
+            heapq.heappop(heap)
+        return None
+
+    def _push_prioritized_locked(self, item: Any, p: float) -> None:
+        self._ensure_prioritized_storage()
+        seq = self._next_seq
+        self._next_seq += 1
+        if self._free_slots:
+            slot = self._free_slots.pop()
+            self._size += 1
+        else:
+            min_entry = self._peek_min_slot()
+            if min_entry is None:
+                return
+            min_p, _, min_slot = min_entry
+            # Keep top-capacity entries by priority, breaking ties in favor of recency.
+            if p < min_p:
+                return
+            heapq.heappop(self._min_heap)
+            slot = min_slot
+        self._slots[slot] = item
+        self._priorities[slot] = p
+        self._seqs[slot] = seq
+        self._tree_set(slot, p)
+        heapq.heappush(self._min_heap, (p, seq, slot))
+        self._compact_min_heap_if_needed()
+
+    def _ordered_prioritized_items_locked(self) -> list[tuple[Any, float]]:
+        if self._size == 0 or not self._tree:
+            return []
+        occupied = [
+            (self._seqs[s], self._slots[s], self._priorities[s])
+            for s in range(self._capacity)
+            if self._priorities[s] > 0.0
+        ]
+        occupied.sort(key=lambda t: t[0])
+        return [(it, float(p)) for _, it, p in occupied]
 
     def __getstate__(self) -> dict[str, Any]:
+        # Serialize only occupied items (compact for process-worker spawn even at large capacity).
         with self._lock:
-            state = self.__dict__.copy()
-            state.pop("_lock", None)
-            return state
+            return self.state_dict()
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        self.__dict__.update(state)
-        self._lock = threading.RLock()
+        capacity = int(state.get("capacity", state.get("_capacity", 16384)))
+        prioritized = bool(state.get("prioritized", state.get("_prioritized", False)))
+        self.__init__(capacity=capacity, prioritized=prioritized)  # type: ignore[misc]
+        if "items" in state:
+            self.load_state_dict(state)
+        elif "_items" in state:
+            self.load_state_dict(
+                {
+                    "items": list(state["_items"]),
+                    "total_pushed": int(state.get("_total_pushed", len(state["_items"]))),
+                }
+            )
 
     @property
     def capacity(self) -> int:
@@ -70,7 +161,7 @@ class ReplayBuffer:
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._items)
+            return self._size if self._prioritized else len(self._items)
 
     def push(self, item: Any, *, priority: float = 1.0) -> None:
         """Append one trajectory/rollout to the replay buffer."""
@@ -78,7 +169,10 @@ class ReplayBuffer:
         if not math.isfinite(p) or p <= 0.0:
             raise ValueError(f"priority must be finite and positive, got {priority!r}")
         with self._lock:
-            self._items.append((item, p))
+            if self._prioritized:
+                self._push_prioritized_locked(item, p)
+            else:
+                self._items.append((item, p))
             self._total_pushed += 1
 
     def extend(self, items: Iterable[Any], *, priorities: Sequence[float] | None = None) -> None:
@@ -96,8 +190,60 @@ class ReplayBuffer:
                     raise ValueError(f"priority must be finite and positive, got {p!r}")
                 validated.append((it, pf))
         with self._lock:
-            self._items.extend(validated)
+            if self._prioritized:
+                for it, pf in validated:
+                    self._push_prioritized_locked(it, pf)
+            else:
+                self._items.extend(validated)
             self._total_pushed += len(validated)
+
+    def update_priorities(self, fn: Callable[[Any, float], float | None]) -> int:
+        """Update priorities in place for entries where ``fn(item, current_priority)`` returns a new priority.
+
+        Returns the number of updated entries. Validates all returned priorities before applying
+        so an invalid priority never leaves the buffer partially updated.
+        """
+        with self._lock:
+            if self._prioritized:
+                if self._size == 0 or not self._tree:
+                    return 0
+                pending: list[tuple[int, float]] = []
+                for slot in range(self._capacity):
+                    cur_p = self._priorities[slot]
+                    if cur_p <= 0.0:
+                        continue
+                    new_p_raw = fn(self._slots[slot], cur_p)
+                    if new_p_raw is None:
+                        continue
+                    new_p = float(new_p_raw)
+                    if not math.isfinite(new_p) or new_p <= 0.0:
+                        raise ValueError(f"priority must be finite and positive, got {new_p_raw!r}")
+                    pending.append((slot, new_p))
+                for slot, new_p in pending:
+                    self._priorities[slot] = new_p
+                    self._tree_set(slot, new_p)
+                    heapq.heappush(self._min_heap, (new_p, self._seqs[slot], slot))
+                if pending:
+                    self._compact_min_heap_if_needed()
+                return len(pending)
+
+            if not self._items:
+                return 0
+            updated_deque: list[tuple[Any, float]] = []
+            count = 0
+            for it, cur_p in self._items:
+                new_p_raw = fn(it, cur_p)
+                if new_p_raw is None:
+                    updated_deque.append((it, cur_p))
+                else:
+                    new_p = float(new_p_raw)
+                    if not math.isfinite(new_p) or new_p <= 0.0:
+                        raise ValueError(f"priority must be finite and positive, got {new_p_raw!r}")
+                    updated_deque.append((it, new_p))
+                    count += 1
+            if count:
+                self._items = deque(updated_deque, maxlen=self._capacity)
+            return count
 
     def sync_distributed(
         self,
@@ -135,7 +281,11 @@ class ReplayBuffer:
         if not dist_ready or dist is None:
             if validated:
                 with self._lock:
-                    self._items.extend(validated)
+                    if self._prioritized:
+                        for it, pf in validated:
+                            self._push_prioritized_locked(it, pf)
+                    else:
+                        self._items.extend(validated)
                     self._total_pushed += len(validated)
             return len(validated)
 
@@ -143,7 +293,11 @@ class ReplayBuffer:
         if world_size <= 1:
             if validated:
                 with self._lock:
-                    self._items.extend(validated)
+                    if self._prioritized:
+                        for it, pf in validated:
+                            self._push_prioritized_locked(it, pf)
+                    else:
+                        self._items.extend(validated)
                     self._total_pushed += len(validated)
             return len(validated)
 
@@ -158,52 +312,115 @@ class ReplayBuffer:
                 merged.append((it, pf))
         if merged:
             with self._lock:
-                self._items.extend(merged)
+                if self._prioritized:
+                    for it, pf in merged:
+                        self._push_prioritized_locked(it, pf)
+                else:
+                    self._items.extend(merged)
                 self._total_pushed += len(merged)
         return len(merged)
 
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+            self._tree = []
+            self._slots = []
+            self._priorities = []
+            self._seqs = []
+            self._free_slots = []
+            self._min_heap = []
+            self._size = 0
 
     def sample(self, rng: random.Random, *, consume: bool = False) -> tuple[bool, Any]:
         """Sample one item from the buffer using ``rng`` (returns ``(False, None)`` if empty)."""
         with self._lock:
-            n = len(self._items)
-            if n == 0:
-                return False, None
             if not self._prioritized:
+                n = len(self._items)
+                if n == 0:
+                    return False, None
                 idx = rng.randrange(n)
+                item, _ = self._items[idx]
+                if consume:
+                    del self._items[idx]
+                return True, deepcopy(item)
+
+            if self._size == 0 or not self._tree:
+                return False, None
+            tree = self._tree
+            total = tree[1]
+            if total > 0.0 and math.isfinite(total):
+                # O(log capacity) SumTree traversal; always descends into a child with positive mass.
+                target = rng.random() * total
+                i = 1
+                tree_size = self._tree_size
+                while i < tree_size:
+                    left = i << 1
+                    left_sum = tree[left]
+                    right = left | 1
+                    if target < left_sum or tree[right] <= 0.0:
+                        i = left
+                    else:
+                        target -= left_sum
+                        i = right
+                slot = i - tree_size
             else:
-                max_p = max(p for _, p in self._items)
+                # Overflow fallback for extreme float64 priorities (~1e308).
+                live = [(s, self._priorities[s]) for s in range(self._capacity) if self._priorities[s] > 0.0]
+                max_p = max(p for _, p in live)
                 inv_max = 1.0 / max_p if max_p > 0.0 else 1.0
-                cum: list[float] = []
-                total = 0.0
-                for _, p in self._items:
-                    total += p * inv_max
-                    cum.append(total)
-                idx = bisect_right(cum, rng.random() * total, 0, n - 1)
-            item, _ = self._items[idx]
+                norm_total = sum(p * inv_max for _, p in live)
+                target = rng.random() * norm_total
+                acc = 0.0
+                slot = live[-1][0]
+                for s, p in live:
+                    acc += p * inv_max
+                    if target < acc:
+                        slot = s
+                        break
+
+            item = self._slots[slot]
             if consume:
-                del self._items[idx]
+                self._slots[slot] = None
+                self._priorities[slot] = 0.0
+                self._seqs[slot] = 0
+                self._tree_set(slot, 0.0)
+                self._free_slots.append(slot)
+                self._size -= 1
             return True, deepcopy(item)
 
     def state_dict(self) -> dict[str, Any]:
         with self._lock:
+            if self._prioritized:
+                ordered = self._ordered_prioritized_items_locked()
+                items_out = [(deepcopy(it), float(p)) for it, p in ordered]
+            else:
+                items_out = [(deepcopy(it), float(p)) for it, p in self._items]
             return {
                 "capacity": self._capacity,
                 "prioritized": self._prioritized,
                 "total_pushed": self._total_pushed,
-                "items": [(deepcopy(it), float(p)) for it, p in self._items],
+                "items": items_out,
             }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         with self._lock:
-            self._items = deque(
-                [(deepcopy(it), float(p)) for it, p in state.get("items", [])],
-                maxlen=self._capacity,
-            )
-            self._total_pushed = int(state.get("total_pushed", len(self._items)))
+            raw_items = [(deepcopy(it), float(p)) for it, p in state.get("items", [])]
+            if self._prioritized:
+                self._tree = []
+                self._slots = []
+                self._priorities = []
+                self._seqs = []
+                self._free_slots = []
+                self._min_heap = []
+                self._size = 0
+                self._next_seq = 0
+                for it, pf in raw_items:
+                    if not math.isfinite(pf) or pf <= 0.0:
+                        pf = 1.0
+                    self._push_prioritized_locked(it, pf)
+            else:
+                self._items = deque(raw_items, maxlen=self._capacity)
+            self._total_pushed = int(state.get("total_pushed", len(self)))
 
 
 class GroupRepeatOp(Operator):
