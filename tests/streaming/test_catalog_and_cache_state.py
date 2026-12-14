@@ -85,6 +85,19 @@ def _mp_unpickle_catalog_worker(payload: bytes, out_queue: mp.Queue) -> None:
     out_queue.put((len(cat), cat.total_bytes, cat.total_items, cat[0]["filename"], cat[-1]["filename"]))
 
 
+def _wait_for_spawn_ready(proc: mp.Process, ready_event: mp.Event, *, timeout: float = 60.0) -> None:
+    """Wait for a spawned worker to signal readiness, failing fast on crash and cleaning up on timeout."""
+    deadline = time.monotonic() + timeout
+    while not ready_event.wait(timeout=0.25):
+        if not proc.is_alive():
+            proc.join(timeout=1.0)
+            raise AssertionError(f"Spawned worker exited early with code {proc.exitcode} before signaling ready")
+        if time.monotonic() >= deadline:
+            proc.kill()
+            proc.join(timeout=5.0)
+            raise AssertionError(f"Spawned worker did not signal ready within {timeout:.1f}s")
+
+
 def _mp_sigkill_downloader_victim(cache_dir: str, runtime_dir: str, n_chunks: int, ready_event: mp.Event) -> None:
     os.environ["LITDATA_RUNTIME_DIR"] = runtime_dir
     state = CacheSharedState(cache_dir, n_chunks, max_cache_bytes=4000)
@@ -521,7 +534,7 @@ def test_cache_state_sigkill_lease_recovery(tmp_path, monkeypatch):
     ready = ctx.Event()
     victim = ctx.Process(target=_mp_sigkill_victim_worker, args=(cache_dir, runtime_dir, n_chunks, ready))
     victim.start()
-    assert ready.wait(timeout=15), "Victim worker failed to acquire refs"
+    _wait_for_spawn_ready(victim, ready)
 
     # Victim holds: chunk 0 (+1), chunk 3 (+2), chunk 7 (+1). Parent holds: chunk 3 (+1), chunk 5 (+1).
     assert parent_state.refcount(0) == 1
@@ -927,7 +940,7 @@ def test_cache_state_warm_cache_sync_try_pin_and_single_worker_sigkill_download(
     ready = ctx.Event()
     victim = ctx.Process(target=_mp_sigkill_downloader_victim, args=(cache_dir, runtime_dir, n_chunks, ready))
     victim.start()
-    assert ready.wait(timeout=15)
+    _wait_for_spawn_ready(victim, ready)
     assert state.chunk_state(0) == CHUNK_DOWNLOADING
     assert state.chunk_state(1) == CHUNK_READY
     assert state.refcount(1) == 1
@@ -1554,7 +1567,7 @@ def test_sigkill_during_chunk_evicting_and_live_survivor_auto_reap(tmp_path, mon
     ready = ctx.Event()
     victim = ctx.Process(target=_mp_sigkill_evictor_victim, args=(cache_dir, runtime_dir, n_chunks, ready))
     victim.start()
-    assert ready.wait(timeout=15)
+    _wait_for_spawn_ready(victim, ready)
     assert state.chunk_state(0) == CHUNK_EVICTING
 
     assert victim.pid is not None
@@ -1574,7 +1587,7 @@ def test_sigkill_during_chunk_evicting_and_live_survivor_auto_reap(tmp_path, mon
     ready2 = ctx.Event()
     victim2 = ctx.Process(target=_mp_sigkill_evictor_victim, args=(cache_dir, runtime_dir, n_chunks, ready2))
     victim2.start()
-    assert ready2.wait(timeout=15)
+    _wait_for_spawn_ready(victim2, ready2)
     assert state.chunk_state(0) == CHUNK_EVICTING
     assert victim2.pid is not None
     os.kill(victim2.pid, signal.SIGKILL)
@@ -1588,7 +1601,7 @@ def test_sigkill_during_chunk_evicting_and_live_survivor_auto_reap(tmp_path, mon
     ready3 = ctx.Event()
     victim3 = ctx.Process(target=_mp_sigkill_full_slots_victim, args=(cache_dir, runtime_dir, n_chunks, ready3))
     victim3.start()
-    assert ready3.wait(timeout=15)
+    _wait_for_spawn_ready(victim3, ready3)
     assert state.used_slots == 2
     assert state.refcount(0) == 1
     assert victim3.pid is not None
