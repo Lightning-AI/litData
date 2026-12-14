@@ -374,3 +374,85 @@ def test_idempotent_repo_branch_tag_and_empty_init(tmp_path: Path) -> None:
     assert r2.tag("latest_policy").snapshot_id == s_roll.id
     assert r2.verify("main", deep=True).ok
     assert r2.verify("rollouts", deep=True).ok
+
+
+def test_create_view_exist_ok_and_empty_repo_auto_refresh(tmp_path: Path) -> None:
+    """create_view supports exist_ok=True (zero extra commits) and empty 0-row repos with auto-refresh."""
+    from litdata import open_or_create_dataset
+    from litdata.ldv2.exceptions import ViewExistsError
+
+    # 1. Immediately register a declarative view on an empty 0-row repo without KeyError
+    repo_dir = tmp_path / "empty_view_rl"
+    repo = open_or_create_dataset(str(repo_dir))
+    branch = repo.create_branch("rollouts", exist_ok=True)
+    snap_v1 = branch.create_view("high_quality", where=col("reward") >= 0.8, exist_ok=True)
+    assert "high_quality" in branch.views
+    assert len(branch.view("high_quality")) == 0
+    assert list(branch.view("high_quality").iter_rows()) == []
+
+    # 2. exist_ok=True on resume is a true no-op (zero extra MVCC commits); default still raises
+    commits_before = len(repo.log("rollouts"))
+    snap_v1_again = branch.create_view("high_quality", where=col("reward") >= 0.8, exist_ok=True)
+    assert snap_v1_again.id == snap_v1.id
+    assert len(repo.log("rollouts")) == commits_before
+
+    # Repo-level wrapper also forwards exist_ok=True cleanly
+    snap_repo_v1 = repo.create_view("high_quality", where=col("reward") >= 0.8, exist_ok=True)
+    assert "high_quality" in repo.snapshot().views
+    commits_main = len(repo.log("main"))
+    assert repo.create_view("high_quality", where=col("reward") >= 0.8, exist_ok=True).id == snap_repo_v1.id
+    assert len(repo.log("main")) == commits_main
+
+    with pytest.raises(ViewExistsError):
+        branch.create_view("high_quality", where=col("reward") >= 0.8)
+
+    # 3. First transaction upsert on empty repo auto-materializes the pre-registered view
+    with branch.transaction(message="step 1 rollouts") as tx:
+        tx.upsert(
+            [
+                {"trajectory_id": "t0", "reward": 0.2},
+                {"trajectory_id": "t1", "reward": 0.9},
+                {"trajectory_id": "t2", "reward": 0.85},
+            ],
+            on="trajectory_id",
+            allow_new_columns=True,
+        )
+    hq_view = branch.view("high_quality")
+    assert len(hq_view) == 2
+    assert sorted(r["trajectory_id"] for r in hq_view.iter_rows()) == ["t1", "t2"]
+
+    # 4. Schema widening + update also keeps the pre-registered view accurate
+    with branch.transaction(message="step 2 widen + promote") as tx:
+        tx.upsert(
+            [
+                {"trajectory_id": "t0", "reward": 0.95, "kl_token": 0.03},
+                {"trajectory_id": "t3", "reward": 0.1, "kl_token": 0.01},
+            ],
+            on="trajectory_id",
+            allow_new_columns=True,
+        )
+    hq_view_2 = branch.view("high_quality")
+    assert len(hq_view_2) == 3
+    assert sorted(r["trajectory_id"] for r in hq_view_2.iter_rows()) == ["t0", "t1", "t2"]
+
+    # 5. Non-empty repo STILL rejects unknown columns on create_view so typos fail fast
+    with pytest.raises(KeyError, match="nonexistent_col"):
+        branch.create_view("bad_view", where=col("nonexistent_col") > 0)
+
+    # 6. Pre-registered view whose column arrives on a LATER schema-widening step recovers from stale
+    delayed_dir = tmp_path / "delayed_col_view"
+    r_del = open_or_create_dataset(str(delayed_dir))
+    b_del = r_del.branch("main")
+    b_del.create_view("hq_delayed", where=col("reward") >= 0.5, exist_ok=True)
+    with b_del.transaction() as tx:
+        tx.upsert([{"id": "a", "prompt": "p1"}, {"id": "b", "prompt": "p2"}], on="id", allow_new_columns=True)
+    assert b_del.snapshot().total_rows == 2
+    with b_del.transaction() as tx:
+        tx.upsert(
+            [{"id": "a", "prompt": "p1", "reward": 0.9}, {"id": "b", "prompt": "p2", "reward": 0.1}],
+            on="id",
+            allow_new_columns=True,
+        )
+    assert [r["id"] for r in b_del.view("hq_delayed").iter_rows()] == ["a"]
+    assert repo.verify("rollouts", deep=True).ok
+    assert r_del.verify("main", deep=True).ok
