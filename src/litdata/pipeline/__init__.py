@@ -16,6 +16,7 @@
 from litdata.pipeline.checkpoint import (
     PIPELINE_CHECKPOINT_FORMAT,
     merge_pipeline_state_dicts,
+    merge_replay_buffer_states,
     validate_pipeline_checkpoint,
 )
 from litdata.pipeline.lanes import (
@@ -122,6 +123,7 @@ __all__ = [
     "feistel_permute_inverse",
     "feistel_permute_range",
     "merge_pipeline_state_dicts",
+    "merge_replay_buffer_states",
     "recommended_num_lanes",
     "validate_pipeline_checkpoint",
 ]

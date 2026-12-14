@@ -1,4 +1,6 @@
 pillow
+torchvision
+tifffile
 viztracer
 orjson  # optional Rust JSON for nested / legacy json leaves
 pyarrow
