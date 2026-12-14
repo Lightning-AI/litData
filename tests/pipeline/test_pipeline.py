@@ -1595,6 +1595,7 @@ def test_replay_buffer_key_field_deduplication_and_merge() -> None:
 def test_checkpoint_encoding_torch_tensors_nan_inf_and_byte_arrays(tmp_path) -> None:
     """encode_checkpoint_value/decode_checkpoint_value handles torch.Tensor, NaN/Inf, and dtype='S'."""
     import json
+    import math
     import random
 
     import numpy as np
@@ -1612,6 +1613,11 @@ def test_checkpoint_encoding_torch_tensors_nan_inf_and_byte_arrays(tmp_path) -> 
         "mask_t": torch.tensor([True, False], dtype=torch.bool),
         "nan_arr": np.array([1.0, np.nan, np.inf, -np.inf], dtype=np.float32),
         "bytes_arr": np.array([b"abc", b"x\x00y"], dtype="S4"),
+        "scalar_nan": float("nan"),
+        "scalar_pos_inf": float("inf"),
+        "scalar_neg_inf": float("-inf"),
+        "np_scalar_nan": np.float64("nan"),
+        "np_scalar_inf": np.float32("-inf"),
     }
 
     rb = ReplayBuffer(capacity=4, prioritized=True, key_field="prompt_id")
@@ -1670,6 +1676,44 @@ def test_checkpoint_encoding_torch_tensors_nan_inf_and_byte_arrays(tmp_path) -> 
         assert isinstance(item["bytes_arr"], np.ndarray)
         assert item["bytes_arr"].dtype == np.dtype("S4")
         assert item["bytes_arr"].tolist() == [b"abc", b"x\x00y"]
+
+        assert math.isnan(item["scalar_nan"])
+        assert math.isinf(item["scalar_pos_inf"])
+        assert item["scalar_pos_inf"] > 0
+        assert math.isinf(item["scalar_neg_inf"])
+        assert item["scalar_neg_inf"] < 0
+        assert math.isnan(item["np_scalar_nan"])
+        assert math.isinf(item["np_scalar_inf"])
+        assert item["np_scalar_inf"] < 0
+
+    # ReplayBuffer.sample() works ergonomically with default rng=None (prioritized and uniform)
+    for is_prio in (True, False):
+        rb_default = ReplayBuffer(capacity=4, prioritized=is_prio)
+        assert rb_default.sample() == (False, None)
+        rb_default.push({"id": "only"}, priority=2.0)
+        ok_d, item_d = rb_default.sample()
+        assert ok_d
+        assert item_d == {"id": "only"}
+        ok_dc, item_dc = rb_default.sample(consume=True)
+        assert ok_dc
+        assert item_dc == {"id": "only"}
+        assert len(rb_default) == 0
+
+    # MixReplayOp counter-PRNG keeps 64-lane checkpoints tiny (~KB) & restores legacy MT state
+    from litdata.pipeline.rl import MixReplayOp
+
+    rb_64 = ReplayBuffer(capacity=8, prioritized=True)
+    rb_64.push({"prompt_id": "r0"}, priority=1.0)
+    mix_op = MixReplayOp(rb_64, replay_ratio=0.25, seed=7)
+    states_64 = {str(lid): mix_op.lane_state(lid) for lid in range(64)}
+    assert len(json.dumps(states_64)) < 12_000
+    assert "rng_counter" in states_64["0"]
+
+    legacy_rng = random.Random(99)  # noqa: S311
+    ver, internal, gauss = legacy_rng.getstate()
+    mix_legacy = MixReplayOp(rb_64, replay_ratio=0.25, seed=7)
+    mix_legacy.restore_lane_state(0, {"rng": [int(ver), list(internal), gauss], "replay_emitted": 3})
+    assert mix_legacy._ensure_lane(0).random() == legacy_rng.random()
 
     # Idempotency check & invalid dtype guard
     enc1 = encode_checkpoint_value(payload)

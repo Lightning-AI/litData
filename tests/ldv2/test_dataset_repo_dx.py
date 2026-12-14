@@ -465,6 +465,17 @@ def test_create_view_exist_ok_and_empty_repo_auto_refresh(tmp_path: Path) -> Non
     assert snap_a != "not-a-snapshot"
     assert len({snap_a, snap_b, snap_v1}) == 2
 
+    # DatasetRepo.snapshot() accepts branch names, tag names, ref expressions, and snapshot IDs
+    from litdata.ldv2.exceptions import SnapshotNotFoundError
+
+    repo.create_tag("v_rollouts", ref=snap_a, exist_ok=True, force=True)
+    assert repo.snapshot("rollouts") == snap_a
+    assert repo.snapshot("v_rollouts") == snap_a
+    assert repo.snapshot("rollouts~1") == repo.ref("rollouts~1")
+    assert repo.snapshot(snap_a.id) == snap_a
+    with pytest.raises(SnapshotNotFoundError):
+        repo.snapshot("no_such_ref_name")
+
     # 5. Non-empty repo STILL rejects unknown columns on create_view so typos fail fast
     with pytest.raises(KeyError, match="nonexistent_col"):
         branch.create_view("bad_view", where=col("nonexistent_col") > 0)
@@ -486,3 +497,33 @@ def test_create_view_exist_ok_and_empty_repo_auto_refresh(tmp_path: Path) -> Non
     assert [r["id"] for r in b_del.view("hq_delayed").iter_rows()] == ["a"]
     assert repo.verify("rollouts", deep=True).ok
     assert r_del.verify("main", deep=True).ok
+
+
+def test_multipage_view_stale_fallback_does_not_orphan_ca_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When page >= 1 fails view evaluation in non-strict mode, deferred page 0 keys must not break commit."""
+    from litdata.ldv2 import branch as branch_mod
+
+    repo = create_dataset(str(tmp_path / "stale_ca"), [{"id": 0, "val": 10}], chunk_size=1)
+    b = repo.branch("main")
+    b.append([{"id": 1, "val": 20}], chunk_size=1)
+    assert len(b.snapshot()._root["base_pages"]["page_hashes"]) == 2
+    b.create_view("v_pos", where=col("val") > 0)
+
+    orig_eval = branch_mod._evaluate_view_page
+    seen_pages: list[int] = []
+
+    def _fail_on_page_1(*args: object, **kwargs: object) -> tuple[list[int], int, float]:
+        p_idx = int(args[2] if len(args) > 2 else kwargs["p_idx"])  # type: ignore[arg-type]
+        seen_pages.append(p_idx)
+        if p_idx == 1:
+            raise ValueError("simulated page-1 evaluation failure")
+        return orig_eval(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(branch_mod, "_evaluate_view_page", _fail_on_page_1)
+
+    # Updating rows across both pages triggers multi-page view refresh; page 0 succeeds (deferred),
+    # page 1 raises ValueError -> view must cleanly flip stale=True without FileNotFoundError in commit.
+    b.update({"val": col("val") + 1}, where=col("val") > 0)
+    assert seen_pages == [0, 1]
+    assert b.snapshot().view_info("v_pos")["stale"] is True
+    assert repo.verify("main", deep=True).ok

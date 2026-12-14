@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal
@@ -158,6 +158,10 @@ class DatasetRepo:
         self._cas_verified = False
         self._live_snapshots: weakref.WeakValueDictionary[int, Snapshot] = weakref.WeakValueDictionary()
         self._live_snapshots_lock: Any = threading.RLock()
+        self._decoded_page_cache: OrderedDict[tuple[str, ...], Any] = OrderedDict()
+        self._decoded_page_cache_lock: Any = threading.RLock()
+
+    _MAX_DECODED_PAGE_CACHE = 1024
 
     @classmethod
     def create(
@@ -490,6 +494,8 @@ class DatasetRepo:
         state["_store_lock"] = None
         state["_live_snapshots"] = None
         state["_live_snapshots_lock"] = None
+        state["_decoded_page_cache"] = None
+        state["_decoded_page_cache_lock"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -499,6 +505,8 @@ class DatasetRepo:
         self._store_lock = threading.RLock()
         self._live_snapshots = weakref.WeakValueDictionary()
         self._live_snapshots_lock = threading.RLock()
+        self._decoded_page_cache = OrderedDict()
+        self._decoded_page_cache_lock = threading.RLock()
 
     def _ensure_fork_safe_locks(self) -> None:
         pid = os.getpid()
@@ -507,6 +515,8 @@ class DatasetRepo:
             and self._store_lock is not None
             and self._live_snapshots_lock is not None
             and self._live_snapshots is not None
+            and self._decoded_page_cache_lock is not None
+            and self._decoded_page_cache is not None
         ):
             return
         with _REPO_LOCK_INIT_GUARD:
@@ -515,6 +525,8 @@ class DatasetRepo:
                 or self._store_lock is None
                 or self._live_snapshots_lock is None
                 or self._live_snapshots is None
+                or self._decoded_page_cache_lock is None
+                or self._decoded_page_cache is None
             ):
                 # Post-fork child or unpickled handle: allocate fresh locks so we never deadlock on a
                 # parent-held mutex and synchronize concurrent post-fork threads via `_REPO_LOCK_INIT_GUARD`.
@@ -522,7 +534,29 @@ class DatasetRepo:
                 self._store_state = (None, None, None)
                 self._live_snapshots = weakref.WeakValueDictionary()
                 self._live_snapshots_lock = threading.RLock()
+                self._decoded_page_cache = OrderedDict()
+                self._decoded_page_cache_lock = threading.RLock()
                 self._store_pid = pid
+
+    def _get_cached_page(self, key: tuple[str, ...]) -> Any:
+        self._ensure_fork_safe_locks()
+        with self._decoded_page_cache_lock:
+            val = self._decoded_page_cache.get(key)
+            if val is not None:
+                self._decoded_page_cache.move_to_end(key)
+            return val
+
+    def _put_cached_page(self, key: tuple[str, ...], val: Any) -> Any:
+        self._ensure_fork_safe_locks()
+        with self._decoded_page_cache_lock:
+            existing = self._decoded_page_cache.get(key)
+            if existing is not None:
+                self._decoded_page_cache.move_to_end(key)
+                return existing
+            self._decoded_page_cache[key] = val
+            while len(self._decoded_page_cache) > self._MAX_DECODED_PAGE_CACHE:
+                self._decoded_page_cache.popitem(last=False)
+            return val
 
     def _register_snapshot(self, snap: Snapshot) -> None:
         self._ensure_fork_safe_locks()
@@ -715,14 +749,7 @@ class DatasetRepo:
         doc, _ = self._read_tag_ref(name)
         return Tag(self, name, doc)
 
-    def snapshot(self, snapshot_id: RefLike | None = None) -> Snapshot:
-        if snapshot_id is None:
-            return self.branch(self._active_branch_name).snapshot()
-        if isinstance(snapshot_id, Snapshot):
-            return snapshot_id
-        if isinstance(snapshot_id, (Branch, Tag)):
-            return snapshot_id.snapshot()
-        sid = str(snapshot_id)
+    def _load_snapshot_by_id(self, sid: str) -> Snapshot:
         if not SNAPSHOT_ID_RE.match(sid):
             raise SnapshotNotFoundError(f"Invalid snapshot_id {sid!r}")
         try:
@@ -737,6 +764,22 @@ class DatasetRepo:
             )
         return snap
 
+    def snapshot(self, snapshot_id: RefLike | None = None) -> Snapshot:
+        """Resolve a snapshot ID, ``Snapshot``, ``Branch``, ``Tag``, or ref expression (e.g. ``"main"``)."""
+        if snapshot_id is None:
+            return self.branch(self._active_branch_name).snapshot()
+        if isinstance(snapshot_id, Snapshot):
+            return snapshot_id
+        if isinstance(snapshot_id, (Branch, Tag)):
+            return snapshot_id.snapshot()
+        sid = str(snapshot_id)
+        if not SNAPSHOT_ID_RE.match(sid):
+            try:
+                return self.ref(sid)
+            except (RefNotFoundError, BranchNotFoundError, TagNotFoundError) as exc:
+                raise SnapshotNotFoundError(f"Snapshot or ref {sid!r} not found in {self.uri!r}") from exc
+        return self._load_snapshot_by_id(sid)
+
     def ref(self, expr: RefLike) -> Snapshot:
         """Resolve a ``Snapshot``, ``Branch``, ``Tag``, or ref expression (e.g. ``main~2``)."""
         if isinstance(expr, Snapshot):
@@ -749,7 +792,7 @@ class DatasetRepo:
         elif qualifier == "tag":
             snap = self.tag(base).snapshot()
         elif qualifier == "snapshot":
-            snap = self.snapshot(base)
+            snap = self._load_snapshot_by_id(base)
         else:
             # Validate unqualified ref name unless it is a raw snapshot ID (`v00000001-<32hex>`).
             is_snap_id = bool(SNAPSHOT_ID_RE.match(base))
@@ -777,18 +820,15 @@ class DatasetRepo:
                     )
                 if b_raw is not None:
                     doc = _validate_ref_doc(json.loads(b_raw.decode("utf-8")), "branch", base)
-                    snap = self.snapshot(doc["snapshot_id"])
+                    snap = self._load_snapshot_by_id(doc["snapshot_id"])
                 elif t_raw is not None:
                     doc = _validate_ref_doc(json.loads(t_raw.decode("utf-8")), "tag", base)
-                    snap = self.snapshot(doc["snapshot_id"])
+                    snap = self._load_snapshot_by_id(doc["snapshot_id"])
                 else:
-                    try:
-                        snap = self.snapshot(base)
-                    except SnapshotNotFoundError as exc:
-                        raise RefNotFoundError(f"Ref {expr!r} not found in {self.uri!r}") from exc
+                    raise RefNotFoundError(f"Ref {expr!r} not found in {self.uri!r}")
             else:
                 try:
-                    snap = self.snapshot(base)
+                    snap = self._load_snapshot_by_id(base)
                 except SnapshotNotFoundError as exc:
                     raise RefNotFoundError(f"Ref {expr!r} not found in {self.uri!r}") from exc
 
