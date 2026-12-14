@@ -15,8 +15,60 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
+
+_NDARRAY_MARKER = "__litdata_ndarray__"
+
+
+def encode_checkpoint_value(value: Any) -> Any:
+    """Recursively convert NumPy arrays/scalars into JSON- and ``torch.load(weights_only=True)``-safe structures."""
+    if value is None or type(value) in (bool, int, float, str):
+        return value
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind in ("b", "i", "u", "f", "U"):
+            return {
+                _NDARRAY_MARKER: True,
+                "dtype": value.dtype.str,
+                "shape": list(value.shape),
+                "data": value.tolist(),
+            }
+        return deepcopy(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.str_):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: encode_checkpoint_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [encode_checkpoint_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(encode_checkpoint_value(v) for v in value)
+    return deepcopy(value)
+
+
+def decode_checkpoint_value(value: Any) -> Any:
+    """Inverse of :func:`encode_checkpoint_value`."""
+    if value is None or type(value) in (bool, int, float, str):
+        return value
+    if isinstance(value, Mapping):
+        if value.get(_NDARRAY_MARKER) is True and "dtype" in value and "shape" in value and "data" in value:
+            shape = tuple(int(d) for d in value["shape"])
+            return np.asarray(value["data"], dtype=np.dtype(value["dtype"])).reshape(shape)
+        return {k: decode_checkpoint_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [decode_checkpoint_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(decode_checkpoint_value(v) for v in value)
+    return deepcopy(value)
 
 
 @dataclass(slots=True)
@@ -63,6 +115,44 @@ class PipelineRecord:
             item_id=self.item_id,
             component_weights=self.component_weights if component_weights is None else component_weights,
             source_cursor_after=self.source_cursor_after,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize into a JSON- and ``torch.load(..., weights_only=True)``-safe dict."""
+        return {
+            "payload": encode_checkpoint_value(self.payload),
+            "lane_id": int(self.lane_id),
+            "seq_id": int(self.seq_id),
+            "source_id": int(self.source_id),
+            "source_name": str(self.source_name),
+            "chunk_id": int(self.chunk_id),
+            "item_id": int(self.item_id),
+            "component_weights": (
+                {str(k): float(v) for k, v in self.component_weights.items()}
+                if self.component_weights is not None
+                else None
+            ),
+            "source_cursor_after": deepcopy(self.source_cursor_after),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | PipelineRecord) -> PipelineRecord:
+        """Deserialize from :meth:`to_dict` output (also accepts legacy :class:`PipelineRecord` instances)."""
+        if isinstance(data, PipelineRecord):
+            return deepcopy(data)
+        raw_cw = data.get("component_weights")
+        cw = {int(k): float(v) for k, v in raw_cw.items()} if isinstance(raw_cw, Mapping) else None
+        raw_cursor = data.get("source_cursor_after")
+        return cls(
+            payload=decode_checkpoint_value(data.get("payload")),
+            lane_id=int(data["lane_id"]),
+            seq_id=int(data.get("seq_id", 0)),
+            source_id=int(data.get("source_id", 0)),
+            source_name=str(data.get("source_name", "default")),
+            chunk_id=int(data.get("chunk_id", 0)),
+            item_id=int(data.get("item_id", 0)),
+            component_weights=cw,
+            source_cursor_after=deepcopy(dict(raw_cursor)) if isinstance(raw_cursor, Mapping) else None,
         )
 
 

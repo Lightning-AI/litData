@@ -449,14 +449,14 @@ class ShuffleOp(Operator):
         buf, rng = self._ensure_lane(lane_id)
         ver, internal, gauss = rng.getstate()
         return {
-            "buffer": deepcopy(buf),
+            "buffer": [rec.to_dict() for rec in buf],
             "rng": [int(ver), list(internal), gauss],
         }
 
     def restore_lane_state(self, lane_id: int, state: Mapping[str, Any]) -> None:
         buf, rng = self._ensure_lane(lane_id)
         buf.clear()
-        buf.extend(deepcopy(state.get("buffer", [])))
+        buf.extend(PipelineRecord.from_dict(rec) for rec in state.get("buffer", []))
         raw_rng = state.get("rng")
         if raw_rng is not None:
             rng.setstate((int(raw_rng[0]), tuple(raw_rng[1]), raw_rng[2]))
@@ -479,6 +479,22 @@ class ShuffleOp(Operator):
 class _EnsureBufferedItem:
     record: PipelineRecord
     contributions: dict[int, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "record": self.record.to_dict(),
+            "contributions": {str(k): float(v) for k, v in self.contributions.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | _EnsureBufferedItem) -> _EnsureBufferedItem:
+        if isinstance(data, _EnsureBufferedItem):
+            return deepcopy(data)
+        raw_contrib = data.get("contributions", {})
+        return cls(
+            record=PipelineRecord.from_dict(data["record"]),
+            contributions={int(k): float(v) for k, v in raw_contrib.items()},
+        )
 
 
 def _extract_record_weight(record: PipelineRecord, weight_by: str | Callable[[Any], float]) -> float:
@@ -718,8 +734,8 @@ class EnsureMixtureOp(Operator):
         st = self._ensure_lane(lane_id)
         return {
             "swrr": st["swrr"].state_dict(),
-            "singles": {str(k): [deepcopy(it) for it in dq] for k, dq in st["singles"].items() if dq},
-            "multis": [deepcopy(it) for it in st["multis"]],
+            "singles": {str(k): [it.to_dict() for it in dq] for k, dq in st["singles"].items() if dq},
+            "multis": [it.to_dict() for it in st["multis"]],
         }
 
     def restore_lane_state(self, lane_id: int, state: Mapping[str, Any]) -> None:
@@ -728,10 +744,10 @@ class EnsureMixtureOp(Operator):
         st["singles"] = defaultdict(deque)
         total = 0
         for k, items in state.get("singles", {}).items():
-            dq = deque(deepcopy(items))
+            dq = deque(_EnsureBufferedItem.from_dict(it) for it in items)
             st["singles"][int(k)] = dq
             total += len(dq)
-        st["multis"] = deque(deepcopy(state.get("multis", [])))
+        st["multis"] = deque(_EnsureBufferedItem.from_dict(it) for it in state.get("multis", []))
         total += len(st["multis"])
         st["buffered"] = total
 
@@ -884,10 +900,10 @@ class BatchOp(Operator):
         return (self._collate_records(recs),)
 
     def lane_state(self, lane_id: int) -> dict[str, Any]:
-        return {"buffer": deepcopy(self._buffers.get(lane_id, []))}
+        return {"buffer": [rec.to_dict() for rec in self._buffers.get(lane_id, [])]}
 
     def restore_lane_state(self, lane_id: int, state: Mapping[str, Any]) -> None:
-        self._buffers[lane_id] = deepcopy(list(state.get("buffer", [])))
+        self._buffers[lane_id] = [PipelineRecord.from_dict(rec) for rec in state.get("buffer", [])]
 
     def clone_fresh(self) -> BatchOp:
         return BatchOp(

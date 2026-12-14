@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [unreleased] - YYYY-MM-DD
 
+## [0.2.79] - 2026-12-14
+
+### Added
+
+- Native Rust storage and acceleration engine (`_litdata_rs`, built with PyO3/maturin for Python 3.10–3.14 and free-threaded Python 3.14t) providing GIL-free chunk reading, writing, decompression, and JPEG decoding. ([#993](https://github.com/Lightning-AI/litData/pull/993))
+- LDV2 columnar storage engine (`litdata.ldv2`) with immutable MVCC `DatasetRepo` / `Branch` / `Snapshot` / `Tag` handles, zero-copy DLPack v0.8/v1.0 export (`Ldv2OwnedBuffer`, `Ldv2DlpackView`), copy-on-write CRUD (`update`, `delete`, `upsert`, `compact`, atomic `branch.transaction()`, sparse overlays, Roaring deletion vectors), auto-refreshing Roaring `DatasetView` (`branch.view(..., columns=...)`, `DatasetView.select(...)`, `branch.refresh_views()`), and cgroup/topology AutoTuner. ([#994](https://github.com/Lightning-AI/litData/pull/994), [#995](https://github.com/Lightning-AI/litData/pull/995), [#996](https://github.com/Lightning-AI/litData/pull/996), [#997](https://github.com/Lightning-AI/litData/pull/997), [#999](https://github.com/Lightning-AI/litData/pull/999), [#1002](https://github.com/Lightning-AI/litData/pull/1002), [#1003](https://github.com/Lightning-AI/litData/pull/1003), [#1004](https://github.com/Lightning-AI/litData/pull/1004))
+- Streaming GPU & vision accelerations: mmap `ShardCatalog` / `CacheSharedState`, preallocated pinned batch ring, async CUDA H2D prefetch, and fused libjpeg-turbo decoder. ([#991](https://github.com/Lightning-AI/litData/pull/991), [#992](https://github.com/Lightning-AI/litData/pull/992))
+- GRPO/RL `Pipeline` upgrades: group-unit `MixReplayOp`, `Pipeline.batch_groups()` / `BatchGroupsOp`, contiguous multi-lane `group_repeat(G)`, weighted `DynamicMixtureController.sync_distributed()`, `dataset_kwargs`/`item_loader` forwarding on `Pipeline.from_mixture()` and `Pipeline.from_dataset()`, and automatic `ReplayBuffer` persistence in `Pipeline.state_dict()` / `load_state_dict()` / `merge_state_dicts()`. ([#1003](https://github.com/Lightning-AI/litData/pull/1003), [#1004](https://github.com/Lightning-AI/litData/pull/1004), [#1005](https://github.com/Lightning-AI/litData/pull/1005))
+- PEP 561 `py.typed` marker for downstream type checkers. ([#1001](https://github.com/Lightning-AI/litData/pull/1001))
+
+### Changed
+
+- Move `torchvision` and `tifffile` out of unconditional base dependencies into optional extras (`litdata[vision]` and `litdata[extras]`) to avoid unwanted `torch` upgrades or ABI mismatches in pre-baked CUDA/RL containers. ([#1005](https://github.com/Lightning-AI/litData/pull/1005))
+- Reorganize repository documentation into `docs/guides/`. ([#998](https://github.com/Lightning-AI/litData/pull/998))
+
 ## [0.2.78] - 2026-12-09
 
 ### Added

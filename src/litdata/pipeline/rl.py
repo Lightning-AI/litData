@@ -675,13 +675,15 @@ class BatchGroupsOp(Operator):
 
     def lane_state(self, lane_id: int) -> dict[str, Any]:
         return {
-            "current_group": deepcopy(self._current_group.get(lane_id, [])),
-            "ready_groups": deepcopy(self._ready_groups.get(lane_id, [])),
+            "current_group": [rec.to_dict() for rec in self._current_group.get(lane_id, [])],
+            "ready_groups": [[rec.to_dict() for rec in grp] for grp in self._ready_groups.get(lane_id, [])],
         }
 
     def restore_lane_state(self, lane_id: int, state: Mapping[str, Any]) -> None:
-        self._current_group[lane_id] = deepcopy(list(state.get("current_group", [])))
-        self._ready_groups[lane_id] = deepcopy(list(state.get("ready_groups", [])))
+        self._current_group[lane_id] = [PipelineRecord.from_dict(rec) for rec in state.get("current_group", [])]
+        self._ready_groups[lane_id] = [
+            [PipelineRecord.from_dict(rec) for rec in grp] for grp in state.get("ready_groups", [])
+        ]
 
     def clone_fresh(self) -> BatchGroupsOp:
         return BatchGroupsOp(

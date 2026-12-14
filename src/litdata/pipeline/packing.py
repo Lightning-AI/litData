@@ -25,7 +25,12 @@ import numpy as np
 
 from litdata._rust import get_rust_module
 from litdata.pipeline.operators import Operator
-from litdata.pipeline.types import FlushSentinel, PipelineRecord
+from litdata.pipeline.types import (
+    FlushSentinel,
+    PipelineRecord,
+    decode_checkpoint_value,
+    encode_checkpoint_value,
+)
 
 PackingStrategy = Literal["wrap", "first_fit", "best_fit"]
 PackingHomogeneity = Literal["none", "full"]
@@ -63,7 +68,7 @@ class _PackSegment:
         return {
             "tokens": self.tokens.tolist(),
             "source_id": int(self.source_id),
-            "payload": deepcopy(self.payload),
+            "payload": encode_checkpoint_value(self.payload),
         }
 
     @classmethod
@@ -71,7 +76,7 @@ class _PackSegment:
         return cls(
             tokens=np.asarray(data["tokens"], dtype=np.int64),
             source_id=int(data["source_id"]),
-            payload=deepcopy(data.get("payload")),
+            payload=decode_checkpoint_value(data.get("payload")),
         )
 
 
