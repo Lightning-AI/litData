@@ -873,6 +873,64 @@ def test_dynamic_mixture_controller_sync_distributed_weighted_counts(monkeypatch
         ctrl_counts.sync_distributed({"easy": (0.9, 100)}, source_counts={"easy": 50})
 
 
+def test_pipeline_dynamic_mixture_warning_and_ddp_lane_alignment():
+    """dynamic_mixture warns on double-binding a different controller, and align_lanes/explain guard DDP lane skew."""
+    import warnings
+
+    src_a = [{"id": i, "src": "a"} for i in range(8)]
+    src_b = [{"id": i, "src": "b"} for i in range(8)]
+
+    # 1. Passing controller= once to from_mixture, then re-passing the SAME controller is silent
+    ctrl1 = DynamicMixtureController({"a": 0.5, "b": 0.5})
+    ctrl2 = DynamicMixtureController({"a": 0.2, "b": 0.8})
+    p_mix = Pipeline.from_mixture({"a": src_a, "b": src_b}, controller=ctrl1, num_lanes=4, shuffle=False)
+    with warnings.catch_warnings(record=True) as caught_same:
+        warnings.simplefilter("always")
+        p_same = p_mix.dynamic_mixture(ctrl1)
+    assert len(caught_same) == 0
+    assert p_same.get_weights() == pytest.approx([0.5, 0.5])
+
+    # Replacing an explicitly bound controller with a different one emits UserWarning and binds the new controller
+    with pytest.warns(UserWarning, match="already has a DynamicMixtureController"):
+        p_replaced = p_mix.dynamic_mixture(ctrl2)
+    assert p_replaced.get_weights() == pytest.approx([0.2, 0.8])
+
+    # Attaching a controller via dynamic_mixture() when none was passed to from_mixture() does NOT warn
+    p_plain = Pipeline.from_mixture({"a": src_a, "b": src_b}, weights=[0.5, 0.5], num_lanes=4, shuffle=False)
+    with warnings.catch_warnings(record=True) as caught_first:
+        warnings.simplefilter("always")
+        p_attached = p_plain.dynamic_mixture(ctrl2)
+    assert len(caught_first) == 0
+    assert p_attached.get_weights() == pytest.approx([0.2, 0.8])
+
+    # 2. Uneven num_lanes % world_size != 0 surfaces a clear Warning in explain()
+    p_skewed = Pipeline.from_dataset(src_a, num_lanes=10, world_size=4, rank=0, shuffle=False)
+    plan_skewed = p_skewed.explain()
+    assert "Warning    :" in plan_skewed
+    assert "num_lanes=10" in plan_skewed
+    assert "world_size=4" in plan_skewed
+    assert "align_lanes=True" in plan_skewed
+
+    # 3. align_lanes=True rounds num_lanes up to a multiple of world_size across from_dataset and from_mixture
+    p_aligned = Pipeline.from_dataset(src_a, num_lanes=10, world_size=4, rank=0, align_lanes=True, shuffle=False)
+    assert p_aligned.num_lanes == 12
+    assert len(p_aligned.owned_lanes) == 3
+    assert "Warning    :" not in p_aligned.explain()
+
+    p_mix_aligned = Pipeline.from_mixture(
+        {"a": src_a, "b": src_b},
+        weights={"a": 0.5, "b": 0.5},
+        num_lanes=5,
+        world_size=4,
+        rank=3,
+        align_lanes=True,
+        shuffle=False,
+    )
+    assert p_mix_aligned.num_lanes == 8
+    assert len(p_mix_aligned.owned_lanes) == 2
+    assert "Warning    :" not in p_mix_aligned.explain()
+
+
 def test_pipeline_accepts_ldv2_branch_and_snapshot_view_handles_directly(tmp_path):
     """Pipeline.from_dataset and Pipeline.from_mixture accept branch.view(...) / snapshot.view(...) directly."""
     import litdata as ld

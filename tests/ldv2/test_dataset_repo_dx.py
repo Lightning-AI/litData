@@ -298,5 +298,79 @@ def test_cli_schema_views_info_and_inspect_table(tmp_path: Path, capsys: pytest.
     # Verify top-level lazy exports
     assert ld.create_dataset is create_dataset
     assert ld.open_dataset is open_dataset
+    assert ld.open_or_create_dataset is ld.ldv2.open_or_create_dataset
     assert hasattr(ld, "Schema")
     assert hasattr(ld, "ColumnSchema")
+
+
+def test_idempotent_repo_branch_tag_and_empty_init(tmp_path: Path) -> None:
+    """Empty repo init, open_or_create_dataset, create_branch(exist_ok=True), and create_tag(exist_ok/force)."""
+    from litdata import open_or_create_dataset
+    from litdata.ldv2.exceptions import BranchExistsError, TagExistsError
+
+    # 1. create_dataset(path) without data initializes an immediately openable empty repository
+    empty_dir = tmp_path / "empty_init"
+    r_empty = create_dataset(str(empty_dir))
+    assert r_empty.snapshot().total_rows == 0
+    assert r_empty.verify("main", deep=True).ok
+
+    r_reopened = open_dataset(str(empty_dir))
+    assert r_reopened.snapshot().total_rows == 0
+
+    # Calling create_dataset again with default mode='create' still guards against clobber
+    with pytest.raises(BranchExistsError):
+        create_dataset(str(empty_dir))
+
+    # First transaction upsert works directly on an empty repository with no special-case branch
+    with r_reopened.branch("main").transaction(message="step 0 upsert") as tx:
+        tx.upsert(
+            [
+                {"id": 1, "reward": 0.5},
+                {"id": 2, "reward": 0.8},
+                {"id": 1, "reward": 0.9},  # duplicate key: last-write-wins
+            ],
+            on="id",
+        )
+    s0 = r_reopened.snapshot()
+    assert s0.total_rows == 2
+    by_id0 = {row["id"]: row["reward"] for row in [s0[i] for i in range(s0.total_rows)]}
+    assert by_id0 == {1: pytest.approx(0.9), 2: pytest.approx(0.8)}
+    assert r_reopened.verify("main", deep=True).ok
+
+    # 2. open_or_create_dataset creates on first call and opens untouched on restart
+    resume_dir = tmp_path / "resumable_rl"
+    r1 = open_or_create_dataset(str(resume_dir))
+    assert r1.snapshot().total_rows == 0
+    r1.branch("main").upsert([{"id": 10, "score": 1.0}], on="id")
+    assert r1.snapshot().total_rows == 1
+
+    # Re-opening with open_or_create_dataset does NOT overwrite or re-ingest seed data
+    r2 = open_or_create_dataset(str(resume_dir), [{"id": 999, "score": -1.0}])
+    assert r2.snapshot().total_rows == 1
+    assert r2.snapshot()[0]["id"] == 10
+
+    # 3. create_branch(..., exist_ok=True) preserves existing branch HEAD while default still raises
+    b_roll = r2.create_branch("rollouts", exist_ok=True)
+    b_roll.append([{"id": 11, "score": 2.0}])
+    roll_head = b_roll.snapshot().id
+    with pytest.raises(BranchExistsError):
+        r2.create_branch("rollouts")
+    b_roll_again = r2.create_branch("rollouts", source="main", exist_ok=True)
+    assert b_roll_again.snapshot().id == roll_head
+    assert b_roll_again.snapshot().total_rows == 2
+
+    # 4. create_tag(..., exist_ok=True) is idempotent; force=True atomically moves tag to new ref
+    s_main = r2.branch("main").snapshot()
+    s_roll = b_roll.snapshot()
+    t1 = r2.create_tag("latest_policy", ref=s_main)
+    assert t1.snapshot_id == s_main.id
+    with pytest.raises(TagExistsError):
+        r2.create_tag("latest_policy", ref=s_roll)
+    t_existing = r2.create_tag("latest_policy", ref=s_roll, exist_ok=True)
+    assert t_existing.snapshot_id == s_main.id  # untouched when force=False
+
+    t_moved = r2.create_tag("latest_policy", ref=s_roll, force=True, message="advance to rollouts")
+    assert t_moved.snapshot_id == s_roll.id
+    assert r2.tag("latest_policy").snapshot_id == s_roll.id
+    assert r2.verify("main", deep=True).ok
+    assert r2.verify("rollouts", deep=True).ok

@@ -136,12 +136,17 @@ class Transaction:
         eff_strategy = strategy if strategy is not None else ("auto" if self._strategy == "dv" else self._strategy)
         if eff_strategy not in ("auto", "overlay", "rewrite"):
             raise ValueError(f"Unknown update strategy {eff_strategy!r}; expected 'auto', 'overlay', or 'rewrite'")
+        eff_updates: Any = (
+            list(updates)
+            if (on is not None and not isinstance(updates, Mapping) and not callable(updates))
+            else updates
+        )
         self._has_data_ops = True
         self._ops.append(
             (
                 "update",
                 {
-                    "updates": updates,
+                    "updates": eff_updates,
                     "indices": list(indices) if indices is not None else None,
                     "where": where,
                     "on": on,
@@ -205,6 +210,7 @@ class Transaction:
         chunk_bytes: int | str = "64MB",
         codecs: dict[str, tuple[int, int]] | None = None,
         strategy: str | None = None,
+        allow_new_columns: bool = False,
     ) -> Transaction:
         eff_strategy = strategy if strategy is not None else ("auto" if self._strategy == "dv" else self._strategy)
         if eff_strategy not in ("auto", "overlay", "rewrite"):
@@ -214,12 +220,13 @@ class Transaction:
             (
                 "upsert",
                 {
-                    "records": list(records),
+                    "records": [dict(r) if isinstance(r, Mapping) else r for r in records],
                     "on": on,
                     "chunk_size": chunk_size,
                     "chunk_bytes": parse_byte_size(chunk_bytes),
                     "codecs": codecs,
                     "strategy": eff_strategy,
+                    "allow_new_columns": bool(allow_new_columns),
                 },
             )
         )
@@ -233,6 +240,7 @@ class Transaction:
         chunk_bytes: int | str = "64MB",
         compression: str | tuple[int, int] | None = None,
         codecs: dict[str, tuple[int, int]] | None = None,
+        allow_new_columns: bool = False,
     ) -> Transaction:
         default_codec = parse_compression(compression)
         eff_recs_iter, is_col, ingest_state = normalize_ingest_source(records)
@@ -273,6 +281,7 @@ class Transaction:
                     "chunk_bytes": parse_byte_size(chunk_bytes),
                     "codecs": eff_codecs,
                     "ingest_state": ingest_state,
+                    "allow_new_columns": bool(allow_new_columns),
                 },
             )
         )
@@ -1466,6 +1475,7 @@ class Branch:
         chunk_bytes: int | str = "64MB",
         compression: str | tuple[int, int] | None = None,
         codecs: dict[str, tuple[int, int]] | None = None,
+        allow_new_columns: bool = False,
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
@@ -1479,8 +1489,25 @@ class Branch:
         Accepts lists/generators of dicts, columnar dicts, PyArrow Tables/RecordBatches,
         Pandas/Polars DataFrames, HuggingFace/PyTorch Datasets, PIL images, and PyTorch tensors.
         Supports automatic zero-rewrite CAS rebase if another writer concurrently appended or added
-        disjoint sidecars/views!
+        disjoint sidecars/views! Pass ``allow_new_columns=True`` to register previously unseen columns
+        as nullable sidecar columns in the same atomic commit.
         """
+        if allow_new_columns:
+            with self.transaction(
+                message=message,
+                author=author,
+                metadata=metadata,
+                key_id=key_id,
+            ) as tx:
+                tx.append(
+                    records,
+                    chunk_size=chunk_size,
+                    chunk_bytes=chunk_bytes,
+                    compression=compression,
+                    codecs=codecs,
+                    allow_new_columns=True,
+                )
+            return tx.committed_snapshot if tx.committed_snapshot is not None else self.snapshot()
         self._repo._ensure_cas_verified()
         enc_key_id, _ = self._repo._resolve_write_encryption(key_id)
         chunk_bytes_int = parse_byte_size(chunk_bytes)
@@ -3204,6 +3231,7 @@ class Branch:
         chunk_bytes: int | str = "64MB",
         codecs: dict[str, tuple[int, int]] | None = None,
         strategy: str = "auto",
+        allow_new_columns: bool = False,
         max_workers: int | None = None,
         message: str = "",
         author: str = "",
@@ -3221,6 +3249,7 @@ class Branch:
             chunk_bytes=parse_byte_size(chunk_bytes),
             codecs=codecs,
             strategy=strategy,
+            allow_new_columns=allow_new_columns,
             max_workers=max_workers,
             message=message,
             author=author,

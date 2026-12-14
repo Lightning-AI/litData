@@ -623,6 +623,7 @@ class MixtureLaneSource:
         self._max_repeats = self._parse_per_source_repeats(max_repeats, names)
 
         # Resolve weights / controller
+        self._explicit_controller: bool = resolved_controller is not None
         if resolved_controller is not None:
             resolved_controller.bind_source_names(names)
             resolved_controller.mark_live_override(True)
@@ -807,9 +808,14 @@ class MixtureLaneSource:
     def token_calibrations(self) -> list[TokenCalibration] | None:
         return self._token_calibrations
 
+    @property
+    def has_explicit_controller(self) -> bool:
+        return self._explicit_controller
+
     def set_controller(self, controller: DynamicMixtureController) -> None:
         controller.bind_source_names(self._source_names)
         self._controller = controller
+        self._explicit_controller = True
         controller.mark_live_override(True)
 
     def set_weights(self, new_weights: Sequence[float] | Mapping[str | int, float]) -> list[float]:
@@ -849,6 +855,7 @@ class MixtureLaneSource:
         clone._exhaustion_policies = list(self._exhaustion_policies)
         clone._max_repeats = list(self._max_repeats)
         clone._controller = self._controller  # Share live controller intentionally!
+        clone._explicit_controller = self._explicit_controller
         clone._tokens_per_sample = list(self._tokens_per_sample)
         clone._token_calibrations = self._token_calibrations
         clone._lane_state_map = {}

@@ -196,3 +196,11 @@ class TestPackagingMetadataSync:
         assert {"torchvision", "tifffile", "pillow"} <= extras_names
         vision_names = {Requirement(r).name.lower() for r in pyproject["project"]["optional-dependencies"]["vision"]}
         assert {"torchvision", "tifffile", "pillow"} <= vision_names
+        sdk_reqs = [
+            Requirement(r)
+            for r in pyproject["project"]["optional-dependencies"]["extras"]
+            if Requirement(r).name.lower() == "lightning-sdk"
+        ]
+        assert len(sdk_reqs) == 1
+        assert all(spec.operator != "==" for spec in sdk_reqs[0].specifier)
+        assert any(spec.operator == ">=" for spec in sdk_reqs[0].specifier)

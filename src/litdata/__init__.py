@@ -30,6 +30,7 @@ if TYPE_CHECKING:
         col,
         create_dataset,
         open_dataset,
+        open_or_create_dataset,
     )
     from litdata.pipeline import Pipeline
     from litdata.processing.complete import complete_dataset, is_complete_dataset
@@ -92,6 +93,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "DatasetRepo": ("litdata.ldv2", "DatasetRepo"),
     "create_dataset": ("litdata.ldv2", "create_dataset"),
     "open_dataset": ("litdata.ldv2", "open_dataset"),
+    "open_or_create_dataset": ("litdata.ldv2", "open_or_create_dataset"),
     "Branch": ("litdata.ldv2", "Branch"),
     "Snapshot": ("litdata.ldv2", "Snapshot"),
     "Tag": ("litdata.ldv2", "Tag"),
@@ -164,6 +166,7 @@ __all__ = [
     "DatasetRepo",
     "create_dataset",
     "open_dataset",
+    "open_or_create_dataset",
     "Branch",
     "Snapshot",
     "Tag",
