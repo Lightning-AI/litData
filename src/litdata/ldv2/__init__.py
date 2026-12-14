@@ -45,6 +45,7 @@ from litdata.ldv2.repo import (
     VerifyReport,
     create_dataset,
     open_dataset,
+    open_or_create_dataset,
 )
 from litdata.ldv2.types import (
     CODEC_ADAPTIVE,
@@ -62,6 +63,7 @@ __all__ = [
     "DatasetRepo",
     "create_dataset",
     "open_dataset",
+    "open_or_create_dataset",
     "Branch",
     "BranchView",
     "DatasetView",

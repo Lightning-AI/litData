@@ -31,6 +31,7 @@ from litdata.ldv2._helpers import (
     _merge_group_layouts_json,
     _uuid_list_to_hex,
 )
+from litdata.ldv2.exceptions import SchemaEvolutionError
 from litdata.ldv2.leases import WriterLease
 from litdata.ldv2.types import (
     COL_RES_FLAG_FALLBACK_TO_BASE,
@@ -2484,9 +2485,25 @@ def _apply_upsert_to_root(
     new_ca_keys: list[str],
 ) -> tuple[int, int] | None:
     """Applies Rust parallel key-lookup + overlay update + append directly onto `new_root`."""
-    from litdata.ldv2.crud import _build_column_layout
+    from litdata.ldv2.crud import _build_column_layout, _dedupe_empty_schema_upsert_records
 
     active_cols, res_map, layers_by_id, _, _, _ = _build_column_layout(base_snap)
+    if not active_cols and base_snap.total_rows == 0:
+        dedup_recs = _dedupe_empty_schema_upsert_records(records, on=on)
+        if not dedup_recs:
+            return (0, 0)
+        n_ins = _append_records_to_root(
+            branch,
+            base_snap,
+            new_root,
+            records=dedup_recs,
+            chunk_size=chunk_size,
+            chunk_bytes=chunk_bytes,
+            user_codecs=user_codecs,
+            enc_key_id=enc_key_id,
+            new_ca_keys=new_ca_keys,
+        )
+        return (0, n_ins)
     if on not in active_cols:
         raise KeyError(f"Key column {on!r} not found in snapshot {base_snap.id!r}")
 
@@ -3216,11 +3233,21 @@ def execute_transaction(
     operations observe exact sequential semantics without writing intermediate `LDSM` manifests
     or moving the branch ref until all ops succeed.
     """
+    from litdata.ldv2.crud import (
+        _apply_cow_delete_to_root,
+        _apply_cow_updates_and_append_to_root,
+        _dedupe_empty_schema_upsert_records,
+        _has_any_expr_rhs,
+        _plan_cow_delete_rows,
+        _plan_cow_update_patches,
+        _plan_cow_upsert_patches_and_inserts,
+        _register_new_columns_in_root,
+    )
     from litdata.ldv2.snapshot import Snapshot as SnapshotCls
 
     repo = branch._repo
     repo._ensure_cas_verified()
-    enc_key_id, _ = repo._resolve_write_encryption(key_id)
+    enc_key_id, dek = repo._resolve_write_encryption(key_id)
     ref_doc, ref_meta = branch.head_ref()
     initial_snap = repo.snapshot(ref_doc["snapshot_id"])
     tx_id = uuid.uuid4().hex
@@ -3244,9 +3271,9 @@ def execute_transaction(
         shared_sidecar_pages_by_hash: dict[tuple[str, str], list[dict[str, Any] | None]] = {}
 
         for op_kind, payload in ops:
+            pre_base_hashes = [_uuid_list_to_hex(h) for h in working_root["base_pages"]["page_hashes"]]
             cur_snap = SnapshotCls(repo, working_root)
-            for p_idx, h_bytes in enumerate(working_root["base_pages"]["page_hashes"]):
-                hx = _uuid_list_to_hex(h_bytes)
+            for p_idx, hx in enumerate(pre_base_hashes):
                 if hx in shared_base_pages_by_hash:
                     cur_snap._base_page_cache[p_idx] = shared_base_pages_by_hash[hx]
             sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
@@ -3265,159 +3292,330 @@ def execute_transaction(
                 p_strat = payload.get("strategy") or strategy
                 if p_strat not in ("auto", "overlay", "rewrite"):
                     raise ValueError(f"Unknown update strategy {p_strat!r}; expected 'auto', 'overlay', or 'rewrite'")
-                if p_strat == "rewrite":
-                    raise NotImplementedError(
-                        "Transaction update does not support strategy='rewrite'; "
-                        "use strategy='overlay'/'auto' or run branch.update(..., strategy='rewrite') standalone."
-                    )
                 upd_payload = payload["updates"]
                 raw_indices = payload.get("indices")
-                has_expr_rhs = isinstance(upd_payload, Mapping) and any(
+                on_col = payload.get("on")
+                has_top_expr_rhs = isinstance(upd_payload, Mapping) and any(
                     isinstance(v, ColumnExpr) for v in upd_payload.values()
                 )
-                if has_expr_rhs:
-                    if payload.get("on") is not None:
-                        raise NotImplementedError(
-                            "Transaction update does not support ColumnExpr RHS with on=; "
-                            "run branch.update() standalone."
+                has_any_expr_rhs = _has_any_expr_rhs(upd_payload, on=on_col)
+
+                used_rust_overlay = False
+                if (
+                    p_strat in ("auto", "overlay")
+                    and not (has_any_expr_rhs and on_col is not None)
+                    and not (has_any_expr_rhs and not has_top_expr_rhs)
+                ):
+                    if has_top_expr_rhs:
+                        planned = _plan_expr_rhs_overlay_inputs(
+                            cur_snap,
+                            upd_payload,
+                            where=payload.get("where"),
+                            indices=raw_indices,
+                            sidecar_cache=sidecar_cache,
                         )
-                    planned = _plan_expr_rhs_overlay_inputs(
-                        cur_snap,
-                        upd_payload,
-                        where=payload.get("where"),
-                        indices=raw_indices,
-                        sidecar_cache=sidecar_cache,
-                    )
-                else:
-                    effective_payload: Any = upd_payload
-                    if raw_indices is not None and isinstance(upd_payload, Mapping):
-                        row_patch = dict(upd_payload)
-                        idx_dict: dict[int, dict[str, Any]] = {}
+                    else:
+                        effective_payload: Any = upd_payload
+                        if raw_indices is not None and isinstance(upd_payload, Mapping):
+                            row_patch = dict(upd_payload)
+                            idx_dict: dict[int, dict[str, Any]] = {}
+                            for raw_i in raw_indices:
+                                if isinstance(raw_i, (bool, np.bool_)) or not isinstance(raw_i, (int, np.integer)):
+                                    raise TypeError(f"Row index must be an integer, got {type(raw_i).__name__}")
+                                idx_dict[int(raw_i)] = dict(row_patch)
+                            effective_payload = idx_dict
+                        planned = _plan_overlay_update_inputs(
+                            cur_snap,
+                            effective_payload,
+                            where=payload.get("where"),
+                            on=on_col,
+                            max_workers=max_workers,
+                            sidecar_cache=sidecar_cache,
+                        )
+                    if planned is not None:
+                        mod_cols, cand_chunks, g_ops, c_ops, p_cols, null_cols = planned
+                        if not mod_cols or not cand_chunks:
+                            used_rust_overlay = True
+                        else:
+                            pre_op_root = json.loads(json.dumps(working_root))
+                            n_u = _apply_overlay_update_to_root(
+                                cur_snap,
+                                working_root,
+                                modified_cols=mod_cols,
+                                candidate_chunks=cand_chunks,
+                                global_ops=g_ops,
+                                chunk_sparse_ops=c_ops,
+                                pred_cols=p_cols,
+                                null_written_cols=null_cols,
+                                user_codecs=payload.get("codecs"),
+                                enc_key_id=enc_key_id,
+                                max_workers=max_workers,
+                                sidecar_cache=sidecar_cache,
+                                new_ca_keys=new_ca_keys,
+                            )
+                            if n_u is not None:
+                                used_rust_overlay = True
+                                if n_u > 0:
+                                    any_change = True
+                                    summary_parts.append(f"update {n_u}")
+                            else:
+                                working_root.clear()
+                                working_root.update(pre_op_root)
+
+                if not used_rust_overlay:
+                    indices_list: list[int] | None = None
+                    if raw_indices is not None:
+                        indices_list = []
                         for raw_i in raw_indices:
                             if isinstance(raw_i, (bool, np.bool_)) or not isinstance(raw_i, (int, np.integer)):
                                 raise TypeError(f"Row index must be an integer, got {type(raw_i).__name__}")
-                            idx_dict[int(raw_i)] = dict(row_patch)
-                        effective_payload = idx_dict
-                    planned = _plan_overlay_update_inputs(
-                        cur_snap,
-                        effective_payload,
+                            indices_list.append(int(raw_i))
+                    prev_snap = SnapshotCls(repo, json.loads(json.dumps(working_root)))
+                    prev_snap._base_page_cache = dict(cur_snap._base_page_cache)
+                    chunk_patches = _plan_cow_update_patches(
+                        prev_snap,
+                        upd_payload,
+                        indices_list=indices_list,
                         where=payload.get("where"),
-                        on=payload.get("on"),
-                        max_workers=max_workers,
+                        on=on_col,
+                        input_columns=payload.get("input_columns"),
                         sidecar_cache=sidecar_cache,
                     )
-                if planned is None:
-                    raise NotImplementedError(
-                        "Transaction update currently supports declarative/index/key native updates without "
-                        "schema widening; run Python callable or schema-widening updates as standalone "
-                        "branch.update() calls."
-                    )
-                mod_cols, cand_chunks, g_ops, c_ops, p_cols, null_cols = planned
-                if mod_cols and cand_chunks:
-                    n_u = _apply_overlay_update_to_root(
-                        cur_snap,
-                        working_root,
-                        modified_cols=mod_cols,
-                        candidate_chunks=cand_chunks,
-                        global_ops=g_ops,
-                        chunk_sparse_ops=c_ops,
-                        pred_cols=p_cols,
-                        null_written_cols=null_cols,
-                        user_codecs=payload.get("codecs"),
-                        enc_key_id=enc_key_id,
-                        max_workers=max_workers,
-                        sidecar_cache=sidecar_cache,
-                        new_ca_keys=new_ca_keys,
-                    )
-                    if n_u is None:
-                        raise NotImplementedError(
-                            "Transaction update currently supports declarative/index/key native updates without "
-                            "schema widening; run Python callable or schema-widening updates as standalone "
-                            "branch.update() calls."
+                    n_u_cow = sum(len(m) for m in chunk_patches.values())
+                    if n_u_cow > 0:
+                        _apply_cow_updates_and_append_to_root(
+                            branch,
+                            base_snap=prev_snap,
+                            new_root=working_root,
+                            chunk_patches=chunk_patches,
+                            new_records=None,
+                            chunk_size=None,
+                            chunk_bytes=64 * 1024 * 1024,
+                            user_codecs=payload.get("codecs"),
+                            enc_key_id=enc_key_id,
+                            dek=dek,
+                            new_ca_keys=new_ca_keys,
                         )
-                    if n_u > 0:
                         any_change = True
-                        summary_parts.append(f"update {n_u}")
+                        summary_parts.append(f"update {n_u_cow}")
 
             elif op_kind == "delete":
                 p_strat = payload.get("strategy") or strategy
                 if p_strat not in ("auto", "dv", "rewrite"):
                     raise ValueError(f"Unknown delete strategy {p_strat!r}; expected 'auto', 'dv', or 'rewrite'")
-                if p_strat == "rewrite":
-                    raise NotImplementedError(
-                        "Transaction delete does not support strategy='rewrite'; "
-                        "use strategy='dv'/'auto' or run branch.delete(..., strategy='rewrite') standalone."
-                    )
-                planned_del = _plan_delete_dv_inputs(
-                    cur_snap,
-                    indices=payload.get("indices"),
-                    where=payload.get("where"),
-                    on=payload.get("on"),
-                    keys=payload.get("keys"),
-                    sidecar_cache=sidecar_cache,
-                )
-                if planned_del is None:
-                    raise NotImplementedError(
-                        "Transaction delete currently supports declarative/index/key deletes; "
-                        "run Python callable deletes as standalone branch.delete() calls."
-                    )
-                cand_chunks, exp_rows, r_pred, p_cols = planned_del
-                if cand_chunks:
-                    n_d = _apply_delete_dv_to_root(
+                used_dv = False
+                if p_strat in ("auto", "dv"):
+                    planned_del = _plan_delete_dv_inputs(
                         cur_snap,
-                        working_root,
-                        candidate_chunks=cand_chunks,
-                        explicit_rows_by_chunk=exp_rows,
-                        rust_pred=r_pred,
-                        pred_cols=p_cols,
-                        max_workers=max_workers,
+                        indices=payload.get("indices"),
+                        where=payload.get("where"),
+                        on=payload.get("on"),
+                        keys=payload.get("keys"),
                         sidecar_cache=sidecar_cache,
-                        new_ca_keys=new_ca_keys,
                     )
-                    if n_d is None:
-                        raise RuntimeError("Failed to execute Rust deletion vector delete inside transaction")
-                    if n_d > 0:
-                        any_change = True
-                        summary_parts.append(f"delete {n_d}")
+                    if planned_del is not None:
+                        cand_chunks, exp_rows, r_pred, p_cols = planned_del
+                        if not cand_chunks:
+                            used_dv = True
+                        else:
+                            n_d = _apply_delete_dv_to_root(
+                                cur_snap,
+                                working_root,
+                                candidate_chunks=cand_chunks,
+                                explicit_rows_by_chunk=exp_rows,
+                                rust_pred=r_pred,
+                                pred_cols=p_cols,
+                                max_workers=max_workers,
+                                sidecar_cache=sidecar_cache,
+                                new_ca_keys=new_ca_keys,
+                            )
+                            if n_d is not None:
+                                used_dv = True
+                                if n_d > 0:
+                                    any_change = True
+                                    summary_parts.append(f"delete {n_d}")
+                    else:
+                        # Python-evaluated predicate (callable `where=` / `.str.*`): still honor zero-rewrite DV!
+                        deletions_by_chunk = _plan_cow_delete_rows(
+                            cur_snap,
+                            indices=payload.get("indices"),
+                            where=payload.get("where"),
+                            on=payload.get("on"),
+                            keys=payload.get("keys"),
+                            input_columns=payload.get("input_columns"),
+                            sidecar_cache=sidecar_cache,
+                        )
+                        if not deletions_by_chunk:
+                            used_dv = True
+                        else:
+                            cand_chunks_dv = [
+                                (p_idx, slot_idx, cur_snap._load_base_page(p_idx)[slot_idx])
+                                for (p_idx, slot_idx) in sorted(deletions_by_chunk.keys())
+                            ]
+                            exp_rows_dv = {ck: sorted(s) for ck, s in deletions_by_chunk.items()}
+                            n_d = _apply_delete_dv_to_root(
+                                cur_snap,
+                                working_root,
+                                candidate_chunks=cand_chunks_dv,
+                                explicit_rows_by_chunk=exp_rows_dv,
+                                rust_pred=None,
+                                pred_cols=set(),
+                                max_workers=max_workers,
+                                sidecar_cache=sidecar_cache,
+                                new_ca_keys=new_ca_keys,
+                            )
+                            if n_d is not None:
+                                used_dv = True
+                                if n_d > 0:
+                                    any_change = True
+                                    summary_parts.append(f"delete {n_d}")
+
+                if not used_dv:
+                    prev_snap = SnapshotCls(repo, json.loads(json.dumps(working_root)))
+                    prev_snap._base_page_cache = dict(cur_snap._base_page_cache)
+                    deletions_by_chunk = _plan_cow_delete_rows(
+                        prev_snap,
+                        indices=payload.get("indices"),
+                        where=payload.get("where"),
+                        on=payload.get("on"),
+                        keys=payload.get("keys"),
+                        input_columns=payload.get("input_columns"),
+                        sidecar_cache=sidecar_cache,
+                    )
+                    if deletions_by_chunk:
+                        n_d_cow = _apply_cow_delete_to_root(
+                            branch,
+                            base_snap=prev_snap,
+                            new_root=working_root,
+                            deletions_by_chunk=deletions_by_chunk,
+                            codecs=payload.get("codecs"),
+                            enc_key_id=enc_key_id,
+                            dek=dek,
+                            sidecar_cache=sidecar_cache,
+                            new_ca_keys=new_ca_keys,
+                        )
+                        if n_d_cow > 0:
+                            any_change = True
+                            summary_parts.append(f"delete {n_d_cow}")
 
             elif op_kind == "upsert":
                 p_strat = payload.get("strategy") or strategy
                 if p_strat not in ("auto", "overlay", "rewrite"):
                     raise ValueError(f"Unknown upsert strategy {p_strat!r}; expected 'auto', 'overlay', or 'rewrite'")
-                if p_strat == "rewrite":
-                    raise NotImplementedError(
-                        "Transaction upsert does not support strategy='rewrite'; "
-                        "use strategy='overlay'/'auto' or run branch.upsert(..., strategy='rewrite') standalone."
+                up_records = payload["records"]
+                if not up_records:
+                    continue
+                up_on = payload["on"]
+                up_allow_new = bool(payload.get("allow_new_columns", False))
+                up_chunk_size = payload.get("chunk_size")
+                up_chunk_bytes = int(payload.get("chunk_bytes", 64 * 1024 * 1024))
+                up_codecs = payload.get("codecs")
+
+                cur_active_cols = cur_snap._active_columns_by_name()
+                if not cur_active_cols and cur_snap.total_rows == 0:
+                    dedup_recs = _dedupe_empty_schema_upsert_records(up_records, on=up_on)
+                    if dedup_recs:
+                        n_i = _append_records_to_root(
+                            branch,
+                            cur_snap,
+                            working_root,
+                            records=dedup_recs,
+                            chunk_size=up_chunk_size,
+                            chunk_bytes=up_chunk_bytes,
+                            user_codecs=up_codecs,
+                            enc_key_id=enc_key_id,
+                            new_ca_keys=new_ca_keys,
+                        )
+                        if n_i > 0:
+                            any_change = True
+                            summary_parts.append(f"upsert (0u/{n_i}i)")
+                else:
+                    new_col_names = sorted(
+                        {k for r in up_records if isinstance(r, Mapping) for k in r} - set(cur_active_cols.keys())
                     )
-                up_res = _apply_upsert_to_root(
-                    branch,
-                    cur_snap,
-                    working_root,
-                    records=payload["records"],
-                    on=payload["on"],
-                    chunk_size=payload.get("chunk_size"),
-                    chunk_bytes=int(payload.get("chunk_bytes", 64 * 1024 * 1024)),
-                    user_codecs=payload.get("codecs"),
-                    enc_key_id=enc_key_id,
-                    max_workers=max_workers,
-                    sidecar_cache=sidecar_cache,
-                    new_ca_keys=new_ca_keys,
-                )
-                if up_res is None:
-                    raise NotImplementedError(
-                        "Transaction upsert currently supports native column dtypes without schema widening"
-                    )
-                n_u, n_i = up_res
-                if n_u > 0 or n_i > 0:
-                    any_change = True
-                    summary_parts.append(f"upsert ({n_u}u/{n_i}i)")
+                    if new_col_names and not up_allow_new:
+                        raise SchemaEvolutionError(
+                            f"Upserted records contain unknown column(s): {new_col_names} "
+                            "(pass allow_new_columns=True to widen schema)"
+                        )
+                    added_new_cols = False
+                    if new_col_names and up_allow_new:
+                        _register_new_columns_in_root(working_root, up_records, new_col_names)
+                        added_new_cols = True
+                        any_change = True
+
+                    used_rust_upsert = False
+                    if not added_new_cols and p_strat in ("auto", "overlay"):
+                        pre_op_root = json.loads(json.dumps(working_root))
+                        up_res = _apply_upsert_to_root(
+                            branch,
+                            cur_snap,
+                            working_root,
+                            records=up_records,
+                            on=up_on,
+                            chunk_size=up_chunk_size,
+                            chunk_bytes=up_chunk_bytes,
+                            user_codecs=up_codecs,
+                            enc_key_id=enc_key_id,
+                            max_workers=max_workers,
+                            sidecar_cache=sidecar_cache,
+                            new_ca_keys=new_ca_keys,
+                        )
+                        if up_res is not None:
+                            used_rust_upsert = True
+                            n_u, n_i = up_res
+                            if n_u > 0 or n_i > 0:
+                                any_change = True
+                                summary_parts.append(f"upsert ({n_u}u/{n_i}i)")
+                        else:
+                            working_root.clear()
+                            working_root.update(pre_op_root)
+
+                    if not used_rust_upsert:
+                        prev_snap = SnapshotCls(repo, json.loads(json.dumps(working_root)))
+                        prev_snap._base_page_cache = dict(cur_snap._base_page_cache)
+                        chunk_patches, new_records = _plan_cow_upsert_patches_and_inserts(
+                            prev_snap,
+                            up_records,
+                            on=up_on,
+                            sidecar_cache=sidecar_cache,
+                        )
+                        n_u = sum(len(m) for m in chunk_patches.values())
+                        n_i = len(new_records)
+                        if n_u > 0 or n_i > 0:
+                            _apply_cow_updates_and_append_to_root(
+                                branch,
+                                base_snap=prev_snap,
+                                new_root=working_root,
+                                chunk_patches=chunk_patches,
+                                new_records=new_records or None,
+                                chunk_size=up_chunk_size,
+                                chunk_bytes=up_chunk_bytes,
+                                user_codecs=up_codecs,
+                                enc_key_id=enc_key_id,
+                                dek=dek,
+                                new_ca_keys=new_ca_keys,
+                            )
+                            any_change = True
+                            summary_parts.append(f"upsert ({n_u}u/{n_i}i)")
 
             elif op_kind == "append":
+                app_records = payload["records"]
+                app_allow_new = bool(payload.get("allow_new_columns", False))
+                cur_active_cols = cur_snap._active_columns_by_name()
+                if app_records and cur_active_cols and app_allow_new:
+                    new_col_names = sorted(
+                        {k for r in app_records if isinstance(r, Mapping) for k in r} - set(cur_active_cols.keys())
+                    )
+                    if new_col_names:
+                        _register_new_columns_in_root(working_root, app_records, new_col_names)
+                        any_change = True
+                        cur_snap = SnapshotCls(repo, working_root)
                 n_a = _append_records_to_root(
                     branch,
                     cur_snap,
                     working_root,
-                    records=payload["records"],
+                    records=app_records,
                     chunk_size=payload.get("chunk_size"),
                     chunk_bytes=int(payload.get("chunk_bytes", 64 * 1024 * 1024)),
                     user_codecs=payload.get("codecs"),
@@ -3437,12 +3635,14 @@ def execute_transaction(
                 raise ValueError(f"Unknown transaction operation {op_kind!r}")
 
             # Harvest newly loaded/written base & sidecar pages into content-addressed cache.
-            # Never bind an un-updated pre-op sidecar_cache list to a mutated sidecar page hash!
-            cur_bp = cur_snap._root["base_pages"]["page_hashes"]
+            # Never bind an un-updated pre-op base or sidecar cache list to a rewritten page hash!
+            cur_bp = working_root["base_pages"]["page_hashes"]
             for p_idx, ents in cur_snap._base_page_cache.items():
-                if p_idx < len(cur_bp):
-                    shared_base_pages_by_hash[_uuid_list_to_hex(cur_bp[p_idx])] = ents
-            cur_layers_map = {int(layer["layer_id"]): layer for layer in cur_snap._root.get("sidecar_layers", [])}
+                if p_idx < len(cur_bp) and p_idx < len(pre_base_hashes):
+                    cur_hx = _uuid_list_to_hex(cur_bp[p_idx])
+                    if cur_hx == pre_base_hashes[p_idx]:
+                        shared_base_pages_by_hash[cur_hx] = ents
+            cur_layers_map = {int(layer["layer_id"]): layer for layer in working_root.get("sidecar_layers", [])}
             for (lid, p_idx), slots in sidecar_cache.items():
                 layer_doc = cur_layers_map.get(lid)
                 if layer_doc is not None and p_idx < len(layer_doc.get("sidecar_page_hashes") or []):

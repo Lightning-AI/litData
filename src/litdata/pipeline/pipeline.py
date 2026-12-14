@@ -22,6 +22,7 @@ import pickle
 import queue
 import sys
 import threading
+import warnings
 import weakref
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -449,6 +450,18 @@ class _LaneExecutor:
         return True, payload, snap
 
 
+def _resolve_num_lanes(num_lanes: int, world_size: int | None, align_lanes: bool) -> int:
+    n = int(num_lanes)
+    if n < 1:
+        raise ValueError(f"num_lanes must be >= 1, got {num_lanes}")
+    if not align_lanes:
+        return n
+    eff_ws = int(world_size) if world_size is not None else max(1, int(_DistributedEnv.detect().world_size))
+    if eff_ws > 1 and n % eff_ws != 0:
+        return ((n + eff_ws - 1) // eff_ws) * eff_ws
+    return n
+
+
 class Pipeline:
     """Composable, elastically deterministic data pipeline for Pretraining and RL.
 
@@ -520,6 +533,7 @@ class Pipeline:
         shuffle: bool = True,
         seed: int = 42,
         num_lanes: int = 64,
+        align_lanes: bool = False,
         item_loader: Any | None = None,
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
         flush_every_k_chunks: int = 8,
@@ -532,10 +546,11 @@ class Pipeline:
         **dataset_kwargs: Any,
     ) -> Pipeline:
         """Create a Pipeline streaming directly from a LitData dataset directory or remote path."""
+        eff_lanes = _resolve_num_lanes(num_lanes, world_size, align_lanes)
         source = DatasetLaneSource(
             path,
             name="default",
-            num_lanes=num_lanes,
+            num_lanes=eff_lanes,
             seed=seed,
             shuffle=shuffle,
             chunk_assignment=chunk_assignment,
@@ -562,6 +577,7 @@ class Pipeline:
         shuffle: bool = True,
         seed: int = 42,
         num_lanes: int = 64,
+        align_lanes: bool = False,
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
         flush_every_k_chunks: int = 8,
         virtual_chunk_size: int | None = None,
@@ -575,10 +591,11 @@ class Pipeline:
         prefetch_factor: int = 2,
     ) -> Pipeline:
         """Create a Pipeline from a ``StreamingDataset``, LDV2 handle/view, indexable sequence, or iterable."""
+        eff_lanes = _resolve_num_lanes(num_lanes, world_size, align_lanes)
         source = DatasetLaneSource(
             dataset,
             name=name,
-            num_lanes=num_lanes,
+            num_lanes=eff_lanes,
             seed=seed,
             shuffle=shuffle,
             chunk_assignment=chunk_assignment,
@@ -620,6 +637,7 @@ class Pipeline:
         exhaustion_policy: ExhaustionPolicy | Sequence[ExhaustionPolicy] | Mapping[str, ExhaustionPolicy] = "stop",
         max_repeats: int | Sequence[int | None] | Mapping[str, int | None] | None = None,
         num_lanes: int = 64,
+        align_lanes: bool = False,
         seed: int = 42,
         shuffle: bool = True,
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
@@ -633,7 +651,11 @@ class Pipeline:
         lane_policy: LaneAssignmentPolicy = "contiguous",
         prefetch_factor: int = 2,
     ) -> Pipeline:
-        """Create a lane-independent multi-source mixture Pipeline with token-aware, scheduled, or live weights."""
+        """Create a lane-independent multi-source mixture Pipeline with token-aware, scheduled, or live weights.
+
+        Pass ``controller=...`` here (canonical) to bind a live :class:`DynamicMixtureController` at construction.
+        """
+        eff_lanes = _resolve_num_lanes(num_lanes, world_size, align_lanes)
         mix = MixtureLaneSource(
             sources,
             weights=weights,
@@ -646,7 +668,7 @@ class Pipeline:
             calibration_samples=calibration_samples,
             exhaustion_policy=exhaustion_policy,
             max_repeats=max_repeats,
-            num_lanes=num_lanes,
+            num_lanes=eff_lanes,
             seed=seed,
             shuffle=shuffle,
             chunk_assignment=chunk_assignment,
@@ -904,9 +926,24 @@ class Pipeline:
         )
 
     def dynamic_mixture(self, controller: DynamicMixtureController) -> Pipeline:
-        """Attach a thread-safe :class:`DynamicMixtureController` for live mid-epoch RL curriculum steering."""
+        """Attach a thread-safe :class:`DynamicMixtureController` for live mid-epoch RL curriculum steering.
+
+        Prefer passing ``controller=...`` directly to :meth:`Pipeline.from_mixture` when constructing
+        the pipeline; calling ``dynamic_mixture()`` when a different controller is already attached
+        emits a :class:`UserWarning`.
+        """
         if not isinstance(self._source, MixtureLaneSource):
             raise TypeError("dynamic_mixture() requires a Pipeline created via Pipeline.from_mixture(...)")
+        if self._source.has_explicit_controller:
+            if controller is self._source.controller:
+                return self._clone_with()
+            warnings.warn(
+                "Pipeline already has a DynamicMixtureController attached (via from_mixture(..., controller=...) "
+                "or a prior dynamic_mixture(...) call); replacing it with a different controller. "
+                "Prefer passing controller=... once to Pipeline.from_mixture(...).",
+                UserWarning,
+                stacklevel=2,
+            )
         src = self._source.clone_fresh()
         src.set_controller(controller)
         return self._clone_with(source=src)
@@ -1047,8 +1084,18 @@ class Pipeline:
             f"  Execution  : runner={self._runner!r}, num_workers={self._num_workers}, "
             f"prefetch_factor={self._prefetch_factor}, seed={self.seed}, epoch={self.epoch}",
             f"  Source     : {self._source.describe()}  [est. {_format_bytes(src_mem)}]",
-            "  Stages     :",
         ]
+        if self._world_size > 1 and self.num_lanes % self._world_size != 0:
+            min_lanes = self.num_lanes // self._world_size
+            max_lanes = min_lanes + 1
+            extra_ranks = self.num_lanes % self._world_size
+            lines.append(
+                f"  Warning    : num_lanes={self.num_lanes} is not divisible by world_size={self._world_size} "
+                f"({extra_ranks} rank(s) own {max_lanes} lanes, remaining own {min_lanes}). "
+                "Uneven lane counts can cause DDP collective desync at epoch end; "
+                "pass align_lanes=True or choose num_lanes divisible by world_size."
+            )
+        lines.append("  Stages     :")
         if not self._ops:
             lines.append("    (passthrough - no operators)")
         else:

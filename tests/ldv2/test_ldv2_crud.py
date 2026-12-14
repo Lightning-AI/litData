@@ -928,3 +928,130 @@ def test_views_widening_float32_and_transactions_edge_cases(tmp_path: Path) -> N
         assert tbl.num_rows == 0
         assert tbl.column_names == ["id", "score"]
         assert str(tbl.schema.field("id").type) == "int64"
+
+
+def test_transaction_widening_upserts_rewrite_and_expr_on_updates(tmp_path: Path) -> None:
+    """Transactions support widening upserts, rewrite/callable CRUD, and ColumnExpr+on= in one commit."""
+    # 1. Mixed tx: delete + dtype-widening upsert + omitting existing non-nullable sidecar col in ONE commit
+    repo = DatasetRepo(str(tmp_path / "tx_widen"))
+    repo.optimize(
+        None,
+        [{"id": i, "score": np.int32(i), "vec": np.array([float(i), 1.0], dtype=np.float32)} for i in range(6)],
+        chunk_size=3,
+    )
+    b = repo.branch("main")
+    b.add_columns({"advantage": np.array([0.1 * i for i in range(6)], dtype=np.float64)})
+    head_before = b.snapshot().id
+
+    with b.transaction(message="rl step widen") as tx:
+        tx.delete(where=col("id") == 1)
+        # Widens int32 -> float64 on matched row, patches tensor, omits sidecar 'advantage' on insert,
+        # and re-inserts the just-deleted key id=1 cleanly inside the same commit.
+        tx.upsert(
+            [
+                {"id": 0, "score": 12.5, "vec": np.array([9.0, 9.0], dtype=np.float32)},
+                {"id": 1, "score": 1.25, "vec": np.array([1.0, 2.0], dtype=np.float32)},
+                {"id": 10, "score": 10.75, "vec": np.array([3.0, 4.0], dtype=np.float32)},
+            ],
+            on="id",
+        )
+    s1 = b.snapshot()
+    assert s1.parent_ids == [head_before]  # Single atomic MVCC commit
+    assert s1.total_rows == 7
+    rows1 = {r["id"]: r for r in _read_all_rows(s1)}
+    assert rows1[0]["score"] == pytest.approx(12.5)
+    assert np.allclose(rows1[0]["vec"], [9.0, 9.0])
+    assert rows1[0]["advantage"] == pytest.approx(0.0)
+    assert rows1[1]["score"] == pytest.approx(1.25)
+    assert rows1[1]["advantage"] is None
+    assert rows1[10]["score"] == pytest.approx(10.75)
+    assert rows1[10]["advantage"] is None
+    assert rows1[2]["advantage"] == pytest.approx(0.2)
+    assert repo.verify("main", deep=True).ok
+
+    # 2. Adding brand-new columns inside tx.upsert(allow_new_columns=True) and tx.append(allow_new_columns=True)
+    # Default allow_new_columns=False still rejects unknown columns with SchemaEvolutionError
+    with pytest.raises(SchemaEvolutionError), b.transaction() as tx:
+        tx.upsert([{"id": 0, "typo_col": 1}], on="id")
+
+    head_before_new = b.snapshot().id
+    with b.transaction(message="add new cols atomically") as tx:
+        tx.delete(where=col("id") == 5)
+        tx.upsert(
+            [
+                {"id": 2, "kl_div": 0.02, "tag": "kept"},
+                {"id": 20, "score": 20.0, "vec": np.array([5.0, 6.0], dtype=np.float32), "kl_div": 0.05, "tag": "new"},
+            ],
+            on="id",
+            allow_new_columns=True,
+        )
+        tx.append(
+            [{"id": 21, "score": 21.0, "vec": np.array([7.0, 8.0], dtype=np.float32), "extra_flag": True}],
+            allow_new_columns=True,
+        )
+    s2 = b.snapshot()
+    assert s2.parent_ids == [head_before_new]
+    assert s2.total_rows == 8
+    rows2 = {r["id"]: r for r in _read_all_rows(s2)}
+    assert 5 not in rows2
+    assert rows2[2]["kl_div"] == pytest.approx(0.02)
+    assert rows2[2]["tag"] == "kept"
+    assert rows2[3]["kl_div"] is None
+    assert rows2[3]["tag"] is None
+    assert rows2[20]["kl_div"] == pytest.approx(0.05)
+    assert rows2[20]["tag"] == "new"
+    assert rows2[20]["extra_flag"] is None
+    assert rows2[21]["extra_flag"] is True
+    assert rows2[21]["kl_div"] is None
+    assert repo.verify("main", deep=True).ok
+
+    # 3. strategy='rewrite', callable updates/deletes, and ColumnExpr RHS with on= inside a single transaction
+    repo2 = DatasetRepo(str(tmp_path / "tx_rewrite_expr"))
+    repo2.optimize(None, [{"id": i, "reward": float(i), "group": i % 2} for i in range(8)], chunk_size=4)
+    b2 = repo2.branch("main")
+    head2 = b2.snapshot().id
+
+    with b2.transaction(message="rewrite + expr on + callables") as tx:
+        # ColumnExpr RHS with on= (mapping form)
+        tx.update({0: {"reward": col("reward") + 10.0}, 2: {"reward": col("reward") * 3.0}}, on="id")
+        # ColumnExpr RHS with on= (iterable of record dicts form)
+        tx.update([{"id": 4, "reward": col("reward") + 100.0}], on="id")
+        # strategy="rewrite" update + callable update
+        tx.update({"reward": 50.0}, where=col("id") == 6, strategy="rewrite")
+        tx.update(lambda row: {"reward": row["reward"] + 0.5}, indices=[3], input_columns=["reward"])
+        # Callable delete (DV) + strategy="rewrite" delete
+        tx.delete(lambda batch: np.asarray(batch["id"]) == 1, input_columns=["id"])
+        tx.delete(where=col("id") == 7, strategy="rewrite")
+        # strategy="rewrite" upsert
+        tx.upsert(
+            [{"id": 5, "reward": 55.0, "group": 1}, {"id": 99, "reward": 99.0, "group": 1}], on="id", strategy="rewrite"
+        )
+
+    s_rw = b2.snapshot()
+    assert s_rw.parent_ids == [head2]
+    rows_rw = {r["id"]: r["reward"] for r in _read_all_rows(s_rw)}
+    assert set(rows_rw.keys()) == {0, 2, 3, 4, 5, 6, 99}
+    assert rows_rw[0] == pytest.approx(10.0)
+    assert rows_rw[2] == pytest.approx(6.0)
+    assert rows_rw[3] == pytest.approx(3.5)
+    assert rows_rw[4] == pytest.approx(104.0)
+    assert rows_rw[5] == pytest.approx(55.0)
+    assert rows_rw[6] == pytest.approx(50.0)
+    assert rows_rw[99] == pytest.approx(99.0)
+    assert repo2.verify("main", deep=True).ok
+
+    # 4. Standalone branch.update(..., on=...) with ColumnExpr RHS & branch.upsert/append(allow_new_columns=True)
+    b2.update({0: {"reward": col("reward") + 1.0}}, on="id")
+    b2.upsert(
+        [{"id": 0, "stage": "sft"}, {"id": 100, "reward": 100.0, "group": 0, "stage": "rl"}],
+        on="id",
+        allow_new_columns=True,
+    )
+    b2.append([{"id": 101, "reward": 101.0, "group": 1, "epoch_id": 2}], allow_new_columns=True)
+    rows_final = {r["id"]: r for r in _read_all_rows(b2.snapshot())}
+    assert rows_final[0]["reward"] == pytest.approx(11.0)
+    assert rows_final[0]["stage"] == "sft"
+    assert rows_final[100]["stage"] == "rl"
+    assert rows_final[101]["epoch_id"] == 2
+    assert rows_final[2]["stage"] is None
+    assert repo2.verify("main", deep=True).ok

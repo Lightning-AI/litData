@@ -205,7 +205,24 @@ class DatasetRepo:
             allow_unsafe_local_fs=allow_unsafe_local_fs,
             single_writer=single_writer,
         )
-        if data is not None:
+        if data is None:
+            repo.write(
+                [],
+                branch=branch,
+                mode=mode,
+                chunk_size=chunk_size,
+                chunk_bytes=chunk_bytes,
+                compression=compression,
+                num_workers=num_workers,
+                codecs=codecs,
+                message=message or "Initialize empty repository",
+                author=author,
+                metadata=metadata,
+                key_id=key_id,
+                columnar_batches=False,
+                column_types=column_types,
+            )
+        else:
             repo.write(
                 data,
                 fn=fn,
@@ -224,6 +241,81 @@ class DatasetRepo:
                 column_types=column_types,
             )
         return repo
+
+    @classmethod
+    def open_or_create(
+        cls,
+        uri: str | Any,
+        data: Any = None,
+        *,
+        fn: Callable[[Any], Any] | None = None,
+        branch: str = "main",
+        chunk_size: int | None = None,
+        chunk_bytes: int | str = "64MB",
+        compression: str | tuple[int, int] | None = None,
+        num_workers: int = 1,
+        codecs: dict[str, tuple[int, int]] | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+        columnar_batches: bool = False,
+        column_types: dict[str, Any] | None = None,
+        storage_options: dict[str, str] | None = None,
+        dek_map: dict[int, bytes] | None = None,
+        default_key_id: int | None = None,
+        encryption: Any = None,
+        require_encryption: bool | None = None,
+        cache_dir: str | None = None,
+        cache_block_size: int | None = None,
+        cache_max_bytes: int | None = None,
+        allow_unsafe_local_fs: bool = False,
+        single_writer: bool = False,
+    ) -> DatasetRepo:
+        """Open an existing LDV2 repository at ``uri`` or atomically initialize a new one.
+
+        If ``branch`` already exists at ``uri``, it is opened untouched (``data`` is not re-ingested).
+        Otherwise a new repository is created (empty when ``data is None``, or seeded with ``data``).
+        Concurrent ``open_or_create`` callers race safely via CAS.
+        """
+        open_kwargs: dict[str, Any] = {
+            "branch": branch,
+            "storage_options": storage_options,
+            "dek_map": dek_map,
+            "default_key_id": default_key_id,
+            "encryption": encryption,
+            "require_encryption": require_encryption,
+            "cache_dir": cache_dir,
+            "cache_block_size": cache_block_size,
+            "cache_max_bytes": cache_max_bytes,
+            "allow_unsafe_local_fs": allow_unsafe_local_fs,
+            "single_writer": single_writer,
+        }
+        try:
+            return cls.open(uri, **open_kwargs)
+        except (BranchNotFoundError, FileNotFoundError):
+            pass
+        try:
+            return cls.create(
+                uri,
+                data,
+                fn=fn,
+                mode="create",
+                chunk_size=chunk_size,
+                chunk_bytes=chunk_bytes,
+                compression=compression,
+                num_workers=num_workers,
+                codecs=codecs,
+                message=message,
+                author=author,
+                metadata=metadata,
+                key_id=key_id,
+                columnar_batches=columnar_batches,
+                column_types=column_types,
+                **open_kwargs,
+            )
+        except BranchExistsError:
+            return cls.open(uri, **open_kwargs)
 
     @classmethod
     def open(
@@ -739,11 +831,18 @@ class DatasetRepo:
         name: str,
         *,
         source: RefLike | None = None,
+        exist_ok: bool = False,
         message: str = "",
         author: str = "",
     ) -> Branch:
         self._ensure_cas_verified()
         bname = validate_ref_name(name, kind="branch")
+        if exist_ok:
+            try:
+                self._read_branch_ref(bname)
+                return Branch(self, bname)
+            except BranchNotFoundError:
+                pass
         eff_source: RefLike = self._active_branch_name if source is None else source
         src_snap = (
             eff_source
@@ -774,6 +873,8 @@ class DatasetRepo:
             try:
                 store.put_if_not_exists(f"refs/branches/{bname}", ref_bytes, True)
             except rs.Ldv2CasConflictError as exc:
+                if exist_ok:
+                    return Branch(self, bname)
                 raise BranchExistsError(f"Branch {bname!r} already exists") from exc
         return Branch(self, bname)
 
@@ -782,11 +883,19 @@ class DatasetRepo:
         name: str,
         *,
         ref: RefLike | None = None,
+        exist_ok: bool = False,
+        force: bool = False,
         message: str = "",
         author: str = "",
     ) -> Tag:
         self._ensure_cas_verified()
         tname = validate_ref_name(name, kind="tag")
+        if exist_ok and not force:
+            try:
+                existing_doc, _ = self._read_tag_ref(tname)
+                return Tag(self, tname, existing_doc)
+            except TagNotFoundError:
+                pass
         eff_ref: RefLike = self._active_branch_name if ref is None else ref
         target_snap = (
             eff_ref
@@ -813,10 +922,41 @@ class DatasetRepo:
                 message=message,
                 author=author,
             )
+            tag_key = f"refs/tags/{tname}"
             try:
-                store.put_if_not_exists(f"refs/tags/{tname}", ref_bytes, True)
+                store.put_if_not_exists(tag_key, ref_bytes, True)
             except rs.Ldv2CasConflictError as exc:
-                raise TagExistsError(f"Tag {tname!r} already exists") from exc
+                if force:
+                    updated = False
+                    for _ in range(4):
+                        try:
+                            _, existing_meta = self._read_tag_ref(tname)
+                        except TagNotFoundError:
+                            try:
+                                store.put_if_not_exists(tag_key, ref_bytes, True)
+                                updated = True
+                                break
+                            except rs.Ldv2CasConflictError:
+                                continue
+                        try:
+                            store.put_if_match(
+                                tag_key,
+                                ref_bytes,
+                                existing_meta.get("e_tag"),
+                                existing_meta.get("version"),
+                                True,
+                            )
+                            updated = True
+                            break
+                        except (FileNotFoundError, rs.Ldv2CasConflictError):
+                            continue
+                    if not updated:
+                        raise ConcurrentCommitConflictError(f"Concurrent overwrite on tag {tname!r}") from exc
+                elif exist_ok:
+                    existing_doc, _ = self._read_tag_ref(tname)
+                    return Tag(self, tname, existing_doc)
+                else:
+                    raise TagExistsError(f"Tag {tname!r} already exists") from exc
         return Tag(self, tname, json.loads(ref_bytes.decode("utf-8")))
 
     def delete_branch(self, name: str) -> None:
@@ -3029,6 +3169,64 @@ def open_dataset(
     )
 
 
+def open_or_create_dataset(
+    uri: str | Any,
+    data: Any = None,
+    *,
+    fn: Callable[[Any], Any] | None = None,
+    branch: str = "main",
+    chunk_size: int | None = None,
+    chunk_bytes: int | str = "64MB",
+    compression: str | tuple[int, int] | None = None,
+    num_workers: int = 1,
+    codecs: dict[str, tuple[int, int]] | None = None,
+    message: str = "",
+    author: str = "",
+    metadata: dict[str, str] | None = None,
+    key_id: int | None = None,
+    columnar_batches: bool = False,
+    column_types: dict[str, Any] | None = None,
+    storage_options: dict[str, str] | None = None,
+    dek_map: dict[int, bytes] | None = None,
+    default_key_id: int | None = None,
+    encryption: Any = None,
+    require_encryption: bool | None = None,
+    cache_dir: str | None = None,
+    cache_block_size: int | None = None,
+    cache_max_bytes: int | None = None,
+    allow_unsafe_local_fs: bool = False,
+    single_writer: bool = False,
+) -> DatasetRepo:
+    """Open an existing LDV2 dataset at ``uri`` or initialize a new one (alias for ``DatasetRepo.open_or_create``)."""
+    return DatasetRepo.open_or_create(
+        uri,
+        data,
+        fn=fn,
+        branch=branch,
+        chunk_size=chunk_size,
+        chunk_bytes=chunk_bytes,
+        compression=compression,
+        num_workers=num_workers,
+        codecs=codecs,
+        message=message,
+        author=author,
+        metadata=metadata,
+        key_id=key_id,
+        columnar_batches=columnar_batches,
+        column_types=column_types,
+        storage_options=storage_options,
+        dek_map=dek_map,
+        default_key_id=default_key_id,
+        encryption=encryption,
+        require_encryption=require_encryption,
+        cache_dir=cache_dir,
+        cache_block_size=cache_block_size,
+        cache_max_bytes=cache_max_bytes,
+        allow_unsafe_local_fs=allow_unsafe_local_fs,
+        single_writer=single_writer,
+    )
+
+
 def __getattr__(name: str) -> Any:
     if name == "Ldv2StreamingDataset":
         return _build_ldv2_streaming_dataset_cls()
@@ -3061,4 +3259,5 @@ __all__ = [
     "build_ldv2_canonical_visits",
     "create_dataset",
     "open_dataset",
+    "open_or_create_dataset",
 ]
