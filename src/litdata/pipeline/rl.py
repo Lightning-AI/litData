@@ -19,12 +19,12 @@ import math
 import random
 import threading
 from bisect import bisect_right
-from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 
-from litdata.pipeline.operators import Operator
+from litdata.pipeline.operators import Operator, default_collate
 from litdata.pipeline.types import PipelineRecord
 
 
@@ -310,9 +310,15 @@ class MixReplayOp(Operator):
         tag_field: str | None = None,
         max_consecutive_replay: int = 16,
         group_idx_field: str | None = "group_idx",
+        group_size: int | None = None,
+        group_id_field: str = "group_id",
+        group_size_field: str = "group_size",
+        id_field: str = "prompt_id",
     ) -> None:
         if not (0.0 <= replay_ratio < 1.0):
             raise ValueError(f"replay_ratio must be in [0.0, 1.0), got {replay_ratio}")
+        if group_size is not None and int(group_size) < 1:
+            raise ValueError(f"group_size must be >= 1 when specified, got {group_size}")
         self.replay_buffer = replay_buffer
         self.replay_ratio = float(replay_ratio)
         self.seed = int(seed)
@@ -320,6 +326,10 @@ class MixReplayOp(Operator):
         self.tag_field = tag_field
         self.max_consecutive_replay = max(1, int(max_consecutive_replay))
         self.group_idx_field = group_idx_field
+        self.group_size = int(group_size) if group_size is not None else None
+        self.group_id_field = str(group_id_field)
+        self.group_size_field = str(group_size_field)
+        self.id_field = str(id_field)
 
         self.is_stateless = False
         self.parallelism = 1
@@ -328,6 +338,7 @@ class MixReplayOp(Operator):
 
         self._rngs: dict[int, random.Random] = {}
         self._replay_emitted: dict[int, int] = {}
+        self._replay_group_counters: dict[int, int] = {}
 
     def _ensure_lane(self, lane_id: int) -> random.Random:
         rng = self._rngs.get(lane_id)
@@ -335,6 +346,7 @@ class MixReplayOp(Operator):
             rng = random.Random((self.seed * 1000003) ^ (lane_id + 131))  # noqa: S311
             self._rngs[lane_id] = rng
             self._replay_emitted[lane_id] = 0
+            self._replay_group_counters[lane_id] = 0
         return rng
 
     def _tag_payload(self, payload: Any, is_replay: bool) -> Any:
@@ -354,31 +366,107 @@ class MixReplayOp(Operator):
         except (TypeError, ValueError):
             return True
 
+    def _effective_group_size(self, payload: Any) -> int:
+        if self.group_size is not None:
+            return self.group_size
+        if (
+            self.group_idx_field is not None
+            and isinstance(payload, Mapping)
+            and self.group_idx_field in payload
+            and self.group_size_field in payload
+        ):
+            try:
+                g = int(payload[self.group_size_field])
+                if g >= 1:
+                    return g
+            except (TypeError, ValueError):
+                pass
+        return 1
+
+    def _prepare_replay_payloads(
+        self,
+        replay_item: Any,
+        *,
+        eff_g: int,
+        lid: int,
+        ref_payload: Any,
+    ) -> list[Any]:
+        if eff_g <= 1:
+            return [self._tag_payload(replay_item, True)]
+
+        g_seq = self._replay_group_counters.get(lid, 0)
+        self._replay_group_counters[lid] = g_seq + 1
+        idx_field = self.group_idx_field or "group_idx"
+
+        if isinstance(replay_item, (list, tuple)) and len(replay_item) == eff_g:
+            raw_members = list(replay_item)
+        else:
+            raw_members = [deepcopy(replay_item) for _ in range(eff_g)]
+
+        first_m = raw_members[0]
+        if isinstance(first_m, Mapping) and self.group_id_field in first_m and first_m[self.group_id_field] is not None:
+            default_gid = first_m[self.group_id_field]
+        elif isinstance(first_m, Mapping) and self.id_field in first_m and first_m[self.id_field] is not None:
+            default_gid = first_m[self.id_field]
+        else:
+            default_gid = f"replay_lane{lid}_group{g_seq}"
+
+        ref_has_id = isinstance(ref_payload, Mapping) and self.id_field in ref_payload
+        prepared: list[Any] = []
+        for g_idx, member in enumerate(raw_members):
+            if isinstance(member, Mapping):
+                out = dict(member)
+                if self.group_id_field not in out or out[self.group_id_field] is None:
+                    out[self.group_id_field] = default_gid
+                out[idx_field] = g_idx
+                out[self.group_size_field] = eff_g
+                if ref_has_id and self.id_field not in out:
+                    out[self.id_field] = out[self.group_id_field]
+                if self.tag_field is not None:
+                    out[self.tag_field] = True
+                prepared.append(out)
+            else:
+                out = {
+                    "prompt": member,
+                    self.group_id_field: default_gid,
+                    idx_field: g_idx,
+                    self.group_size_field: eff_g,
+                }
+                if ref_has_id:
+                    out[self.id_field] = default_gid
+                if self.tag_field is not None:
+                    out[self.tag_field] = True
+                prepared.append(out)
+        return prepared
+
     def process(self, record: PipelineRecord) -> Iterable[PipelineRecord]:
         lid = record.lane_id
         rng = self._ensure_lane(lid)
         emitted: list[PipelineRecord] = []
 
         if self.replay_ratio > 0.0 and len(self.replay_buffer) > 0 and self._is_group_boundary(record.payload):
+            eff_g = self._effective_group_size(record.payload)
             injected = 0
             while injected < self.max_consecutive_replay and rng.random() < self.replay_ratio:
                 ok, replay_item = self.replay_buffer.sample(rng, consume=self.consume)
                 if not ok:
                     break
-                tagged = self._tag_payload(replay_item, True)
-                emitted.append(
-                    PipelineRecord(
-                        payload=tagged,
-                        lane_id=lid,
-                        seq_id=record.seq_id,
-                        source_id=-1,
-                        source_name="replay_buffer",
-                        chunk_id=record.chunk_id,
-                        item_id=record.item_id,
-                        source_cursor_after=record.source_cursor_after,
+                for tagged in self._prepare_replay_payloads(
+                    replay_item, eff_g=eff_g, lid=lid, ref_payload=record.payload
+                ):
+                    emitted.append(
+                        PipelineRecord(
+                            payload=tagged,
+                            lane_id=lid,
+                            seq_id=record.seq_id,
+                            source_id=-1,
+                            source_name="replay_buffer",
+                            chunk_id=record.chunk_id,
+                            item_id=record.item_id,
+                            source_cursor_after=record.source_cursor_after,
+                        )
                     )
-                )
-                self._replay_emitted[lid] = self._replay_emitted.get(lid, 0) + 1
+                    self._replay_emitted[lid] = self._replay_emitted.get(lid, 0) + 1
                 injected += 1
 
         offline_payload = self._tag_payload(record.payload, False)
@@ -391,6 +479,7 @@ class MixReplayOp(Operator):
         return {
             "rng": [int(ver), list(internal), gauss],
             "replay_emitted": int(self._replay_emitted.get(lane_id, 0)),
+            "replay_group_counter": int(self._replay_group_counters.get(lane_id, 0)),
         }
 
     def restore_lane_state(self, lane_id: int, state: Mapping[str, Any]) -> None:
@@ -399,6 +488,7 @@ class MixReplayOp(Operator):
         if raw_rng is not None:
             rng.setstate((int(raw_rng[0]), tuple(raw_rng[1]), raw_rng[2]))
         self._replay_emitted[lane_id] = int(state.get("replay_emitted", 0))
+        self._replay_group_counters[lane_id] = int(state.get("replay_group_counter", 0))
 
     def clone_fresh(self) -> MixReplayOp:
         # Intentionally share the live ReplayBuffer reference across fresh iterators/workers!
@@ -410,13 +500,204 @@ class MixReplayOp(Operator):
             tag_field=self.tag_field,
             max_consecutive_replay=self.max_consecutive_replay,
             group_idx_field=self.group_idx_field,
+            group_size=self.group_size,
+            group_id_field=self.group_id_field,
+            group_size_field=self.group_size_field,
+            id_field=self.id_field,
         )
 
     def describe(self) -> str:
+        gs = f", group_size={self.group_size}" if self.group_size is not None else ""
         return (
             f"mix_replay(replay_ratio={self.replay_ratio}, buffer_capacity={self.replay_buffer.capacity}, "
-            f"prioritized={self.replay_buffer.prioritized})"
+            f"prioritized={self.replay_buffer.prioritized}{gs})"
         )
 
     def estimated_memory_bytes(self, num_owned_lanes: int) -> int:
         return self.replay_buffer.capacity * 512
+
+
+class BatchGroupsOp(Operator):
+    """Group-aware batching operator for GRPO / RLOO pipelines.
+
+    Collects complete prompt groups without ever splitting a group across batch
+    boundaries, and collates ``num_groups`` whole groups per output batch.
+    """
+
+    def __init__(
+        self,
+        num_groups: int,
+        *,
+        group_size: int | None = None,
+        drop_last: bool = False,
+        collate_fn: Callable[[list[Any]], Any] | None = None,
+        group_id_field: str = "group_id",
+        group_idx_field: str = "group_idx",
+        group_size_field: str = "group_size",
+    ) -> None:
+        if num_groups < 1:
+            raise ValueError(f"num_groups must be >= 1, got {num_groups}")
+        if group_size is not None and int(group_size) < 1:
+            raise ValueError(f"group_size must be >= 1 when specified, got {group_size}")
+        self.num_groups = int(num_groups)
+        self.group_size = int(group_size) if group_size is not None else None
+        self.drop_last = bool(drop_last)
+        self.collate_fn = collate_fn or default_collate
+        self.group_id_field = str(group_id_field)
+        self.group_idx_field = str(group_idx_field)
+        self.group_size_field = str(group_size_field)
+
+        self.is_stateless = False
+        self.parallelism = 1
+        self.ordered = True
+        self.name = f"batch_groups({self.num_groups})"
+
+        self._current_group: dict[int, list[PipelineRecord]] = {}
+        self._ready_groups: dict[int, list[list[PipelineRecord]]] = {}
+
+    def _collate_records(self, records: list[PipelineRecord]) -> PipelineRecord:
+        payload = self.collate_fn([r.payload for r in records])
+        last = records[-1]
+        comp_weights: dict[int, float] | None = None
+        if any(r.component_weights for r in records):
+            agg: dict[int, float] = defaultdict(float)
+            for r in records:
+                if r.component_weights:
+                    for cid, w in r.component_weights.items():
+                        agg[cid] += w
+                else:
+                    agg[r.source_id] += 1.0
+            comp_weights = dict(agg)
+        return PipelineRecord(
+            payload=payload,
+            lane_id=last.lane_id,
+            seq_id=last.seq_id,
+            source_id=last.source_id,
+            source_name=last.source_name,
+            chunk_id=last.chunk_id,
+            item_id=last.item_id,
+            component_weights=comp_weights,
+            source_cursor_after=last.source_cursor_after,
+        )
+
+    def _starts_new_group(self, cur: list[PipelineRecord], incoming: PipelineRecord) -> bool:
+        if not cur:
+            return False
+        payload = incoming.payload
+        prev_payload = cur[-1].payload
+        if isinstance(payload, Mapping):
+            if self.group_idx_field in payload:
+                try:
+                    if int(payload[self.group_idx_field]) == 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            if (
+                self.group_id_field in payload
+                and isinstance(prev_payload, Mapping)
+                and self.group_id_field in prev_payload
+                and payload[self.group_id_field] != prev_payload[self.group_id_field]
+            ):
+                return True
+        return self.group_size is not None and len(cur) >= self.group_size
+
+    def _is_group_complete(self, cur: list[PipelineRecord]) -> bool:
+        if not cur:
+            return False
+        payload = cur[-1].payload
+        expected_g: int | None = self.group_size
+        if expected_g is None and isinstance(payload, Mapping) and self.group_size_field in payload:
+            try:
+                g = int(payload[self.group_size_field])
+                if g >= 1:
+                    expected_g = g
+            except (TypeError, ValueError):
+                expected_g = None
+        if expected_g is not None:
+            if len(cur) >= expected_g:
+                return True
+            if isinstance(payload, Mapping) and self.group_idx_field in payload:
+                try:
+                    if int(payload[self.group_idx_field]) + 1 >= expected_g:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            return False
+        # No group metadata and no fixed group_size -> treat standalone items as 1-item groups.
+        return not (
+            isinstance(payload, Mapping) and (self.group_id_field in payload or self.group_idx_field in payload)
+        )
+
+    def process(self, record: PipelineRecord) -> Iterable[PipelineRecord]:
+        lid = record.lane_id
+        cur = self._current_group.setdefault(lid, [])
+        ready = self._ready_groups.setdefault(lid, [])
+
+        if self._starts_new_group(cur, record):
+            ready.append(cur)
+            cur = []
+            self._current_group[lid] = cur
+
+        cur.append(record)
+        if self._is_group_complete(cur):
+            ready.append(cur)
+            self._current_group[lid] = []
+
+        out: list[PipelineRecord] = []
+        while len(ready) >= self.num_groups:
+            chosen = ready[: self.num_groups]
+            del ready[: self.num_groups]
+            flat = [rec for grp in chosen for rec in grp]
+            out.append(self._collate_records(flat))
+        return out
+
+    def on_lane_end(self, lane_id: int) -> Iterable[PipelineRecord]:
+        cur = self._current_group.get(lane_id)
+        ready = self._ready_groups.setdefault(lane_id, [])
+        if cur:
+            if not self.drop_last or self._is_group_complete(cur):
+                ready.append(list(cur))
+            cur.clear()
+
+        out: list[PipelineRecord] = []
+        while len(ready) >= self.num_groups:
+            chosen = ready[: self.num_groups]
+            del ready[: self.num_groups]
+            flat = [rec for grp in chosen for rec in grp]
+            out.append(self._collate_records(flat))
+
+        if ready:
+            if not self.drop_last:
+                flat = [rec for grp in ready for rec in grp]
+                out.append(self._collate_records(flat))
+            ready.clear()
+        return out
+
+    def lane_state(self, lane_id: int) -> dict[str, Any]:
+        return {
+            "current_group": deepcopy(self._current_group.get(lane_id, [])),
+            "ready_groups": deepcopy(self._ready_groups.get(lane_id, [])),
+        }
+
+    def restore_lane_state(self, lane_id: int, state: Mapping[str, Any]) -> None:
+        self._current_group[lane_id] = deepcopy(list(state.get("current_group", [])))
+        self._ready_groups[lane_id] = deepcopy(list(state.get("ready_groups", [])))
+
+    def clone_fresh(self) -> BatchGroupsOp:
+        return BatchGroupsOp(
+            num_groups=self.num_groups,
+            group_size=self.group_size,
+            drop_last=self.drop_last,
+            collate_fn=self.collate_fn,
+            group_id_field=self.group_id_field,
+            group_idx_field=self.group_idx_field,
+            group_size_field=self.group_size_field,
+        )
+
+    def describe(self) -> str:
+        gs = f", group_size={self.group_size}" if self.group_size is not None else ""
+        return f"batch_groups(num_groups={self.num_groups}{gs}, drop_last={self.drop_last})"
+
+    def estimated_memory_bytes(self, num_owned_lanes: int) -> int:
+        g = self.group_size or 4
+        return max(1, num_owned_lanes) * self.num_groups * g * 8192

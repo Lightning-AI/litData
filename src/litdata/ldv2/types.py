@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextvars
 import functools
 import hashlib
@@ -1620,6 +1621,171 @@ class _StrAccessor:
         return StrExpr("strip", self._expr, (chars,))
 
 
+def _encode_expr_literal(val: Any) -> Any:
+    if isinstance(val, np.generic):
+        val = val.item()
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val):
+            return {"__ldv2_f": "nan"}
+        if math.isinf(val):
+            return {"__ldv2_f": "inf" if val > 0 else "-inf"}
+        return val
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return {"__ldv2_b": base64.b64encode(bytes(val)).decode("ascii")}
+    if isinstance(val, complex):
+        return {"__ldv2_c": [_encode_expr_literal(val.real), _encode_expr_literal(val.imag)]}
+    if isinstance(val, tuple):
+        return {"__ldv2_t": [_encode_expr_literal(v) for v in val]}
+    if isinstance(val, list):
+        return [_encode_expr_literal(v) for v in val]
+    if isinstance(val, np.ndarray):
+        return {
+            "__ldv2_nd": {
+                "dtype": str(val.dtype),
+                "shape": list(val.shape),
+                "data": base64.b64encode(np.ascontiguousarray(val).tobytes()).decode("ascii"),
+            }
+        }
+    if isinstance(val, dict):
+        return {"__ldv2_d": [[str(k), _encode_expr_literal(v)] for k, v in val.items()]}
+    raise TypeError(f"Unsupported ColumnExpr literal value type: {type(val).__name__}")
+
+
+def _decode_expr_literal(raw: Any) -> Any:
+    if raw is None or isinstance(raw, (bool, int, float, str)):
+        return raw
+    if isinstance(raw, list):
+        return [_decode_expr_literal(v) for v in raw]
+    if isinstance(raw, dict):
+        if "__ldv2_f" in raw:
+            tag = raw["__ldv2_f"]
+            if tag == "nan":
+                return float("nan")
+            if tag == "inf":
+                return float("inf")
+            if tag == "-inf":
+                return float("-inf")
+        if "__ldv2_b" in raw:
+            return base64.b64decode(raw["__ldv2_b"])
+        if "__ldv2_c" in raw:
+            re_v, im_v = raw["__ldv2_c"]
+            return complex(_decode_expr_literal(re_v), _decode_expr_literal(im_v))
+        if "__ldv2_t" in raw:
+            return tuple(_decode_expr_literal(v) for v in raw["__ldv2_t"])
+        if "__ldv2_nd" in raw:
+            nd = raw["__ldv2_nd"]
+            arr_b = base64.b64decode(nd["data"])
+            return np.frombuffer(arr_b, dtype=np.dtype(nd["dtype"])).reshape(tuple(int(d) for d in nd["shape"])).copy()
+        if "__ldv2_d" in raw:
+            return {str(k): _decode_expr_literal(v) for k, v in raw["__ldv2_d"]}
+    return raw
+
+
+def _column_expr_to_dict(expr: ColumnExpr) -> dict[str, Any]:
+    if isinstance(expr, ColRef):
+        return {"k": "col", "n": expr.name}
+    if isinstance(expr, LiteralExpr):
+        return {"k": "lit", "v": _encode_expr_literal(expr.value)}
+    if isinstance(expr, UnaryExpr):
+        return {"k": "un", "op": expr.op, "x": _column_expr_to_dict(expr.inner)}
+    if isinstance(expr, BinaryExpr):
+        return {
+            "k": "bin",
+            "op": expr.op,
+            "l": _column_expr_to_dict(expr.left),
+            "r": _column_expr_to_dict(expr.right),
+        }
+    if isinstance(expr, IsInExpr):
+        return {
+            "k": "isin",
+            "x": _column_expr_to_dict(expr.inner),
+            "vs": [_encode_expr_literal(v) for v in expr.values],
+        }
+    if isinstance(expr, NullCheckExpr):
+        return {"k": "null", "x": _column_expr_to_dict(expr.inner), "c": bool(expr.check_null)}
+    if isinstance(expr, FuncExpr):
+        return {
+            "k": "fn",
+            "f": expr.func,
+            "x": _column_expr_to_dict(expr.inner),
+            "a": [_encode_expr_literal(a) for a in expr.args],
+        }
+    if isinstance(expr, StrExpr):
+        return {
+            "k": "str",
+            "op": expr.op,
+            "x": _column_expr_to_dict(expr.inner),
+            "a": [_encode_expr_literal(a) for a in expr.args],
+        }
+    raise TypeError(f"Unsupported ColumnExpr subclass for serialization: {type(expr).__name__}")
+
+
+def _column_expr_from_dict(doc: Mapping[str, Any]) -> ColumnExpr:
+    kind = doc["k"]
+    if kind == "col":
+        return ColRef(str(doc["n"]))
+    if kind == "lit":
+        return LiteralExpr(_decode_expr_literal(doc["v"]))
+    if kind == "un":
+        return UnaryExpr(str(doc["op"]), _column_expr_from_dict(doc["x"]))
+    if kind == "bin":
+        return BinaryExpr(str(doc["op"]), _column_expr_from_dict(doc["l"]), _column_expr_from_dict(doc["r"]))
+    if kind == "isin":
+        return IsInExpr(_column_expr_from_dict(doc["x"]), tuple(_decode_expr_literal(v) for v in doc["vs"]))
+    if kind == "null":
+        return NullCheckExpr(_column_expr_from_dict(doc["x"]), check_null=bool(doc["c"]))
+    if kind == "fn":
+        return FuncExpr(
+            str(doc["f"]),
+            _column_expr_from_dict(doc["x"]),
+            tuple(_decode_expr_literal(a) for a in doc["a"]),
+        )
+    if kind == "str":
+        return StrExpr(
+            str(doc["op"]),
+            _column_expr_from_dict(doc["x"]),
+            tuple(_decode_expr_literal(a) for a in doc["a"]),
+        )
+    raise ValueError(f"Unknown ColumnExpr node kind: {kind!r}")
+
+
+def column_expr_to_json(expr: ColumnExpr) -> str:
+    """Serialize a ``ColumnExpr`` AST to compact deterministic JSON for LDSM view persistence."""
+    return json.dumps(_column_expr_to_dict(expr), separators=(",", ":"), sort_keys=True)
+
+
+def column_expr_from_json(raw: str) -> ColumnExpr:
+    """Deserialize a ``ColumnExpr`` AST from JSON produced by :func:`column_expr_to_json`."""
+    return _column_expr_from_dict(json.loads(raw))
+
+
+def rename_column_expr(expr: ColumnExpr, rename_map: Mapping[str, str]) -> ColumnExpr:
+    """Return a ``ColumnExpr`` with ``ColRef`` names rewritten according to ``rename_map``."""
+    if isinstance(expr, ColRef):
+        return ColRef(rename_map.get(expr.name, expr.name))
+    if isinstance(expr, LiteralExpr):
+        return expr
+    if isinstance(expr, UnaryExpr):
+        return UnaryExpr(expr.op, rename_column_expr(expr.inner, rename_map))
+    if isinstance(expr, BinaryExpr):
+        return BinaryExpr(
+            expr.op,
+            rename_column_expr(expr.left, rename_map),
+            rename_column_expr(expr.right, rename_map),
+        )
+    if isinstance(expr, IsInExpr):
+        return IsInExpr(rename_column_expr(expr.inner, rename_map), expr.values)
+    if isinstance(expr, NullCheckExpr):
+        return NullCheckExpr(rename_column_expr(expr.inner, rename_map), check_null=expr.check_null)
+    if isinstance(expr, FuncExpr):
+        return FuncExpr(expr.func, rename_column_expr(expr.inner, rename_map), expr.args)
+    if isinstance(expr, StrExpr):
+        return StrExpr(expr.op, rename_column_expr(expr.inner, rename_map), expr.args)
+    return expr
+
+
 TYPE_ID_TO_NAME: dict[int, str] = {
     TYPE_BOOL: "bool",
     TYPE_I8: "int8",
@@ -2368,7 +2534,9 @@ def infer_and_pack_columns(
                     "shape": [],
                 }
             )
-        elif isinstance(sample, (int, np.integer)) and not any(isinstance(v, (float, np.floating)) for v in non_null):
+        elif isinstance(sample, (int, np.integer)) and not any(
+            isinstance(v, (float, np.floating, complex, np.complexfloating)) for v in non_null
+        ):
             if not all(isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)) for v in non_null):
                 raise ValueError(
                     f"Mixed types in integer column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
@@ -2394,6 +2562,44 @@ def infer_and_pack_columns(
                 else:
                     tid, np_dt = TYPE_I64, "<i8"
             arr = np.asarray([0 if v is None else int(v) for v in raw_list], dtype=np_dt)
+            rust_inputs.append(
+                {
+                    "column_id": cid,
+                    "name": name,
+                    "kind": "scalar",
+                    "logical_type_id": tid,
+                    "data": arr,
+                    "validity": validity_bmp,
+                    "codec_id": codec_id,
+                    "codec_param": codec_param,
+                }
+            )
+            schema_descs.append(
+                {
+                    "name": name,
+                    "logical_column_id": cid,
+                    "logical_type_id": tid,
+                    "elem_dtype_id": 0,
+                    "flags": schema_flags,
+                    "list_depth": 0,
+                    "shape": [],
+                }
+            )
+        elif isinstance(sample, (int, np.integer, float, np.floating, complex, np.complexfloating)) and any(
+            isinstance(v, (complex, np.complexfloating)) for v in non_null
+        ):
+            if not all(
+                isinstance(v, (int, np.integer, float, np.floating, complex, np.complexfloating))
+                and not isinstance(v, (bool, np.bool_))
+                for v in non_null
+            ):
+                raise ValueError(
+                    f"Mixed types in complex column {name!r}: {sorted({type(v).__name__ for v in non_null})}"
+                )
+            is_c64 = all(isinstance(v, np.complex64) for v in non_null)
+            tid = TYPE_COMPLEX64 if is_c64 else TYPE_COMPLEX128
+            arr_dtype = "<c8" if is_c64 else "<c16"
+            arr = np.asarray([0j if v is None else complex(v) for v in raw_list], dtype=arr_dtype)
             rust_inputs.append(
                 {
                     "column_id": cid,
@@ -2904,6 +3110,50 @@ def infer_and_pack_columns(
                         "logical_column_id": cid,
                         "logical_type_id": TYPE_LIST,
                         "elem_dtype_id": TYPE_BOOL,
+                        "flags": schema_flags,
+                        "list_depth": 1,
+                        "shape": [],
+                    }
+                )
+            elif (
+                non_none_elems
+                and all(
+                    isinstance(x, (int, np.integer, float, np.floating, complex, np.complexfloating))
+                    and not isinstance(x, (bool, np.bool_))
+                    for x in non_none_elems
+                )
+                and any(isinstance(x, (complex, np.complexfloating)) for x in non_none_elems)
+            ):
+                all_c64 = all(isinstance(x, np.complex64) for x in non_none_elems)
+                elem_tid = TYPE_COMPLEX64 if all_c64 else TYPE_COMPLEX128
+                np_dt = "<c8" if all_c64 else "<c16"
+                offsets = [0]
+                flat_complex: list[complex] = []
+                for v in raw_list:
+                    items = [] if v is None else v
+                    flat_complex.extend(complex(x) for x in items)
+                    offsets.append(offsets[-1] + len(items))
+                data_bytes = np.asarray(flat_complex, dtype=np_dt).tobytes()
+                rust_inputs.append(
+                    {
+                        "column_id": cid,
+                        "name": name,
+                        "kind": "list_varlen",
+                        "elem_dtype_id": elem_tid,
+                        "list_depth": 1,
+                        "offset_levels": [offsets],
+                        "data": data_bytes,
+                        "validity": validity_bmp,
+                        "codec_id": codec_id,
+                        "codec_param": codec_param,
+                    }
+                )
+                schema_descs.append(
+                    {
+                        "name": name,
+                        "logical_column_id": cid,
+                        "logical_type_id": TYPE_LIST,
+                        "elem_dtype_id": elem_tid,
                         "flags": schema_flags,
                         "list_depth": 1,
                         "shape": [],

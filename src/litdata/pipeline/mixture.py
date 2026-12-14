@@ -365,8 +365,9 @@ class DynamicMixtureController:
 
     def sync_distributed(
         self,
-        source_rewards: Mapping[str | int, float] | None = None,
+        source_rewards: Mapping[str | int, float | tuple[float, int | float]] | None = None,
         *,
+        source_counts: Mapping[str | int, int | float] | None = None,
         group: Any = None,
         temperature: float = 1.0,
         min_weight: float = 0.05,
@@ -375,9 +376,12 @@ class DynamicMixtureController:
     ) -> list[float]:
         """Synchronize curriculum weights across ``torch.distributed`` ranks.
 
-        - When ``source_rewards`` is provided, all-gathers per-rank rewards across ``group``,
-          averages each source across reporting ranks in deterministic source order, and calls
-          :meth:`update_from_rewards` identically on every rank.
+        - When ``source_rewards`` is provided, each entry may be either a scalar mean reward
+          (weighted by ``source_counts[key]`` if supplied, else ``1.0``) or a ``(mean, count)``
+          pair. Per-rank ``(mean, count)`` pairs are all-gathered across ``group`` to compute
+          the exact sample-weighted global mean ``sum(mean * count) / sum(count)`` in
+          deterministic source order before calling :meth:`update_from_rewards` identically on
+          every rank.
         - When ``source_rewards`` is ``None``, broadcasts rank 0's controller state to all ranks.
         - Acts as a local update (or no-op) when ``torch.distributed`` is unavailable,
           uninitialized, or single-rank.
@@ -405,17 +409,45 @@ class DynamicMixtureController:
 
         with self._lock:
             name_to_idx = {name: i for i, name in enumerate(self._names)}
-            local_canonical: dict[str | int, float] = {}
+            resolved_counts: dict[int, float] = {}
+            if source_counts is not None:
+                for ckey, raw_c in source_counts.items():
+                    c_idx = self._resolve_source_key(ckey, name_to_idx)
+                    c_val = float(raw_c)
+                    if not math.isfinite(c_val) or c_val < 0.0:
+                        raise ValueError(f"Sample count for source {ckey!r} must be finite and >= 0, got {raw_c!r}")
+                    resolved_counts[c_idx] = c_val
+
+            local_stats: dict[int, tuple[float, float]] = {}
             for key, raw_r in source_rewards.items():
                 idx = self._resolve_source_key(key, name_to_idx)
-                r = float(raw_r)
+                if isinstance(raw_r, (tuple, list)):
+                    if len(raw_r) != 2:
+                        raise ValueError(
+                            f"Tuple reward for source {key!r} must be (mean, count), got length {len(raw_r)}"
+                        )
+                    if idx in resolved_counts:
+                        raise ValueError(
+                            f"Count for source {key!r} passed both in (mean, count) tuple and in source_counts"
+                        )
+                    r = float(raw_r[0])
+                    c = float(raw_r[1])
+                else:
+                    r = float(raw_r)
+                    c = resolved_counts.get(idx, 1.0)
                 if not math.isfinite(r):
                     raise ValueError(f"Reward for source {key!r} must be finite, got {raw_r!r}")
-                local_canonical[idx] = r
+                if not math.isfinite(c) or c < 0.0:
+                    raise ValueError(f"Sample count for source {key!r} must be finite and >= 0, got {c!r}")
+                if c > 0.0:
+                    local_stats[idx] = (r, c)
 
         if not dist_ready or dist is None or int(dist.get_world_size(group=group)) <= 1:
+            if not local_stats:
+                return self.get_weights()
+            local_means: dict[str | int, float] = {idx: m for idx, (m, _) in local_stats.items()}
             return self.update_from_rewards(
-                local_canonical,
+                local_means,
                 temperature=temperature,
                 min_weight=min_weight,
                 mode=mode,
@@ -423,18 +455,24 @@ class DynamicMixtureController:
             )
 
         world_size = int(dist.get_world_size(group=group))
-        gathered: list[dict[str | int, float]] = [{} for _ in range(world_size)]
-        dist.all_gather_object(gathered, local_canonical, group=group)
+        gathered: list[dict[int, tuple[float, float]]] = [{} for _ in range(world_size)]
+        dist.all_gather_object(gathered, local_stats, group=group)
 
-        sums: dict[int, float] = {}
-        counts: dict[int, int] = {}
-        for rank_rewards in gathered:
-            for idx_k, r in rank_rewards.items():
+        weighted_sums: dict[int, float] = {}
+        total_counts: dict[int, float] = {}
+        for rank_stats in gathered:
+            for idx_k, (r_mean, r_count) in rank_stats.items():
+                if r_count <= 0.0:
+                    continue
                 idx = int(idx_k)
-                sums[idx] = sums.get(idx, 0.0) + float(r)
-                counts[idx] = counts.get(idx, 0) + 1
+                weighted_sums[idx] = weighted_sums.get(idx, 0.0) + float(r_mean) * float(r_count)
+                total_counts[idx] = total_counts.get(idx, 0.0) + float(r_count)
 
-        averaged: dict[str | int, float] = {idx: sums[idx] / counts[idx] for idx in sorted(sums)}
+        averaged: dict[str | int, float] = {
+            idx: weighted_sums[idx] / total_counts[idx] for idx in sorted(total_counts) if total_counts[idx] > 0.0
+        }
+        if not averaged:
+            return self.get_weights()
         return self.update_from_rewards(
             averaged,
             temperature=temperature,

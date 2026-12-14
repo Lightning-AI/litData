@@ -86,6 +86,7 @@ pub const LDSM_TLV_SELECTION_VIEWS: u16 = 0x0006;
 pub const LDSM_TLV_STORAGE_NAMESPACES: u16 = 0x0007;
 pub const LDSM_TLV_COMMIT_META: u16 = 0x0008;
 pub const LDSM_TLV_DELETION_VECTOR: u16 = 0x0009;
+pub const LDSM_TLV_VIEW_DEFINITIONS: u16 = 0x000A;
 
 // LDSV constants
 pub const LDSV_HEADER_SIZE: usize = 64;
@@ -317,6 +318,12 @@ pub struct SelectionViewEntry {
     pub view_page_row_prefix: Vec<u64>,    // len = num_pages + 1
     pub view_page_weight_prefix: Vec<f64>, // len = num_pages + 1 (all 0.0 if unweighted)
     pub view_page_hashes: Vec<[u8; 32]>,   // len = num_pages ([0;32] sentinel if 0 surviving rows)
+    #[serde(default)]
+    pub predicate_expr_json: String,
+    #[serde(default)]
+    pub weights_expr_json: String,
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -619,6 +626,24 @@ pub fn encode_ldsm(snap: &SnapshotRoot, auth: Option<(u32, &[u8; 32])>) -> Ldv2R
         tlvs.push((LDSM_TLV_DELETION_VECTOR, TLV_FLAG_REQUIRED, b));
     }
 
+    // TLV 0x000A VIEW_DEFINITIONS (optional, TLV_FLAG_REQUIRED = 0 for backwards compatibility)
+    if snap
+        .selection_views
+        .iter()
+        .any(|v| !v.predicate_expr_json.is_empty() || !v.weights_expr_json.is_empty() || v.stale)
+    {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(snap.selection_views.len() as u32).to_le_bytes());
+        for v in &snap.selection_views {
+            write_len_str(&mut b, &v.view_name)?;
+            write_len_str(&mut b, &v.predicate_expr_json)?;
+            write_len_str(&mut b, &v.weights_expr_json)?;
+            let v_flags: u8 = u8::from(v.stale);
+            b.push(v_flags);
+        }
+        tlvs.push((LDSM_TLV_VIEW_DEFINITIONS, 0, b));
+    }
+
     let mut payload = Vec::new();
     for (tag, flags, data) in &tlvs {
         let hdr = TlvRecordHeader {
@@ -747,6 +772,7 @@ pub fn decode_ldsm(
     let mut storage_namespaces = Vec::new();
     let mut commit_meta = None;
     let mut deletion_vector = None;
+    let mut view_defs: HashMap<String, (String, String, bool)> = HashMap::new();
 
     for _ in 0..header.tlv_count {
         if pos + 8 > payload.len() {
@@ -821,6 +847,9 @@ pub fn decode_ldsm(
                     .len();
                 deletion_vector = Some(decode_deletion_vector(data, np)?);
             }
+            LDSM_TLV_VIEW_DEFINITIONS => {
+                view_defs = decode_view_definitions(data)?;
+            }
             unknown => {
                 if (rec.flags & TLV_FLAG_REQUIRED) != 0 {
                     return Err(Ldv2Error::UnsupportedFeature(format!(
@@ -835,6 +864,16 @@ pub fn decode_ldsm(
         return Err(Ldv2Error::InvalidFormat(
             "trailing bytes after final LDSM TLV".into(),
         ));
+    }
+
+    if !view_defs.is_empty() {
+        for v in &mut selection_views {
+            if let Some((pred_json, w_json, stale)) = view_defs.remove(&v.view_name) {
+                v.predicate_expr_json = pred_json;
+                v.weights_expr_json = w_json;
+                v.stale = stale;
+            }
+        }
     }
 
     let meta = meta.ok_or_else(|| Ldv2Error::InvalidFormat("missing SNAPSHOT_META".into()))?;
@@ -2806,7 +2845,31 @@ fn decode_selection_views(data: &[u8], num_pages: usize) -> Ldv2Result<Vec<Selec
             view_page_row_prefix,
             view_page_weight_prefix,
             view_page_hashes: hashes,
+            predicate_expr_json: String::new(),
+            weights_expr_json: String::new(),
+            stale: false,
         });
+    }
+    c.ensure_eof()?;
+    Ok(out)
+}
+
+fn decode_view_definitions(data: &[u8]) -> Ldv2Result<HashMap<String, (String, String, bool)>> {
+    let mut c = Cursor::new(data);
+    let count = c.read_u32()? as usize;
+    if count > data.len() / 7 {
+        return Err(Ldv2Error::InvalidFormat(
+            "implausible view definitions count".into(),
+        ));
+    }
+    let mut out = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let view_name = c.read_str()?;
+        let predicate_expr_json = c.read_str()?;
+        let weights_expr_json = c.read_str()?;
+        let v_flags = c.read_u8()?;
+        let stale = (v_flags & 1) != 0;
+        out.insert(view_name, (predicate_expr_json, weights_expr_json, stale));
     }
     c.ensure_eof()?;
     Ok(out)

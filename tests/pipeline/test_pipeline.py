@@ -713,3 +713,191 @@ def test_pipeline_pack_drop_remainder_and_map_batch_input_and_rl_edge_cases():
     grp_items = list(p_grp)
     grp_items[0]["tags"].append("mutated")
     assert grp_items[1]["tags"] == ["a"]
+
+
+def test_rl_group_repeat_mix_replay_batch_and_batch_groups():
+    """Verify .group_repeat(G).mix_replay(...).batch(P*G) keeps groups intact & collates dicts + .batch_groups()."""
+    G = 4
+    P = 2
+    prompts = [{"prompt": f"p{i}"} for i in range(12)]
+
+    # 1. Single-item replay buffer downstream of group_repeat(G) injects complete groups of G & collates to dict!
+    rb = ReplayBuffer(capacity=16)
+    rb.push({"prompt": "R0"})
+    rb.push({"prompt": "R1"})
+
+    pipe = (
+        Pipeline.from_dataset(prompts, num_lanes=2, seed=7, shuffle=False)
+        .group_repeat(G)
+        .mix_replay(rb, replay_ratio=0.4, seed=7, tag_field="is_replay", group_idx_field="group_idx")
+        .batch(P * G, drop_last=True)
+    )
+    batches = list(pipe)
+    assert len(batches) > 0
+    saw_replay = False
+    for batch in batches:
+        assert isinstance(batch, dict), f"Expected collated dict batch, got {type(batch).__name__}"
+        assert len(batch["prompt"]) == P * G
+        assert list(batch["group_idx"]) == [0, 1, 2, 3] * P
+        assert all(int(gs) == G for gs in batch["group_size"])
+        # Each group of G items must share the exact same group_id and is_replay flag.
+        for g_start in range(0, P * G, G):
+            g_ids = batch["group_id"][g_start : g_start + G]
+            g_flags = batch["is_replay"][g_start : g_start + G]
+            assert len(set(g_ids)) == 1
+            assert len({bool(f) for f in g_flags}) == 1
+            if bool(g_flags[0]):
+                saw_replay = True
+    assert saw_replay
+
+    # 2. Pre-grouped list of G trajectories in ReplayBuffer unpacks all G distinct trajectories intact!
+    rb_grp = ReplayBuffer(capacity=8)
+    rb_grp.push([{"prompt": "G0", "step": k} for k in range(G)])
+    pipe_grp = (
+        Pipeline.from_dataset([{"prompt": f"p{i}", "step": -1} for i in range(6)], num_lanes=1, seed=11, shuffle=False)
+        .group_repeat(G)
+        .mix_replay(rb_grp, replay_ratio=0.5, seed=11, tag_field="is_replay")
+        .batch_groups(num_groups=2, group_size=G)
+    )
+    g_batches = list(pipe_grp)
+    assert len(g_batches) > 0
+    saw_distinct_replay_steps = False
+    for b in g_batches:
+        assert isinstance(b, dict)
+        n = len(b["prompt"])
+        assert n % G == 0
+        for g_start in range(0, n, G):
+            assert list(b["group_idx"][g_start : g_start + G]) == list(range(G))
+            if bool(b["is_replay"][g_start]):
+                assert list(b["step"][g_start : g_start + G]) == list(range(G))
+                saw_distinct_replay_steps = True
+    assert saw_distinct_replay_steps
+
+    # 3. batch_groups checkpoint & resume produces identical tail batches.
+    full = list(
+        Pipeline.from_dataset(prompts, num_lanes=2, seed=19, shuffle=False).group_repeat(G).batch_groups(num_groups=2)
+    )
+    pipe_ckpt = (
+        Pipeline.from_dataset(prompts, num_lanes=2, seed=19, shuffle=False).group_repeat(G).batch_groups(num_groups=2)
+    )
+    it = iter(pipe_ckpt)
+    prefix = [next(it), next(it)]
+    sd = pipe_ckpt.state_dict()
+    pipe_res = (
+        Pipeline.from_dataset(prompts, num_lanes=2, seed=19, shuffle=False).group_repeat(G).batch_groups(num_groups=2)
+    )
+    pipe_res.load_state_dict(sd)
+    resumed = prefix + list(pipe_res)
+    assert len(resumed) == len(full)
+    for b_a, b_b in zip(resumed, full):
+        assert list(b_a["prompt"]) == list(b_b["prompt"])
+        assert list(b_a["group_idx"]) == list(b_b["group_idx"])
+
+
+def test_unbatched_multilane_group_repeat_is_contiguous_and_thread_safe():
+    """Unbatched multi-lane .group_repeat(G) emits contiguous groups across inline & threaded runners + resume."""
+    G = 4
+    prompts = [{"prompt": f"p{i}"} for i in range(16)]
+
+    # Inline runner: every consecutive slice of G items must belong to ONE group (group_idx 0..G-1).
+    p_inline = Pipeline.from_dataset(prompts, num_lanes=4, seed=42, shuffle=False).group_repeat(G)
+    items_inline = list(p_inline)
+    assert len(items_inline) == len(prompts) * G
+    for start in range(0, len(items_inline), G):
+        grp = items_inline[start : start + G]
+        assert [x["group_idx"] for x in grp] == list(range(G))
+        assert len({x["group_id"] for x in grp}) == 1
+        assert len({x["prompt"] for x in grp}) == 1
+
+    # Threaded runner with num_workers=2 and prefetch_factor=1 (strictest deadlock test!) matches inline exactly.
+    p_thread = (
+        Pipeline.from_dataset(prompts, num_lanes=4, seed=42, shuffle=False)
+        .group_repeat(G)
+        .configure(runner="thread", num_workers=2, prefetch_factor=1)
+    )
+    items_thread = list(p_thread)
+    assert [(x["prompt"], x["group_idx"]) for x in items_thread] == [
+        (x["prompt"], x["group_idx"]) for x in items_inline
+    ]
+
+    # Mid-group checkpoint (after 6 items -> halfway through group 1) resumes without tearing!
+    p_mid = Pipeline.from_dataset(prompts, num_lanes=4, seed=42, shuffle=False).group_repeat(G)
+    it = iter(p_mid)
+    head = [next(it) for _ in range(6)]
+    sd = p_mid.state_dict()
+    p_resume = Pipeline.from_dataset(prompts, num_lanes=4, seed=42, shuffle=False).group_repeat(G)
+    p_resume.load_state_dict(sd)
+    combined = head + list(p_resume)
+    assert [(x["prompt"], x["group_idx"]) for x in combined] == [(x["prompt"], x["group_idx"]) for x in items_inline]
+
+
+def test_dynamic_mixture_controller_sync_distributed_weighted_counts(monkeypatch: pytest.MonkeyPatch):
+    """DynamicMixtureController.sync_distributed computes exact sample-weighted global means across ranks."""
+    import types
+
+    # Simulate 2 ranks with unequal counts: rank 0 has (0.9, 100), rank 1 has (0.1, 10).
+    # Exact global mean for "easy" = (0.9*100 + 0.1*10) / 110 = 91/110 ~= 0.82727 (NOT unweighted 0.5!).
+    rank_payloads = [
+        {0: (0.9, 100.0), 1: (0.2, 20.0)},
+        {0: (0.1, 10.0), 1: (0.8, 0.0)},  # count=0 on source 1 must be ignored!
+    ]
+
+    fake_dist = types.SimpleNamespace(
+        is_available=lambda: True,
+        is_initialized=lambda: True,
+        get_world_size=lambda group=None: 2,
+        get_rank=lambda group=None: 0,
+        all_gather_object=lambda out_list, local_obj, group=None: out_list.__setitem__(
+            slice(None), [local_obj, rank_payloads[1]]
+        ),
+    )
+    import torch
+
+    monkeypatch.setattr(torch, "distributed", fake_dist, raising=False)
+
+    # 1. Tuple (mean, count) interface
+    ctrl_tuple = DynamicMixtureController({"easy": 0.5, "hard": 0.5})
+    ctrl_tuple.sync_distributed({"easy": (0.9, 100), "hard": (0.2, 20)}, ema_alpha=1.0)
+    expected_easy = (0.9 * 100.0 + 0.1 * 10.0) / 110.0
+    assert abs(ctrl_tuple.state_dict()["reward_ema"]["easy"] - expected_easy) < 1e-9
+    assert abs(ctrl_tuple.state_dict()["reward_ema"]["hard"] - 0.2) < 1e-9
+
+    # 2. Separate source_counts= interface produces identical weighted mean
+    ctrl_counts = DynamicMixtureController({"easy": 0.5, "hard": 0.5})
+    ctrl_counts.sync_distributed({"easy": 0.9, "hard": 0.2}, source_counts={"easy": 100, "hard": 20}, ema_alpha=1.0)
+    assert abs(ctrl_counts.state_dict()["reward_ema"]["easy"] - expected_easy) < 1e-9
+    assert abs(ctrl_counts.state_dict()["reward_ema"]["hard"] - 0.2) < 1e-9
+
+    # 3. Reject ambiguous double-specification of count
+    with pytest.raises(ValueError, match="both"):
+        ctrl_counts.sync_distributed({"easy": (0.9, 100)}, source_counts={"easy": 50})
+
+
+def test_pipeline_accepts_ldv2_branch_and_snapshot_view_handles_directly(tmp_path):
+    """Pipeline.from_dataset and Pipeline.from_mixture accept branch.view(...) / snapshot.view(...) directly."""
+    import litdata as ld
+
+    repo = ld.DatasetRepo(str(tmp_path / "rl_tiers"), allow_unsafe_local_fs=True)
+    records = [{"id": i, "tier": "easy" if i < 6 else "hard", "prompt": f"q{i}"} for i in range(12)]
+    repo.optimize(None, records, chunk_size=4)
+    branch = repo.branch("main")
+    branch.create_view("tier_easy", where=ld.col("tier") == "easy")
+    branch.create_view("tier_hard", where=ld.col("tier") == "hard")
+
+    # 1. Pipeline.from_dataset(branch.view(...)) and snapshot.view(...)
+    easy_items = list(Pipeline.from_dataset(branch.view("tier_easy"), num_lanes=2, shuffle=False))
+    assert {x["id"] for x in easy_items} == {0, 1, 2, 3, 4, 5}
+    hard_items = list(Pipeline.from_dataset(branch.snapshot().view("tier_hard"), num_lanes=2, shuffle=False))
+    assert {x["id"] for x in hard_items} == {6, 7, 8, 9, 10, 11}
+
+    # 2. Pipeline.from_mixture({"easy": branch.view(...), "hard": branch.view(...)})
+    mix = Pipeline.from_mixture(
+        {"easy": branch.view("tier_easy"), "hard": branch.view("tier_hard")},
+        weights={"easy": 0.5, "hard": 0.5},
+        exhaustion_policy="redistribute",
+        num_lanes=2,
+        shuffle=False,
+    )
+    mixed_items = list(mix)
+    assert {x["tier"] for x in mixed_items} == {"easy", "hard"}
+    assert {x["id"] for x in mixed_items} == set(range(12))

@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import json
 import math
 import uuid
@@ -390,8 +389,11 @@ def col_read_source_for_chunk(
     res_map: dict[int, dict[str, Any]],
     layers_by_id: dict[int, dict[str, Any]],
     sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+    base_ent: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Resolves a Rust `ColReadSource` dict for `(cname, p_idx, slot_idx)`. Returns `None` if unsupported."""
+    from litdata.ldv2.exceptions import VerificationError
+
     cmeta = active_cols[cname]
     res = res_map[int(cmeta["logical_column_id"])]
     lid = int(res["layer_id"])
@@ -408,15 +410,27 @@ def col_read_source_for_chunk(
     slots = sidecar_cache[ck]
     slot = slots[slot_idx] if slot_idx < len(slots) else None
 
+    if base_ent is None:
+        base_entries = base_snap._load_base_page(p_idx)
+        base_ent = base_entries[slot_idx] if slot_idx < len(base_entries) else None
+    base_uuid = str(base_ent["chunk_uuid_hex"]) if base_ent is not None else None
+    base_nrows = int(base_ent["num_rows"]) if base_ent is not None else None
+
     has_fb = (int(res.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0
     fb_lid = int(res.get("fallback_layer_id", 0)) if has_fb else 0
     fb_flid = int(res.get("fallback_file_local_column_id", 0)) if has_fb else 0
 
     if slot is not None:
+        if base_uuid is not None and (
+            slot.get("base_chunk_uuid_hex") != base_uuid or int(slot.get("num_rows", -1)) != base_nrows
+        ):
+            raise VerificationError(
+                f"Sidecar layer {lid} slot ({p_idx}, {slot_idx}) binding mismatch against base chunk {base_uuid}"
+            )
         su = slot["sidecar_uuid_hex"]
         rel = f"sidecars/{su[:2]}/{su}.col.ld2"
-        if has_fb and fb_lid > 0 and (int(slot.get("file_flags", 0)) & 8) != 0:
-            # Sparse sidecar over another sidecar is not supported directly in Rust ColReadSource
+        if (int(slot.get("file_flags", 0)) & 8) != 0 and not (has_fb and fb_lid == 0):
+            # Sparse sidecar without direct base fallback is not supported in Rust ColReadSource
             return None
         return {
             "src": "Sidecar",
@@ -441,6 +455,15 @@ def col_read_source_for_chunk(
             fslots = sidecar_cache[fck]
             fslot = fslots[slot_idx] if slot_idx < len(fslots) else None
             if fslot is not None:
+                if base_uuid is not None and (
+                    fslot.get("base_chunk_uuid_hex") != base_uuid or int(fslot.get("num_rows", -1)) != base_nrows
+                ):
+                    raise VerificationError(
+                        f"Fallback sidecar layer {fb_lid} slot ({p_idx}, {slot_idx}) "
+                        f"binding mismatch against base chunk {base_uuid}"
+                    )
+                if (int(fslot.get("file_flags", 0)) & 8) != 0:
+                    return None
                 fsu = fslot["sidecar_uuid_hex"]
                 return {
                     "src": "Sidecar",
@@ -665,6 +688,15 @@ def _apply_overlay_update_to_root(
                 slots = sidecar_cache[ck]
                 slot = slots[slot_idx] if slot_idx < len(slots) else None
                 if slot is not None:
+                    if slot.get("base_chunk_uuid_hex") != ent["chunk_uuid_hex"] or int(slot.get("num_rows", -1)) != int(
+                        ent["num_rows"]
+                    ):
+                        from litdata.ldv2.exceptions import VerificationError
+
+                        raise VerificationError(
+                            f"Overlay layer {existing_lid} slot ({p_idx}, {slot_idx}) "
+                            f"binding mismatch against base chunk {ent['chunk_uuid_hex']}"
+                        )
                     su = slot["sidecar_uuid_hex"]
                     existing_ov_rel = f"sidecars/{su[:2]}/{su}.col.ld2"
                     existing_ov_flid = target_flid
@@ -836,6 +868,18 @@ def _apply_overlay_update_to_root(
     if all_new_entries:
         new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
             new_root["schema"].get("group_layouts_json", "{}"), all_new_entries
+        )
+    if total_updated > 0 and new_root.get("selection_views"):
+        from litdata.ldv2.branch import _refresh_views_in_root
+
+        touched_pages = {int(co["page_idx"]) for co in res["chunk_outcomes"]}
+        _refresh_views_in_root(
+            repo,
+            new_root,
+            page_indices=touched_pages,
+            modified_cols=set(modified_cols),
+            new_ca_keys=new_ca_keys,
+            max_workers=max_workers,
         )
     return total_updated
 
@@ -1012,8 +1056,9 @@ def _apply_delete_dv_to_root(
                     else:
                         ents_i = base_snap._load_base_page(p_i)
                         bmap_i = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in ents_i}
-                        vc_i = base_snap._load_view_page(v_doc, p_i, bmap_i)
-                        total_sel += sum(len(c.get("rows") or ()) for c in vc_i.values())
+                        vp_i = base_snap._load_view_page_native(v_doc, p_i, bmap_i)
+                        if vp_i is not None:
+                            total_sel += int(vp_i.total_rows)
                 v_doc["total_selected_rows"] = total_sel
             if has_wp:
                 nwp = [0.0]
@@ -1155,7 +1200,7 @@ def _plan_overlay_update_inputs(
         and updates
         and all(isinstance(k, (int, np.integer)) and not isinstance(k, bool) for k in updates)
     ):
-        idx_map: dict[int, dict[str, dict[str, Any]]] = {}
+        raw_idx_map: dict[int, Mapping[str, Any]] = {}
         total_rows = base_snap.total_rows
         for raw_idx, patch in updates.items():
             if not isinstance(patch, Mapping):
@@ -1166,7 +1211,12 @@ def _plan_overlay_update_inputs(
             if g_idx < 0 or g_idx >= total_rows:
                 raise IndexError(f"Row index {raw_idx} out of range for dataset with {total_rows} rows")
             if not patch:
+                raw_idx_map.pop(g_idx, None)
                 continue
+            raw_idx_map[g_idx] = patch
+
+        idx_map: dict[int, dict[str, dict[str, Any]]] = {}
+        for g_idx, patch in raw_idx_map.items():
             ep = {}
             for cname, val in patch.items():
                 if cname not in active_cols:
@@ -1654,7 +1704,6 @@ def try_rust_transform_rewrite(
                         {"view_name": vname, "page_idx": p_idx, "old_view_page_rel": f"selections/{vname}/{vh}.lds"}
                     )
 
-    enc_key_id = key_id if key_id is not None else repo._default_key_id
     existing_pytree = str(base_snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
     base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
     plan = {
@@ -1895,7 +1944,6 @@ def try_rust_transform_rewrite(
                     n_vh.append(old_vh[p_idx])
                     n_rp.append(n_rp[-1] + (old_rp[p_idx + 1] - old_rp[p_idx]) if has_rp else n_rp[-1])
                     n_wp.append(n_wp[-1] + (old_wp[p_idx + 1] - old_wp[p_idx]) if has_wp else n_wp[-1])
-            v_doc["view_page_hashes"] = n_vh
             if has_rp:
                 v_doc["view_page_row_prefix"] = n_rp
                 v_doc["total_selected_rows"] = n_rp[-1]
@@ -1909,15 +1957,37 @@ def try_rust_transform_rewrite(
                     else:
                         ents_i = base_snap._load_base_page(p_i)
                         bmap_i = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in ents_i}
-                        vc_i = base_snap._load_view_page(v_doc, p_i, bmap_i)
-                        total_sel += sum(len(c.get("rows") or ()) for c in vc_i.values())
+                        vp_i = base_snap._load_view_page_native(v_doc, p_i, bmap_i)
+                        if vp_i is not None:
+                            total_sel += int(vp_i.total_rows)
                 v_doc["total_selected_rows"] = total_sel
+            v_doc["view_page_hashes"] = n_vh
             if has_wp:
                 v_doc["view_page_weight_prefix"] = n_wp
 
         if all_new_entries:
             new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
                 new_root["schema"].get("group_layouts_json", "{}"), all_new_entries
+            )
+
+        if mode == "update" and int(res["total_rows_updated"]) > 0 and new_root.get("selection_views"):
+            from litdata.ldv2.branch import _refresh_views_in_root
+
+            old_to_new_page: dict[int, int] = {}
+            new_p_cursor = 0
+            for old_p in range(num_pages):
+                if old_p not in dropped_pages:
+                    old_to_new_page[old_p] = new_p_cursor
+                    new_p_cursor += 1
+            touched_old_pages = {int(co["page_idx"]) for co in res.get("chunk_outcomes") or []}
+            touched_new_pages = {old_to_new_page[p] for p in touched_old_pages if p in old_to_new_page}
+            _refresh_views_in_root(
+                repo,
+                new_root,
+                page_indices=touched_new_pages,
+                modified_cols=set(mod_cols),
+                new_ca_keys=new_ca_keys,
+                max_workers=max_workers,
             )
 
         default_msg = (
@@ -2014,31 +2084,34 @@ def _append_records_to_root(
         np.generic,
         type(None),
     )
-    existing_pt_meta = None
-    existing_pt_json = new_root.get("schema", {}).get("pytree_spec_json") or "{}"
-    if existing_pt_json != "{}":
-        with contextlib.suppress(Exception):
-            existing_pt_meta = json.loads(existing_pt_json)
-    existing_col_codecs = existing_pt_meta.get("col_codecs", {}) if isinstance(existing_pt_meta, dict) else {}
+    from litdata.ldv2.crud import (
+        _apply_ts_overrides,
+        _extract_existing_pytree_codecs,
+        _is_plain_json_struct,
+        _preserve_existing_col_dtypes,
+        _to_json_plain,
+    )
 
-    existing_col_codec_names = set(existing_col_codecs.keys()) if isinstance(existing_col_codecs, dict) else set()
+    existing_pt_json = new_root.get("schema", {}).get("pytree_spec_json") or "{}"
+    existing_col_codec_map = _extract_existing_pytree_codecs(existing_pt_json, new_root["schema"]["columns"])
+    existing_col_codec_names = set(existing_col_codec_map.keys())
+    pre_existing_resolved_cols = {
+        cname
+        for cname, cmeta in active_cols.items()
+        if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) == 0
+    }
 
     def _is_json_utf8_col(cname: str) -> bool:
         cmeta = active_cols.get(cname)
         return (
             cmeta is not None
             and int(cmeta.get("logical_type_id", 0)) == TYPE_UTF8
+            and (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) == 0
             and cname not in existing_col_codec_names
         )
 
-    from litdata.ldv2.crud import (
-        _apply_ts_overrides,
-        _is_plain_json_struct,
-        _preserve_existing_col_dtypes,
-        _to_json_plain,
-    )
-
-    has_non_native = any(
+    has_tagged_cols = any(isinstance(cd, dict) and cd.get("kind") == "tagged" for cd in existing_col_codec_map.values())
+    has_non_native = has_tagged_cols or any(
         not isinstance(v, _NATIVE_TYPES) and not (isinstance(v, (dict, list, tuple)) and _is_json_utf8_col(k))
         for rec in records
         for k, v in rec.items()
@@ -2062,6 +2135,7 @@ def _append_records_to_root(
             pytree_codecs_out=pytree_codecs_updates,
             col_meta=active_cols.get(cname),
             existing_pytree_codecs=existing_col_codec_names,
+            existing_pytree_codec_map=existing_col_codec_map,
         )
 
     if is_empty_initial_schema:
@@ -2093,6 +2167,7 @@ def _append_records_to_root(
                     pytree_codecs_out=pytree_codecs_updates,
                     col_meta=active_cols.get(cname),
                     existing_pytree_codecs=existing_col_codec_names,
+                    existing_pytree_codec_map=existing_col_codec_map,
                 )
             else:
                 norm_base_cols[cname] = col_vals
@@ -2169,6 +2244,7 @@ def _append_records_to_root(
     new_ca_keys.extend(written_ca)
     new_ca_keys.extend(page_ca)
 
+    old_num_pages = len(new_root["base_pages"]["page_hashes"])
     prefix = [int(x) for x in new_root["base_pages"]["page_row_prefix"]]
     acc = prefix[-1]
     for pr in new_page_rows:
@@ -2201,10 +2277,55 @@ def _append_records_to_root(
     )
     from litdata.ldv2.types import infer_and_pack_columns
 
+    # Precompute per-chunk record slices and which non-overlay sidecar layers must write a slot for
+    # each appended chunk. If a fallback target layer `fb_lid > 0` writes a new sidecar chunk (for
+    # sibling columns still hosted in `fb_lid`), any overlay layer `lid` whose columns fall back to
+    # `fb_lid` MUST also materialize a sidecar slot for that chunk (with defaults/None); otherwise
+    # reads would fall back into the new `fb_lid` chunk that no longer contains the overlaid column!
+    chunk_rec_slices: list[list[dict[str, Any]]] = []
+    rec_cursor = 0
+    for ent in dir_entries:
+        nr = int(ent["num_rows"])
+        chunk_rec_slices.append(records[rec_cursor : rec_cursor + nr])
+        rec_cursor += nr
+
+    chunks_to_write_by_lid: dict[int, set[int]] = {}
+    fb_targets_by_lid: dict[int, set[int]] = {}
+    for lid, (_, l_cids) in non_overlay_layers.items():
+        chunks_to_write_by_lid[lid] = {
+            c_idx
+            for c_idx, chunk_recs in enumerate(chunk_rec_slices)
+            if any(any(cn in r for cn in l_cids) for r in chunk_recs)
+        }
+        fb_set: set[int] = set()
+        for cn in l_cids:
+            cmeta = active_cols.get(cn)
+            if cmeta is None:
+                continue
+            r_doc = res_map.get(int(cmeta["logical_column_id"]), {})
+            if (int(r_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0:
+                fb_lid = int(r_doc.get("fallback_layer_id", 0))
+                if fb_lid > 0:
+                    fb_set.add(fb_lid)
+        if fb_set:
+            fb_targets_by_lid[lid] = fb_set
+
+    changed = True
+    while changed:
+        changed = False
+        for lid, fb_set in fb_targets_by_lid.items():
+            cur = chunks_to_write_by_lid[lid]
+            for fb_lid in fb_set:
+                fb_chunks = chunks_to_write_by_lid.get(fb_lid)
+                if fb_chunks and not fb_chunks.issubset(cur):
+                    cur.update(fb_chunks)
+                    changed = True
+
     for layer in new_root.get("sidecar_layers", []):
         lid = int(layer["layer_id"])
         info = non_overlay_layers.get(lid)
-        if info is None or not any(any(cn in rec for cn in info[1]) for rec in records):
+        write_chunks = chunks_to_write_by_lid.get(lid, set())
+        if info is None or not write_chunks:
             layer["sidecar_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
             if info is not None:
                 for cn in info[1]:
@@ -2212,20 +2333,18 @@ def _append_records_to_root(
                     if cmeta is None:
                         continue
                     r_doc = res_map.get(int(cmeta["logical_column_id"]), {})
-                    if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0 and (
-                        int(r_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE
-                    ) == 0:
+                    is_base_fb = (int(r_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0 and int(
+                        r_doc.get("fallback_layer_id", 0)
+                    ) == 0
+                    if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0 and not is_base_fb:
                         cmeta["flags"] = int(cmeta["flags"]) | COL_SCHEMA_FLAG_NULLABLE
             continue
         lname, l_cids = info
-        rec_cursor = 0
         new_slots_all: list[dict[str, Any] | None] = []
         layer_added_bytes = 0
-        for ent in dir_entries:
-            nr = int(ent["num_rows"])
-            chunk_recs = records[rec_cursor : rec_cursor + nr]
-            rec_cursor += nr
-            if any(any(cn in r for cn in l_cids) for r in chunk_recs):
+        for c_idx, ent in enumerate(dir_entries):
+            chunk_recs = chunk_rec_slices[c_idx]
+            if c_idx in write_chunks:
                 sc_batch: dict[str, Any] = {}
                 for cn in l_cids:
                     cmeta = active_cols[cn]
@@ -2246,6 +2365,7 @@ def _append_records_to_root(
                             pytree_codecs_out=pytree_codecs_updates,
                             col_meta=active_cols.get(cn),
                             existing_pytree_codecs=existing_col_codec_names,
+                            existing_pytree_codec_map=existing_col_codec_map,
                         )
                     else:
                         sc_batch[cn] = raw_vals
@@ -2277,9 +2397,10 @@ def _append_records_to_root(
                     if cmeta is None:
                         continue
                     r_doc = res_map.get(int(cmeta["logical_column_id"]), {})
-                    if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0 and (
-                        int(r_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE
-                    ) == 0:
+                    is_base_fb = (int(r_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0 and int(
+                        r_doc.get("fallback_layer_id", 0)
+                    ) == 0
+                    if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0 and not is_base_fb:
                         cmeta["flags"] = int(cmeta["flags"]) | COL_SCHEMA_FLAG_NULLABLE
 
         slot_cursor = 0
@@ -2303,7 +2424,10 @@ def _append_records_to_root(
     if pytree_codecs_updates:
         existing_pt = str(new_root["schema"].get("pytree_spec_json", "") or "")
         new_root["schema"]["pytree_spec_json"] = _merge_pytree_updates(
-            existing_pt, pytree_codecs_updates, new_root["schema"]["columns"]
+            existing_pt,
+            pytree_codecs_updates,
+            new_root["schema"]["columns"],
+            pre_existing_resolved_cols=pre_existing_resolved_cols,
         )
 
     _sync_local_paths(store, written_local_rels)
@@ -2331,6 +2455,16 @@ def _append_records_to_root(
     new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
         new_root["schema"].get("group_layouts_json", "{}"), extra_layout_entries
     )
+    if added_rows > 0 and new_root.get("selection_views"):
+        from litdata.ldv2.branch import _refresh_views_in_root
+
+        _refresh_views_in_root(
+            repo,
+            new_root,
+            page_indices=set(range(old_num_pages, old_num_pages + n_new_pages)),
+            modified_cols=None,
+            new_ca_keys=new_ca_keys,
+        )
     return added_rows
 
 
@@ -2487,7 +2621,6 @@ def try_rust_upsert(
     ref_doc, ref_meta = branch.head_ref()
     base_snap = repo.snapshot(ref_doc["snapshot_id"])
     sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
-    enc_key_id = key_id if key_id is not None else repo._default_key_id
     tx_id = uuid.uuid4().hex
 
     with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
@@ -2561,7 +2694,6 @@ def try_rust_compact(
         base_snap._view_entry(view)
 
     num_pages = len(base_snap._root["base_pages"]["page_hashes"])
-    enc_key_id = key_id if key_id is not None else repo._default_key_id
     existing_pytree = str(base_snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
     base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
     all_active_col_names = list(active_cols.keys())
@@ -2702,6 +2834,10 @@ def try_rust_compact(
                 res_doc["flags"] = 0
                 res_doc["fallback_layer_id"] = 0
                 res_doc["fallback_file_local_column_id"] = 0
+        sc_entries_raw: dict[str, list[dict[str, Any] | None]] = res.get("sidecar_entries_by_layer") or {}
+        dense_kept_lids = {
+            lid for lid in kept_layer_ids if all(s is not None for s in (sc_entries_raw.get(str(lid)) or []))
+        }
         for res_doc in new_root["resolution"]:
             lid_r = int(res_doc.get("layer_id", 0))
             if lid_r != 0 and lid_r not in kept_layer_ids:
@@ -2709,6 +2845,10 @@ def try_rust_compact(
                 res_doc["flags"] = 0
                 res_doc["fallback_layer_id"] = 0
                 res_doc["fallback_file_local_column_id"] = 0
+            elif lid_r in dense_kept_lids and int(res_doc.get("fallback_layer_id", 0)) != 0:
+                res_doc["fallback_layer_id"] = 0
+                res_doc["fallback_file_local_column_id"] = 0
+                res_doc["flags"] = 0
             fb_r = int(res_doc.get("fallback_layer_id", 0))
             if fb_r != 0 and fb_r not in kept_layer_ids:
                 res_doc["fallback_layer_id"] = 0
@@ -2723,7 +2863,6 @@ def try_rust_compact(
                     c_doc["flags"] = int(c_doc["flags"]) | COL_SCHEMA_FLAG_NULLABLE
 
         new_base_entries: list[dict[str, Any]] = res["base_entries"]
-        sc_entries_raw: dict[str, list[dict[str, Any] | None]] = res.get("sidecar_entries_by_layer") or {}
         pv_chunks_raw: dict[str, list[dict[str, Any] | None]] = res.get("preserved_view_chunks") or {}
         pv_pages_raw: dict[str, list[dict[str, Any]]] = res.get("preserved_view_pages") or {}
 
@@ -2847,6 +2986,26 @@ def try_rust_compact(
             new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
                 new_root["schema"].get("group_layouts_json", "{}"), all_new_entries
             )
+
+        if view is None and new_root.get("selection_views"):
+            stale_declarative = {
+                str(v["view_name"])
+                for v in new_root["selection_views"]
+                if bool(v.get("stale", False)) and bool(v.get("predicate_expr_json"))
+            }
+            if stale_declarative:
+                from litdata.ldv2.branch import _refresh_views_in_root
+
+                _refresh_views_in_root(
+                    repo,
+                    new_root,
+                    page_indices=None,
+                    modified_cols=None,
+                    new_ca_keys=new_ca_keys,
+                    max_workers=max_workers,
+                    view_names=stale_declarative,
+                    force_all_pages=True,
+                )
 
         desc = f"Compact into {n_out} chunk(s)"
         if view is not None:
