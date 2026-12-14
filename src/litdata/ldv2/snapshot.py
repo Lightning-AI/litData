@@ -11,7 +11,7 @@ import os
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -309,10 +309,11 @@ class Snapshot:
         """O(1) row count for a named selection view."""
         return int(self._view_entry(name)["total_selected_rows"])
 
-    def view(self, name: str) -> SnapshotView:
+    def view(self, name: str, *, columns: Sequence[str] | None = None) -> SnapshotView:
         """Return a lightweight handle bound to selection view ``name`` on this snapshot."""
         self._view_entry(name)
-        return SnapshotView(self, name)
+        proj = _normalize_view_columns(self.columns, columns)
+        return SnapshotView(self, name, columns=proj)
 
     def __len__(self) -> int:
         return self.total_rows
@@ -2819,7 +2820,7 @@ class Snapshot:
     def stream(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         view: str | None = None,
         shuffle: bool = False,
         seed: int = 42,
@@ -2850,7 +2851,7 @@ class Snapshot:
         return cls(
             self._repo,
             snapshot_id=self.id,
-            columns=columns,
+            columns=list(columns) if columns is not None else None,
             view=view,
             shuffle=shuffle,
             seed=seed,
@@ -2988,8 +2989,8 @@ class Tag:
     def view_rows(self, name: str) -> int:
         return self.snapshot().view_rows(name)
 
-    def view(self, name: str) -> SnapshotView:
-        return self.snapshot().view(name)
+    def view(self, name: str, *, columns: Sequence[str] | None = None) -> SnapshotView:
+        return self.snapshot().view(name, columns=columns)
 
     def __len__(self) -> int:
         return self.total_rows
@@ -3098,7 +3099,7 @@ class Tag:
     def stream(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         view: str | None = None,
         shuffle: bool = False,
         seed: int = 42,
@@ -3175,21 +3176,55 @@ class Tag:
         return f"Tag(name={self.name!r}, snapshot_id={self.snapshot_id!r})"
 
 
+def _normalize_view_columns(
+    available: Sequence[str],
+    columns: Sequence[str] | str | None,
+) -> list[str] | None:
+    if columns is None:
+        return None
+    col_list = [columns] if isinstance(columns, str) else [str(c) for c in columns]
+    if not col_list:
+        raise ValueError("columns must be a non-empty sequence of column names")
+    col_list = list(dict.fromkeys(col_list))
+    available_set = set(available)
+    missing = [c for c in col_list if c not in available_set]
+    if missing:
+        raise KeyError(f"Column(s) {missing!r} not found (available: {list(available)})")
+    return col_list
+
+
 class DatasetView:
     """Base handle for a named LDV2 selection view usable directly in ``Pipeline.from_dataset`` / ``from_mixture``."""
 
     name: str
+    _columns: list[str] | None = None
 
     def snapshot(self) -> Snapshot:
         raise NotImplementedError
 
+    def _resolve_columns(self, columns: Sequence[str] | None) -> list[str] | None:
+        if columns is not None:
+            return list(columns)
+        if self._columns is not None:
+            return list(self._columns)
+        return None
+
     @property
     def schema(self) -> Schema:
-        return self.snapshot().schema
+        full = self.snapshot().schema
+        if self._columns is None:
+            return full
+        return Schema([full[c] for c in self._columns if c in full])
 
     @property
     def columns(self) -> list[str]:
+        if self._columns is not None:
+            return list(self._columns)
         return self.snapshot().columns
+
+    def select(self, columns: Sequence[str] | str) -> DatasetView:
+        """Return a new view handle projected to ``columns``."""
+        raise NotImplementedError
 
     @property
     def total_rows(self) -> int:
@@ -3205,20 +3240,22 @@ class DatasetView:
         self,
         indices: int | slice | Iterable[int],
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         orient: str = "columns",
     ) -> Any:
-        return self.snapshot().take(indices, columns=columns, view=self.name, orient=orient)
+        return self.snapshot().take(indices, columns=self._resolve_columns(columns), view=self.name, orient=orient)
 
     def head(
         self,
         n: int = 5,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         orient: str = "columns",
     ) -> Any:
-        return self.snapshot().head(n, columns=columns, view=self.name, where=where, orient=orient)
+        return self.snapshot().head(
+            n, columns=self._resolve_columns(columns), view=self.name, where=where, orient=orient
+        )
 
     def count(
         self,
@@ -3230,64 +3267,76 @@ class DatasetView:
     def iter_batches(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         batch_size: int | None = None,
         prefetch: int | None = None,
     ) -> Iterator[dict[str, Any]]:
         return self.snapshot().iter_batches(
-            columns=columns, view=self.name, where=where, batch_size=batch_size, prefetch=prefetch
+            columns=self._resolve_columns(columns),
+            view=self.name,
+            where=where,
+            batch_size=batch_size,
+            prefetch=prefetch,
         )
 
     def iter_rows(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         prefetch: int | None = None,
     ) -> Iterator[dict[str, Any]]:
-        return self.snapshot().iter_rows(columns=columns, view=self.name, where=where, prefetch=prefetch)
+        return self.snapshot().iter_rows(
+            columns=self._resolve_columns(columns), view=self.name, where=where, prefetch=prefetch
+        )
 
     def to_list(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        return self.snapshot().to_list(columns=columns, view=self.name, where=where, limit=limit)
+        return self.snapshot().to_list(columns=self._resolve_columns(columns), view=self.name, where=where, limit=limit)
 
     def to_arrow(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         prefetch: int | None = None,
     ) -> Any:
-        return self.snapshot().to_arrow(columns=columns, view=self.name, where=where, prefetch=prefetch)
+        return self.snapshot().to_arrow(
+            columns=self._resolve_columns(columns), view=self.name, where=where, prefetch=prefetch
+        )
 
     def to_pandas(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         prefetch: int | None = None,
     ) -> Any:
-        return self.snapshot().to_pandas(columns=columns, view=self.name, where=where, prefetch=prefetch)
+        return self.snapshot().to_pandas(
+            columns=self._resolve_columns(columns), view=self.name, where=where, prefetch=prefetch
+        )
 
     def to_polars(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
         prefetch: int | None = None,
     ) -> Any:
-        return self.snapshot().to_polars(columns=columns, view=self.name, where=where, prefetch=prefetch)
+        return self.snapshot().to_polars(
+            columns=self._resolve_columns(columns), view=self.name, where=where, prefetch=prefetch
+        )
 
     def stream(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         shuffle: bool = False,
         seed: int = 42,
         leases: str | bool = "auto",
@@ -3301,7 +3350,7 @@ class DatasetView:
         image_layout: Literal["HWC", "CHW"] | None = None,
     ) -> Ldv2StreamingDataset:
         return self.snapshot().stream(
-            columns=columns,
+            columns=self._resolve_columns(columns),
             view=self.name,
             shuffle=shuffle,
             seed=seed,
@@ -3322,7 +3371,7 @@ class DatasetView:
         batch_size: int = 32,
         num_workers: int = 0,
         shuffle: bool = False,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         seed: int = 42,
         leases: str | bool = "auto",
         drop_last: bool = False,
@@ -3341,7 +3390,7 @@ class DatasetView:
             batch_size=batch_size,
             num_workers=num_workers,
             shuffle=shuffle,
-            columns=columns,
+            columns=self._resolve_columns(columns),
             view=self.name,
             seed=seed,
             leases=leases,
@@ -3362,12 +3411,26 @@ class DatasetView:
 class SnapshotView(DatasetView):
     """Lightweight immutable handle bound to one selection view on a pinned :class:`Snapshot`."""
 
-    def __init__(self, snapshot: Snapshot, name: str) -> None:
+    def __init__(
+        self,
+        snapshot: Snapshot,
+        name: str,
+        *,
+        columns: Sequence[str] | None = None,
+    ) -> None:
         self._snapshot = snapshot
         self.name = str(name)
+        self._columns = _normalize_view_columns(snapshot.columns, columns) if columns is not None else None
 
     def snapshot(self) -> Snapshot:
         return self._snapshot
 
+    def select(self, columns: Sequence[str] | str) -> SnapshotView:
+        """Return a new :class:`SnapshotView` projected to ``columns``."""
+        proj = _normalize_view_columns(self.columns, columns)
+        return SnapshotView(self._snapshot, self.name, columns=proj)
+
     def __repr__(self) -> str:
+        if self._columns is not None:
+            return f"SnapshotView(name={self.name!r}, snapshot_id={self._snapshot.id!r}, columns={self._columns!r})"
         return f"SnapshotView(name={self.name!r}, snapshot_id={self._snapshot.id!r})"

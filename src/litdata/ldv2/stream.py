@@ -73,7 +73,7 @@ class _Ldv2StreamingDatasetBase:
         branch: str | None = None,
         tag: str | None = None,
         ref: str | None = None,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         view: str | None = None,
         shuffle: bool = False,
         seed: int = 42,

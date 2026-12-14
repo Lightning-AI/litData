@@ -2389,9 +2389,15 @@ class DatasetRepo:
     def view_rows(self, name: str) -> int:
         return self.snapshot().view_rows(name)
 
-    def view(self, name: str, *, branch: str | None = None) -> BranchView:
+    def view(
+        self,
+        name: str,
+        *,
+        branch: str | None = None,
+        columns: Sequence[str] | None = None,
+    ) -> BranchView:
         """Return a lightweight handle bound to selection view ``name`` on the active (or specified) branch."""
-        return self.branch(branch or self._active_branch_name).view(name)
+        return self.branch(branch or self._active_branch_name).view(name, columns=columns)
 
     def __len__(self) -> int:
         return self.total_rows
@@ -2500,7 +2506,7 @@ class DatasetRepo:
     def stream(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         view: str | None = None,
         shuffle: bool = False,
         seed: int = 42,

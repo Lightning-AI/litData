@@ -31,7 +31,7 @@ from litdata.ldv2.exceptions import (
 )
 from litdata.ldv2.leases import ReaderLease, WriterLease
 from litdata.ldv2.merge import _compute_three_way_merge
-from litdata.ldv2.snapshot import DatasetView, Snapshot, Tag
+from litdata.ldv2.snapshot import DatasetView, Snapshot, Tag, _normalize_view_columns
 from litdata.ldv2.types import (
     COL_RES_FLAG_FALLBACK_TO_BASE,
     COL_SCHEMA_FLAG_HAS_DEFAULT,
@@ -977,10 +977,12 @@ class Branch:
     def view_rows(self, name: str) -> int:
         return self.snapshot().view_rows(name)
 
-    def view(self, name: str) -> BranchView:
+    def view(self, name: str, *, columns: Sequence[str] | None = None) -> BranchView:
         """Return a live handle bound to selection view ``name`` on this branch."""
-        self.snapshot()._view_entry(name)
-        return BranchView(self, name)
+        snap = self.snapshot()
+        snap._view_entry(name)
+        proj = _normalize_view_columns(snap.columns, columns)
+        return BranchView(self, name, columns=proj)
 
     def refresh_views(
         self,
@@ -1168,7 +1170,7 @@ class Branch:
     def stream(
         self,
         *,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         view: str | None = None,
         shuffle: bool = False,
         seed: int = 42,
@@ -3279,9 +3281,16 @@ class Branch:
 class BranchView(DatasetView):
     """Lightweight handle bound to one selection view on a live :class:`Branch`."""
 
-    def __init__(self, branch: Branch, name: str) -> None:
+    def __init__(
+        self,
+        branch: Branch,
+        name: str,
+        *,
+        columns: Sequence[str] | None = None,
+    ) -> None:
         self._branch = branch
         self.name = str(name)
+        self._columns = _normalize_view_columns(branch.columns, columns) if columns is not None else None
 
     @property
     def branch(self) -> Branch:
@@ -3289,6 +3298,11 @@ class BranchView(DatasetView):
 
     def snapshot(self) -> Snapshot:
         return self._branch.snapshot()
+
+    def select(self, columns: Sequence[str] | str) -> BranchView:
+        """Return a new live :class:`BranchView` projected to ``columns``."""
+        proj = _normalize_view_columns(self.columns, columns)
+        return BranchView(self._branch, self.name, columns=proj)
 
     def refresh(
         self,
@@ -3310,4 +3324,6 @@ class BranchView(DatasetView):
         )
 
     def __repr__(self) -> str:
+        if self._columns is not None:
+            return f"BranchView(branch={self._branch.name!r}, name={self.name!r}, columns={self._columns!r})"
         return f"BranchView(branch={self._branch.name!r}, name={self.name!r})"

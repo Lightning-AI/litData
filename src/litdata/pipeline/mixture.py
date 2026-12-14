@@ -537,6 +537,8 @@ class MixtureLaneSource:
         shuffle: bool = True,
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
         flush_every_k_chunks: int = 8,
+        item_loader: Any | None = None,
+        dataset_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         if isinstance(sources, Mapping):
             names = [str(k) for k in sources]
@@ -589,6 +591,8 @@ class MixtureLaneSource:
         self._name_to_id: dict[str, int] = {n: i for i, n in enumerate(names)}
 
         # Build child lane sources in parallel for large (e.g. 50+) mixtures
+        child_dataset_kwargs = dict(dataset_kwargs or {})
+
         def _make_child(item: tuple[int, str, Any]) -> DatasetLaneSource:
             idx, name, src = item
             return DatasetLaneSource(
@@ -601,6 +605,8 @@ class MixtureLaneSource:
                 shuffle=self.shuffle,
                 chunk_assignment=chunk_assignment,
                 flush_every_k_chunks=0,
+                item_loader=item_loader,
+                dataset_kwargs=child_dataset_kwargs or None,
             )
 
         child_args = [(idx, name, src) for idx, (name, src) in enumerate(zip(names, raw_sources))]

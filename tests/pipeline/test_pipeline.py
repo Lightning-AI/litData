@@ -901,3 +901,115 @@ def test_pipeline_accepts_ldv2_branch_and_snapshot_view_handles_directly(tmp_pat
     mixed_items = list(mix)
     assert {x["tier"] for x in mixed_items} == {"easy", "hard"}
     assert {x["id"] for x in mixed_items} == set(range(12))
+
+
+def test_view_column_projection_and_mixture_dataset_kwargs_grpo_replay(tmp_path):
+    """branch.view(columns=...), .select(...), and Pipeline.from_mixture(dataset_kwargs=...) project cleanly."""
+    import litdata as ld
+
+    repo = ld.DatasetRepo(str(tmp_path / "rl_prompts"), allow_unsafe_local_fs=True)
+    records = [
+        {
+            "prompt_id": f"p{i}",
+            "question": f"What is {i}+{i}?",
+            "answer": str(2 * i),
+            "source": "math",
+            "tier": "easy" if i < 8 else "hard",
+            "difficulty_score": 0.2 if i < 8 else 0.9,
+            "raw_level": 1 if i < 8 else 5,
+            "curation_status": "verified",
+            "quality_score": 0.95,
+        }
+        for i in range(16)
+    ]
+    repo.optimize(None, records, chunk_size=4)
+    branch = repo.branch("main")
+    branch.create_view("tier_easy", where=ld.col("tier") == "easy")
+    branch.create_view("tier_hard", where=ld.col("tier") == "hard")
+
+    prompt_cols = ("prompt_id", "question", "answer", "source", "tier", "difficulty_score")
+    expected_keys = set(prompt_cols)
+
+    # 1. Branch.view(..., columns=...) & SnapshotView.select(...) metadata + direct reads
+    v_easy = branch.view("tier_easy", columns=prompt_cols)
+    assert v_easy.columns == list(prompt_cols)
+    assert v_easy.schema.names == list(prompt_cols)
+    assert set(v_easy.to_list(limit=2)[0].keys()) == expected_keys
+    assert set(v_easy.take(0).keys()) == expected_keys
+    assert set(next(iter(v_easy.iter_batches())).keys()) == expected_keys
+
+    v_hard_sel = branch.snapshot().view("tier_hard").select(prompt_cols)
+    assert v_hard_sel.columns == list(prompt_cols)
+    assert v_hard_sel.select(("prompt_id", "tier")).columns == ["prompt_id", "tier"]
+
+    with pytest.raises(KeyError):
+        branch.view("tier_easy", columns=("nonexistent_col",))
+    with pytest.raises(KeyError):
+        v_easy.select(("raw_level",))
+    with pytest.raises(ValueError, match="non-empty"):
+        branch.view("tier_easy", columns=())
+
+    # 2. Projected BranchView handles in Pipeline.from_mixture + post-group_repeat ReplayBuffer collation
+    replay = ReplayBuffer(capacity=16)
+    for r in records[:4]:
+        replay.push({k: r[k] for k in prompt_cols})
+
+    G = 4
+    P = 2
+    pipe = (
+        Pipeline.from_mixture(
+            {
+                "easy": branch.view("tier_easy", columns=prompt_cols),
+                "hard": branch.view("tier_hard").select(prompt_cols),
+            },
+            weights={"easy": 0.5, "hard": 0.5},
+            exhaustion_policy="redistribute",
+            num_lanes=2,
+            shuffle=False,
+        )
+        .group_repeat(G)
+        .mix_replay(replay, replay_ratio=0.5, group_idx_field="group_idx", tag_field="is_replay")
+        .batch_groups(num_groups=P, group_size=G)
+    )
+    batches = list(pipe)
+    assert len(batches) > 0
+    saw_replay = False
+    for batch in batches:
+        assert isinstance(batch, dict), f"Collation fell back to {type(batch)} due to mismatched keys"
+        assert set(batch.keys()) == expected_keys | {"group_id", "group_idx", "group_size", "is_replay"}
+        assert "raw_level" not in batch
+        assert "curation_status" not in batch
+        assert "quality_score" not in batch
+        n = len(batch["group_idx"])
+        assert n % G == 0
+        for g_start in range(0, n, G):
+            assert list(batch["group_idx"][g_start : g_start + G]) == list(range(G))
+            assert len(set(batch["group_id"][g_start : g_start + G])) == 1
+            if bool(batch["is_replay"][g_start]):
+                saw_replay = True
+    assert saw_replay
+
+    # 3. Pipeline.from_mixture(..., dataset_kwargs=...) & Pipeline.from_dataset(..., dataset_kwargs=...)
+    mix_kwargs = list(
+        Pipeline.from_mixture(
+            {"easy": branch.view("tier_easy"), "hard": branch.view("tier_hard")},
+            weights={"easy": 0.5, "hard": 0.5},
+            exhaustion_policy="redistribute",
+            dataset_kwargs={"columns": prompt_cols},
+            num_lanes=2,
+            shuffle=False,
+        )
+    )
+    assert len(mix_kwargs) == 16
+    assert all(set(item.keys()) == expected_keys for item in mix_kwargs)
+
+    ds_kwargs = list(
+        Pipeline.from_dataset(
+            branch,
+            dataset_kwargs={"columns": ("prompt_id", "tier")},
+            num_lanes=2,
+            shuffle=False,
+        )
+    )
+    assert len(ds_kwargs) == 16
+    assert all(set(item.keys()) == {"prompt_id", "tier"} for item in ds_kwargs)
