@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import sys
 from collections.abc import Mapping
 from copy import deepcopy
@@ -26,12 +27,23 @@ import numpy as np
 
 _NDARRAY_MARKER = "__litdata_ndarray__"
 _TENSOR_MARKER = "__litdata_torch_tensor__"
+_FLOAT_MARKER = "__litdata_float__"
+
+
+def _encode_float(val: float) -> Any:
+    if math.isfinite(val):
+        return val
+    if math.isnan(val):
+        return {_FLOAT_MARKER: "nan"}
+    return {_FLOAT_MARKER: "inf" if val > 0.0 else "-inf"}
 
 
 def encode_checkpoint_value(value: Any) -> Any:
-    """Recursively convert NumPy arrays/scalars and PyTorch tensors into strict-JSON / ``weights_only=True`` dicts."""
-    if value is None or type(value) in (bool, int, float, str):
+    """Recursively convert NumPy arrays/scalars, PyTorch tensors, and non-finite floats into strict-JSON dicts."""
+    if value is None or type(value) in (bool, int, str):
         return value
+    if type(value) is float:
+        return _encode_float(value)
     if isinstance(value, np.ndarray):
         kind = value.dtype.kind
         if kind in ("b", "i", "u", "f", "U", "S"):
@@ -75,7 +87,7 @@ def encode_checkpoint_value(value: Any) -> Any:
     if isinstance(value, np.integer):
         return int(value)
     if isinstance(value, np.floating):
-        return float(value)
+        return _encode_float(float(value))
     if isinstance(value, np.str_):
         return str(value)
     if isinstance(value, dict):
@@ -92,6 +104,14 @@ def decode_checkpoint_value(value: Any) -> Any:
     if value is None or type(value) in (bool, int, float, str):
         return value
     if isinstance(value, Mapping):
+        if len(value) == 1 and _FLOAT_MARKER in value:
+            tag = value[_FLOAT_MARKER]
+            if tag == "nan":
+                return float("nan")
+            if tag == "inf":
+                return float("inf")
+            if tag == "-inf":
+                return float("-inf")
         if value.get(_NDARRAY_MARKER) is True and "dtype" in value and "shape" in value:
             shape = tuple(int(d) for d in value["shape"])
             dtype = np.dtype(value["dtype"])

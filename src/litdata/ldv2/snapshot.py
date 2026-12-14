@@ -392,11 +392,16 @@ class Snapshot:
         if cached is not None:
             return cached
         h_hex = _uuid_list_to_hex(self._root["base_pages"]["page_hashes"][page_idx])
-        raw = self._repo._get_immutable_blake3(f"pages/{h_hex}.ldm", f"page:{h_hex}", h_hex)
-        kind, entries_json = rs.ldv2_decode_dir_page(raw)
-        if kind != "base":
-            raise VerificationError(f"Expected base LDPG at pages/{h_hex}.ldm")
-        entries: list[dict[str, Any]] = json.loads(entries_json)
+        repo_key = ("base", h_hex)
+        repo_cached = self._repo._get_cached_page(repo_key)
+        if repo_cached is not None:
+            entries = repo_cached
+        else:
+            raw = self._repo._get_immutable_blake3(f"pages/{h_hex}.ldm", f"page:{h_hex}", h_hex)
+            kind, entries_json = rs.ldv2_decode_dir_page(raw)
+            if kind != "base":
+                raise VerificationError(f"Expected base LDPG at pages/{h_hex}.ldm")
+            entries = self._repo._put_cached_page(repo_key, json.loads(entries_json))
         with self._lock():
             existing = self._base_page_cache.get(page_idx)
             if existing is not None:
@@ -440,15 +445,20 @@ class Snapshot:
             with self._lock():
                 self._sidecar_page_cache.setdefault(cache_key, [])
                 return self._sidecar_page_cache[cache_key]
-        raw = self._repo._get_immutable_blake3(
-            f"sidecar_pages/{layer['layer_name']}/{h_hex}.ldm",
-            f"spage:{layer['layer_name']}:{h_hex}",
-            h_hex,
-        )
-        kind, slots_json = rs.ldv2_decode_dir_page(raw)
-        if kind != "sidecar":
-            raise VerificationError(f"Expected sidecar LDPG at sidecar_pages/{layer['layer_name']}/{h_hex}.ldm")
-        slots: list[dict[str, Any] | None] = json.loads(slots_json)
+        repo_key = ("sidecar", str(layer["layer_name"]), h_hex)
+        repo_cached = self._repo._get_cached_page(repo_key)
+        if repo_cached is not None:
+            slots = repo_cached
+        else:
+            raw = self._repo._get_immutable_blake3(
+                f"sidecar_pages/{layer['layer_name']}/{h_hex}.ldm",
+                f"spage:{layer['layer_name']}:{h_hex}",
+                h_hex,
+            )
+            kind, slots_json = rs.ldv2_decode_dir_page(raw)
+            if kind != "sidecar":
+                raise VerificationError(f"Expected sidecar LDPG at sidecar_pages/{layer['layer_name']}/{h_hex}.ldm")
+            slots = self._repo._put_cached_page(repo_key, json.loads(slots_json))
         with self._lock():
             existing = self._sidecar_page_cache.get(cache_key)
             if existing is not None:

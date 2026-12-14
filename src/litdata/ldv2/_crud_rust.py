@@ -595,7 +595,7 @@ def _apply_overlay_update_to_root(
       - `None` if any modified column cannot use Rust overlay (caller should fall back).
       - `int` total rows updated (0 means no changes were made to `new_root`).
     """
-    from litdata.ldv2.crud import _build_column_layout, _encode_and_put_sidecar_page
+    from litdata.ldv2.crud import _build_column_layout
 
     active_cols, res_map, layers_by_id, base_col_ids, sidecar_col_ids_by_layer, col_layer = _build_column_layout(
         base_snap
@@ -796,6 +796,7 @@ def _apply_overlay_update_to_root(
 
     sidecar_bytes_delta = 0
     existing_layer_names = {str(layer["layer_name"]) for layer in root_layers}
+    pending_sc_puts: list[tuple[str, bytes, bool]] = []
     for cname, page_map in outcomes_by_col_page.items():
         layer_name, existing_lid, _force_dense, fb_lid, fb_flid, target_flid = col_target_plan[cname]
         if existing_lid is None:
@@ -858,10 +859,23 @@ def _apply_overlay_update_to_root(
 
             sidecar_bytes_delta += layer_delta
             target_layer_doc["total_bytes"] = max(0, int(target_layer_doc.get("total_bytes", 0)) + layer_delta)
-            target_layer_doc["sidecar_page_hashes"][p_idx] = _encode_and_put_sidecar_page(
-                store, layer_name, new_slots, new_ca_keys
-            )
+            if not any(s is not None for s in new_slots):
+                target_layer_doc["sidecar_page_hashes"][p_idx] = _ZERO_HASH
+            else:
+                max_spans = max((len(s.get("spans", [])) for s in new_slots if s is not None), default=0)
+                sp_bytes, sp_hash_hex = rs.ldv2_encode_sidecar_dir_page(json.dumps(new_slots), max_spans > 64)
+                sp_path = f"sidecar_pages/{layer_name}/{sp_hash_hex}.ldm"
+                pending_sc_puts.append((sp_path, sp_bytes, False))
+                new_ca_keys.append(sp_path)
+                target_layer_doc["sidecar_page_hashes"][p_idx] = _hex_to_uuid_list(sp_hash_hex)
             sidecar_cache[(target_lid, p_idx)] = new_slots
+
+    if pending_sc_puts:
+        if len(pending_sc_puts) > 1 and hasattr(store, "put_many"):
+            store.put_many(pending_sc_puts, 32)
+        else:
+            for sp_path, sp_bytes, sp_no_cache in pending_sc_puts:
+                store.put(sp_path, sp_bytes, sp_no_cache)
 
     new_root["meta"]["total_sidecar_bytes"] = max(
         0, int(new_root["meta"].get("total_sidecar_bytes", 0)) + sidecar_bytes_delta

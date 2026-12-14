@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import heapq
 import json
 import os
 import threading
@@ -28,38 +29,145 @@ DEFAULT_READER_HB_INTERVAL_SECS = 15 * 60  # 15 minutes
 DEFAULT_READER_ZOMBIE_MARGIN_SECS = 30 * 60
 
 
-class _LeaseHeartbeatThread(threading.Thread):
-    """Daemon lease-heartbeat thread exposing `.stop()` so test/process teardown stops it cleanly."""
+class _SharedLeaseThread(threading.Thread):
+    """Shared daemon lease-heartbeat thread exposing `.stop()` for clean test/process teardown."""
 
-    def __init__(self, target: Any, name: str, stop_evt: threading.Event) -> None:
-        super().__init__(target=target, name=name, daemon=True)
-        self._stop_evt = stop_evt
+    def __init__(self, scheduler: _SharedLeaseScheduler, owner_pid: int) -> None:
+        super().__init__(
+            target=scheduler._run,
+            args=(owner_pid, self),
+            name="ldv2-lease-heartbeat",
+            daemon=True,
+        )
+        self._scheduler = scheduler
+        self._stopped = False
 
     def stop(self) -> None:
-        self._stop_evt.set()
+        self._stopped = True
+        with self._scheduler._cond:
+            self._scheduler._cond.notify_all()
         if self.is_alive() and threading.current_thread() is not self:
             self.join(timeout=2.0)
 
 
-def _list_tombstoned_snapshots(store: Any) -> set[str]:
-    """Lists all active `gc/tombstone-*` files and returns the union of tombstoned snapshot IDs."""
-    entries = json.loads(store.list_prefix("gc/"))
-    tombstoned: set[str] = set()
-    for ent in entries:
-        if not ent["path"].startswith("gc/tombstone-"):
-            continue
-        try:
-            raw, _ = store.get(ent["path"])
-            doc = json.loads(raw.decode("utf-8"))
-            tombstoned.update(doc.get("candidate_snapshots", []))
-        except FileNotFoundError:
-            continue
-    return tombstoned
+class _SharedLeaseScheduler:
+    """Process-wide fork-safe daemon timer wheel for lease heartbeats.
+
+    Avoids spawning and joining 2 OS threads on every short-lived commit while still
+    renewing long-running leases promptly on schedule.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pid = os.getpid()
+        self._next_token = 1
+        # token -> (interval_secs, backoff_secs, weakref(lease))
+        self._active: dict[int, tuple[float, float, Any]] = {}
+        # min-heap of (due_mono, token)
+        self._heap: list[tuple[float, int]] = []
+        self._thread: _SharedLeaseThread | None = None
+
+    def _reset_after_fork(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pid = os.getpid()
+        self._next_token = 1
+        self._active = {}
+        self._heap = []
+        self._thread = None
+
+    def register(self, lease: Any, interval_secs: float) -> int:
+        if os.getpid() != self._pid:
+            self._reset_after_fork()
+        interval = max(0.005, float(interval_secs))
+        due = time.monotonic() + interval
+        lease_ref = weakref.ref(lease)
+        with self._cond:
+            token = self._next_token
+            self._next_token += 1
+            prev_earliest = self._heap[0][0] if self._heap else None
+            self._active[token] = (interval, 1.0, lease_ref)
+            heapq.heappush(self._heap, (due, token))
+            if self._thread is None or not self._thread.is_alive() or self._thread._stopped:
+                t = _SharedLeaseThread(self, self._pid)
+                self._thread = t
+                t.start()
+            elif prev_earliest is None or due < prev_earliest:
+                self._cond.notify()
+        return token
+
+    def unregister(self, token: int | None) -> None:
+        if token is None or os.getpid() != self._pid:
+            return
+        with self._lock:
+            self._active.pop(token, None)
+            if len(self._heap) > max(64, 4 * len(self._active)):
+                self._heap = [(d, tok) for d, tok in self._heap if tok in self._active]
+                heapq.heapify(self._heap)
+
+    def _run(self, owner_pid: int, thread_ref: _SharedLeaseThread) -> None:
+        while True:
+            with self._cond:
+                if thread_ref._stopped or os.getpid() != owner_pid:
+                    return
+                while self._heap and self._heap[0][1] not in self._active:
+                    heapq.heappop(self._heap)
+                if not self._heap:
+                    self._cond.wait(timeout=30.0)
+                    continue
+                due, token = self._heap[0]
+                now = time.monotonic()
+                if due > now:
+                    self._cond.wait(timeout=due - now)
+                    continue
+                heapq.heappop(self._heap)
+                entry = self._active.get(token)
+                if entry is None:
+                    continue
+                interval, backoff, lease_ref = entry
+
+            if thread_ref._stopped or os.getpid() != owner_pid:
+                return
+            lease = lease_ref()
+            if lease is None:
+                self.unregister(token)
+                continue
+
+            status = "ok"
+            try:
+                status = lease._background_renew_tick()
+            except Exception:
+                status = "retry"
+            finally:
+                del lease
+
+            with self._cond:
+                if thread_ref._stopped or os.getpid() != owner_pid:
+                    return
+                if token not in self._active:
+                    continue
+                if status == "stop":
+                    self._active.pop(token, None)
+                elif status == "ok":
+                    self._active[token] = (interval, 1.0, lease_ref)
+                    heapq.heappush(self._heap, (time.monotonic() + interval, token))
+                else:
+                    next_backoff = min(max(backoff * 2.0, 1.0), 60.0)
+                    wait_s = min(next_backoff, interval)
+                    self._active[token] = (interval, next_backoff, lease_ref)
+                    heapq.heappush(self._heap, (time.monotonic() + wait_s, token))
 
 
-def _list_tombstoned_keys(store: Any) -> set[str]:
-    """Lists all active `gc/tombstone-*` files and returns the union of tombstoned object keys."""
+_LEASE_SCHEDULER = _SharedLeaseScheduler()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_LEASE_SCHEDULER._reset_after_fork)
+
+
+def _list_active_tombstones(store: Any) -> tuple[set[str], set[str]]:
+    """Single-pass scan of `gc/tombstone-*` returning `(tombstoned_snapshots, tombstoned_keys)`."""
     entries = json.loads(store.list_prefix("gc/"))
+    snaps: set[str] = set()
     keys: set[str] = set()
     for ent in entries:
         if not ent["path"].startswith("gc/tombstone-"):
@@ -67,9 +175,22 @@ def _list_tombstoned_keys(store: Any) -> set[str]:
         try:
             raw, _ = store.get(ent["path"])
             doc = json.loads(raw.decode("utf-8"))
+            snaps.update(doc.get("candidate_snapshots", []))
             keys.update(doc.get("candidate_keys", []))
         except FileNotFoundError:
             continue
+    return snaps, keys
+
+
+def _list_tombstoned_snapshots(store: Any) -> set[str]:
+    """Lists all active `gc/tombstone-*` files and returns the union of tombstoned snapshot IDs."""
+    snaps, _ = _list_active_tombstones(store)
+    return snaps
+
+
+def _list_tombstoned_keys(store: Any) -> set[str]:
+    """Lists all active `gc/tombstone-*` files and returns the union of tombstoned object keys."""
+    _, keys = _list_active_tombstones(store)
     return keys
 
 
@@ -108,7 +229,7 @@ class ReaderLease:
         self._etag: str | None = None
         self._version: str | None = None
         self._stop_evt = threading.Event()
-        self._thread: _LeaseHeartbeatThread | None = None
+        self._sched_token: int | None = None
         self._acquired = False
 
     def _payload(self, renew_seq: int = 0) -> bytes:
@@ -206,16 +327,38 @@ class ReaderLease:
             raise
         return self
 
+    def _is_fresh_locked(self) -> tuple[bool, float, float]:
+        elapsed = time.monotonic() - self._last_ack_mono
+        limit = max(0.0, self.ttl_secs - self.zombie_margin_secs)
+        fresh_window = min(self.heartbeat_interval_secs * 0.5, limit * 0.25)
+        is_fresh = elapsed < fresh_window and (self._etag is not None or self._version is not None)
+        return is_fresh, elapsed, limit
+
     def assert_valid_before_mutation(self) -> None:
-        """Enforces the monotonic zombie fence + CAS renewal + Peterson check before ref CAS."""
+        """Enforces the monotonic zombie fence + CAS renewal (or ETag HEAD check if fresh) + Peterson check."""
         with self._state_lock:
             if not self._acquired:
                 raise WriterLeaseExpiredError("ReaderLease not acquired")
-            elapsed = time.monotonic() - self._last_ack_mono
-            limit = max(0.0, self.ttl_secs - self.zombie_margin_secs)
+            is_fresh, elapsed, limit = self._is_fresh_locked()
             if elapsed > limit:
                 raise WriterLeaseExpiredError(f"ReaderLease monotonic fence tripped ({elapsed:.1f}s > {limit:.1f}s)")
             st = self._store_factory()
+            if is_fresh and hasattr(st, "head_many"):
+                metas = json.loads(st.head_many([self.path, f"snapshots/{self.snapshot_id}.ldm"], 2))
+                lease_meta, snap_meta = metas[0], metas[1]
+                if (
+                    lease_meta is None
+                    or lease_meta.get("e_tag") != self._etag
+                    or lease_meta.get("version") != self._version
+                ):
+                    self._acquired = False
+                    self._stop_evt.set()
+                    raise WriterLeaseExpiredError(f"ReaderLease {self.path!r} was evicted or modified concurrently")
+                if snap_meta is None:
+                    raise WriterLeaseExpiredError(f"Snapshot {self.snapshot_id!r} was deleted")
+                if self.snapshot_id in _list_tombstoned_snapshots(st):
+                    raise WriterLeaseExpiredError(f"Snapshot {self.snapshot_id!r} entered a GC tombstone")
+                return
             self._renew_cas_locked(st)
         # Re-check GC tombstones and snapshot existence after CAS renewal
         if self.snapshot_id in _list_tombstoned_snapshots(st):
@@ -225,44 +368,28 @@ class ReaderLease:
         except FileNotFoundError as exc:
             raise WriterLeaseExpiredError(f"Snapshot {self.snapshot_id!r} was deleted") from exc
 
+    def _background_renew_tick(self) -> str:
+        if self._stop_evt.is_set() or os.getpid() != self._owner_pid:
+            return "stop"
+        try:
+            with self._state_lock:
+                if self._stop_evt.is_set() or not self._acquired or os.getpid() != self._owner_pid:
+                    return "stop"
+                self._renew_cas_locked(self._store_factory())
+            return "ok"
+        except WriterLeaseExpiredError:
+            return "stop"
+        except Exception:
+            return "retry"
+
     def _start_heartbeat(self) -> None:
-        stop_evt = self._stop_evt
-        interval = self.heartbeat_interval_secs
-        owner_pid = self._owner_pid
-        lease_ref = weakref.ref(self)
-        weakref.finalize(self, stop_evt.set)
-
-        def _loop() -> None:
-            backoff = 1.0
-            while True:
-                wait_s = interval if backoff <= 1.0 else min(backoff, interval)
-                if stop_evt.wait(wait_s):
-                    return
-                if os.getpid() != owner_pid:
-                    return
-                lease = lease_ref()
-                if lease is None:
-                    return
-                try:
-                    with lease._state_lock:
-                        if stop_evt.is_set() or not lease._acquired or os.getpid() != owner_pid:
-                            return
-                        lease._renew_cas_locked(lease._store_factory())
-                    backoff = 1.0
-                except WriterLeaseExpiredError:
-                    return
-                except Exception:
-                    # Retry transient network/credential errors with bounded backoff rather than
-                    # silently letting the lease expire on a single 503 blip.
-                    backoff = min(backoff * 2.0, 60.0)
-                finally:
-                    del lease
-
-        self._thread = _LeaseHeartbeatThread(target=_loop, name=f"ldv2-rlease-{self.job_id[:8]}", stop_evt=stop_evt)
-        self._thread.start()
+        self._sched_token = _LEASE_SCHEDULER.register(self, self.heartbeat_interval_secs)
 
     def release(self) -> None:
         self._stop_evt.set()
+        tok = self._sched_token
+        self._sched_token = None
+        _LEASE_SCHEDULER.unregister(tok)
         if os.getpid() != self._owner_pid:
             # Forked child must never acquire a potentially deadlocked parent `_state_lock` or delete parent leases.
             self._acquired = False
@@ -273,8 +400,6 @@ class ReaderLease:
                 self._acquired = False
                 with contextlib.suppress(Exception):
                     self._store_factory().delete(self.path)
-        if self._thread is not None:
-            self._thread.stop()
 
     def __enter__(self) -> ReaderLease:
         return self.acquire()
@@ -321,7 +446,7 @@ class WriterLease:
         self._hb_etag: str | None = None
         self._hb_version: str | None = None
         self._stop_evt = threading.Event()
-        self._thread: _LeaseHeartbeatThread | None = None
+        self._sched_token: int | None = None
         self._base_reader_lease: ReaderLease | None = None
         self._acquired = False
 
@@ -432,10 +557,17 @@ class WriterLease:
         return self
 
     def assert_and_renew_before_commit(self, newly_written_ca_keys: list[str] | None = None) -> None:
-        """Enforces the monotonic zombie-writer fence, renews ``.hb`` via CAS, verifies ``.born``,
+        """Enforces the monotonic zombie-writer fence, verifies/renews ``.hb`` and ``.born``,
         and runs the content-addressed resurrection guard before flipping refs.
         """
         st = self._store_factory()
+        ca_keys = list(newly_written_ca_keys) if newly_written_ca_keys else []
+
+        # Fast path for recently-acquired/renewed leases: verify `.born`, `.hb` (ETag+version),
+        # base ReaderLease (ETag+version + snapshot HEAD), and all newly written CA keys in one
+        # parallel `head_many` batch + one `gc/` tombstone scan — avoiding 2 extra CAS writes/fsyncs.
+        can_use_fresh_batch = False
+        rlease = self._base_reader_lease
         with self._state_lock:
             if not self._acquired:
                 raise WriterLeaseExpiredError("WriterLease not acquired")
@@ -445,6 +577,75 @@ class WriterLease:
                 raise WriterLeaseExpiredError(
                     f"WriterLease monotonic fence tripped ({elapsed:.1f}s > {limit:.1f}s); aborting commit"
                 )
+            fresh_window = min(self.hb_interval_secs * 0.5, limit * 0.25)
+            w_fresh = elapsed < fresh_window and (self._hb_etag is not None or self._hb_version is not None)
+            if w_fresh and hasattr(st, "head_many"):
+                if rlease is None:
+                    can_use_fresh_batch = True
+                    expected_hb_etag, expected_hb_ver = self._hb_etag, self._hb_version
+                else:
+                    with rlease._state_lock:
+                        if not rlease._acquired:
+                            raise WriterLeaseExpiredError("ReaderLease not acquired")
+                        r_fresh, r_elapsed, r_limit = rlease._is_fresh_locked()
+                        if r_elapsed > r_limit:
+                            raise WriterLeaseExpiredError(
+                                f"ReaderLease monotonic fence tripped ({r_elapsed:.1f}s > {r_limit:.1f}s)"
+                            )
+                        if r_fresh:
+                            can_use_fresh_batch = True
+                            expected_hb_etag, expected_hb_ver = self._hb_etag, self._hb_version
+                            expected_rl_etag, expected_rl_ver = rlease._etag, rlease._version
+
+        if can_use_fresh_batch:
+            probe_paths = [self.born_path, self.hb_path]
+            if rlease is not None:
+                probe_paths.append(rlease.path)
+                probe_paths.append(f"snapshots/{rlease.snapshot_id}.ldm")
+            ca_offset = len(probe_paths)
+            probe_paths.extend(ca_keys)
+            metas = json.loads(st.head_many(probe_paths, 32))
+            if metas[0] is None:
+                with self._state_lock:
+                    self._acquired = False
+                    self._stop_evt.set()
+                raise WriterLeaseExpiredError(f"WriterLease birth marker {self.born_path!r} was evicted")
+            hb_meta = metas[1]
+            if hb_meta is None or hb_meta.get("e_tag") != expected_hb_etag or hb_meta.get("version") != expected_hb_ver:
+                with self._state_lock:
+                    self._acquired = False
+                    self._stop_evt.set()
+                raise WriterLeaseExpiredError(
+                    f"WriterLease heartbeat {self.hb_path!r} was evicted or modified concurrently"
+                )
+            if rlease is not None:
+                rl_meta, snap_meta = metas[2], metas[3]
+                if (
+                    rl_meta is None
+                    or rl_meta.get("e_tag") != expected_rl_etag
+                    or rl_meta.get("version") != expected_rl_ver
+                ):
+                    with rlease._state_lock:
+                        rlease._acquired = False
+                        rlease._stop_evt.set()
+                    raise WriterLeaseExpiredError(f"ReaderLease {rlease.path!r} was evicted or modified concurrently")
+                if snap_meta is None:
+                    raise WriterLeaseExpiredError(f"Snapshot {rlease.snapshot_id!r} was deleted")
+            for key, meta in zip(ca_keys, metas[ca_offset:]):
+                if meta is None:
+                    raise FileNotFoundError(f"Newly written key {key!r} disappeared before commit")
+            if rlease is not None or ca_keys:
+                tomb_snaps, tomb_keys = _list_active_tombstones(st)
+                if rlease is not None and rlease.snapshot_id in tomb_snaps:
+                    raise WriterLeaseExpiredError(f"Snapshot {rlease.snapshot_id!r} entered a GC tombstone")
+                for key in ca_keys:
+                    if key in tomb_keys:
+                        raise SnapshotBeingGarbageCollectedError(
+                            f"Newly written content-addressed key {key!r} overlaps active GC tombstone"
+                        )
+            return
+
+        with self._state_lock:
             # Verify immutable .born still exists (detects GC lease eviction!)
             try:
                 st.head(self.born_path)
@@ -455,66 +656,52 @@ class WriterLease:
             # Renew .hb via CAS right before signing the final ref CAS PutObject
             self._renew_hb_cas_locked(st)
 
-        if self._base_reader_lease is not None:
-            self._base_reader_lease.assert_valid_before_mutation()
+        if rlease is not None:
+            rlease.assert_valid_before_mutation()
 
         # Content-addressed resurrection guard:
         # Check gc/tombstone-* AND HEAD-verify every newly written content-addressed key!
-        if newly_written_ca_keys:
+        if ca_keys:
             tombstoned = _list_tombstoned_keys(st)
-            for key in newly_written_ca_keys:
+            for key in ca_keys:
                 if key in tombstoned:
                     raise SnapshotBeingGarbageCollectedError(
                         f"Newly written content-addressed key {key!r} overlaps active GC tombstone"
                     )
-            if hasattr(st, "head_many") and len(newly_written_ca_keys) > 1:
-                metas = json.loads(st.head_many(newly_written_ca_keys, 32))
-                for key, meta in zip(newly_written_ca_keys, metas):
+            if hasattr(st, "head_many") and len(ca_keys) > 1:
+                metas = json.loads(st.head_many(ca_keys, 32))
+                for key, meta in zip(ca_keys, metas):
                     if meta is None:
                         raise FileNotFoundError(f"Newly written key {key!r} disappeared before commit")
             else:
-                for key in newly_written_ca_keys:
+                for key in ca_keys:
                     st.head(key)
 
+    def _background_renew_tick(self) -> str:
+        if self._stop_evt.is_set() or os.getpid() != self._owner_pid:
+            return "stop"
+        try:
+            # Serialize heartbeat PUT against release() so a slow in-flight cloud PUT
+            # can never recreate `.hb` after release() deleted `.hb` and `.born`!
+            with self._state_lock:
+                if self._stop_evt.is_set() or not self._acquired or os.getpid() != self._owner_pid:
+                    return "stop"
+                self._renew_hb_cas_locked(self._store_factory())
+            return "ok"
+        except WriterLeaseExpiredError:
+            return "stop"
+        except Exception:
+            return "retry"
+
     def _start_heartbeat(self) -> None:
-        stop_evt = self._stop_evt
-        interval = self.hb_interval_secs
-        owner_pid = self._owner_pid
-        lease_ref = weakref.ref(self)
-        weakref.finalize(self, stop_evt.set)
-
-        def _loop() -> None:
-            backoff = 1.0
-            while True:
-                wait_s = interval if backoff <= 1.0 else min(backoff, interval)
-                if stop_evt.wait(wait_s):
-                    return
-                if os.getpid() != owner_pid:
-                    return
-                lease = lease_ref()
-                if lease is None:
-                    return
-                try:
-                    # Serialize heartbeat PUT against release() so a slow in-flight cloud PUT
-                    # can never recreate `.hb` after release() deleted `.hb` and `.born`!
-                    with lease._state_lock:
-                        if stop_evt.is_set() or not lease._acquired or os.getpid() != owner_pid:
-                            return
-                        lease._renew_hb_cas_locked(lease._store_factory())
-                    backoff = 1.0
-                except WriterLeaseExpiredError:
-                    return
-                except Exception:
-                    backoff = min(backoff * 2.0, 60.0)
-                finally:
-                    del lease
-
-        self._thread = _LeaseHeartbeatThread(target=_loop, name=f"ldv2-wlease-{self.tx_id[:8]}", stop_evt=stop_evt)
-        self._thread.start()
+        self._sched_token = _LEASE_SCHEDULER.register(self, self.hb_interval_secs)
 
     def release(self) -> None:
         """Releases writer lease in safe order: .hb BEFORE .born, then base reader lease."""
         self._stop_evt.set()
+        tok = self._sched_token
+        self._sched_token = None
+        _LEASE_SCHEDULER.unregister(tok)
         if os.getpid() != self._owner_pid:
             # Forked child must never acquire a potentially deadlocked parent `_state_lock` or delete parent leases.
             self._acquired = False
@@ -535,8 +722,6 @@ class WriterLease:
                 if hb_deleted:
                     with contextlib.suppress(Exception):
                         self._store_factory().delete(self.born_path)
-        if self._thread is not None:
-            self._thread.stop()
         if self._base_reader_lease is not None:
             self._base_reader_lease.release()
             self._base_reader_lease = None

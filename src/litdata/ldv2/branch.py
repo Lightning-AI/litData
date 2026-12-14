@@ -566,6 +566,7 @@ def _evaluate_view_page(
     max_workers: int | None,
     new_ca_keys: list[str],
     input_columns: list[str] | None = None,
+    pending_puts: list[tuple[str, bytes, bool]] | None = None,
 ) -> tuple[list[int], int, float]:
     """Evaluates one page of a selection view and writes its `.lds` page (or returns `_ZERO_HASH`)."""
     page_entries = snap._load_base_page(p_idx)
@@ -725,7 +726,10 @@ def _evaluate_view_page(
         w_codec = LDSV_WEIGHTS_UNIFORM_F32 if all_uniform else LDSV_WEIGHTS_F32
     ldsv_bytes, ldsv_hash_hex = rs.ldv2_encode_ldsv_page(json.dumps(surviving_chunks), has_weights, w_codec)
     vp_path = f"selections/{view_name}/{ldsv_hash_hex}.lds"
-    snap._repo._get_store().put(vp_path, ldsv_bytes, False)
+    if pending_puts is not None:
+        pending_puts.append((vp_path, ldsv_bytes, False))
+    else:
+        snap._repo._get_store().put(vp_path, ldsv_bytes, False)
     new_ca_keys.append(vp_path)
     return _hex_to_uuid_list(ldsv_hash_hex), page_selected, page_weight_sum
 
@@ -856,6 +860,7 @@ def _refresh_views_in_root(
 
         req_col_list = sorted(req_cols)
         eval_failed = False
+        pending_view_puts: list[tuple[str, bytes, bool]] = []
         for p_idx in range(num_pages):
             if p_idx in target_pages:
                 try:
@@ -876,6 +881,7 @@ def _refresh_views_in_root(
                         sidecar_cache=sidecar_cache,
                         max_workers=max_workers,
                         new_ca_keys=new_ca_keys,
+                        pending_puts=pending_view_puts,
                     )
                 except ValueError:
                     if strict_named:
@@ -898,6 +904,14 @@ def _refresh_views_in_root(
                     if vp_i is not None:
                         page_rows[p_idx] = int(vp_i.total_rows)
                         page_weights[p_idx] = float(vp_i.total_weight)
+
+        if not eval_failed and pending_view_puts:
+            vstore = repo._get_store()
+            if len(pending_view_puts) > 1 and hasattr(vstore, "put_many"):
+                vstore.put_many(pending_view_puts, 32)
+            else:
+                for vp_path, vp_bytes, vp_no_cache in pending_view_puts:
+                    vstore.put(vp_path, vp_bytes, vp_no_cache)
 
         if eval_failed:
             if not was_stale:

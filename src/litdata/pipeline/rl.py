@@ -28,6 +28,37 @@ from litdata.pipeline.operators import Operator, default_collate
 from litdata.pipeline.types import PipelineRecord, decode_checkpoint_value, encode_checkpoint_value
 
 
+class _SplitMix64Rng:
+    """Compact deterministic counter-based PRNG (2 integers of checkpoint state vs 625-int MT)."""
+
+    __slots__ = ("_counter", "_seed")
+
+    def __init__(self, seed: int, counter: int = 0) -> None:
+        self._seed = int(seed) & 0xFFFFFFFFFFFFFFFF
+        self._counter = int(counter)
+
+    def _next_u64(self) -> int:
+        self._counter += 1
+        z = (self._seed + self._counter * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+    def random(self) -> float:
+        return (self._next_u64() >> 11) * (1.0 / (1 << 53))
+
+    def randrange(self, stop: int) -> int:
+        if stop <= 0:
+            raise ValueError(f"empty range for randrange({stop})")
+        if stop == 1:
+            return 0
+        limit = (1 << 64) - ((1 << 64) % stop)
+        while True:
+            x = self._next_u64()
+            if x < limit:
+                return x % stop
+
+
 class ReplayBuffer:
     """Thread-safe bounded online replay buffer for RL rollouts & trajectories.
 
@@ -54,6 +85,7 @@ class ReplayBuffer:
         self._items: deque[tuple[Any, float]] = deque(maxlen=self._capacity)
         self._fifo_keys: set[Any] = set()
         self._total_pushed: int = 0
+        self._default_rng: random.Random | None = None
         # Prioritized O(log N) SumTree + lazy min-heap eviction storage (allocated lazily on first push).
         self._tree_size: int = 1 << (self._capacity - 1).bit_length()
         self._tree: list[float] = []
@@ -416,9 +448,18 @@ class ReplayBuffer:
             self._min_heap = []
             self._size = 0
 
-    def sample(self, rng: random.Random, *, consume: bool = False) -> tuple[bool, Any]:
-        """Sample one item from the buffer using ``rng`` (returns ``(False, None)`` if empty)."""
+    def sample(
+        self,
+        rng: random.Random | _SplitMix64Rng | None = None,
+        *,
+        consume: bool = False,
+    ) -> tuple[bool, Any]:
+        """Sample one item from the buffer (uses a per-buffer RNG if ``rng`` is ``None``)."""
         with self._lock:
+            if rng is None:
+                if self._default_rng is None:
+                    self._default_rng = random.Random()  # noqa: S311
+                rng = self._default_rng
             if not self._prioritized:
                 n = len(self._items)
                 if n == 0:
@@ -662,14 +703,14 @@ class MixReplayOp(Operator):
         self.ordered = True
         self.name = f"mix_replay({self.replay_ratio:.2f})"
 
-        self._rngs: dict[int, random.Random] = {}
+        self._rngs: dict[int, random.Random | _SplitMix64Rng] = {}
         self._replay_emitted: dict[int, int] = {}
         self._replay_group_counters: dict[int, int] = {}
 
-    def _ensure_lane(self, lane_id: int) -> random.Random:
+    def _ensure_lane(self, lane_id: int) -> random.Random | _SplitMix64Rng:
         rng = self._rngs.get(lane_id)
         if rng is None:
-            rng = random.Random((self.seed * 1000003) ^ (lane_id + 131))  # noqa: S311
+            rng = _SplitMix64Rng((self.seed * 1000003) ^ (lane_id + 131))
             self._rngs[lane_id] = rng
             self._replay_emitted[lane_id] = 0
             self._replay_group_counters[lane_id] = 0
@@ -801,6 +842,12 @@ class MixReplayOp(Operator):
 
     def lane_state(self, lane_id: int) -> dict[str, Any]:
         rng = self._ensure_lane(lane_id)
+        if isinstance(rng, _SplitMix64Rng):
+            return {
+                "rng_counter": [int(rng._seed), int(rng._counter)],
+                "replay_emitted": int(self._replay_emitted.get(lane_id, 0)),
+                "replay_group_counter": int(self._replay_group_counters.get(lane_id, 0)),
+            }
         ver, internal, gauss = rng.getstate()
         return {
             "rng": [int(ver), list(internal), gauss],
@@ -809,10 +856,17 @@ class MixReplayOp(Operator):
         }
 
     def restore_lane_state(self, lane_id: int, state: Mapping[str, Any]) -> None:
-        rng = self._ensure_lane(lane_id)
-        raw_rng = state.get("rng")
-        if raw_rng is not None:
-            rng.setstate((int(raw_rng[0]), tuple(raw_rng[1]), raw_rng[2]))
+        raw_counter = state.get("rng_counter")
+        if raw_counter is not None:
+            self._rngs[lane_id] = _SplitMix64Rng(int(raw_counter[0]), int(raw_counter[1]))
+        else:
+            raw_rng = state.get("rng")
+            if raw_rng is not None:
+                mt_rng = random.Random()  # noqa: S311
+                mt_rng.setstate((int(raw_rng[0]), tuple(raw_rng[1]), raw_rng[2]))
+                self._rngs[lane_id] = mt_rng
+            else:
+                self._ensure_lane(lane_id)
         self._replay_emitted[lane_id] = int(state.get("replay_emitted", 0))
         self._replay_group_counters[lane_id] = int(state.get("replay_group_counter", 0))
 

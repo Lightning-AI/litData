@@ -211,3 +211,54 @@ def test_corruption_detection_and_node_cache_self_healing(tmp_path: Path) -> Non
     stats = repo_mem.cache_stats()
     assert stats is not None
     assert stats["cache_corrupt_evictions"] >= 1, f"Expected NodeCache to heal corruption, stats={stats}"
+
+
+def test_fresh_lease_fast_path_detects_eviction_and_shared_scheduler_renews(tmp_path: Path) -> None:
+    """Fresh-lease head_many fast path catches evicted/tampered leases and shared scheduler renews short leases."""
+    import time
+
+    from litdata.ldv2.exceptions import WriterLeaseExpiredError
+    from litdata.ldv2.leases import WriterLease
+
+    repo = ld.DatasetRepo(str(tmp_path / "lease_fp"))
+    s0 = repo.optimize(None, _rows(0, 10), chunk_size=10)
+    store = repo._get_store()
+
+    # 1. Evicted .hb is caught on fresh-lease fast path
+    with WriterLease(repo._get_store, base_snapshot_id=s0.id) as wl:
+        store.delete(wl.hb_path)
+        with pytest.raises(WriterLeaseExpiredError, match="heartbeat"):
+            wl.assert_and_renew_before_commit([])
+
+    # 2. Tampered .hb (changed ETag) is caught on fresh-lease fast path
+    with WriterLease(repo._get_store, base_snapshot_id=s0.id) as wl:
+        store.put(wl.hb_path, b'{"tx_id":"tampered"}', True)
+        with pytest.raises(WriterLeaseExpiredError, match="heartbeat"):
+            wl.assert_and_renew_before_commit([])
+
+    # 3. Evicted .born is caught on fresh-lease fast path
+    with WriterLease(repo._get_store, base_snapshot_id=s0.id) as wl:
+        store.delete(wl.born_path)
+        with pytest.raises(WriterLeaseExpiredError, match="birth marker"):
+            wl.assert_and_renew_before_commit([])
+
+    # 4. Evicted base ReaderLease is caught on fresh-lease fast path
+    with WriterLease(repo._get_store, base_snapshot_id=s0.id) as wl:
+        assert wl._base_reader_lease is not None
+        store.delete(wl._base_reader_lease.path)
+        with pytest.raises(WriterLeaseExpiredError, match="ReaderLease"):
+            wl.assert_and_renew_before_commit([])
+
+    # 5. Shared heartbeat scheduler renews a short-interval lease in the background
+    with WriterLease(
+        repo._get_store,
+        base_snapshot_id=s0.id,
+        hb_ttl_secs=10.0,
+        hb_interval_secs=0.05,
+        background_heartbeat=True,
+    ) as wl:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and getattr(wl, "_hb_renew_seq", 0) < 1:
+            time.sleep(0.02)
+        assert getattr(wl, "_hb_renew_seq", 0) >= 1
+        wl.assert_and_renew_before_commit([])

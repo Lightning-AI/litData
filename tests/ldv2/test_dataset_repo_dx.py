@@ -465,6 +465,17 @@ def test_create_view_exist_ok_and_empty_repo_auto_refresh(tmp_path: Path) -> Non
     assert snap_a != "not-a-snapshot"
     assert len({snap_a, snap_b, snap_v1}) == 2
 
+    # DatasetRepo.snapshot() accepts branch names, tag names, ref expressions, and snapshot IDs
+    from litdata.ldv2.exceptions import SnapshotNotFoundError
+
+    repo.create_tag("v_rollouts", ref=snap_a, exist_ok=True, force=True)
+    assert repo.snapshot("rollouts") == snap_a
+    assert repo.snapshot("v_rollouts") == snap_a
+    assert repo.snapshot("rollouts~1") == repo.ref("rollouts~1")
+    assert repo.snapshot(snap_a.id) == snap_a
+    with pytest.raises(SnapshotNotFoundError):
+        repo.snapshot("no_such_ref_name")
+
     # 5. Non-empty repo STILL rejects unknown columns on create_view so typos fail fast
     with pytest.raises(KeyError, match="nonexistent_col"):
         branch.create_view("bad_view", where=col("nonexistent_col") > 0)
