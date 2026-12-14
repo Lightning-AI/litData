@@ -728,7 +728,6 @@ def _jpeg_exif_orientation(data: bytes | bytearray | memoryview) -> int:
     if n < 4 or data[0] != 0xFF or data[1] != 0xD8:
         return 1
     pos = 2
-    exif_app1_count = 0
     while pos < n:
         if data[pos] != 0xFF:
             return 1
@@ -750,9 +749,6 @@ def _jpeg_exif_orientation(data: bytes | bytearray | memoryview) -> int:
         if marker == 0xE1 and seg_len >= 16:
             seg_start = pos + 2
             if data[seg_start : seg_start + 6] == b"Exif\x00\x00":
-                exif_app1_count += 1
-                if exif_app1_count > 1:
-                    return 2
                 orient = _parse_exif_orientation(data, seg_start, pos + seg_len)
                 if orient != 1:
                     return orient
@@ -851,7 +847,9 @@ def _decode_fallback(
         with Image.open(io.BytesIO(raw)) as img:
             w0, h0 = img.size
             if w0 <= 0 or h0 <= 0 or w0 > _MAX_DIM or h0 > _MAX_DIM or w0 * h0 > _MAX_IMAGE_PIXELS:
-                raise _ImagePixelLimitError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
+                raise _ImagePixelLimitError(
+                    f"Failed to decode JPEG: image dimensions {(w0, h0)} exceed maximum allowed pixel limit."
+                )
             img.load()
             transposed = ImageOps.exif_transpose(img)
             rgb = transposed.convert("RGB")
@@ -864,7 +862,7 @@ def _decode_fallback(
     except _ImagePixelLimitError:
         raise
     except Image.DecompressionBombError as exc:
-        raise _ImagePixelLimitError(f"Image exceeds PIL maximum pixel limit: {exc}") from exc
+        raise _ImagePixelLimitError(f"Failed to decode JPEG via PIL (exceeds maximum pixel limit): {exc}") from exc
     except Exception as exc:
         raise ValueError(f"Failed to decode JPEG via PIL: {exc}") from exc
 
@@ -890,7 +888,9 @@ def _decode_native_fallback(
         with Image.open(io.BytesIO(raw)) as img:
             w0, h0 = img.size
             if w0 <= 0 or h0 <= 0 or w0 > _MAX_DIM or h0 > _MAX_DIM or w0 * h0 > _MAX_IMAGE_PIXELS:
-                raise _ImagePixelLimitError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
+                raise _ImagePixelLimitError(
+                    f"Failed to decode JPEG: image dimensions {(w0, h0)} exceed maximum allowed pixel limit."
+                )
             img.load()
             transposed = ImageOps.exif_transpose(img)
             rgb = transposed.convert("RGB")
@@ -898,7 +898,7 @@ def _decode_native_fallback(
     except _ImagePixelLimitError:
         raise
     except Image.DecompressionBombError as exc:
-        raise _ImagePixelLimitError(f"Image exceeds PIL maximum pixel limit: {exc}") from exc
+        raise _ImagePixelLimitError(f"Failed to decode JPEG via PIL (exceeds maximum pixel limit): {exc}") from exc
     except Exception as exc:
         raise ValueError(f"Failed to decode JPEG via PIL: {exc}") from exc
 

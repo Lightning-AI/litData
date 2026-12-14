@@ -917,10 +917,14 @@ pub mod py_bindings {
         }
         // Fallback to Python `json.loads` for arbitrary-precision integers (> i64/u64) and
         // Python-standard non-finite JSON tokens (`NaN`, `Infinity`, `-Infinity`).
-        let s = std::str::from_utf8(slice)
-            .map_err(|e| PyValueError::new_err(format!("JSON UTF-8 decode failed: {e}")))?;
+        let s = std::str::from_utf8(slice).map_err(|e| {
+            PyValueError::new_err(format!("JSON decode failed: invalid UTF-8: {e}"))
+        })?;
         let json_mod = py.import("json")?;
-        json_mod.getattr("loads")?.call1((s,))
+        json_mod
+            .getattr("loads")?
+            .call1((s,))
+            .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))
     }
 
     fn encode_json_fallback(

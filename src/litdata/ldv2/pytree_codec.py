@@ -221,14 +221,48 @@ class _MaterializedTaggedValue:
         self.tagged_bytes = tagged_bytes
 
 
+_EXACT_JSON_SCALARS = (int, float, str, bool, type(None))
+
+
 def _contains_materialized(obj: Any) -> bool:
     if isinstance(obj, _MaterializedTaggedValue):
         return True
     t = type(obj)
     if t is dict:
-        return any(_contains_materialized(v) for v in obj.values())
+        for v in obj.values():
+            if isinstance(v, _MaterializedTaggedValue):
+                return True
+            if type(v) in (dict, list, tuple) and _contains_materialized(v):
+                return True
+        return False
     if t is list or t is tuple:
-        return any(_contains_materialized(v) for v in obj)
+        for v in obj:
+            if isinstance(v, _MaterializedTaggedValue):
+                return True
+            if type(v) in (dict, list, tuple) and _contains_materialized(v):
+                return True
+        return False
+    return False
+
+
+def _is_exact_json_value(val: Any, _depth: int = 0) -> bool:
+    if _depth > _MAX_HETERO_DEPTH:
+        return False
+    t = type(val)
+    if t in _EXACT_JSON_SCALARS:
+        return True
+    if t is list:
+        for elem in val:
+            if type(elem) not in _EXACT_JSON_SCALARS and not _is_exact_json_value(elem, _depth + 1):
+                return False
+        return True
+    if t is dict:
+        for k, v in val.items():
+            if type(k) is not str:
+                return False
+            if type(v) not in _EXACT_JSON_SCALARS and not _is_exact_json_value(v, _depth + 1):
+                return False
+        return True
     return False
 
 
@@ -296,32 +330,40 @@ def _pack_tagged_blob(tag_str: str, payload: bytes) -> bytes:
     return struct.pack("<H", len(tag)) + tag + payload
 
 
-def _serialize_one_tagged(val: Any, ser_map: dict[str, Serializer]) -> bytes:
+def _encode_hetero(
+    val: dict[Any, Any] | list[Any] | tuple[Any, ...], ser_map: dict[str, Serializer], _depth: int
+) -> bytes:
+    if _depth > _MAX_HETERO_DEPTH:
+        raise ValueError(f"Heterogeneous tagged container exceeds maximum nesting depth ({_MAX_HETERO_DEPTH})")
+    buf = bytearray()
+    if type(val) is dict:
+        buf.append(ord("D"))
+        buf.extend(struct.pack("<I", len(val)))
+        for k, v in val.items():
+            kb = _serialize_one_tagged(k, ser_map, _depth + 1)
+            vb = _serialize_one_tagged(v, ser_map, _depth + 1)
+            buf.extend(struct.pack("<II", len(kb), len(vb)))
+            buf.extend(kb)
+            buf.extend(vb)
+    else:
+        buf.append(ord("L") if type(val) is list else ord("T"))
+        buf.extend(struct.pack("<I", len(val)))
+        for elem in val:
+            eb = _serialize_one_tagged(elem, ser_map, _depth + 1)
+            buf.extend(struct.pack("<I", len(eb)))
+            buf.extend(eb)
+    return _pack_tagged_blob("__ldv2_hetero", bytes(buf))
+
+
+def _serialize_one_tagged(val: Any, ser_map: dict[str, Serializer], _depth: int = 0) -> bytes:
     if val is None:
         return _pack_tagged_blob("__ldv2_none", b"")
     if isinstance(val, _MaterializedTaggedValue):
         return val.tagged_bytes
     if type(val) in (dict, list, tuple) and _contains_materialized(val):
-        buf = bytearray()
-        if type(val) is dict:
-            buf.append(ord("D"))
-            buf.extend(struct.pack("<I", len(val)))
-            for k, v in val.items():
-                kb = _serialize_one_tagged(k, ser_map)
-                vb = _serialize_one_tagged(v, ser_map)
-                buf.extend(struct.pack("<II", len(kb), len(vb)))
-                buf.extend(kb)
-                buf.extend(vb)
-        else:
-            buf.append(ord("L") if type(val) is list else ord("T"))
-            buf.extend(struct.pack("<I", len(val)))
-            for elem in val:
-                eb = _serialize_one_tagged(elem, ser_map)
-                buf.extend(struct.pack("<I", len(eb)))
-                buf.extend(eb)
-        return _pack_tagged_blob("__ldv2_hetero", bytes(buf))
+        return _encode_hetero(val, ser_map, _depth)
     for ser_name, serializer in ser_map.items():
-        if ser_name == "pickle" and not getattr(serializer, "_allow_pickle", False):
+        if ser_name == "pickle":
             continue
         if serializer.can_serialize(val):
             blob, fmt = serializer.serialize(val)
@@ -332,7 +374,19 @@ def _serialize_one_tagged(val: Any, ser_map: dict[str, Serializer]) -> bytes:
     if isinstance(val, str) and "str" in ser_map:
         blob, fmt = ser_map["str"].serialize(val)
         return _pack_tagged_blob(fmt or "str", bytes(blob))
-    raise ValueError(f"The provided item isn't serializable: {val!r} (type={type(val).__name__})")
+    if type(val) in (dict, list, tuple):
+        if "json" in ser_map and _is_exact_json_value(val, _depth):
+            blob, fmt = ser_map["json"].serialize(val)
+            return _pack_tagged_blob(fmt or "json", bytes(blob))
+        return _encode_hetero(val, ser_map, _depth)
+    pickle_ser = ser_map.get("pickle")
+    if pickle_ser is not None and getattr(pickle_ser, "_allow_pickle", False) and pickle_ser.can_serialize(val):
+        blob, fmt = pickle_ser.serialize(val)
+        return _pack_tagged_blob(fmt or "pickle", bytes(blob))
+    val_repr = repr(val)
+    if len(val_repr) > 200:
+        val_repr = val_repr[:200] + "..."
+    raise ValueError(f"The provided item isn't serializable: {val_repr} (type={type(val).__name__})")
 
 
 def _try_pack_native_torch_column(
