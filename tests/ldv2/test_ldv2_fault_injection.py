@@ -249,16 +249,50 @@ def test_fresh_lease_fast_path_detects_eviction_and_shared_scheduler_renews(tmp_
         with pytest.raises(WriterLeaseExpiredError, match="ReaderLease"):
             wl.assert_and_renew_before_commit([])
 
-    # 5. Shared heartbeat scheduler renews a short-interval lease in the background
+    # 5. Shared heartbeat scheduler renews a short-interval lease concurrently with repeated
+    # assert_and_renew_before_commit() probes without false self-eviction from ETag rotation,
+    # even when head_many() takes longer than hb_interval_secs.
+    class _SlowHeadManyStore:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def head_many(self, paths: list[str], concurrency: int = 32) -> str:
+            time.sleep(0.03)
+            return self._inner.head_many(paths, concurrency)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    slow_store = _SlowHeadManyStore(store)
     with WriterLease(
-        repo._get_store,
+        lambda: slow_store,
         base_snapshot_id=s0.id,
         hb_ttl_secs=10.0,
-        hb_interval_secs=0.05,
+        hb_interval_secs=0.015,
         background_heartbeat=True,
     ) as wl:
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and getattr(wl, "_hb_renew_seq", 0) < 1:
-            time.sleep(0.02)
-        assert getattr(wl, "_hb_renew_seq", 0) >= 1
+        # Trigger fresh-lease fast path right after acquire while background heartbeat ticks during head_many
         wl.assert_and_renew_before_commit([])
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and getattr(wl, "_hb_renew_seq", 0) < 2:
+            wl.assert_and_renew_before_commit([])
+            time.sleep(0.005)
+        assert getattr(wl, "_hb_renew_seq", 0) >= 2
+        for _ in range(5):
+            wl.assert_and_renew_before_commit([])
+
+    # 6. Leaked lease without explicit release() is pruned from _LEASE_SCHEDULER._active on GC
+    import gc
+
+    from litdata.ldv2.leases import _LEASE_SCHEDULER
+
+    leaked = WriterLease(repo._get_store, hb_ttl_secs=60.0, hb_interval_secs=60.0, background_heartbeat=True).acquire()
+    tok = leaked._sched_token
+    assert tok is not None
+    assert tok in _LEASE_SCHEDULER._active
+    born_p, hb_p = leaked.born_path, leaked.hb_path
+    del leaked
+    gc.collect()
+    assert tok not in _LEASE_SCHEDULER._active
+    for p in (hb_p, born_p):
+        store.delete(p)

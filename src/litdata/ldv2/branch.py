@@ -730,7 +730,7 @@ def _evaluate_view_page(
         pending_puts.append((vp_path, ldsv_bytes, False))
     else:
         snap._repo._get_store().put(vp_path, ldsv_bytes, False)
-    new_ca_keys.append(vp_path)
+        new_ca_keys.append(vp_path)
     return _hex_to_uuid_list(ldsv_hash_hex), page_selected, page_weight_sum
 
 
@@ -912,6 +912,7 @@ def _refresh_views_in_root(
             else:
                 for vp_path, vp_bytes, vp_no_cache in pending_view_puts:
                     vstore.put(vp_path, vp_bytes, vp_no_cache)
+            new_ca_keys.extend(vp_path for vp_path, _, _ in pending_view_puts)
 
         if eval_failed:
             if not was_stale:

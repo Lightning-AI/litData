@@ -58,7 +58,7 @@ class _SharedLeaseScheduler:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._pid = os.getpid()
         self._next_token = 1
@@ -69,7 +69,7 @@ class _SharedLeaseScheduler:
         self._thread: _SharedLeaseThread | None = None
 
     def _reset_after_fork(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._pid = os.getpid()
         self._next_token = 1
@@ -82,10 +82,14 @@ class _SharedLeaseScheduler:
             self._reset_after_fork()
         interval = max(0.005, float(interval_secs))
         due = time.monotonic() + interval
-        lease_ref = weakref.ref(lease)
         with self._cond:
             token = self._next_token
             self._next_token += 1
+
+            def _on_gc(_ref: Any, tok: int = token) -> None:
+                self.unregister(tok)
+
+            lease_ref = weakref.ref(lease, _on_gc)
             prev_earliest = self._heap[0][0] if self._heap else None
             self._active[token] = (interval, 1.0, lease_ref)
             heapq.heappush(self._heap, (due, token))
@@ -98,7 +102,7 @@ class _SharedLeaseScheduler:
         return token
 
     def unregister(self, token: int | None) -> None:
-        if token is None or os.getpid() != self._pid:
+        if token is None or os is None or os.getpid() != self._pid:
             return
         with self._lock:
             self._active.pop(token, None)
@@ -566,9 +570,12 @@ class WriterLease:
         # Fast path for recently-acquired/renewed leases: verify `.born`, `.hb` (ETag+version),
         # base ReaderLease (ETag+version + snapshot HEAD), and all newly written CA keys in one
         # parallel `head_many` batch + one `gc/` tombstone scan — avoiding 2 extra CAS writes/fsyncs.
-        can_use_fresh_batch = False
+        # Hold wl._state_lock (and rlease._state_lock in strict wl -> rlease order) across
+        # `head_many` so our own background heartbeat cannot rotate ETags in flight.
+        used_fresh_batch = False
         rlease = self._base_reader_lease
-        with self._state_lock:
+        with contextlib.ExitStack() as lock_stack:
+            lock_stack.enter_context(self._state_lock)
             if not self._acquired:
                 raise WriterLeaseExpiredError("WriterLease not acquired")
             elapsed = time.monotonic() - self._last_hb_ack_mono
@@ -580,60 +587,63 @@ class WriterLease:
             fresh_window = min(self.hb_interval_secs * 0.5, limit * 0.25)
             w_fresh = elapsed < fresh_window and (self._hb_etag is not None or self._hb_version is not None)
             if w_fresh and hasattr(st, "head_many"):
+                can_probe = False
                 if rlease is None:
-                    can_use_fresh_batch = True
-                    expected_hb_etag, expected_hb_ver = self._hb_etag, self._hb_version
+                    can_probe = True
                 else:
-                    with rlease._state_lock:
-                        if not rlease._acquired:
-                            raise WriterLeaseExpiredError("ReaderLease not acquired")
-                        r_fresh, r_elapsed, r_limit = rlease._is_fresh_locked()
-                        if r_elapsed > r_limit:
-                            raise WriterLeaseExpiredError(
-                                f"ReaderLease monotonic fence tripped ({r_elapsed:.1f}s > {r_limit:.1f}s)"
-                            )
-                        if r_fresh:
-                            can_use_fresh_batch = True
-                            expected_hb_etag, expected_hb_ver = self._hb_etag, self._hb_version
-                            expected_rl_etag, expected_rl_ver = rlease._etag, rlease._version
+                    lock_stack.enter_context(rlease._state_lock)
+                    if not rlease._acquired:
+                        raise WriterLeaseExpiredError("ReaderLease not acquired")
+                    r_fresh, r_elapsed, r_limit = rlease._is_fresh_locked()
+                    if r_elapsed > r_limit:
+                        raise WriterLeaseExpiredError(
+                            f"ReaderLease monotonic fence tripped ({r_elapsed:.1f}s > {r_limit:.1f}s)"
+                        )
+                    can_probe = r_fresh
 
-        if can_use_fresh_batch:
-            probe_paths = [self.born_path, self.hb_path]
-            if rlease is not None:
-                probe_paths.append(rlease.path)
-                probe_paths.append(f"snapshots/{rlease.snapshot_id}.ldm")
-            ca_offset = len(probe_paths)
-            probe_paths.extend(ca_keys)
-            metas = json.loads(st.head_many(probe_paths, 32))
-            if metas[0] is None:
-                with self._state_lock:
-                    self._acquired = False
-                    self._stop_evt.set()
-                raise WriterLeaseExpiredError(f"WriterLease birth marker {self.born_path!r} was evicted")
-            hb_meta = metas[1]
-            if hb_meta is None or hb_meta.get("e_tag") != expected_hb_etag or hb_meta.get("version") != expected_hb_ver:
-                with self._state_lock:
-                    self._acquired = False
-                    self._stop_evt.set()
-                raise WriterLeaseExpiredError(
-                    f"WriterLease heartbeat {self.hb_path!r} was evicted or modified concurrently"
-                )
-            if rlease is not None:
-                rl_meta, snap_meta = metas[2], metas[3]
-                if (
-                    rl_meta is None
-                    or rl_meta.get("e_tag") != expected_rl_etag
-                    or rl_meta.get("version") != expected_rl_ver
-                ):
-                    with rlease._state_lock:
-                        rlease._acquired = False
-                        rlease._stop_evt.set()
-                    raise WriterLeaseExpiredError(f"ReaderLease {rlease.path!r} was evicted or modified concurrently")
-                if snap_meta is None:
-                    raise WriterLeaseExpiredError(f"Snapshot {rlease.snapshot_id!r} was deleted")
-            for key, meta in zip(ca_keys, metas[ca_offset:]):
-                if meta is None:
-                    raise FileNotFoundError(f"Newly written key {key!r} disappeared before commit")
+                if can_probe:
+                    probe_paths = [self.born_path, self.hb_path]
+                    if rlease is not None:
+                        probe_paths.append(rlease.path)
+                        probe_paths.append(f"snapshots/{rlease.snapshot_id}.ldm")
+                    ca_offset = len(probe_paths)
+                    probe_paths.extend(ca_keys)
+                    metas = json.loads(st.head_many(probe_paths, 32))
+                    if metas[0] is None:
+                        self._acquired = False
+                        self._stop_evt.set()
+                        raise WriterLeaseExpiredError(f"WriterLease birth marker {self.born_path!r} was evicted")
+                    hb_meta = metas[1]
+                    if (
+                        hb_meta is None
+                        or hb_meta.get("e_tag") != self._hb_etag
+                        or hb_meta.get("version") != self._hb_version
+                    ):
+                        self._acquired = False
+                        self._stop_evt.set()
+                        raise WriterLeaseExpiredError(
+                            f"WriterLease heartbeat {self.hb_path!r} was evicted or modified concurrently"
+                        )
+                    if rlease is not None:
+                        rl_meta, snap_meta = metas[2], metas[3]
+                        if (
+                            rl_meta is None
+                            or rl_meta.get("e_tag") != rlease._etag
+                            or rl_meta.get("version") != rlease._version
+                        ):
+                            rlease._acquired = False
+                            rlease._stop_evt.set()
+                            raise WriterLeaseExpiredError(
+                                f"ReaderLease {rlease.path!r} was evicted or modified concurrently"
+                            )
+                        if snap_meta is None:
+                            raise WriterLeaseExpiredError(f"Snapshot {rlease.snapshot_id!r} was deleted")
+                    for key, meta in zip(ca_keys, metas[ca_offset:]):
+                        if meta is None:
+                            raise FileNotFoundError(f"Newly written key {key!r} disappeared before commit")
+                    used_fresh_batch = True
+
+        if used_fresh_batch:
             if rlease is not None or ca_keys:
                 tomb_snaps, tomb_keys = _list_active_tombstones(st)
                 if rlease is not None and rlease.snapshot_id in tomb_snaps:

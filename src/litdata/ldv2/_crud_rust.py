@@ -866,7 +866,6 @@ def _apply_overlay_update_to_root(
                 sp_bytes, sp_hash_hex = rs.ldv2_encode_sidecar_dir_page(json.dumps(new_slots), max_spans > 64)
                 sp_path = f"sidecar_pages/{layer_name}/{sp_hash_hex}.ldm"
                 pending_sc_puts.append((sp_path, sp_bytes, False))
-                new_ca_keys.append(sp_path)
                 target_layer_doc["sidecar_page_hashes"][p_idx] = _hex_to_uuid_list(sp_hash_hex)
             sidecar_cache[(target_lid, p_idx)] = new_slots
 
@@ -876,6 +875,7 @@ def _apply_overlay_update_to_root(
         else:
             for sp_path, sp_bytes, sp_no_cache in pending_sc_puts:
                 store.put(sp_path, sp_bytes, sp_no_cache)
+        new_ca_keys.extend(sp_path for sp_path, _, _ in pending_sc_puts)
 
     new_root["meta"]["total_sidecar_bytes"] = max(
         0, int(new_root["meta"].get("total_sidecar_bytes", 0)) + sidecar_bytes_delta
