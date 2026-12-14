@@ -437,3 +437,191 @@ def test_snapshot_stats_bool_default_and_exact_int64_and_isin_expressions(tmp_pa
     }
     assert decode_default_value_bytes(cmeta_bool, 2) == [None, None]
     assert TYPE_BF16 == 11
+
+
+def test_roaring_views_auto_refresh_across_upsert_append_update_compact_rename_and_stale_callable(
+    tmp_path: Path,
+) -> None:
+    """Declarative views auto-refresh on upsert/append/update/compact/rename; callable views flag stale."""
+    repo = DatasetRepo(str(tmp_path / "rl_archive"), allow_unsafe_local_fs=True)
+    repo.optimize(
+        None,
+        [{"id": "r0", "reward": 0.95, "tag": "math"}],
+        chunk_size=4,
+    )
+    b = repo.branch("main")
+    b.create_view("hq", where=col("reward") >= 0.9)
+    b.create_view("hq_math", where=col("tag") == "math", parent_view="hq")
+    b.create_view(
+        "custom_hq",
+        where=lambda batch: np.asarray(batch["reward"], dtype=np.float64) >= 0.9,
+        input_columns=["reward"],
+    )
+
+    assert b.total_rows == 1
+    assert b.view_rows("hq") == 1
+    assert b.view_rows("hq_math") == 1
+    assert b.view_info("hq")["stale"] is False
+    assert b.view_info("hq")["refreshable"] is True
+    assert b.view_info("custom_hq")["refreshable"] is False
+
+    # 1. tx.upsert updates existing row0 (drops below threshold -> 0.2) AND inserts row1 (reward=1.0).
+    with b.transaction(message="upsert rollouts") as tx:
+        tx.upsert(
+            [
+                {"id": "r0", "reward": 0.2, "tag": "math"},
+                {"id": "r1", "reward": 1.0, "tag": "math"},
+                {"id": "r2", "reward": 0.98, "tag": "code"},
+            ],
+            on="id",
+        )
+
+    assert b.total_rows == 3
+    assert b.view_rows("hq") == 2
+    assert {r["id"] for r in b.view("hq").to_list()} == {"r1", "r2"}
+    assert b.view_rows("hq_math") == 1
+    assert [r["id"] for r in b.view("hq_math").to_list()] == ["r1"]
+    assert b.view_info("hq")["stale"] is False
+    # Custom callable view is flagged stale rather than silently hiding new rows.
+    assert b.view_info("custom_hq")["stale"] is True
+
+    # 2. branch.append auto-refreshes declarative views on newly appended pages.
+    b.append([{"id": "r3", "reward": 0.99, "tag": "math"}, {"id": "r4", "reward": 0.1, "tag": "math"}])
+    assert b.total_rows == 5
+    assert b.view_rows("hq") == 3
+    assert {r["id"] for r in b.view("hq").to_list()} == {"r1", "r2", "r3"}
+    assert b.view_rows("hq_math") == 2
+    assert {r["id"] for r in b.view("hq_math").to_list()} == {"r1", "r3"}
+
+    # 3. compact(fold_sidecars=True) preserves exact view rows and view handles.
+    s_comp = b.compact(fold_sidecars=True)
+    assert s_comp.total_rows == 5
+    assert s_comp.view_rows("hq") == 3
+    assert s_comp.view("hq").total_rows == 3
+    assert len(s_comp.view("hq")) == 3
+    assert {r["id"] for r in s_comp.view("hq").to_list()} == {"r1", "r2", "r3"}
+
+    # 4. rename_columns rewrites stored predicate so subsequent updates still auto-refresh!
+    b.rename_columns({"reward": "score"})
+    b.update({"score": 0.97}, where=col("id") == "r4")
+    assert b.view_rows("hq") == 4
+    assert {r["id"] for r in b.view("hq").to_list()} == {"r1", "r2", "r3", "r4"}
+
+    # 5. Python CoW strategy="rewrite" update also auto-refreshes declarative views.
+    b.update({"score": 0.05}, where=col("id") == "r2", strategy="rewrite")
+    assert b.view_rows("hq") == 3
+    assert {r["id"] for r in b.view("hq").to_list()} == {"r1", "r3", "r4"}
+
+    # 6. Explicit branch.refresh_views() works for all or named declarative views and rejects callable views by name.
+    s_ref = b.refresh_views("hq")
+    assert s_ref.view_rows("hq") == 3
+    assert s_ref.view_info("hq")["stale"] is False
+    with pytest.raises(ValueError, match="custom Python callable"):
+        b.refresh_views("custom_hq")
+
+    # 7. Concurrent branch appends both auto-refreshing the same declarative view merge cleanly.
+    b_feat = repo.create_branch("feat", source="main")
+    b.append([{"id": "r5", "score": 0.96, "tag": "math"}])
+    b_feat.append([{"id": "r6", "score": 0.95, "tag": "math"}, {"id": "r7", "score": 0.1, "tag": "code"}])
+    b.merge("feat")
+    assert b.view_rows("hq") == 5
+    assert {r["id"] for r in b.view("hq").to_list()} == {"r1", "r3", "r4", "r5", "r6"}
+
+    # 8. Dropping a referenced column marks dependent view stale.
+    b.drop_columns(["tag"])
+    assert b.view_info("hq_math")["stale"] is True
+    assert b.view_info("hq")["stale"] is False
+    assert repo.verify("main", deep=True).ok
+
+
+def test_crud_sidecar_overlay_fallback_append_index_aliasing_and_typed_patches(tmp_path: Path) -> None:
+    """Verify multi-column sidecar overlay append, negative-index aliasing, complex/FP8/4-bit/BF16 patches."""
+    from litdata.ldv2.types import TYPE_FP8_E4M3FN
+
+    # 1. Per-column sidecar overlay (fallback_layer_id > 0) + append must not corrupt sibling columns.
+    repo = DatasetRepo(str(tmp_path / "overlay_fb"), allow_unsafe_local_fs=True)
+    repo.optimize(None, [{"id": i, "x": i} for i in range(4)], chunk_size=4)
+    b = repo.branch("main")
+    b.add_columns(
+        {"a": np.array([10, 20, 30, 40], dtype=np.int64), "b": np.array([100, 200, 300, 400], dtype=np.int64)},
+        layer="ab",
+    )
+    # Sparse update on `a` creates per-column overlay layer pointing fallback_layer_id -> layer("ab").
+    b.update({0: {"a": 999}})
+    # Now upsert appends a new chunk providing `b` ONLY (omitting `a`)!
+    b.upsert([{"id": 4, "x": 4, "b": 500}, {"id": 5, "x": 5, "b": 600}], on="id")
+    rows = b.snapshot().to_list()
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[0]["a"] == 999
+    assert by_id[0]["b"] == 100
+    assert by_id[1]["a"] == 20
+    assert by_id[1]["b"] == 200
+    assert by_id[4]["a"] is None
+    assert by_id[4]["b"] == 500
+    assert by_id[5]["a"] is None
+    assert by_id[5]["b"] == 600
+
+    # compact(fold_sidecars=False) keeps sidecar layers without stale fallback pointers.
+    s_keep = b.compact(fold_sidecars=False)
+    rows_keep = {r["id"]: r for r in s_keep.to_list()}
+    assert rows_keep[0]["a"] == 999
+    assert rows_keep[4]["b"] == 500
+    assert repo.verify("main", deep=True).ok
+
+    # 2. Positive & negative index aliasing in branch.update() (last-write-wins & empty patch pop).
+    repo_idx = DatasetRepo(str(tmp_path / "idx_alias"), allow_unsafe_local_fs=True)
+    repo_idx.optimize(None, [{"id": i, "v": i} for i in range(4)], chunk_size=2)
+    b_idx = repo_idx.branch("main")
+    b_idx.update({0: {"v": 100}, -4: {"v": 200}})
+    assert b_idx.snapshot().take([0], columns=["v"])["v"] == [200]
+    b_idx.update({1: {"v": 111}, -3: {}})
+    assert b_idx.snapshot().take([1], columns=["v"])["v"] == [1]
+    with pytest.raises(TypeError, match="callable"):
+        b_idx.update(123, indices=[0])  # type: ignore[arg-type]
+
+    # 3. Complex64/complex128 nullable scalar & list packing + CoW patching + BF16->F32 upcast + 4-bit + FP8.
+    repo_t = DatasetRepo(str(tmp_path / "typed_patches"), allow_unsafe_local_fs=True)
+    q0 = RawTypedTensor(TYPE_INT4, (4,), bytes([0x12, 0x34]))
+    q1 = RawTypedTensor(TYPE_INT4, (4,), bytes([0x56, 0x78]))
+    q_patch = RawTypedTensor(TYPE_INT4, (4,), bytes([0x9A, 0xBC]))
+    bf16_one = RawTypedTensor(TYPE_BF16, (2,), np.array([0x3F80, 0x4000], dtype=np.uint16).tobytes())
+    fp8_vals = RawTypedTensor(TYPE_FP8_E4M3FN, (2,), bytes([0x38, 0x40]))
+    repo_t.optimize(
+        None,
+        [
+            {
+                "id": 0,
+                "z": complex(1.0, 2.0),
+                "f32": np.array([1.25, 2.5], dtype=np.float32),
+                "q4": q0,
+                "fp8": fp8_vals,
+                "meta": ("a", 1),
+            },
+            {
+                "id": 1,
+                "z": None,
+                "f32": np.array([3.75, 4.125], dtype=np.float32),
+                "q4": q1,
+                "fp8": fp8_vals,
+                "meta": ("b", 2),
+            },
+        ],
+        chunk_size=2,
+    )
+    b_t = repo_t.branch("main")
+    b_t.update(
+        {0: {"z": complex(5.0, -3.0), "f32": bf16_one, "q4": q_patch}},
+        strategy="rewrite",
+    )
+    snap_t = b_t.snapshot()
+    r0 = snap_t.take([0], orient="rows")[0]
+    r1 = snap_t.take([1], orient="rows")[0]
+    assert r0["z"] == complex(5.0, -3.0)
+    assert r1["z"] is None
+    # Narrow BF16 patch upcast to float32 without downcasting untouched row 1!
+    assert np.asarray(r0["f32"]).dtype == np.float32
+    assert np.allclose(r0["f32"], [1.0, 2.0])
+    assert np.allclose(r1["f32"], [3.75, 4.125])
+    assert np.asarray(r0["q4"], dtype=np.uint8).tobytes() == bytes([0x9A, 0xBC])
+    assert np.asarray(r1["q4"], dtype=np.uint8).tobytes() == bytes([0x56, 0x78])
+    assert repo_t.verify("main", deep=True).ok

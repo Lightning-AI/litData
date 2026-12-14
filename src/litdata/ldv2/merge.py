@@ -93,6 +93,7 @@ def _compute_three_way_merge(
 
     n_lca = len(lca_pages)
     n_dst_added = 0 if same_non_append_pages else max(0, len(dst_pages) - n_lca)
+    n_src_added = 0 if same_non_append_pages else max(0, len(src_pages) - n_lca)
 
     def _align_src_page_hashes(hashes: list[list[int]]) -> list[list[int]]:
         if same_non_append_pages:
@@ -181,6 +182,10 @@ def _compute_three_way_merge(
             return False
         if (v_doc.get("predicate_desc") or "") != (lca_doc.get("predicate_desc") or ""):
             return False
+        if (v_doc.get("predicate_expr_json") or "") != (lca_doc.get("predicate_expr_json") or ""):
+            return False
+        if (v_doc.get("weights_expr_json") or "") != (lca_doc.get("weights_expr_json") or ""):
+            return False
         if (v_doc.get("parent_view") or "") != (lca_doc.get("parent_view") or ""):
             return False
         lwp = [float(x) for x in (lca_doc.get("view_page_weight_prefix") or [])]
@@ -229,6 +234,8 @@ def _compute_three_way_merge(
             meta_differs = (
                 int(sv.get("total_selected_rows", 0)) != int(orig_dst_doc.get("total_selected_rows", 0))
                 or (sv.get("predicate_desc") or "") != (orig_dst_doc.get("predicate_desc") or "")
+                or (sv.get("predicate_expr_json") or "") != (orig_dst_doc.get("predicate_expr_json") or "")
+                or (sv.get("weights_expr_json") or "") != (orig_dst_doc.get("weights_expr_json") or "")
                 or (sv.get("parent_view") or "") != (orig_dst_doc.get("parent_view") or "")
                 or list(sv.get("view_page_weight_prefix") or [])
                 != list(orig_dst_doc.get("view_page_weight_prefix") or [])
@@ -238,6 +245,9 @@ def _compute_three_way_merge(
                     dst_views[vname]["view_page_hashes"] = _align_src_page_hashes(src_vh)
                     dst_views[vname]["total_selected_rows"] = sv["total_selected_rows"]
                     dst_views[vname]["predicate_desc"] = sv.get("predicate_desc", "")
+                    dst_views[vname]["predicate_expr_json"] = sv.get("predicate_expr_json", "")
+                    dst_views[vname]["weights_expr_json"] = sv.get("weights_expr_json", "")
+                    dst_views[vname]["stale"] = bool(sv.get("stale", False))
                     dst_views[vname]["parent_view"] = sv.get("parent_view", "")
                     dst_views[vname]["view_page_row_prefix"] = _align_src_view_prefix(
                         sv.get("view_page_row_prefix"), is_float=False
@@ -245,6 +255,81 @@ def _compute_three_way_merge(
                     dst_views[vname]["view_page_weight_prefix"] = _align_src_view_prefix(
                         sv.get("view_page_weight_prefix"), is_float=True
                     )
+                elif (
+                    in_lca
+                    and not same_non_append_pages
+                    and (lca_views[vname].get("predicate_expr_json") or "")
+                    and (orig_dst_doc.get("predicate_expr_json") or "")
+                    == (lca_views[vname].get("predicate_expr_json") or "")
+                    and (sv.get("predicate_expr_json") or "") == (lca_views[vname].get("predicate_expr_json") or "")
+                    and (orig_dst_doc.get("weights_expr_json") or "")
+                    == (lca_views[vname].get("weights_expr_json") or "")
+                    and (sv.get("weights_expr_json") or "") == (lca_views[vname].get("weights_expr_json") or "")
+                    and (orig_dst_doc.get("parent_view") or "") == (lca_views[vname].get("parent_view") or "")
+                    and (sv.get("parent_view") or "") == (lca_views[vname].get("parent_view") or "")
+                    and orig_dst_vh[:n_lca] == lca_views[vname]["view_page_hashes"][:n_lca]
+                    and src_vh[:n_lca] == lca_views[vname]["view_page_hashes"][:n_lca]
+                ):
+                    # Both branches appended disjoint pages and auto-refreshed the identical declarative view:
+                    # concatenate shared LCA prefix + dst appended pages + src appended pages!
+                    lca_v = lca_views[vname]
+                    dst_tail = list(orig_dst_vh[n_lca : n_lca + n_dst_added])
+                    while len(dst_tail) < n_dst_added:
+                        dst_tail.append(_ZERO_HASH)
+                    src_tail = list(src_vh[n_lca : n_lca + n_src_added])
+                    while len(src_tail) < n_src_added:
+                        src_tail.append(_ZERO_HASH)
+                    dst_views[vname]["view_page_hashes"] = list(lca_v["view_page_hashes"][:n_lca]) + dst_tail + src_tail
+
+                    def _concat_prefix(
+                        lca_p: list[Any] | None,
+                        dst_p: list[Any] | None,
+                        src_p: list[Any] | None,
+                        *,
+                        is_float: bool,
+                    ) -> list[Any]:
+                        if not lca_p or not dst_p or not src_p:
+                            return []
+                        if len(lca_p) < n_lca + 1 or len(dst_p) < n_lca + 1 or len(src_p) < n_lca + 1:
+                            return []
+                        zero = 0.0 if is_float else 0
+                        d_lca = [lca_p[i + 1] - lca_p[i] for i in range(n_lca)]
+                        dst_end = min(len(dst_p) - 1, n_lca + n_dst_added)
+                        d_dst = [dst_p[i + 1] - dst_p[i] for i in range(n_lca, dst_end)]
+                        while len(d_dst) < n_dst_added:
+                            d_dst.append(zero)
+                        src_end = min(len(src_p) - 1, n_lca + n_src_added)
+                        d_src = [src_p[i + 1] - src_p[i] for i in range(n_lca, src_end)]
+                        while len(d_src) < n_src_added:
+                            d_src.append(zero)
+                        out: list[Any] = [zero]
+                        for delta in d_lca + d_dst + d_src:
+                            out.append(out[-1] + delta)
+                        return out
+
+                    cat_rp = _concat_prefix(
+                        lca_v.get("view_page_row_prefix"),
+                        orig_dst_doc.get("view_page_row_prefix"),
+                        sv.get("view_page_row_prefix"),
+                        is_float=False,
+                    )
+                    cat_wp = _concat_prefix(
+                        lca_v.get("view_page_weight_prefix"),
+                        orig_dst_doc.get("view_page_weight_prefix"),
+                        sv.get("view_page_weight_prefix"),
+                        is_float=True,
+                    )
+                    dst_views[vname]["view_page_row_prefix"] = cat_rp
+                    dst_views[vname]["view_page_weight_prefix"] = cat_wp
+                    if cat_rp:
+                        dst_views[vname]["total_selected_rows"] = int(cat_rp[-1])
+                    else:
+                        dst_views[vname]["total_selected_rows"] = (
+                            int(orig_dst_doc.get("total_selected_rows", 0))
+                            + int(sv.get("total_selected_rows", 0))
+                            - int(lca_v.get("total_selected_rows", 0))
+                        )
+                    dst_views[vname]["stale"] = bool(orig_dst_doc.get("stale", False)) or bool(sv.get("stale", False))
                 elif not in_lca or not _view_matches_lca(sv, lca_views[vname]):
                     raise MergeConflictError(f"Both branches modified selection view {vname!r}")
         elif in_src and not in_dst:

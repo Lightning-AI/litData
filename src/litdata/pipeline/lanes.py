@@ -70,13 +70,13 @@ def _maybe_stream_ldv2_handle(
     item_loader: Any | None,
     dataset_kwargs: Mapping[str, Any] | None,
 ) -> Any:
-    """Convert LDV2 ``Branch`` / ``Snapshot`` / ``Tag`` handles into an ``Ldv2StreamingDataset``."""
+    """Convert LDV2 ``Branch`` / ``Snapshot`` / ``Tag`` / ``DatasetView`` handles into an ``Ldv2StreamingDataset``."""
     try:
         from litdata.ldv2.branch import Branch
-        from litdata.ldv2.snapshot import Snapshot, Tag
+        from litdata.ldv2.snapshot import DatasetView, Snapshot, Tag
     except Exception:
         return source
-    if isinstance(source, (Branch, Snapshot, Tag)):
+    if isinstance(source, (Branch, Snapshot, Tag, DatasetView)):
         kwargs = dict(dataset_kwargs or {})
         if item_loader is not None:
             kwargs.setdefault("item_loader", item_loader)
@@ -547,10 +547,17 @@ class TailLaneMultiplexer:
     entirely when owning a single lane.
     """
 
-    def __init__(self, owned_lanes: Sequence[int], *, rr_pos: int = 0) -> None:
+    def __init__(
+        self,
+        owned_lanes: Sequence[int],
+        *,
+        rr_pos: int = 0,
+        should_advance: Callable[[Any], bool] | None = None,
+    ) -> None:
         self.owned_lanes: tuple[int, ...] = tuple(owned_lanes)
         self._n = len(self.owned_lanes)
         self._rr_pos: int = int(rr_pos) % self._n if self._n > 0 else 0
+        self._should_advance = should_advance
         self._buffers: dict[int, deque[Any]] = {lid: deque() for lid in self.owned_lanes}
         self._done: dict[int, bool] = dict.fromkeys(self.owned_lanes, False)
 
@@ -587,7 +594,10 @@ class TailLaneMultiplexer:
             buf = self._buffers[lid]
             if buf:
                 item = buf.popleft()
-                self._rr_pos = (idx + 1) % self._n
+                if self._should_advance is None or self._should_advance(item):
+                    self._rr_pos = (idx + 1) % self._n
+                else:
+                    self._rr_pos = idx
                 return True, lid, item
             if not self._done[lid]:
                 # Must wait for this lane before advancing so round-robin stays exact!

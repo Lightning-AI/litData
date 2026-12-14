@@ -103,6 +103,7 @@ class Snapshot:
         self._base_page_row_offsets_cache: dict[int, list[int]] = {}
         self._sidecar_page_cache: dict[tuple[str, int], list[dict[str, Any] | None]] = {}
         self._view_page_cache: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
+        self._view_page_native_cache: dict[tuple[str, int], Any] = {}
         self._deletion_page_cache: dict[int, dict[str, set[int]]] = {}
         self._deletion_native_cache: dict[int, Any] = {}
         self._local_reader_cache: OrderedDict[tuple[str, str, str], Any] = OrderedDict()
@@ -123,6 +124,7 @@ class Snapshot:
         state["_base_page_row_offsets_cache"] = {}
         state["_sidecar_page_cache"] = {}
         state["_view_page_cache"] = {}
+        state["_view_page_native_cache"] = {}
         state["_deletion_page_cache"] = {}
         state["_deletion_native_cache"] = {}
         state["_local_reader_cache"] = OrderedDict()
@@ -139,6 +141,8 @@ class Snapshot:
             self._sidecar_page_cache = {}
         if not hasattr(self, "_view_page_cache") or self._view_page_cache is None:
             self._view_page_cache = {}
+        if not hasattr(self, "_view_page_native_cache") or self._view_page_native_cache is None:
+            self._view_page_native_cache = {}
         if not hasattr(self, "_deletion_page_cache") or self._deletion_page_cache is None:
             self._deletion_page_cache = {}
         if not hasattr(self, "_deletion_native_cache") or self._deletion_native_cache is None:
@@ -287,8 +291,8 @@ class Snapshot:
                     continue
                 entries = self._load_base_page(p_idx)
                 base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in entries}
-                vc_map = self._load_view_page(v, p_idx, base_rows)
-                if any(vc.get("weights") is not None for vc in vc_map.values()):
+                v_page = self._load_view_page_native(v, p_idx, base_rows)
+                if v_page is not None and v_page.has_weights:
                     has_weights = True
                 break
         return {
@@ -297,11 +301,18 @@ class Snapshot:
             "has_weights": has_weights,
             "total_weight": float(w_prefix[-1]) if w_prefix else float(v["total_selected_rows"]),
             "description": str(v.get("predicate_desc") or v.get("description") or ""),
+            "stale": bool(v.get("stale", False)),
+            "refreshable": bool(v.get("predicate_expr_json")),
         }
 
     def view_rows(self, name: str) -> int:
         """O(1) row count for a named selection view."""
         return int(self._view_entry(name)["total_selected_rows"])
+
+    def view(self, name: str) -> SnapshotView:
+        """Return a lightweight handle bound to selection view ``name`` on this snapshot."""
+        self._view_entry(name)
+        return SnapshotView(self, name)
 
     def __len__(self) -> int:
         return self.total_rows
@@ -444,6 +455,42 @@ class Snapshot:
             self._sidecar_page_cache[cache_key] = slots
         return slots
 
+    @staticmethod
+    def _ldsv_page_to_dict(page: Any) -> dict[str, dict[str, Any]]:
+        by_uuid: dict[str, dict[str, Any]] = {}
+        for cu in page.chunk_uuids():
+            pair = page.chunk_view_rows_and_weights(cu)
+            if pair is None:
+                by_uuid[cu] = {"chunk_uuid_hex": cu, "rows": [], "weights": None}
+            else:
+                rbuf, wbuf = pair
+                rows_list = np.frombuffer(rbuf, dtype="<u4").tolist()
+                weights_list = np.frombuffer(wbuf, dtype="<f4").tolist() if wbuf is not None else None
+                by_uuid[cu] = {"chunk_uuid_hex": cu, "rows": rows_list, "weights": weights_list}
+        return by_uuid
+
+    def _load_view_page_native(self, view: dict[str, Any], page_idx: int, base_rows: dict[str, int]) -> Any | None:
+        cache_key = (str(view["view_name"]), page_idx)
+        with self._lock():
+            cached = self._view_page_native_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        h_hex = _uuid_list_to_hex(view["view_page_hashes"][page_idx])
+        if h_hex == _ZERO_HASH_HEX:
+            return None
+        raw = self._repo._get_immutable_blake3(
+            f"selections/{view['view_name']}/{h_hex}.lds",
+            f"vpage:{view['view_name']}:{h_hex}",
+            h_hex,
+        )
+        page = rs.Ldv2LdsvPage.decode(raw, base_rows)
+        with self._lock():
+            existing = self._view_page_native_cache.get(cache_key)
+            if existing is not None:
+                return existing
+            self._view_page_native_cache[cache_key] = page
+        return page
+
     def _load_view_page(
         self, view: dict[str, Any], page_idx: int, base_rows: dict[str, int]
     ) -> dict[str, dict[str, Any]]:
@@ -452,18 +499,12 @@ class Snapshot:
             cached = self._view_page_cache.get(cache_key)
         if cached is not None:
             return cached
-        h_hex = _uuid_list_to_hex(view["view_page_hashes"][page_idx])
-        if h_hex == _ZERO_HASH_HEX:
+        page = self._load_view_page_native(view, page_idx, base_rows)
+        if page is None:
             with self._lock():
                 self._view_page_cache.setdefault(cache_key, {})
                 return self._view_page_cache[cache_key]
-        raw = self._repo._get_immutable_blake3(
-            f"selections/{view['view_name']}/{h_hex}.lds",
-            f"vpage:{view['view_name']}:{h_hex}",
-            h_hex,
-        )
-        chunks = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
-        by_uuid: dict[str, dict[str, Any]] = {c["chunk_uuid_hex"]: c for c in chunks}
+        by_uuid = self._ldsv_page_to_dict(page)
         with self._lock():
             existing = self._view_page_cache.get(cache_key)
             if existing is not None:
@@ -636,16 +677,17 @@ class Snapshot:
         if len(missing) <= 1:
             return
         fetched = store.get_many([rel for _, _, rel in missing], concurrency=concurrency)
-        decoded: list[tuple[tuple[str, int], dict[str, dict[str, Any]]]] = []
+        decoded: list[tuple[tuple[str, int], Any, dict[str, dict[str, Any]]]] = []
         for (p_idx, h_hex, rel), raw in zip(missing, fetched):
             raw_b = bytes(raw)
             actual = rs.ldv2_blake3_256_hex(raw_b)
             if actual != h_hex:
                 raise VerificationError(f"BLAKE3-256 mismatch for {rel} (got {actual})")
-            chunks = json.loads(rs.ldv2_decode_ldsv_page(raw_b, base_rows_by_page[p_idx]))
-            decoded.append(((vname, p_idx), {c["chunk_uuid_hex"]: c for c in chunks}))
+            page = rs.Ldv2LdsvPage.decode(raw_b, base_rows_by_page[p_idx])
+            decoded.append(((vname, p_idx), page, self._ldsv_page_to_dict(page)))
         with self._lock():
-            for cache_key, by_uuid in decoded:
+            for cache_key, page, by_uuid in decoded:
+                self._view_page_native_cache.setdefault(cache_key, page)
                 self._view_page_cache.setdefault(cache_key, by_uuid)
 
     def _open_chunk_reader(
@@ -2946,6 +2988,9 @@ class Tag:
     def view_rows(self, name: str) -> int:
         return self.snapshot().view_rows(name)
 
+    def view(self, name: str) -> SnapshotView:
+        return self.snapshot().view(name)
+
     def __len__(self) -> int:
         return self.total_rows
 
@@ -3128,3 +3173,201 @@ class Tag:
 
     def __repr__(self) -> str:
         return f"Tag(name={self.name!r}, snapshot_id={self.snapshot_id!r})"
+
+
+class DatasetView:
+    """Base handle for a named LDV2 selection view usable directly in ``Pipeline.from_dataset`` / ``from_mixture``."""
+
+    name: str
+
+    def snapshot(self) -> Snapshot:
+        raise NotImplementedError
+
+    @property
+    def schema(self) -> Schema:
+        return self.snapshot().schema
+
+    @property
+    def columns(self) -> list[str]:
+        return self.snapshot().columns
+
+    @property
+    def total_rows(self) -> int:
+        return self.snapshot().view_rows(self.name)
+
+    def info(self) -> dict[str, Any]:
+        return self.snapshot().view_info(self.name)
+
+    def __len__(self) -> int:
+        return self.total_rows
+
+    def take(
+        self,
+        indices: int | slice | Iterable[int],
+        *,
+        columns: list[str] | None = None,
+        orient: str = "columns",
+    ) -> Any:
+        return self.snapshot().take(indices, columns=columns, view=self.name, orient=orient)
+
+    def head(
+        self,
+        n: int = 5,
+        *,
+        columns: list[str] | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        orient: str = "columns",
+    ) -> Any:
+        return self.snapshot().head(n, columns=columns, view=self.name, where=where, orient=orient)
+
+    def count(
+        self,
+        *,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+    ) -> int:
+        return self.snapshot().count(view=self.name, where=where)
+
+    def iter_batches(
+        self,
+        *,
+        columns: list[str] | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        batch_size: int | None = None,
+        prefetch: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        return self.snapshot().iter_batches(
+            columns=columns, view=self.name, where=where, batch_size=batch_size, prefetch=prefetch
+        )
+
+    def iter_rows(
+        self,
+        *,
+        columns: list[str] | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        prefetch: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        return self.snapshot().iter_rows(columns=columns, view=self.name, where=where, prefetch=prefetch)
+
+    def to_list(
+        self,
+        *,
+        columns: list[str] | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.snapshot().to_list(columns=columns, view=self.name, where=where, limit=limit)
+
+    def to_arrow(
+        self,
+        *,
+        columns: list[str] | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        prefetch: int | None = None,
+    ) -> Any:
+        return self.snapshot().to_arrow(columns=columns, view=self.name, where=where, prefetch=prefetch)
+
+    def to_pandas(
+        self,
+        *,
+        columns: list[str] | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        prefetch: int | None = None,
+    ) -> Any:
+        return self.snapshot().to_pandas(columns=columns, view=self.name, where=where, prefetch=prefetch)
+
+    def to_polars(
+        self,
+        *,
+        columns: list[str] | None = None,
+        where: ColumnExpr | Callable[[dict[str, Any]], Any] | None = None,
+        prefetch: int | None = None,
+    ) -> Any:
+        return self.snapshot().to_polars(columns=columns, view=self.name, where=where, prefetch=prefetch)
+
+    def stream(
+        self,
+        *,
+        columns: list[str] | None = None,
+        shuffle: bool = False,
+        seed: int = 42,
+        leases: str | bool = "auto",
+        transform: Any = None,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+        subsample: float = 1.0,
+        allow_pickle: bool = False,
+        image_size: int | tuple[int, int] | None = None,
+        image_mode: Literal["rrc", "center", "full"] | None = None,
+        image_layout: Literal["HWC", "CHW"] | None = None,
+    ) -> Ldv2StreamingDataset:
+        return self.snapshot().stream(
+            columns=columns,
+            view=self.name,
+            shuffle=shuffle,
+            seed=seed,
+            leases=leases,
+            transform=transform,
+            serializers=serializers,
+            item_loader=item_loader,
+            subsample=subsample,
+            allow_pickle=allow_pickle,
+            image_size=image_size,
+            image_mode=image_mode,
+            image_layout=image_layout,
+        )
+
+    def dataloader(
+        self,
+        *,
+        batch_size: int = 32,
+        num_workers: int = 0,
+        shuffle: bool = False,
+        columns: list[str] | None = None,
+        seed: int = 42,
+        leases: str | bool = "auto",
+        drop_last: bool = False,
+        collate_fn: Any = None,
+        transform: Any = None,
+        serializers: dict[str, Any] | None = None,
+        item_loader: Any = None,
+        subsample: float = 1.0,
+        allow_pickle: bool = False,
+        image_size: int | tuple[int, int] | None = None,
+        image_mode: Literal["rrc", "center", "full"] | None = None,
+        image_layout: Literal["HWC", "CHW"] | None = None,
+        **dataloader_kwargs: Any,
+    ) -> Any:
+        return self.snapshot().dataloader(
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=shuffle,
+            columns=columns,
+            view=self.name,
+            seed=seed,
+            leases=leases,
+            drop_last=drop_last,
+            collate_fn=collate_fn,
+            transform=transform,
+            serializers=serializers,
+            item_loader=item_loader,
+            subsample=subsample,
+            allow_pickle=allow_pickle,
+            image_size=image_size,
+            image_mode=image_mode,
+            image_layout=image_layout,
+            **dataloader_kwargs,
+        )
+
+
+class SnapshotView(DatasetView):
+    """Lightweight immutable handle bound to one selection view on a pinned :class:`Snapshot`."""
+
+    def __init__(self, snapshot: Snapshot, name: str) -> None:
+        self._snapshot = snapshot
+        self.name = str(name)
+
+    def snapshot(self) -> Snapshot:
+        return self._snapshot
+
+    def __repr__(self) -> str:
+        return f"SnapshotView(name={self.name!r}, snapshot_id={self._snapshot.id!r})"

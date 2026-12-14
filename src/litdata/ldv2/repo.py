@@ -38,7 +38,7 @@ from litdata.ldv2._helpers import (
     rs,
 )
 from litdata.ldv2._ingest import normalize_ingest_source, parse_byte_size, parse_compression
-from litdata.ldv2.branch import Branch, Transaction
+from litdata.ldv2.branch import Branch, BranchView, Transaction
 from litdata.ldv2.exceptions import (
     AmbiguousMergeBaseError,
     AmbiguousRefError,
@@ -59,7 +59,7 @@ from litdata.ldv2.exceptions import (
 from litdata.ldv2.gc import GcReport, run_gc
 from litdata.ldv2.leases import ReaderLease, WriterLease
 from litdata.ldv2.merge import _compute_three_way_merge
-from litdata.ldv2.snapshot import Snapshot, Tag
+from litdata.ldv2.snapshot import DatasetView, Snapshot, SnapshotView, Tag
 from litdata.ldv2.stream import (
     Ldv2FastWorkerIter,
     Ldv2SharedPlan,
@@ -2389,6 +2389,10 @@ class DatasetRepo:
     def view_rows(self, name: str) -> int:
         return self.snapshot().view_rows(name)
 
+    def view(self, name: str, *, branch: str | None = None) -> BranchView:
+        """Return a lightweight handle bound to selection view ``name`` on the active (or specified) branch."""
+        return self.branch(branch or self._active_branch_name).view(name)
+
     def __len__(self) -> int:
         return self.total_rows
 
@@ -2827,6 +2831,25 @@ class DatasetRepo:
             key_id=key_id,
         )
 
+    def refresh_views(
+        self,
+        views: str | Sequence[str] | None = None,
+        *,
+        max_workers: int | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        return self.branch(self._active_branch_name).refresh_views(
+            views=views,
+            max_workers=max_workers,
+            message=message,
+            author=author,
+            metadata=metadata,
+            key_id=key_id,
+        )
+
     def compact(
         self,
         *,
@@ -3008,13 +3031,16 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "Branch",
+    "BranchView",
     "DatasetRepo",
+    "DatasetView",
     "DiffReport",
     "GcReport",
     "Ldv2FastWorkerIter",
     "Ldv2SharedPlan",
     "RefLike",
     "Snapshot",
+    "SnapshotView",
     "Tag",
     "Transaction",
     "VerifyReport",

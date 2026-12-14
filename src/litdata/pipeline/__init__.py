@@ -56,7 +56,7 @@ from litdata.pipeline.operators import (
 )
 from litdata.pipeline.packing import PackingHomogeneity, PackingStrategy, PackOp, SequencePacker
 from litdata.pipeline.pipeline import Pipeline, RunnerMode
-from litdata.pipeline.rl import GroupRepeatOp, MixReplayOp, ReplayBuffer
+from litdata.pipeline.rl import BatchGroupsOp, GroupRepeatOp, MixReplayOp, ReplayBuffer
 from litdata.pipeline.types import FlushSentinel, LaneEndSentinel, PipelineRecord
 from litdata.streaming.weight_scheduler import (
     CooldownWeightScheduler,
@@ -70,6 +70,7 @@ from litdata.streaming.weight_scheduler import (
 )
 
 __all__ = [
+    "BatchGroupsOp",
     "BatchOp",
     "ChunkAssignmentPolicy",
     "CooldownWeightScheduler",

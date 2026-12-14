@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import bisect
+import functools
 import json
 import uuid
 from collections.abc import Callable, Iterable, Mapping
@@ -40,10 +41,15 @@ from litdata.ldv2._helpers import (
 from litdata.ldv2.exceptions import SchemaEvolutionError
 from litdata.ldv2.leases import WriterLease
 from litdata.ldv2.pytree_codec import (
+    _merge_col_codecs,
     _pack_column_values,
+    _serialize_one_tagged,
     bind_pytree_spec_column_uuids,
+    resolve_column_codecs,
 )
 from litdata.ldv2.types import (
+    _FP8_RAW_BYTE_TYPES,
+    _SUB_BYTE_4BIT_TYPES,
     CODEC_BITPACK,
     CODEC_NONE,
     COL_RES_FLAG_FALLBACK_TO_BASE,
@@ -57,6 +63,8 @@ from litdata.ldv2.types import (
     LDSV_WEIGHTS_UNIFORM_F32,
     SAFE_WIDENINGS,
     TYPE_BOOL,
+    TYPE_COMPLEX64,
+    TYPE_COMPLEX128,
     TYPE_F16,
     TYPE_F32,
     TYPE_F64,
@@ -75,6 +83,8 @@ from litdata.ldv2.types import (
     TYPE_UTF8,
     TYPE_VAR_TENSOR,
     ColumnExpr,
+    _decode_fixed_array,
+    _fp8_lut,
     col,
     decode_default_value_bytes,
     default_value_to_zone_map,
@@ -100,6 +110,8 @@ _TYPE_ID_TO_NP_DTYPE: dict[int, np.dtype[Any]] = {
     TYPE_F16: np.dtype(np.float16),
     TYPE_F32: np.dtype(np.float32),
     TYPE_F64: np.dtype(np.float64),
+    TYPE_COMPLEX64: np.dtype(np.complex64),
+    TYPE_COMPLEX128: np.dtype(np.complex128),
 }
 
 
@@ -180,23 +192,23 @@ def _is_native_scalar_or_array(val: Any) -> bool:
     from litdata.ldv2.types import RawTypedTensor
 
     if val is None or isinstance(
-        val, (bool, int, float, str, bytes, bytearray, memoryview, np.ndarray, np.generic, RawTypedTensor)
+        val, (bool, int, float, complex, str, bytes, bytearray, memoryview, np.ndarray, np.generic, RawTypedTensor)
     ):
         return True
     if isinstance(val, list):
         return all(
             e is None
-            or isinstance(e, (bool, int, float, str, bytes, bytearray, memoryview, np.generic, RawTypedTensor))
+            or isinstance(e, (bool, int, float, complex, str, bytes, bytearray, memoryview, np.generic, RawTypedTensor))
             for e in val
         )
     return False
 
 
 def _is_plain_json_struct(val: Any) -> bool:
-    """Return True if `val` is a JSON-serializable dict or nested list of primitives."""
+    """Return True if `val` is a JSON-serializable dict or nested list/tuple of primitives."""
     if isinstance(val, dict):
         return all(isinstance(k, str) and _is_plain_json_leaf_or_struct(v) for k, v in val.items())
-    if isinstance(val, list):
+    if isinstance(val, (list, tuple)):
         return all(_is_plain_json_leaf_or_struct(v) for v in val)
     return False
 
@@ -204,7 +216,7 @@ def _is_plain_json_struct(val: Any) -> bool:
 def _is_plain_json_leaf_or_struct(val: Any) -> bool:
     if val is None or isinstance(val, (bool, int, float, str, np.generic)):
         return True
-    if isinstance(val, (dict, list)):
+    if isinstance(val, (dict, list, tuple)):
         return _is_plain_json_struct(val)
     return False
 
@@ -214,26 +226,115 @@ def _to_json_plain(val: Any) -> Any:
         return val.item()
     if isinstance(val, dict):
         return {k: _to_json_plain(v) for k, v in val.items()}
-    if isinstance(val, list):
+    if isinstance(val, (list, tuple)):
         return [_to_json_plain(v) for v in val]
     return val
 
 
-def _extract_existing_pytree_codec_names(existing_pytree: str) -> set[str]:
+def _extract_existing_pytree_codecs(
+    existing_pytree: str, columns: list[dict[str, Any]] | None = None
+) -> dict[str, dict[str, Any]]:
     if not existing_pytree or existing_pytree == "{}":
-        return set()
+        return {}
     try:
         doc = json.loads(existing_pytree)
     except (ValueError, TypeError):
-        return set()
+        return {}
     if not isinstance(doc, dict):
-        return set()
-    names: set[str] = set()
-    for key in ("col_codecs", "codecs"):
-        cdict = doc.get(key)
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    legacy = doc.get("codecs")
+    if isinstance(legacy, dict):
+        for k, v in legacy.items():
+            if isinstance(v, dict):
+                out[str(k)] = v
+    if columns is not None:
+        active_names: list[str] = []
+        uuid_by_name: dict[str, str] = {}
+        for c in columns:
+            if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED) != 0:
+                continue
+            cname = str(c["name"])
+            active_names.append(cname)
+            cu = c.get("column_uuid")
+            if cu:
+                uuid_by_name[cname] = bytes(cu).hex()
+        out.update(resolve_column_codecs(doc, active_names, uuid_by_name or None))
+    else:
+        cdict = doc.get("col_codecs")
         if isinstance(cdict, dict):
-            names.update(str(k) for k in cdict)
-    return names
+            for k, v in cdict.items():
+                if isinstance(v, dict):
+                    out[str(k)] = v
+    return out
+
+
+def _extract_existing_pytree_codec_names(existing_pytree: str, columns: list[dict[str, Any]] | None = None) -> set[str]:
+    return set(_extract_existing_pytree_codecs(existing_pytree, columns).keys())
+
+
+@functools.lru_cache(maxsize=8)
+def _fp8_inverse_tables(
+    type_id: int,
+) -> tuple[dict[int, int], np.ndarray, np.ndarray, int, int | None, int | None]:
+    """Build exact u32->byte inverse map + sorted finite LUT entries for FP8 float32 re-encoding."""
+    lut = _fp8_lut(type_id)
+    lut_u32 = lut.view(np.uint32)
+    exact_u32_to_byte: dict[int, int] = {}
+    finite_vals: list[float] = []
+    finite_bytes: list[int] = []
+    nan_byte = 0x7F
+    pos_inf_byte: int | None = None
+    neg_inf_byte: int | None = None
+    for b in range(256):
+        fv = float(lut[b])
+        if np.isnan(fv):
+            nan_byte = b
+        elif np.isposinf(fv):
+            if pos_inf_byte is None:
+                pos_inf_byte = b
+        elif np.isneginf(fv):
+            if neg_inf_byte is None:
+                neg_inf_byte = b
+        else:
+            u = int(lut_u32[b])
+            if u not in exact_u32_to_byte:
+                exact_u32_to_byte[u] = b
+            finite_vals.append(fv)
+            finite_bytes.append(b)
+    return (
+        exact_u32_to_byte,
+        np.asarray(finite_vals, dtype=np.float32),
+        np.asarray(finite_bytes, dtype=np.uint8),
+        nan_byte,
+        pos_inf_byte,
+        neg_inf_byte,
+    )
+
+
+def _f32_to_fp8_bytes(type_id: int, arr: np.ndarray) -> bytes:
+    """Encode float32 array to FP8 raw bytes (exact bit-for-bit inverse for decoded values, nearest finite else)."""
+    f32 = np.ascontiguousarray(arr, dtype="<f4").ravel()
+    u32 = f32.view("<u4")
+    exact_map, finite_vals, finite_bytes, nan_byte, pos_inf_byte, neg_inf_byte = _fp8_inverse_tables(type_id)
+    out = bytearray(len(f32))
+    for i in range(len(f32)):
+        u = int(u32[i])
+        b = exact_map.get(u)
+        if b is not None:
+            out[i] = b
+            continue
+        fv = float(f32[i])
+        if np.isnan(fv):
+            out[i] = nan_byte
+        elif np.isposinf(fv):
+            out[i] = pos_inf_byte if pos_inf_byte is not None else int(finite_bytes[int(np.argmax(finite_vals))])
+        elif np.isneginf(fv):
+            out[i] = neg_inf_byte if neg_inf_byte is not None else int(finite_bytes[int(np.argmin(finite_vals))])
+        else:
+            idx = int(np.argmin(np.abs(finite_vals - np.float32(fv))))
+            out[i] = int(finite_bytes[idx])
+    return bytes(out)
 
 
 def _f32_to_bf16_rne_bytes(arr: np.ndarray) -> bytes:
@@ -309,20 +410,72 @@ def _preserve_existing_col_dtypes(
                 batch[cname] = [
                     RawTypedTensor(elem_dtype_id=tid, shape=(), raw_bytes=raw_u8[i : i + 1]) for i in range(len(vals))
                 ]
+            elif isinstance(vals, np.ndarray) and vals.ndim == 1 and vals.dtype.kind == "f":
+                raw_fp8 = _f32_to_fp8_bytes(tid, vals)
+                batch[cname] = [
+                    RawTypedTensor(elem_dtype_id=tid, shape=(), raw_bytes=raw_fp8[i : i + 1]) for i in range(len(vals))
+                ]
             elif isinstance(vals, list):
                 non_null = [v for v in vals if v is not None]
                 if non_null and all(
-                    isinstance(v, RawTypedTensor)
-                    or (isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)) and 0 <= int(v) <= 255)
+                    isinstance(v, (RawTypedTensor, int, float, np.integer, np.floating))
+                    and not isinstance(v, (bool, np.bool_))
                     for v in non_null
                 ):
+                    has_float = any(isinstance(v, (float, np.floating)) for v in non_null)
+                    all_u8_int = not has_float and all(
+                        isinstance(v, RawTypedTensor) or (0 <= int(v) <= 255) for v in non_null
+                    )
                     out_fp8: list[Any] = []
                     for v in vals:
                         if v is None or isinstance(v, RawTypedTensor):
                             out_fp8.append(v)
-                        else:
+                        elif all_u8_int:
                             out_fp8.append(RawTypedTensor(elem_dtype_id=tid, shape=(), raw_bytes=bytes([int(v)])))
+                        else:
+                            rb = _f32_to_fp8_bytes(tid, np.array([float(v)], dtype="<f4"))
+                            out_fp8.append(RawTypedTensor(elem_dtype_id=tid, shape=(), raw_bytes=rb))
                     batch[cname] = out_fp8
+            continue
+        if tid == TYPE_FIXED_TENSOR and edid in _SUB_BYTE_4BIT_TYPES:
+            logical_shape = tuple(int(d) for d in (cmeta.get("shape") or []))
+            row_bytes = (int(np.prod(logical_shape)) + 1) // 2 if logical_shape else 1
+            if (
+                isinstance(vals, np.ndarray)
+                and vals.ndim == 2
+                and vals.dtype == np.uint8
+                and vals.shape[1] == row_bytes
+            ):
+                raw_all = np.ascontiguousarray(vals, dtype=np.uint8).tobytes()
+                batch[cname] = [
+                    RawTypedTensor(
+                        elem_dtype_id=edid,
+                        shape=logical_shape,
+                        raw_bytes=raw_all[i * row_bytes : (i + 1) * row_bytes],
+                    )
+                    for i in range(vals.shape[0])
+                ]
+            elif isinstance(vals, list):
+                non_null = [v for v in vals if v is not None]
+                if non_null and all(isinstance(v, (RawTypedTensor, np.ndarray)) for v in non_null):
+                    out_sb: list[Any] = []
+                    ok = True
+                    for v in vals:
+                        if v is None or isinstance(v, RawTypedTensor):
+                            out_sb.append(v)
+                        elif v.dtype == np.uint8 and v.nbytes == row_bytes:
+                            out_sb.append(
+                                RawTypedTensor(
+                                    elem_dtype_id=edid,
+                                    shape=logical_shape,
+                                    raw_bytes=np.ascontiguousarray(v, dtype=np.uint8).tobytes(),
+                                )
+                            )
+                        else:
+                            ok = False
+                            break
+                    if ok:
+                        batch[cname] = out_sb
             continue
         if tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) and (edid == TYPE_BF16 or edid in fp8_raw_types):
             if isinstance(vals, np.ndarray) and vals.ndim >= 2:
@@ -380,7 +533,18 @@ def _preserve_existing_col_dtypes(
                     if ok:
                         batch[cname] = out_t
             continue
-        if tid not in (TYPE_I8, TYPE_I16, TYPE_I32, TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_F16, TYPE_F32):
+        if tid not in (
+            TYPE_I8,
+            TYPE_I16,
+            TYPE_I32,
+            TYPE_U8,
+            TYPE_U16,
+            TYPE_U32,
+            TYPE_U64,
+            TYPE_F16,
+            TYPE_F32,
+            TYPE_COMPLEX64,
+        ):
             continue
         if isinstance(vals, np.ndarray):
             continue
@@ -392,7 +556,26 @@ def _preserve_existing_col_dtypes(
         np_dt = _TYPE_ID_TO_NP_DTYPE.get(tid)
         if np_dt is None:
             continue
-        if tid in (TYPE_F16, TYPE_F32):
+        if tid == TYPE_COMPLEX64:
+            if all(
+                isinstance(v, (int, float, complex, np.integer, np.floating, np.complexfloating))
+                and not isinstance(v, (bool, np.bool_))
+                for v in non_null
+            ):
+                fmax = float(np.finfo(np.float32).max)
+                fits = True
+                for v in non_null:
+                    try:
+                        cv = complex(v)
+                    except OverflowError:
+                        fits = False
+                        break
+                    if (np.isfinite(cv.real) and abs(cv.real) > fmax) or (np.isfinite(cv.imag) and abs(cv.imag) > fmax):
+                        fits = False
+                        break
+                if fits:
+                    batch[cname] = [None if v is None else np.complex64(v) for v in vals]
+        elif tid in (TYPE_F16, TYPE_F32):
             if all(
                 isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, (bool, np.bool_))
                 for v in non_null
@@ -443,20 +626,38 @@ def _normalize_single_value_for_v2(
     pytree_codecs_out: dict[str, dict[str, Any]],
     col_meta: dict[str, Any] | None = None,
     existing_pytree_codecs: set[str] | None = None,
+    existing_pytree_codec_map: dict[str, dict[str, Any]] | None = None,
 ) -> Any:
     """Convert a single non-native value (e.g. `torch.Tensor`, `ld.Image`, `PIL.Image`) to LDV2 storage."""
-    if (
-        isinstance(val, (dict, list))
-        and _is_plain_json_struct(val)
-        and col_meta is not None
+    existing_codec = existing_pytree_codec_map.get(col_name) if existing_pytree_codec_map else None
+    if existing_codec is not None and existing_codec.get("kind") == "tagged":
+        if val is None:
+            return None
+        ser_map = ser_map_cache[0]
+        if ser_map is None:
+            from litdata.streaming.serializers import _get_serializers
+
+            ser_map = _get_serializers(None)
+            ser_map_cache[0] = ser_map
+        pytree_codecs_out[col_name] = {"kind": "tagged"}
+        return _serialize_one_tagged(val, ser_map)
+
+    is_resolved_utf8 = (
+        col_meta is not None
         and int(col_meta.get("logical_type_id", 0)) == TYPE_UTF8
+        and (int(col_meta.get("flags", 0)) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) == 0
+    )
+    if (
+        isinstance(val, (dict, list, tuple))
+        and _is_plain_json_struct(val)
+        and is_resolved_utf8
         and (existing_pytree_codecs is None or col_name not in existing_pytree_codecs)
     ):
         return json.dumps(_to_json_plain(val))
     if _is_native_scalar_or_array(val):
         return val
     if (
-        isinstance(val, (dict, list))
+        isinstance(val, (dict, list, tuple))
         and _is_plain_json_struct(val)
         and col_meta is None
         and (existing_pytree_codecs is None or col_name not in existing_pytree_codecs)
@@ -482,21 +683,44 @@ def _normalize_column_for_v2(
     pytree_codecs_out: dict[str, dict[str, Any]],
     col_meta: dict[str, Any] | None = None,
     existing_pytree_codecs: set[str] | None = None,
+    existing_pytree_codec_map: dict[str, dict[str, Any]] | None = None,
 ) -> Any:
     """Convert non-native Python values (e.g. `torch.Tensor`, `ld.Image`, `PIL.Image`) into LDV2-native values."""
+    existing_codec = existing_pytree_codec_map.get(col_name) if existing_pytree_codec_map else None
+    if existing_codec is not None and existing_codec.get("kind") == "tagged":
+        val_list = (
+            values.tolist()
+            if isinstance(values, np.ndarray)
+            else (values if isinstance(values, list) else list(values))
+        )
+        if all(v is None for v in val_list):
+            return val_list
+        ser_map = ser_map_cache[0]
+        if ser_map is None:
+            from litdata.streaming.serializers import _get_serializers
+
+            ser_map = _get_serializers(None)
+            ser_map_cache[0] = ser_map
+        pytree_codecs_out[col_name] = {"kind": "tagged"}
+        return [None if v is None else _serialize_one_tagged(v, ser_map) for v in val_list]
+
     if isinstance(values, np.ndarray):
         return values
     if not isinstance(values, list):
         return values
-    if (
+    is_resolved_utf8 = (
         col_meta is not None
         and int(col_meta.get("logical_type_id", 0)) == TYPE_UTF8
+        and (int(col_meta.get("flags", 0)) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) == 0
+    )
+    if (
+        is_resolved_utf8
         and (existing_pytree_codecs is None or col_name not in existing_pytree_codecs)
         and all(
-            v is None or isinstance(v, str) or (isinstance(v, (dict, list)) and _is_plain_json_struct(v))
+            v is None or isinstance(v, str) or (isinstance(v, (dict, list, tuple)) and _is_plain_json_struct(v))
             for v in values
         )
-        and any(isinstance(v, (dict, list)) for v in values)
+        and any(isinstance(v, (dict, list, tuple)) for v in values)
     ):
         return [None if v is None else (v if isinstance(v, str) else json.dumps(_to_json_plain(v))) for v in values]
     if all(_is_native_scalar_or_array(v) for v in values):
@@ -505,10 +729,10 @@ def _normalize_column_for_v2(
         col_meta is None
         and (existing_pytree_codecs is None or col_name not in existing_pytree_codecs)
         and all(
-            v is None or isinstance(v, str) or (isinstance(v, (dict, list)) and _is_plain_json_struct(v))
+            v is None or isinstance(v, str) or (isinstance(v, (dict, list, tuple)) and _is_plain_json_struct(v))
             for v in values
         )
-        and any(isinstance(v, (dict, list)) for v in values)
+        and any(isinstance(v, (dict, list, tuple)) for v in values)
     ):
         return [None if v is None else (v if isinstance(v, str) else json.dumps(_to_json_plain(v))) for v in values]
     ser_map = ser_map_cache[0]
@@ -532,6 +756,7 @@ def _validate_and_widen_schema(
     root_cols_by_name = {
         c["name"]: c for c in new_root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
     }
+    widened_pytree_casts: list[tuple[str, str, str, int]] = []
     for sd in sdescs:
         cname = sd["name"]
         existing = existing_cols_by_name.get(cname)
@@ -576,6 +801,8 @@ def _validate_and_widen_schema(
 
         b_tid = int(root_col["logical_type_id"])
         i_tid = int(sd["logical_type_id"])
+        cu_raw = root_col.get("column_uuid")
+        cu_hex = bytes(cu_raw).hex() if cu_raw else ""
 
         if root_empty_list:
             if i_tid == TYPE_LIST and int(root_col.get("list_depth", 0)) == int(sd.get("list_depth", 0)):
@@ -611,6 +838,7 @@ def _validate_and_widen_schema(
             if i_ed in SAFE_WIDENINGS.get(b_ed, set()):
                 _reencode_default_for_widened_dtype(i_ed)
                 root_col["elem_dtype_id"] = i_ed
+                widened_pytree_casts.append((cname, cname, cu_hex, i_ed))
                 return
             raise SchemaEvolutionError(
                 f"Updated {label} column {cname!r} element dtype incompatible with schema "
@@ -650,6 +878,7 @@ def _validate_and_widen_schema(
                 # Widen schema column safely to accommodate the updated value's type.
                 _reencode_default_for_widened_dtype(i_tid)
                 root_col["logical_type_id"] = i_tid
+                widened_pytree_casts.append((cname, cname, cu_hex, i_tid))
             else:
                 raise SchemaEvolutionError(
                     f"Updated column {cname!r} is incompatible with schema (expected type_id={b_tid}, got {i_tid})"
@@ -657,6 +886,11 @@ def _validate_and_widen_schema(
 
         if int(sd.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE:
             root_col["flags"] = int(root_col["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+
+    if widened_pytree_casts:
+        from litdata.ldv2.branch import _apply_pytree_cast_updates
+
+        _apply_pytree_cast_updates(new_root, widened_pytree_casts, set(root_cols_by_name.keys()))
 
 
 def _write_chunk_to_store(
@@ -1027,6 +1261,8 @@ def _slice_column(col_vals: Any, keep_indices: list[int]) -> Any:
 
 
 def _extract_row_val(col_vals: Any, idx: int) -> Any:
+    if isinstance(col_vals, np.ndarray) and col_vals.ndim == 0:
+        return col_vals.item()
     v = col_vals[idx]
     if isinstance(v, np.generic):
         return v.item()
@@ -1037,52 +1273,90 @@ def _patch_column_values(
     col_vals: Any,
     nrows: int,
     row_patches: dict[int, Any],
+    *,
+    col_meta: dict[str, Any] | None = None,
 ) -> Any:
     """Apply `{local_idx: new_value}` patches to a column while preserving narrow NumPy & RawTypedTensor dtypes."""
     from litdata.ldv2.types import (
         TYPE_BF16,
-        TYPE_FP8_E4M3FN,
-        TYPE_FP8_E4M3FNUZ,
-        TYPE_FP8_E5M2,
-        TYPE_FP8_E5M2FNUZ,
-        TYPE_FP8_E8M0,
         RawTypedTensor,
+        _decode_fp8_array,
     )
 
-    fp8_raw_types = (
-        TYPE_FP8_E4M3FN,
-        TYPE_FP8_E5M2,
-        TYPE_FP8_E4M3FNUZ,
-        TYPE_FP8_E5M2FNUZ,
-        TYPE_FP8_E8M0,
-    )
+    col_tid = int(col_meta["logical_type_id"]) if col_meta is not None else 0
+    col_edid = int(col_meta.get("elem_dtype_id", 0)) if col_meta is not None else 0
+    col_is_tensor = col_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR)
+    col_effective_dtype = col_edid if col_is_tensor else col_tid
+
     raw_patch_sample = next((v for v in row_patches.values() if isinstance(v, RawTypedTensor)), None)
     if raw_patch_sample is not None:
-        # Preserve RawTypedTensor homogeneity (e.g. torch.bfloat16 / float8_*) during Python CoW rewrites!
-        target_edid = raw_patch_sample.elem_dtype_id
-        out_raw: list[Any] = []
-        for i in range(nrows):
-            if i in row_patches:
-                out_raw.append(row_patches[i])
-                continue
-            cell = col_vals[i]
-            if cell is None or isinstance(cell, RawTypedTensor):
-                out_raw.append(cell)
-            elif isinstance(cell, np.ndarray):
-                cell_shape = tuple(int(d) for d in cell.shape)
-                if target_edid == TYPE_BF16 and cell.dtype == np.float32:
-                    raw_b = _f32_to_bf16_rne_bytes(cell)
-                    out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=cell_shape, raw_bytes=raw_b))
-                elif target_edid in fp8_raw_types and cell.dtype == np.uint8:
-                    raw_b = np.ascontiguousarray(cell, dtype=np.uint8).tobytes()
-                    out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=cell_shape, raw_bytes=raw_b))
+        target_edid = int(raw_patch_sample.elem_dtype_id)
+        if col_meta is None or col_effective_dtype == target_edid:
+            # Column natively stores `target_edid`: preserve RawTypedTensor homogeneity during Python CoW!
+            logical_shape = tuple(int(d) for d in (col_meta.get("shape") or [])) if col_meta is not None else ()
+            sb_row_bytes = (int(np.prod(logical_shape)) + 1) // 2 if logical_shape else 1
+            out_raw: list[Any] = []
+            for i in range(nrows):
+                if i in row_patches:
+                    out_raw.append(row_patches[i])
+                    continue
+                cell = col_vals[i]
+                if cell is None or isinstance(cell, RawTypedTensor):
+                    out_raw.append(cell)
+                elif isinstance(cell, np.ndarray):
+                    cell_shape = tuple(int(d) for d in cell.shape)
+                    if target_edid == TYPE_BF16 and cell.dtype == np.float32:
+                        raw_b = _f32_to_bf16_rne_bytes(cell)
+                        out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=cell_shape, raw_bytes=raw_b))
+                    elif target_edid in _FP8_RAW_BYTE_TYPES and cell.dtype == np.uint8:
+                        raw_b = np.ascontiguousarray(cell, dtype=np.uint8).tobytes()
+                        out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=cell_shape, raw_bytes=raw_b))
+                    elif (
+                        target_edid in _SUB_BYTE_4BIT_TYPES
+                        and col_tid == TYPE_FIXED_TENSOR
+                        and cell.dtype == np.uint8
+                        and cell.nbytes == sb_row_bytes
+                    ):
+                        raw_b = np.ascontiguousarray(cell, dtype=np.uint8).tobytes()
+                        out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=logical_shape, raw_bytes=raw_b))
+                    else:
+                        out_raw.append(cell)
+                elif (
+                    target_edid == TYPE_BF16
+                    and isinstance(cell, (int, float, np.integer, np.floating))
+                    and not isinstance(cell, (bool, np.bool_))
+                ):
+                    rb = _f32_to_bf16_rne_bytes(np.array([float(cell)], dtype="<f4"))
+                    out_raw.append(RawTypedTensor(elem_dtype_id=TYPE_BF16, shape=(), raw_bytes=rb))
+                elif target_edid in _FP8_RAW_BYTE_TYPES and isinstance(cell, (float, np.floating)):
+                    rb = _f32_to_fp8_bytes(target_edid, np.array([float(cell)], dtype="<f4"))
+                    out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=(), raw_bytes=rb))
                 else:
                     out_raw.append(cell)
-            else:
-                out_raw.append(cell)
-        return out_raw
+            return out_raw
+        if col_effective_dtype in SAFE_WIDENINGS.get(target_edid, set()):
+            # Column is already a wider dtype (e.g. float32/float64) and patch is narrower RawTypedTensor
+            # (e.g. torch.bfloat16): upcast ONLY the patched cell(s) instead of downcasting untouched rows!
+            target_np_dt = _TYPE_ID_TO_NP_DTYPE.get(col_effective_dtype)
+            if target_np_dt is not None:
+                upgraded_patches: dict[int, Any] = {}
+                for li, pv in row_patches.items():
+                    if isinstance(pv, RawTypedTensor) and col_effective_dtype in SAFE_WIDENINGS.get(
+                        int(pv.elem_dtype_id), set()
+                    ):
+                        dec = _decode_fixed_array(int(pv.elem_dtype_id), pv.raw_bytes)
+                        if int(pv.elem_dtype_id) in _FP8_RAW_BYTE_TYPES:
+                            dec = _decode_fp8_array(int(pv.elem_dtype_id), dec)
+                        dec = dec.astype(target_np_dt, copy=False)
+                        if pv.shape:
+                            upgraded_patches[li] = dec.reshape(pv.shape)
+                        else:
+                            upgraded_patches[li] = target_np_dt.type(dec[0])
+                    else:
+                        upgraded_patches[li] = pv
+                row_patches = upgraded_patches
 
-    if isinstance(col_vals, np.ndarray) and col_vals.ndim == 1 and col_vals.dtype.kind in ("i", "u", "f", "b"):
+    if isinstance(col_vals, np.ndarray) and col_vals.ndim == 1 and col_vals.dtype.kind in ("i", "u", "f", "c", "b"):
         dt = col_vals.dtype
         can_keep_dtype = True
         if dt.kind in ("i", "u"):
@@ -1109,6 +1383,22 @@ def _patch_column_values(
                 if np.isfinite(fv) and abs(fv) > fmax:
                     can_keep_dtype = False
                     break
+        elif dt.kind == "c":
+            c_fmax = float(np.finfo(np.float32).max) if dt == np.complex64 else float(np.finfo(np.float64).max)
+            for new_v in row_patches.values():
+                if not isinstance(
+                    new_v, (int, float, complex, np.integer, np.floating, np.complexfloating)
+                ) or isinstance(new_v, (bool, np.bool_)):
+                    can_keep_dtype = False
+                    break
+                try:
+                    cv = complex(new_v)
+                except OverflowError:
+                    can_keep_dtype = False
+                    break
+                if (np.isfinite(cv.real) and abs(cv.real) > c_fmax) or (np.isfinite(cv.imag) and abs(cv.imag) > c_fmax):
+                    can_keep_dtype = False
+                    break
         elif dt.kind == "b":
             for new_v in row_patches.values():
                 if not isinstance(new_v, (bool, np.bool_)):
@@ -1133,7 +1423,11 @@ def _patch_column_values(
 
 
 def _merge_pytree_updates(
-    existing_pytree: str, new_codecs: dict[str, dict[str, Any]], columns: list[dict[str, Any]]
+    existing_pytree: str,
+    new_codecs: dict[str, dict[str, Any]],
+    columns: list[dict[str, Any]],
+    *,
+    pre_existing_resolved_cols: set[str] | None = None,
 ) -> str:
     if not new_codecs:
         return existing_pytree
@@ -1147,8 +1441,43 @@ def _merge_pytree_updates(
     spec.setdefault("kind", "dict")
     raw_codecs = spec.get("col_codecs")
     codecs_map: dict[str, Any] = dict(raw_codecs) if isinstance(raw_codecs, Mapping) else {}
-    codecs_map.update(new_codecs)
+    raw_by_uuid = spec.get("col_codecs_by_uuid")
+    by_uuid_map: dict[str, Any] | None = dict(raw_by_uuid) if isinstance(raw_by_uuid, Mapping) else None
+
+    existing_resolved = _extract_existing_pytree_codecs(existing_pytree, columns)
+    uuid_by_name: dict[str, str] = {}
+    for c in columns:
+        if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c.get("column_uuid"):
+            uuid_by_name[str(c["name"])] = bytes(c["column_uuid"]).hex()
+
+    for cname, new_c in new_codecs.items():
+        old_c = existing_resolved.get(cname)
+        if old_c is not None:
+            merged_c = _merge_col_codecs(old_c, new_c)
+            if merged_c is None:
+                raise SchemaEvolutionError(
+                    f"Incompatible pytree codec update for column {cname!r}: existing={old_c!r}, incoming={new_c!r}"
+                )
+            final_c = merged_c
+        else:
+            if (
+                pre_existing_resolved_cols is not None
+                and cname in pre_existing_resolved_cols
+                and new_c.get("kind") in ("media", "tagged")
+            ):
+                raise SchemaEvolutionError(
+                    f"Cannot attach {new_c.get('kind')!r} codec to already-resolved raw column {cname!r}"
+                )
+            final_c = new_c
+        codecs_map[cname] = final_c
+        if by_uuid_map is not None:
+            cu_hex = uuid_by_name.get(cname)
+            if cu_hex:
+                by_uuid_map[cu_hex] = final_c
+
     spec["col_codecs"] = codecs_map
+    if by_uuid_map is not None:
+        spec["col_codecs_by_uuid"] = by_uuid_map
     spec_json = json.dumps(spec, separators=(",", ":"), sort_keys=True)
     return bind_pytree_spec_column_uuids(spec_json, columns)
 
@@ -1399,13 +1728,22 @@ def _apply_cow_updates_and_optionally_append(
     tx_id = uuid.uuid4().hex
     base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
     group_layouts_json = str(base_snap._root.get("schema", {}).get("group_layouts_json", "{}") or "{}")
-    existing_pytree = str(base_snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
 
     ser_map_cache: list[dict[str, Any] | None] = [None]
     pytree_codecs_updates: dict[str, dict[str, Any]] = {}
+    pre_existing_resolved_cols = {
+        cname
+        for cname, cmeta in active_cols.items()
+        if (int(cmeta.get("flags", 0)) & COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL) == 0
+    }
 
     with WriterLease(repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
         new_root = json.loads(json.dumps(base_snap._root))
+        # Bind active_cols directly to new_root["schema"]["columns"] so widenings/resolutions
+        # applied on earlier chunks stay visible to subsequent chunks in the same commit!
+        active_cols = {
+            c["name"]: c for c in new_root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+        }
         new_ca_keys: list[str] = []
         written_local_rels: list[str] = []
         all_new_entries_for_layouts: list[dict[str, Any]] = []
@@ -1454,7 +1792,9 @@ def _apply_cow_updates_and_optionally_append(
                             if slot_idx >= len(sc_slots) or sc_slots[slot_idx] is None:
                                 chunk_base_cols.append(cname)
 
-                    existing_pt_codecs = _extract_existing_pytree_codec_names(existing_pytree)
+                    cur_pytree = str(new_root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
+                    existing_pt_codec_map = _extract_existing_pytree_codecs(cur_pytree, new_root["schema"]["columns"])
+                    existing_pt_codecs = set(existing_pt_codec_map.keys())
                     folded_overlay_lids_for_chunk: set[int] = set()
                     if not chunk_base_cols:
                         # Every base-origin column has an active overlay slot on this chunk;
@@ -1485,10 +1825,11 @@ def _apply_cow_updates_and_optionally_append(
                                     pytree_codecs_out=pytree_codecs_updates,
                                     col_meta=active_cols.get(cname),
                                     existing_pytree_codecs=existing_pt_codecs,
+                                    existing_pytree_codec_map=existing_pt_codec_map,
                                 )
                                 for li, nv in patches_by_col[cname].items()
                             }
-                            vals = _patch_column_values(vals, nrows, norm_patches)
+                            vals = _patch_column_values(vals, nrows, norm_patches, col_meta=active_cols.get(cname))
                         packed_batch[cname] = vals
 
                     ts_overrides = _preserve_existing_col_dtypes(packed_batch, active_cols)
@@ -1508,9 +1849,15 @@ def _apply_cow_updates_and_optionally_append(
                     _sanitize_bitpack_codecs(rust_cols)
                     _validate_and_widen_schema(new_root, sdescs, active_cols)
 
+                    cur_pytree = str(new_root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
                     merged_pytree = _merge_pytree_updates(
-                        existing_pytree, pytree_codecs_updates, new_root["schema"]["columns"]
+                        cur_pytree,
+                        pytree_codecs_updates,
+                        new_root["schema"]["columns"],
+                        pre_existing_resolved_cols=pre_existing_resolved_cols,
                     )
+                    if merged_pytree != cur_pytree:
+                        new_root["schema"]["pytree_spec_json"] = merged_pytree
                     new_base_ent = _write_base_chunk(
                         store,
                         rust_cols,
@@ -1537,7 +1884,9 @@ def _apply_cow_updates_and_optionally_append(
                 #   be rebound to new_base_ent["chunk_uuid_hex"] (or cleared if all its cols were dropped/folded).
                 # - Any layer in touched_sidecar_layers must also apply column patches (creating a slot
                 #   even if previously sparse/null).
-                existing_pt_codecs = _extract_existing_pytree_codec_names(existing_pytree)
+                cur_pytree_sc = str(new_root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
+                existing_pt_codec_map = _extract_existing_pytree_codecs(cur_pytree_sc, new_root["schema"]["columns"])
+                existing_pt_codecs = set(existing_pt_codec_map.keys())
                 layers_to_rewrite = set(touched_sidecar_layers)
                 if touches_base:
                     for lid in layers_by_id:
@@ -1583,10 +1932,11 @@ def _apply_cow_updates_and_optionally_append(
                                     pytree_codecs_out=pytree_codecs_updates,
                                     col_meta=active_cols.get(cname),
                                     existing_pytree_codecs=existing_pt_codecs,
+                                    existing_pytree_codec_map=existing_pt_codec_map,
                                 )
                                 for li, nv in patches_by_col[cname].items()
                             }
-                            vals = _patch_column_values(vals, nrows, norm_patches)
+                            vals = _patch_column_values(vals, nrows, norm_patches, col_meta=active_cols.get(cname))
                         sc_batch[cname] = vals
 
                     sc_ts_overrides = _preserve_existing_col_dtypes(sc_batch, active_cols)
@@ -1678,7 +2028,9 @@ def _apply_cow_updates_and_optionally_append(
                 if not chunk_rows:
                     return
                 # Base columns (including overlaid base columns) — honor HAS_DEFAULT on omitted cols!
-                existing_pt_codecs_new = _extract_existing_pytree_codec_names(existing_pytree)
+                cur_pt_new = str(new_root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
+                existing_pt_codec_map_new = _extract_existing_pytree_codecs(cur_pt_new, new_root["schema"]["columns"])
+                existing_pt_codecs_new = set(existing_pt_codec_map_new.keys())
                 b_batch: dict[str, Any] = {}
                 for cname in append_base_col_names:
                     cmeta = active_cols[cname]
@@ -1696,6 +2048,7 @@ def _apply_cow_updates_and_optionally_append(
                         pytree_codecs_out=pytree_codecs_updates,
                         col_meta=cmeta,
                         existing_pytree_codecs=existing_pt_codecs_new,
+                        existing_pytree_codec_map=existing_pt_codec_map_new,
                     )
                 b_ts_overrides = _preserve_existing_col_dtypes(b_batch, active_cols)
                 b_cids = {c: base_col_ids[c] for c in append_base_col_names}
@@ -1705,7 +2058,15 @@ def _apply_cow_updates_and_optionally_append(
                 _sanitize_bitpack_codecs(b_rust_cols)
                 _validate_and_widen_schema(new_root, b_sdescs, active_cols)
 
-                merged_pt = _merge_pytree_updates(existing_pytree, pytree_codecs_updates, new_root["schema"]["columns"])
+                cur_pt_new = str(new_root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
+                merged_pt = _merge_pytree_updates(
+                    cur_pt_new,
+                    pytree_codecs_updates,
+                    new_root["schema"]["columns"],
+                    pre_existing_resolved_cols=pre_existing_resolved_cols,
+                )
+                if merged_pt != cur_pt_new:
+                    new_root["schema"]["pytree_spec_json"] = merged_pt
                 b_ent = _write_base_chunk(
                     store,
                     b_rust_cols,
@@ -1719,13 +2080,41 @@ def _apply_cow_updates_and_optionally_append(
                 all_new_entries_for_layouts.append(b_ent)
 
                 # Sidecar layers: base-overlay layers fall back cleanly to the new base chunk (`None` slot).
-                # Pure sidecar layers write a sidecar chunk if any incoming row supplies columns for that layer.
+                # Pure sidecar layers write a sidecar chunk if any incoming row supplies columns for that layer,
+                # OR if a fallback target layer `fb_lid > 0` writes a sidecar chunk for this chunk (prevents
+                # reads from falling back into a partial `fb_lid` chunk that no longer holds the overlaid col!).
+                write_lids_for_chunk: set[int] = set()
+                fb_targets_for_chunk: dict[int, set[int]] = {}
+                for lid, l_cids in sidecar_col_ids_by_layer.items():
+                    if not l_cids or all(c in base_col_ids for c in l_cids):
+                        continue
+                    if any(any(c in r for c in l_cids) for r in chunk_rows):
+                        write_lids_for_chunk.add(lid)
+                    fb_set: set[int] = set()
+                    for cn in l_cids:
+                        cmeta = active_cols.get(cn)
+                        if cmeta is None:
+                            continue
+                        r_doc = res_map.get(int(cmeta["logical_column_id"]), {})
+                        if (int(r_doc.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0:
+                            fb_lid = int(r_doc.get("fallback_layer_id", 0))
+                            if fb_lid > 0:
+                                fb_set.add(fb_lid)
+                    if fb_set:
+                        fb_targets_for_chunk[lid] = fb_set
+                fb_changed = True
+                while fb_changed:
+                    fb_changed = False
+                    for lid, fb_set in fb_targets_for_chunk.items():
+                        if lid not in write_lids_for_chunk and (fb_set & write_lids_for_chunk):
+                            write_lids_for_chunk.add(lid)
+                            fb_changed = True
+
                 for lid, l_cids in sidecar_col_ids_by_layer.items():
                     if not l_cids or all(c in base_col_ids for c in l_cids):
                         new_sidecar_entries_by_layer[lid].append(None)
                         continue
-                    has_any = any(any(c in r for c in l_cids) for r in chunk_rows)
-                    if not has_any:
+                    if lid not in write_lids_for_chunk:
                         new_sidecar_entries_by_layer[lid].append(None)
                         # Missing sidecar slot on appended rows reads as None unless column has a default!
                         for c_doc in new_root["schema"]["columns"]:
@@ -1754,6 +2143,7 @@ def _apply_cow_updates_and_optionally_append(
                             pytree_codecs_out=pytree_codecs_updates,
                             col_meta=cmeta,
                             existing_pytree_codecs=existing_pt_codecs_new,
+                            existing_pytree_codec_map=existing_pt_codec_map_new,
                         )
                     s_ts_overrides = _preserve_existing_col_dtypes(s_batch, active_cols)
                     s_codecs = {c: v for c, v in (user_codecs or {}).items() if c in l_cids}
@@ -1852,13 +2242,41 @@ def _apply_cow_updates_and_optionally_append(
             new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
                 new_root["schema"].get("group_layouts_json", "{}"), all_new_entries_for_layouts
             )
+        cur_final_pytree = str(new_root.get("schema", {}).get("pytree_spec_json", "{}") or "{}")
         merged_final_pytree = _merge_pytree_updates(
-            existing_pytree, pytree_codecs_updates, new_root["schema"]["columns"]
+            cur_final_pytree,
+            pytree_codecs_updates,
+            new_root["schema"]["columns"],
+            pre_existing_resolved_cols=pre_existing_resolved_cols,
         )
-        if merged_final_pytree != existing_pytree:
+        if merged_final_pytree != cur_final_pytree:
             new_root["schema"]["pytree_spec_json"] = merged_final_pytree
 
         _sync_local_paths(store, written_local_rels)
+        if new_root.get("selection_views"):
+            from litdata.ldv2.branch import _refresh_views_in_root
+
+            old_num_pages = len(base_snap._root["base_pages"]["page_hashes"])
+            touched_p_idxs = {p_idx for (p_idx, _slot_idx) in chunk_patches}
+            touched_col_names = {
+                cname for row_map in chunk_patches.values() for row_p in row_map.values() for cname in row_p
+            }
+            if touched_p_idxs:
+                _refresh_views_in_root(
+                    repo,
+                    new_root,
+                    page_indices=touched_p_idxs,
+                    modified_cols=touched_col_names or None,
+                    new_ca_keys=new_ca_keys,
+                )
+            if appended_page_count > 0:
+                _refresh_views_in_root(
+                    repo,
+                    new_root,
+                    page_indices=set(range(old_num_pages, old_num_pages + appended_page_count)),
+                    modified_cols=None,
+                    new_ca_keys=new_ca_keys,
+                )
         return repo._commit_new_snapshot(
             branch_name=branch.name,
             parent_ref_doc=ref_doc,
@@ -2068,6 +2486,8 @@ def branch_update(
                 raise IndexError(f"Row index {raw_idx} out of range for dataset with {total_rows} rows")
             if patch:
                 idx_map[g_idx] = dict(patch)
+            else:
+                idx_map.pop(g_idx, None)
         if not idx_map:
             return base_snap
         located = _locate_global_indices(base_snap, idx_map.keys())
@@ -2077,6 +2497,8 @@ def branch_update(
 
     elif indices_list is not None:
         # `indices=` with callable transform or ColumnExpr RHS patches
+        if not has_expr_rhs and not callable(updates):
+            raise TypeError("`indices=` update expects a callable `updates(row)` or a dict with `ColumnExpr` values")
         total_rows = base_snap.total_rows
         norm_indices: list[int] = []
         for raw_idx in indices_list:
@@ -2118,7 +2540,10 @@ def branch_update(
                         )
                     chunk_patches.setdefault((p_idx, slot_idx), {})[li] = row_patch
         else:
-            assert callable(updates)
+            if not callable(updates):
+                raise TypeError(
+                    "`indices=` update expects a callable `updates(row)` or a dict with `ColumnExpr` values"
+                )
             fn_cols = list(input_columns) if input_columns else list(active_cols.keys())
             missing_fc = set(fn_cols) - set(active_cols.keys())
             if missing_fc:
@@ -3039,13 +3464,15 @@ def branch_compact(
                     res_doc["flags"] = 0
                     res_doc["fallback_layer_id"] = 0
                     res_doc["fallback_file_local_column_id"] = 0
-            # Also clear any tombstoned column resolution still referencing a removed overlay layer.
+            # Also clear any tombstoned/dangling column resolution referencing a removed overlay layer
+            # without clobbering `layer_id` on active columns whose fallback pointed to a removed overlay.
             for res_doc in new_root.get("resolution", []):
-                if (
-                    int(res_doc.get("layer_id", 0)) in overlay_lids
-                    or int(res_doc.get("fallback_layer_id", 0)) in overlay_lids
-                ):
+                if int(res_doc.get("layer_id", 0)) in overlay_lids:
                     res_doc["layer_id"] = 0
+                    res_doc["flags"] = 0
+                    res_doc["fallback_layer_id"] = 0
+                    res_doc["fallback_file_local_column_id"] = 0
+                elif int(res_doc.get("fallback_layer_id", 0)) in overlay_lids:
                     res_doc["flags"] = 0
                     res_doc["fallback_layer_id"] = 0
                     res_doc["fallback_file_local_column_id"] = 0
@@ -3267,6 +3694,20 @@ def branch_compact(
 
         _flush_compacted_chunk()
 
+        # Any kept sidecar layer whose compacted output chunks are all materialized (dense)
+        # no longer needs a fallback chain to another layer!
+        if not fold_sidecars and kept_layers:
+            dense_kept_lids = {
+                int(layer["layer_id"])
+                for layer in kept_layers
+                if all(s is not None for s in new_sidecar_entries_by_lid.get(int(layer["layer_id"]), []))
+            }
+            for res_doc in new_root.get("resolution", []):
+                if int(res_doc.get("layer_id", 0)) in dense_kept_lids and int(res_doc.get("fallback_layer_id", 0)) != 0:
+                    res_doc["flags"] = 0
+                    res_doc["fallback_layer_id"] = 0
+                    res_doc["fallback_file_local_column_id"] = 0
+
         # Pack compacted base chunks + sidecar chunks + preserved views into fresh LDPG / LDSV pages
         new_base_hashes: list[list[int]] = []
         new_row_prefix: list[int] = [0]
@@ -3356,6 +3797,25 @@ def branch_compact(
             )
 
         _sync_local_paths(store, written_local_rels)
+        if view is None and new_root.get("selection_views"):
+            stale_declarative = {
+                str(v["view_name"])
+                for v in new_root["selection_views"]
+                if bool(v.get("stale", False)) and bool(v.get("predicate_expr_json"))
+            }
+            if stale_declarative:
+                from litdata.ldv2.branch import _refresh_views_in_root
+
+                _refresh_views_in_root(
+                    repo,
+                    new_root,
+                    page_indices=None,
+                    modified_cols=None,
+                    new_ca_keys=new_ca_keys,
+                    max_workers=max_workers,
+                    view_names=stale_declarative,
+                    force_all_pages=True,
+                )
         desc_parts = [f"{len(new_base_entries)} chunk(s)", f"{new_root['meta']['total_rows']} rows"]
         if fold_sidecars:
             desc_parts.append("sidecars folded")

@@ -59,7 +59,7 @@ from litdata.pipeline.operators import (
     TokenizeOp,
 )
 from litdata.pipeline.packing import PackingHomogeneity, PackingStrategy, PackOp
-from litdata.pipeline.rl import GroupRepeatOp, MixReplayOp, ReplayBuffer
+from litdata.pipeline.rl import BatchGroupsOp, GroupRepeatOp, MixReplayOp, ReplayBuffer
 from litdata.pipeline.types import CursorAdvance, FlushSentinel, LaneEndSentinel, PipelineRecord
 from litdata.streaming.elastic import _balanced_slice
 from litdata.utilities.env import _DistributedEnv
@@ -948,6 +948,10 @@ class Pipeline:
         consume: bool = False,
         tag_field: str | None = None,
         group_idx_field: str | None = "group_idx",
+        group_size: int | None = None,
+        group_id_field: str = "group_id",
+        group_size_field: str = "group_size",
+        id_field: str = "prompt_id",
     ) -> Pipeline:
         """Interleave trajectories from a live thread-safe :class:`ReplayBuffer` with offline data."""
         return self._clone_with(
@@ -958,8 +962,63 @@ class Pipeline:
                 consume=consume,
                 tag_field=tag_field,
                 group_idx_field=group_idx_field,
+                group_size=group_size,
+                group_id_field=group_id_field,
+                group_size_field=group_size_field,
+                id_field=id_field,
             )
         )
+
+    def batch_groups(
+        self,
+        num_groups: int,
+        *,
+        group_size: int | None = None,
+        drop_last: bool = False,
+        collate_fn: Callable[[list[Any]], Any] | None = None,
+        group_id_field: str = "group_id",
+        group_idx_field: str = "group_idx",
+        group_size_field: str = "group_size",
+    ) -> Pipeline:
+        """Batch complete GRPO/RLOO prompt groups without ever splitting a group across batch boundaries."""
+        return self._clone_with(
+            extra_op=BatchGroupsOp(
+                num_groups,
+                group_size=group_size,
+                drop_last=drop_last,
+                collate_fn=collate_fn,
+                group_id_field=group_id_field,
+                group_idx_field=group_idx_field,
+                group_size_field=group_size_field,
+            )
+        )
+
+    def _build_mux_should_advance(self) -> Callable[[Any], bool] | None:
+        """Return a lane-advance predicate that keeps unbatched ``group_repeat`` groups atomic across lanes."""
+        last_group_op: GroupRepeatOp | None = None
+        for op in self._ops:
+            if isinstance(op, GroupRepeatOp):
+                last_group_op = op
+            elif isinstance(op, (BatchOp, BatchGroupsOp, PackOp)):
+                last_group_op = None
+        if last_group_op is None or last_group_op.group_size <= 1:
+            return None
+        idx_field = last_group_op.group_idx_field
+        size_field = last_group_op.group_size_field
+        default_size = last_group_op.group_size
+
+        def _should_advance(entry: Any) -> bool:
+            payload = entry[0] if isinstance(entry, tuple) and entry else entry
+            if not isinstance(payload, Mapping) or idx_field not in payload:
+                return True
+            try:
+                g_idx = int(payload[idx_field])
+                g_size = int(payload.get(size_field, default_size))
+            except (TypeError, ValueError):
+                return True
+            return g_idx + 1 >= g_size
+
+        return _should_advance
 
     # ------------------------------------------------------------------
     # Observability
@@ -1203,7 +1262,7 @@ class Pipeline:
 
             self._active_lane_states = init_states
             rr_start = self._initial_rr_pos(owned, ckpt, init_states)
-            mux = TailLaneMultiplexer(owned, rr_pos=rr_start)
+            mux = TailLaneMultiplexer(owned, rr_pos=rr_start, should_advance=self._build_mux_should_advance())
             for lid, ex in executors.items():
                 if ex.exhausted:
                     mux.mark_done(lid)
@@ -1283,7 +1342,7 @@ class Pipeline:
                 init_states[lid] = ex.snapshot_state()
             self._active_lane_states = init_states
             rr_start = self._initial_rr_pos(owned, ckpt, init_states)
-            mux = TailLaneMultiplexer(owned, rr_pos=rr_start)
+            mux = TailLaneMultiplexer(owned, rr_pos=rr_start, should_advance=self._build_mux_should_advance())
             for lid, ex in prebuilt_executors.items():
                 if ex.exhausted:
                     mux.mark_done(lid)
@@ -1314,11 +1373,16 @@ class Pipeline:
                     active = [lid for lid in worker_lanes if not executors[lid].exhausted]
                     while active and not stop_event.is_set():
                         next_active: list[int] = []
+                        progressed = False
                         for lid in active:
                             if stop_event.is_set():
                                 return
+                            if lane_queues[lid].full():
+                                next_active.append(lid)
+                                continue
                             ex = executors[lid]
                             has_item, payload, snap = ex.pull_next(capture_snapshot=True)
+                            progressed = True
                             if has_item:
                                 if not _put_with_stop(lane_queues[lid], ("item", payload, snap)):
                                     return
@@ -1327,6 +1391,8 @@ class Pipeline:
                                 if not _put_with_stop(lane_queues[lid], ("end", None, snap)):
                                     return
                         active = next_active
+                        if active and not progressed:
+                            stop_event.wait(0.002)
                 except BaseException as exc:
                     with error_lock:
                         errors.append(exc)

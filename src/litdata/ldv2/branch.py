@@ -31,7 +31,7 @@ from litdata.ldv2.exceptions import (
 )
 from litdata.ldv2.leases import ReaderLease, WriterLease
 from litdata.ldv2.merge import _compute_three_way_merge
-from litdata.ldv2.snapshot import Snapshot, Tag
+from litdata.ldv2.snapshot import DatasetView, Snapshot, Tag
 from litdata.ldv2.types import (
     COL_RES_FLAG_FALLBACK_TO_BASE,
     COL_SCHEMA_FLAG_HAS_DEFAULT,
@@ -51,9 +51,12 @@ from litdata.ldv2.types import (
     TYPE_VAR_TENSOR,
     ColumnExpr,
     Schema,
+    column_expr_from_json,
+    column_expr_to_json,
     default_value_to_zone_map,
     eval_column_expr,
     infer_and_pack_columns,
+    rename_column_expr,
     validate_ref_name,
 )
 
@@ -333,6 +336,25 @@ def _apply_metadata_op_to_root(
             if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0 and c["name"] in arg and c["name"] != arg[c["name"]]:
                 c["name"] = arg[c["name"]]
                 changed = True
+        if changed:
+            for v in new_root.get("selection_views", []):
+                p_json = str(v.get("predicate_expr_json") or "")
+                if p_json:
+                    try:
+                        renamed_expr = rename_column_expr(column_expr_from_json(p_json), arg)
+                        new_p_json = column_expr_to_json(renamed_expr)
+                        if new_p_json != p_json:
+                            v["predicate_expr_json"] = new_p_json
+                            v["predicate_desc"] = repr(renamed_expr)
+                    except (KeyError, TypeError, ValueError):
+                        v["stale"] = True
+                w_json = str(v.get("weights_expr_json") or "")
+                if w_json:
+                    try:
+                        renamed_w = rename_column_expr(column_expr_from_json(w_json), arg)
+                        v["weights_expr_json"] = column_expr_to_json(renamed_w)
+                    except (KeyError, TypeError, ValueError):
+                        v["stale"] = True
     elif op_kind == "drop":
         for target in arg:
             found = False
@@ -354,6 +376,16 @@ def _apply_metadata_op_to_root(
                 "Cannot drop the last base-layer column while sidecar columns remain; "
                 "run compact(fold_sidecars=True) first"
             )
+        dropped_set = set(arg)
+        for v in new_root.get("selection_views", []):
+            for expr_key in ("predicate_expr_json", "weights_expr_json"):
+                e_json = str(v.get(expr_key) or "")
+                if e_json:
+                    try:
+                        if column_expr_from_json(e_json).referenced_columns() & dropped_set:
+                            v["stale"] = True
+                    except (KeyError, TypeError, ValueError):
+                        v["stale"] = True
     elif op_kind == "cast":
         for col_name, target_spec in arg.items():
             if isinstance(target_spec, str):
@@ -483,6 +515,407 @@ def _base_column_layout(
     return base_schema_by_name, col_ids
 
 
+def _topo_sort_views(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Topologically orders selection views so every ``parent_view`` precedes its children."""
+    by_name = {str(v["view_name"]): v for v in views}
+    ordered: list[dict[str, Any]] = []
+    state: dict[str, int] = {}
+
+    def _visit(name: str) -> None:
+        st = state.get(name, 0)
+        if st == 2 or st == 1:
+            return
+        state[name] = 1
+        v = by_name[name]
+        parent = str(v.get("parent_view") or "")
+        if parent and parent in by_name:
+            _visit(parent)
+        state[name] = 2
+        ordered.append(v)
+
+    for v in views:
+        _visit(str(v["view_name"]))
+    return ordered
+
+
+def _evaluate_view_page(
+    snap: Snapshot,
+    view_name: str,
+    p_idx: int,
+    *,
+    where: ColumnExpr | Callable[[dict[str, Any]], Any],
+    weights: ColumnExpr | Callable[[dict[str, Any]], Any] | None,
+    req_col_list: list[str],
+    parent_v_entry: dict[str, Any] | None,
+    has_dels: bool,
+    flid_to_base: dict[int, str],
+    sc_flid_to_name: dict[tuple[int, int], str],
+    ref_sc_layers: set[int],
+    layers_by_id: dict[int, dict[str, Any]],
+    active_cols: dict[str, dict[str, Any]],
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]],
+    max_workers: int | None,
+    new_ca_keys: list[str],
+    input_columns: list[str] | None = None,
+) -> tuple[list[int], int, float]:
+    """Evaluates one page of a selection view and writes its `.lds` page (or returns `_ZERO_HASH`)."""
+    page_entries = snap._load_base_page(p_idx)
+    bmap = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in page_entries}
+    del_map_page = snap._load_deletion_page(p_idx, bmap) if has_dels else {}
+    res_by_lcid = {int(r["logical_column_id"]): r for r in snap._root.get("resolution", [])}
+    for cname in req_col_list:
+        cmeta = active_cols.get(cname)
+        if cmeta is None:
+            continue
+        r_ent = res_by_lcid.get(int(cmeta["logical_column_id"]))
+        if r_ent is None:
+            continue
+        for r_lid in (int(r_ent["layer_id"]), int(r_ent.get("fallback_layer_id", 0))):
+            if r_lid > 0 and (r_lid, p_idx) not in sidecar_cache:
+                layer = layers_by_id.get(r_lid)
+                if layer is not None:
+                    sidecar_cache[(r_lid, p_idx)] = snap._load_sidecar_page(layer, p_idx)
+    parent_rows_by_chunk: dict[str, set[int]] | None = None
+    if parent_v_entry is not None:
+        p_chunks = snap._load_view_page(parent_v_entry, p_idx, bmap)
+        if not p_chunks:
+            return _ZERO_HASH, 0, 0.0
+        parent_rows_by_chunk = {c_uuid: {int(r) for r in info.get("rows") or []} for c_uuid, info in p_chunks.items()}
+
+    eval_tasks: list[tuple[int, dict[str, Any], set[int] | None, set[int] | None]] = []
+    for slot_idx, ent in enumerate(page_entries):
+        nrows = int(ent["num_rows"])
+        if nrows == 0:
+            continue
+        c_uuid = str(ent["chunk_uuid_hex"])
+        del_rows_set = del_map_page.get(c_uuid)
+        if del_rows_set and len(del_rows_set) >= nrows:
+            continue
+        parent_rows_set = None
+        if parent_rows_by_chunk is not None:
+            parent_rows_set = parent_rows_by_chunk.get(c_uuid)
+            if not parent_rows_set:
+                continue
+        if isinstance(where, ColumnExpr):
+            zm_by_name: dict[str, dict[str, Any]] = {}
+            for zm in ent.get("zone_maps", []):
+                cname = flid_to_base.get(int(zm["column_id"]))
+                if cname is not None:
+                    zm_by_name[cname] = zm
+            for sc_lid in ref_sc_layers:
+                ck = (sc_lid, p_idx)
+                if ck not in sidecar_cache:
+                    sidecar_cache[ck] = snap._load_sidecar_page(layers_by_id[sc_lid], p_idx)
+                sc_slots = sidecar_cache[ck]
+                sc_ent = sc_slots[slot_idx] if slot_idx < len(sc_slots) else None
+                if sc_ent is not None:
+                    if (int(sc_ent.get("file_flags", 0)) & FLAG_SPARSE_PATCH) == 0:
+                        for zm in sc_ent.get("zone_maps", []):
+                            sname = sc_flid_to_name.get((sc_lid, int(zm["column_id"])))
+                            if sname is not None:
+                                zm_by_name[sname] = zm
+                else:
+                    for (lid_k, _flid_k), sname in sc_flid_to_name.items():
+                        if lid_k == sc_lid:
+                            cmeta = active_cols[sname]
+                            if (int(cmeta["flags"]) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and cmeta.get(
+                                "default_value_bytes"
+                            ):
+                                def_zm = default_value_to_zone_map(cmeta)
+                                if def_zm is not None:
+                                    zm_by_name[sname] = def_zm
+            if zm_by_name and where.zone_map_can_prune(zm_by_name, rs.ldv2_zone_map_can_prune):
+                continue
+        eval_tasks.append((slot_idx, ent, del_rows_set, parent_rows_set))
+
+    has_weights = weights is not None
+
+    def _eval_view_chunk(
+        task: tuple[int, dict[str, Any], set[int] | None, set[int] | None],
+    ) -> tuple[dict[str, Any], float] | None:
+        t_slot, t_ent, t_del, t_par = task
+        t_nrows = int(t_ent["num_rows"])
+        batch = snap._read_chunk_columns(p_idx, t_slot, t_ent, req_col_list, sidecar_page_cache=sidecar_cache)
+        mask = (
+            np.asarray(eval_column_expr(where, batch, active_cols), dtype=np.bool_)
+            if isinstance(where, ColumnExpr)
+            else np.asarray(where(batch), dtype=np.bool_)
+        )
+        if mask.ndim != 1 or len(mask) != t_nrows:
+            raise ValueError(f"create_view `where` mask must be 1-D with length {t_nrows}, got shape {mask.shape}")
+        surv_idx = np.flatnonzero(mask).astype(np.uint32).tolist()
+        if t_del:
+            surv_idx = [r for r in surv_idx if r not in t_del]
+        if t_par is not None:
+            surv_idx = [r for r in surv_idx if r in t_par]
+        if not surv_idx:
+            return None
+        chunk_w: list[float] | None = None
+        w_sum_local = float(len(surv_idx))
+        if weights is not None:
+            if isinstance(weights, ColumnExpr):
+                w_raw = eval_column_expr(weights, batch, active_cols)
+            else:
+                try:
+                    w_raw = weights(batch)
+                except KeyError as exc:
+                    if not input_columns:
+                        raise ValueError(
+                            f"Custom callable `weights=` accessed column {exc} not referenced by "
+                            "`where=`; pass explicit `input_columns=[...]`"
+                        ) from exc
+                    raise
+            w_arr = np.asarray(w_raw, dtype=np.float32)
+            if w_arr.ndim != 1 or len(w_arr) != t_nrows:
+                raise ValueError(f"create_view `weights` must be 1-D with length {t_nrows}, got shape {w_arr.shape}")
+            w_sel = w_arr[surv_idx]
+            if np.any(~np.isfinite(w_sel)) or np.any(w_sel < 0.0):
+                raise ValueError("LDSV weights must be finite and >= 0.0")
+            chunk_w = [float(x) for x in w_sel.tolist()]
+            w_sum_local = float(np.sum(w_sel, dtype=np.float64))
+        return ({"chunk_uuid_hex": t_ent["chunk_uuid_hex"], "rows": surv_idx, "weights": chunk_w}, w_sum_local)
+
+    surviving_chunks: list[dict[str, Any]] = []
+    page_selected = 0
+    page_weight_sum = 0.0
+    view_workers = max(1, int(max_workers)) if max_workers is not None else min(8, max(1, os.cpu_count() or 1))
+    if (
+        len(eval_tasks) > 1
+        and view_workers > 1
+        and isinstance(where, ColumnExpr)
+        and (weights is None or isinstance(weights, ColumnExpr))
+    ):
+        with ThreadPoolExecutor(max_workers=min(view_workers, len(eval_tasks))) as vpool:
+            eval_results = list(vpool.map(_eval_view_chunk, eval_tasks))
+    else:
+        eval_results = [_eval_view_chunk(t) for t in eval_tasks]
+    for res_item in eval_results:
+        if res_item is None:
+            continue
+        sc_doc, w_sum_local = res_item
+        page_selected += len(sc_doc["rows"])
+        page_weight_sum += w_sum_local
+        surviving_chunks.append(sc_doc)
+
+    if not surviving_chunks:
+        return _ZERO_HASH, 0, 0.0
+    if not has_weights:
+        w_codec = LDSV_WEIGHTS_F32
+    else:
+        first_w: float | None = None
+        all_uniform = True
+        for sc in surviving_chunks:
+            for wv in sc["weights"] or []:
+                if first_w is None:
+                    first_w = wv
+                elif wv != first_w:
+                    all_uniform = False
+                    break
+            if not all_uniform:
+                break
+        w_codec = LDSV_WEIGHTS_UNIFORM_F32 if all_uniform else LDSV_WEIGHTS_F32
+    ldsv_bytes, ldsv_hash_hex = rs.ldv2_encode_ldsv_page(json.dumps(surviving_chunks), has_weights, w_codec)
+    vp_path = f"selections/{view_name}/{ldsv_hash_hex}.lds"
+    snap._repo._get_store().put(vp_path, ldsv_bytes, False)
+    new_ca_keys.append(vp_path)
+    return _hex_to_uuid_list(ldsv_hash_hex), page_selected, page_weight_sum
+
+
+def _refresh_views_in_root(
+    repo: DatasetRepo,
+    new_root: dict[str, Any],
+    *,
+    page_indices: set[int] | None,
+    modified_cols: set[str] | None,
+    new_ca_keys: list[str],
+    max_workers: int | None = None,
+    view_names: set[str] | None = None,
+    force_all_pages: bool = False,
+    strict_named: bool = False,
+    mark_callable_stale: bool = True,
+) -> bool:
+    """Incrementally refreshes declarative selection views on `new_root` in-place.
+
+    - Views backed by a serialized :class:`ColumnExpr` (``predicate_expr_json``) are re-evaluated
+      only on ``page_indices`` (or all pages when ``force_all_pages``/``stale``/``page_indices is None``)
+      and skipped in O(1) when ``modified_cols`` is disjoint from their referenced columns.
+    - Custom-callable views (no ``predicate_expr_json``) are flagged ``stale = True`` whenever
+      data changes rather than silently hiding new/updated rows.
+    """
+    views_list: list[dict[str, Any]] = new_root.get("selection_views") or []
+    if not views_list:
+        return False
+
+    num_pages = len(new_root["base_pages"]["page_hashes"])
+    ordered_views = _topo_sort_views(views_list)
+    active_cols = {
+        str(c["name"]): c for c in new_root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
+    }
+    res_map = {int(r["logical_column_id"]): r for r in new_root.get("resolution", [])}
+    layers_by_id = {int(layer["layer_id"]): layer for layer in new_root.get("sidecar_layers", [])}
+    views_by_name = {str(v["view_name"]): v for v in views_list}
+
+    tmp_snap: Snapshot | None = None
+    sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
+    refreshed_pages_by_view: dict[str, set[int]] = {}
+    any_changed = False
+
+    for v in ordered_views:
+        vname = str(v["view_name"])
+        if view_names is not None and vname not in view_names:
+            continue
+
+        p_json = str(v.get("predicate_expr_json") or "")
+        w_json = str(v.get("weights_expr_json") or "")
+        parent_name = str(v.get("parent_view") or "")
+        was_stale = bool(v.get("stale", False))
+
+        if not p_json:
+            if strict_named:
+                raise ValueError(
+                    f"Selection view {vname!r} was created with a custom Python callable and cannot be "
+                    "auto-refreshed; recreate it with create_view(..., overwrite=True)"
+                )
+            if mark_callable_stale and (page_indices is None or len(page_indices) > 0) and not was_stale:
+                v["stale"] = True
+                any_changed = True
+            continue
+
+        where = column_expr_from_json(p_json)
+        weights = column_expr_from_json(w_json) if w_json else None
+        req_cols = set(where.referenced_columns())
+        if weights is not None:
+            req_cols |= weights.referenced_columns()
+
+        missing_cols = req_cols - set(active_cols.keys())
+        if missing_cols:
+            if strict_named:
+                raise SchemaEvolutionError(
+                    f"Cannot refresh selection view {vname!r}: referenced column(s) {sorted(missing_cols)!r} "
+                    "are no longer active"
+                )
+            if not was_stale:
+                v["stale"] = True
+                any_changed = True
+            continue
+
+        parent_refreshed_pages = refreshed_pages_by_view.get(parent_name, set()) if parent_name else set()
+        if not force_all_pages and not was_stale and not parent_refreshed_pages:
+            if modified_cols is not None and not (req_cols & modified_cols):
+                continue
+            if page_indices is not None and len(page_indices) == 0:
+                continue
+
+        if force_all_pages or was_stale or page_indices is None:
+            target_pages = set(range(num_pages))
+        else:
+            target_pages = {p for p in page_indices if 0 <= p < num_pages} | {
+                p for p in parent_refreshed_pages if 0 <= p < num_pages
+            }
+
+        old_hashes = list(v.get("view_page_hashes") or [])
+        old_vrp = [int(x) for x in (v.get("view_page_row_prefix") or [])]
+        old_vwp = [float(x) for x in (v.get("view_page_weight_prefix") or [])]
+        if len(old_hashes) < num_pages:
+            old_hashes.extend([_ZERO_HASH] * (num_pages - len(old_hashes)))
+        elif len(old_hashes) > num_pages:
+            old_hashes = old_hashes[:num_pages]
+
+        has_old_vrp = len(old_vrp) >= num_pages + 1
+        has_old_vwp = len(old_vwp) >= num_pages + 1
+        page_rows = [0] * num_pages
+        page_weights = [0.0] * num_pages
+        new_hashes = list(old_hashes)
+
+        if tmp_snap is None:
+            tmp_snap = Snapshot(repo, new_root)
+
+        has_dels = tmp_snap._has_active_deletions()
+        parent_v_entry = views_by_name.get(parent_name) if parent_name else None
+        flid_to_base: dict[int, str] = {}
+        sc_flid_to_name: dict[tuple[int, int], str] = {}
+        ref_sc_layers: set[int] = set()
+        for cname in req_cols:
+            cmeta = active_cols[cname]
+            r = res_map[int(cmeta["logical_column_id"])]
+            lid = int(r["layer_id"])
+            if lid == 0:
+                flid_to_base[int(r["file_local_column_id"])] = cname
+            else:
+                ref_sc_layers.add(lid)
+                sc_flid_to_name[(lid, int(r["file_local_column_id"]))] = cname
+
+        req_col_list = sorted(req_cols)
+        eval_failed = False
+        for p_idx in range(num_pages):
+            if p_idx in target_pages:
+                try:
+                    h_list, p_sel, p_w = _evaluate_view_page(
+                        tmp_snap,
+                        vname,
+                        p_idx,
+                        where=where,
+                        weights=weights,
+                        req_col_list=req_col_list,
+                        parent_v_entry=parent_v_entry,
+                        has_dels=has_dels,
+                        flid_to_base=flid_to_base,
+                        sc_flid_to_name=sc_flid_to_name,
+                        ref_sc_layers=ref_sc_layers,
+                        layers_by_id=layers_by_id,
+                        active_cols=active_cols,
+                        sidecar_cache=sidecar_cache,
+                        max_workers=max_workers,
+                        new_ca_keys=new_ca_keys,
+                    )
+                except ValueError:
+                    if strict_named:
+                        raise
+                    eval_failed = True
+                    break
+                new_hashes[p_idx] = h_list
+                page_rows[p_idx] = p_sel
+                page_weights[p_idx] = p_w
+            else:
+                if has_old_vrp:
+                    page_rows[p_idx] = old_vrp[p_idx + 1] - old_vrp[p_idx]
+                    page_weights[p_idx] = (
+                        old_vwp[p_idx + 1] - old_vwp[p_idx] if has_old_vwp else float(page_rows[p_idx])
+                    )
+                else:
+                    ents_i = tmp_snap._load_base_page(p_idx)
+                    bmap_i = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in ents_i}
+                    vp_i = tmp_snap._load_view_page_native(v, p_idx, bmap_i)
+                    if vp_i is not None:
+                        page_rows[p_idx] = int(vp_i.total_rows)
+                        page_weights[p_idx] = float(vp_i.total_weight)
+
+        if eval_failed:
+            if not was_stale:
+                v["stale"] = True
+                any_changed = True
+            continue
+
+        new_vrp = [0]
+        new_vwp = [0.0]
+        for p_idx in range(num_pages):
+            new_vrp.append(new_vrp[-1] + page_rows[p_idx])
+            new_vwp.append(new_vwp[-1] + page_weights[p_idx])
+
+        v["view_page_hashes"] = new_hashes
+        v["view_page_row_prefix"] = new_vrp
+        v["view_page_weight_prefix"] = new_vwp
+        v["total_selected_rows"] = int(new_vrp[-1])
+        v["stale"] = False
+
+        tmp_snap._view_page_cache.clear()
+        tmp_snap._view_page_native_cache.clear()
+        refreshed_pages_by_view[vname] = target_pages
+        any_changed = True
+
+    return any_changed
+
+
 # =============================================================================
 # Branch (Mutable Ref Cursor)
 # =============================================================================
@@ -543,6 +976,90 @@ class Branch:
 
     def view_rows(self, name: str) -> int:
         return self.snapshot().view_rows(name)
+
+    def view(self, name: str) -> BranchView:
+        """Return a live handle bound to selection view ``name`` on this branch."""
+        self.snapshot()._view_entry(name)
+        return BranchView(self, name)
+
+    def refresh_views(
+        self,
+        views: str | Sequence[str] | None = None,
+        *,
+        max_workers: int | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        """Re-evaluate declarative selection views against this branch's current HEAD and commit if changed.
+
+        Args:
+            views: Optional view name or list of view names to refresh. When ``None``, refreshes all
+                declarative views (skipping non-refreshable custom-callable views).
+            max_workers: Optional worker concurrency for parallel page evaluation.
+            message: Optional commit message override.
+            author: Optional commit author string.
+            metadata: Optional commit metadata dictionary.
+            key_id: Optional encryption key ID override.
+        """
+        self._repo._ensure_cas_verified()
+        enc_key_id, _ = self._repo._resolve_write_encryption(key_id)
+        ref_doc, ref_meta = self.head_ref()
+        base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
+        existing_views = base_snap._root.get("selection_views") or []
+        if not existing_views:
+            if views is not None:
+                names = [views] if isinstance(views, str) else list(views)
+                if names:
+                    raise KeyError(f"Selection view {names[0]!r} not found")
+            return base_snap
+
+        existing_names = {str(v["view_name"]) for v in existing_views}
+        target_names: set[str] | None = None
+        if views is not None:
+            names_list = [views] if isinstance(views, str) else [str(v) for v in views]
+            missing = [n for n in names_list if n not in existing_names]
+            if missing:
+                raise KeyError(f"Selection view {missing[0]!r} not found")
+            target_names = set(names_list)
+
+        tx_id = uuid.uuid4().hex
+        new_ca_keys: list[str] = []
+        with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+            new_root = json.loads(json.dumps(base_snap._root))
+            changed = _refresh_views_in_root(
+                self._repo,
+                new_root,
+                page_indices=None,
+                modified_cols=None,
+                new_ca_keys=new_ca_keys,
+                max_workers=max_workers,
+                view_names=target_names,
+                force_all_pages=True,
+                strict_named=target_names is not None,
+                mark_callable_stale=False,
+            )
+            if not changed:
+                return base_snap
+            label = (
+                ", ".join(sorted(target_names))
+                if target_names is not None
+                else f"{len(new_root.get('selection_views', []))} view(s)"
+            )
+            return self._repo._commit_new_snapshot(
+                branch_name=self.name,
+                parent_ref_doc=ref_doc,
+                parent_ref_meta=ref_meta,
+                new_root=new_root,
+                tx_id=tx_id,
+                lease=lease,
+                newly_written_ca_keys=new_ca_keys,
+                message=message or f"Refresh selection views ({label})",
+                author=author,
+                metadata=metadata,
+                key_id=enc_key_id,
+            )
 
     def __len__(self) -> int:
         return self.total_rows
@@ -1191,6 +1708,7 @@ class Branch:
                     merged_spec, new_root["schema"]["columns"]
                 )
             # Append new pages to BASE_PAGE_TABLE
+            old_num_pages = len(new_root["base_pages"]["page_hashes"])
             prefix = [int(x) for x in new_root["base_pages"]["page_row_prefix"]]
             acc = prefix[-1]
             for pr in new_page_rows:
@@ -1221,9 +1739,11 @@ class Branch:
                         continue
                     r = res_by_lcid.get(int(c["logical_column_id"]))
                     if r is not None and int(r["layer_id"]) in padded_sc_lids:
-                        has_fb = (int(r.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0
+                        has_base_fb = (int(r.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0 and int(
+                            r.get("fallback_layer_id", 0)
+                        ) == 0
                         has_def = (c_flags & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0
-                        if not has_fb and not has_def:
+                        if not has_base_fb and not has_def:
                             c["flags"] = c_flags | COL_SCHEMA_FLAG_NULLABLE
             for view in new_root.get("selection_views", []):
                 view["view_page_hashes"].extend([_ZERO_HASH] * n_new_pages)
@@ -1243,6 +1763,15 @@ class Branch:
             new_root["meta"]["total_rows"] = int(new_root["meta"]["total_rows"]) + added_rows
             new_root["meta"]["total_chunks"] = int(new_root["meta"]["total_chunks"]) + added_chunks
             new_root["meta"]["total_base_bytes"] = int(new_root["meta"].get("total_base_bytes", 0)) + added_bytes
+
+            if added_rows > 0 and new_root.get("selection_views"):
+                _refresh_views_in_root(
+                    self._repo,
+                    new_root,
+                    page_indices=set(range(old_num_pages, old_num_pages + n_new_pages)),
+                    modified_cols=None,
+                    new_ca_keys=new_ca_keys,
+                )
 
             try:
                 return self._repo._commit_new_snapshot(
@@ -1975,6 +2504,17 @@ class Branch:
                         existing_pt, add_cols_pytree_updates, new_root["schema"]["columns"]
                     )
 
+                if new_root.get("selection_views"):
+                    _refresh_views_in_root(
+                        self._repo,
+                        new_root,
+                        page_indices=None,
+                        modified_cols=set(sidecar_col_ids.keys()),
+                        new_ca_keys=new_ca_keys,
+                        max_workers=max_workers,
+                        mark_callable_stale=bool(replace),
+                    )
+
                 try:
                     return self._repo._commit_new_snapshot(
                         branch_name=self.name,
@@ -2308,9 +2848,11 @@ class Branch:
                             and cur_same_view is not None
                             and cur_same_view.get("parent_view") == orig_view_entry.get("parent_view")
                             and cur_same_view.get("predicate_desc") == orig_view_entry.get("predicate_desc")
-                            and cur_same_view.get("total_selected_rows") == orig_view_entry.get("total_selected_rows")
+                            and cur_same_view.get("predicate_expr_json", "")
+                            == orig_view_entry.get("predicate_expr_json", "")
+                            and cur_same_view.get("weights_expr_json", "")
+                            == orig_view_entry.get("weights_expr_json", "")
                             and cur_v_hashes[:num_pages] == orig_v_hashes[:num_pages]
-                            and all(h == _ZERO_HASH for h in cur_v_hashes[num_pages:])
                         )
                         if not same_unchanged:
                             raise ConcurrentCommitConflictError(
@@ -2328,18 +2870,43 @@ class Branch:
                     padded_vrp.extend([int(padded_vrp[-1])] * extra)
                     padded_vwp.extend([float(padded_vwp[-1])] * extra)
 
+                pred_expr_json = column_expr_to_json(where) if isinstance(where, ColumnExpr) else ""
+                weights_expr_json = (
+                    column_expr_to_json(weights)
+                    if (isinstance(where, ColumnExpr) and isinstance(weights, ColumnExpr))
+                    else ""
+                )
+                # If weights is a custom callable, view cannot be auto-refreshed without it.
+                if weights is not None and not isinstance(weights, ColumnExpr):
+                    pred_expr_json = ""
+                    weights_expr_json = ""
+                rebased_extra = cur_num_pages > num_pages
+
                 views_list.append(
                     {
                         "view_name": view_name,
                         "parent_view": parent_view,
                         "total_selected_rows": total_selected,
                         "predicate_desc": pred_desc,
+                        "predicate_expr_json": pred_expr_json,
+                        "weights_expr_json": weights_expr_json,
+                        "stale": bool(rebased_extra and not pred_expr_json),
                         "view_page_hashes": padded,
                         "view_page_row_prefix": padded_vrp,
                         "view_page_weight_prefix": padded_vwp,
                     }
                 )
                 new_root["selection_views"] = views_list
+                if rebased_extra and pred_expr_json:
+                    _refresh_views_in_root(
+                        self._repo,
+                        new_root,
+                        page_indices=set(range(num_pages, cur_num_pages)),
+                        modified_cols=None,
+                        new_ca_keys=new_ca_keys,
+                        max_workers=max_workers,
+                        view_names={view_name},
+                    )
 
                 try:
                     return self._repo._commit_new_snapshot(
@@ -2505,6 +3072,18 @@ class Branch:
         ):
             src_lease.assert_valid_before_mutation()
             merged_root = _compute_three_way_merge(lca_snap._root, dst_snap._root, src_snap._root)
+            merge_ca_keys: list[str] = []
+            if merged_root.get("selection_views"):
+                n_lca_pages = len(lca_snap._root["base_pages"]["page_hashes"])
+                n_merged_pages = len(merged_root["base_pages"]["page_hashes"])
+                if n_merged_pages > n_lca_pages:
+                    _refresh_views_in_root(
+                        self._repo,
+                        merged_root,
+                        page_indices=set(range(n_lca_pages, n_merged_pages)),
+                        modified_cols=None,
+                        new_ca_keys=merge_ca_keys,
+                    )
             return self._repo._commit_new_snapshot(
                 branch_name=self.name,
                 parent_ref_doc=dst_ref_doc,
@@ -2512,7 +3091,7 @@ class Branch:
                 new_root=merged_root,
                 tx_id=tx_id,
                 lease=w_lease,
-                newly_written_ca_keys=[],
+                newly_written_ca_keys=merge_ca_keys,
                 extra_parent_ids=[src_snap.id],
                 message=message or f"Merge {src_label!r} into {self.name!r}",
                 author=author,
@@ -2695,3 +3274,40 @@ class Branch:
 
     def __repr__(self) -> str:
         return f"Branch(name={self.name!r})"
+
+
+class BranchView(DatasetView):
+    """Lightweight handle bound to one selection view on a live :class:`Branch`."""
+
+    def __init__(self, branch: Branch, name: str) -> None:
+        self._branch = branch
+        self.name = str(name)
+
+    @property
+    def branch(self) -> Branch:
+        return self._branch
+
+    def snapshot(self) -> Snapshot:
+        return self._branch.snapshot()
+
+    def refresh(
+        self,
+        *,
+        max_workers: int | None = None,
+        message: str = "",
+        author: str = "",
+        metadata: dict[str, str] | None = None,
+        key_id: int | None = None,
+    ) -> Snapshot:
+        """Re-evaluate this declarative view against the branch HEAD."""
+        return self._branch.refresh_views(
+            self.name,
+            max_workers=max_workers,
+            message=message,
+            author=author,
+            metadata=metadata,
+            key_id=key_id,
+        )
+
+    def __repr__(self) -> str:
+        return f"BranchView(branch={self._branch.name!r}, name={self.name!r})"
