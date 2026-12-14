@@ -3563,6 +3563,7 @@ impl PyLdv2Store {
         Ok(PyBytes::new(py, &data))
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (rel_path, cache_key, dek_map=None, require_encryption=false, expected_uuid_hex=None, expected_footer_auth_hex=None))]
     pub fn open_chunk_reader_remote_verified(
         &self,

@@ -1477,10 +1477,9 @@ pub mod py_bindings {
         if raw[0] == NEST_F64
             && raw.len() == 9
             && matches!(raw[1], b'{' | b'[' | b'"' | b' ' | b'\t' | b'\n' | b'\r')
+            && serde_json::from_slice::<serde_json::Value>(raw).is_ok()
         {
-            if serde_json::from_slice::<serde_json::Value>(raw).is_ok() {
-                return decode_json_slice_py(py, raw, 0);
-            }
+            return decode_json_slice_py(py, raw, 0);
         }
         let mut off = 0usize;
         if let Ok(val) = decode_nested_at(py, raw, &mut off, 0) {
