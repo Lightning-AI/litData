@@ -25,7 +25,7 @@ from copy import deepcopy
 from typing import Any
 
 from litdata.pipeline.operators import Operator, default_collate
-from litdata.pipeline.types import PipelineRecord
+from litdata.pipeline.types import PipelineRecord, decode_checkpoint_value, encode_checkpoint_value
 
 
 class ReplayBuffer:
@@ -34,16 +34,25 @@ class ReplayBuffer:
     Safe to push from live actor/rollout threads while training workers stream concurrently
     (including under Python 3.14t free-threading). Supports O(1) uniform FIFO ring sampling,
     O(log N) prioritized SumTree sampling with priority-consistent eviction (ties broken in
-    favor of recency), in-place priority updates, and checkpoint serialization.
+    favor of recency), optional key-based deduplication (``key_field``), in-place priority
+    updates, and JSON / ``torch.load(..., weights_only=True)``-safe checkpoint serialization.
     """
 
-    def __init__(self, capacity: int = 16384, *, prioritized: bool = False) -> None:
+    def __init__(
+        self,
+        capacity: int = 16384,
+        *,
+        prioritized: bool = False,
+        key_field: str | None = None,
+    ) -> None:
         if capacity < 1:
             raise ValueError(f"capacity must be >= 1, got {capacity}")
         self._capacity = int(capacity)
         self._prioritized = bool(prioritized)
+        self._key_field: str | None = str(key_field) if key_field is not None else None
         self._lock = threading.RLock()
         self._items: deque[tuple[Any, float]] = deque(maxlen=self._capacity)
+        self._fifo_keys: set[Any] = set()
         self._total_pushed: int = 0
         # Prioritized O(log N) SumTree + lazy min-heap eviction storage (allocated lazily on first push).
         self._tree_size: int = 1 << (self._capacity - 1).bit_length()
@@ -51,10 +60,22 @@ class ReplayBuffer:
         self._slots: list[Any] = []
         self._priorities: list[float] = []
         self._seqs: list[int] = []
+        self._slot_keys: list[tuple[bool, Any]] = []
+        self._key_to_slot: dict[Any, int] = {}
         self._free_slots: list[int] = []
         self._min_heap: list[tuple[float, int, int]] = []
         self._next_seq: int = 0
         self._size: int = 0
+
+    def _extract_key(self, item: Any) -> tuple[bool, Any]:
+        if self._key_field is None or not isinstance(item, Mapping) or self._key_field not in item:
+            return False, None
+        key = item[self._key_field]
+        try:
+            hash(key)
+        except TypeError:
+            return False, None
+        return True, key
 
     def _ensure_prioritized_storage(self) -> None:
         if not self._tree:
@@ -62,6 +83,8 @@ class ReplayBuffer:
             self._slots = [None] * self._capacity
             self._priorities = [0.0] * self._capacity
             self._seqs = [0] * self._capacity
+            self._slot_keys = [(False, None)] * self._capacity
+            self._key_to_slot = {}
             self._free_slots = list(range(self._capacity - 1, -1, -1))
             self._min_heap = []
 
@@ -96,6 +119,16 @@ class ReplayBuffer:
         self._ensure_prioritized_storage()
         seq = self._next_seq
         self._next_seq += 1
+        has_key, key = self._extract_key(item)
+        if has_key and key in self._key_to_slot:
+            slot = self._key_to_slot[key]
+            self._slots[slot] = item
+            self._priorities[slot] = p
+            self._seqs[slot] = seq
+            self._tree_set(slot, p)
+            heapq.heappush(self._min_heap, (p, seq, slot))
+            self._compact_min_heap_if_needed()
+            return
         if self._free_slots:
             slot = self._free_slots.pop()
             self._size += 1
@@ -109,12 +142,43 @@ class ReplayBuffer:
                 return
             heapq.heappop(self._min_heap)
             slot = min_slot
+            old_has_key, old_key = self._slot_keys[slot]
+            if old_has_key and self._key_to_slot.get(old_key) == slot:
+                del self._key_to_slot[old_key]
         self._slots[slot] = item
         self._priorities[slot] = p
         self._seqs[slot] = seq
+        self._slot_keys[slot] = (has_key, key)
+        if has_key:
+            self._key_to_slot[key] = slot
         self._tree_set(slot, p)
         heapq.heappush(self._min_heap, (p, seq, slot))
         self._compact_min_heap_if_needed()
+
+    def _push_uniform_locked(self, item: Any, p: float) -> None:
+        if self._key_field is None:
+            self._items.append((item, p))
+            return
+        has_key, key = self._extract_key(item)
+        if has_key and key in self._fifo_keys:
+            # Replace existing entry in place and refresh its recency without evicting another key.
+            kept: list[tuple[Any, float]] = []
+            for existing_item, existing_p in self._items:
+                ex_has, ex_key = self._extract_key(existing_item)
+                if ex_has and ex_key == key:
+                    continue
+                kept.append((existing_item, existing_p))
+            kept.append((item, p))
+            self._items = deque(kept, maxlen=self._capacity)
+            return
+        if len(self._items) == self._capacity:
+            evicted_item, _ = self._items[0]
+            ev_has, ev_key = self._extract_key(evicted_item)
+            if ev_has:
+                self._fifo_keys.discard(ev_key)
+        self._items.append((item, p))
+        if has_key:
+            self._fifo_keys.add(key)
 
     def _ordered_prioritized_items_locked(self) -> list[tuple[Any, float]]:
         if self._size == 0 or not self._tree:
@@ -135,7 +199,9 @@ class ReplayBuffer:
     def __setstate__(self, state: dict[str, Any]) -> None:
         capacity = int(state.get("capacity", state.get("_capacity", 16384)))
         prioritized = bool(state.get("prioritized", state.get("_prioritized", False)))
-        self.__init__(capacity=capacity, prioritized=prioritized)  # type: ignore[misc]
+        raw_kf = state.get("key_field", state.get("_key_field"))
+        key_field = str(raw_kf) if raw_kf is not None else None
+        self.__init__(capacity=capacity, prioritized=prioritized, key_field=key_field)  # type: ignore[misc]
         if "items" in state:
             self.load_state_dict(state)
         elif "_items" in state:
@@ -155,6 +221,10 @@ class ReplayBuffer:
         return self._prioritized
 
     @property
+    def key_field(self) -> str | None:
+        return self._key_field
+
+    @property
     def total_pushed(self) -> int:
         with self._lock:
             return self._total_pushed
@@ -172,7 +242,7 @@ class ReplayBuffer:
             if self._prioritized:
                 self._push_prioritized_locked(item, p)
             else:
-                self._items.append((item, p))
+                self._push_uniform_locked(item, p)
             self._total_pushed += 1
 
     def extend(self, items: Iterable[Any], *, priorities: Sequence[float] | None = None) -> None:
@@ -193,8 +263,11 @@ class ReplayBuffer:
             if self._prioritized:
                 for it, pf in validated:
                     self._push_prioritized_locked(it, pf)
-            else:
+            elif self._key_field is None:
                 self._items.extend(validated)
+            else:
+                for it, pf in validated:
+                    self._push_uniform_locked(it, pf)
             self._total_pushed += len(validated)
 
     def update_priorities(self, fn: Callable[[Any, float], float | None]) -> int:
@@ -284,8 +357,11 @@ class ReplayBuffer:
                     if self._prioritized:
                         for it, pf in validated:
                             self._push_prioritized_locked(it, pf)
-                    else:
+                    elif self._key_field is None:
                         self._items.extend(validated)
+                    else:
+                        for it, pf in validated:
+                            self._push_uniform_locked(it, pf)
                     self._total_pushed += len(validated)
             return len(validated)
 
@@ -296,8 +372,11 @@ class ReplayBuffer:
                     if self._prioritized:
                         for it, pf in validated:
                             self._push_prioritized_locked(it, pf)
-                    else:
+                    elif self._key_field is None:
                         self._items.extend(validated)
+                    else:
+                        for it, pf in validated:
+                            self._push_uniform_locked(it, pf)
                     self._total_pushed += len(validated)
             return len(validated)
 
@@ -315,18 +394,24 @@ class ReplayBuffer:
                 if self._prioritized:
                     for it, pf in merged:
                         self._push_prioritized_locked(it, pf)
-                else:
+                elif self._key_field is None:
                     self._items.extend(merged)
+                else:
+                    for it, pf in merged:
+                        self._push_uniform_locked(it, pf)
                 self._total_pushed += len(merged)
         return len(merged)
 
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+            self._fifo_keys.clear()
             self._tree = []
             self._slots = []
             self._priorities = []
             self._seqs = []
+            self._slot_keys = []
+            self._key_to_slot = {}
             self._free_slots = []
             self._min_heap = []
             self._size = 0
@@ -342,6 +427,10 @@ class ReplayBuffer:
                 item, _ = self._items[idx]
                 if consume:
                     del self._items[idx]
+                    if self._key_field is not None:
+                        has_k, k = self._extract_key(item)
+                        if has_k:
+                            self._fifo_keys.discard(k)
                 return True, deepcopy(item)
 
             if self._size == 0 or not self._tree:
@@ -380,6 +469,10 @@ class ReplayBuffer:
 
             item = self._slots[slot]
             if consume:
+                old_has_key, old_key = self._slot_keys[slot]
+                if old_has_key and self._key_to_slot.get(old_key) == slot:
+                    del self._key_to_slot[old_key]
+                self._slot_keys[slot] = (False, None)
                 self._slots[slot] = None
                 self._priorities[slot] = 0.0
                 self._seqs[slot] = 0
@@ -389,27 +482,34 @@ class ReplayBuffer:
             return True, deepcopy(item)
 
     def state_dict(self) -> dict[str, Any]:
+        """Return a JSON- and ``torch.load(..., weights_only=True)``-safe checkpoint dict."""
         with self._lock:
             if self._prioritized:
                 ordered = self._ordered_prioritized_items_locked()
-                items_out = [(deepcopy(it), float(p)) for it, p in ordered]
+                items_out = [(encode_checkpoint_value(it), float(p)) for it, p in ordered]
             else:
-                items_out = [(deepcopy(it), float(p)) for it, p in self._items]
-            return {
+                items_out = [(encode_checkpoint_value(it), float(p)) for it, p in self._items]
+            out: dict[str, Any] = {
                 "capacity": self._capacity,
                 "prioritized": self._prioritized,
                 "total_pushed": self._total_pushed,
                 "items": items_out,
             }
+            if self._key_field is not None:
+                out["key_field"] = self._key_field
+            return out
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore buffer contents from a checkpoint dict produced by :meth:`state_dict`."""
         with self._lock:
-            raw_items = [(deepcopy(it), float(p)) for it, p in state.get("items", [])]
+            raw_items = [(decode_checkpoint_value(it), float(p)) for it, p in state.get("items", [])]
             if self._prioritized:
                 self._tree = []
                 self._slots = []
                 self._priorities = []
                 self._seqs = []
+                self._slot_keys = []
+                self._key_to_slot = {}
                 self._free_slots = []
                 self._min_heap = []
                 self._size = 0
@@ -419,7 +519,13 @@ class ReplayBuffer:
                         pf = 1.0
                     self._push_prioritized_locked(it, pf)
             else:
-                self._items = deque(raw_items, maxlen=self._capacity)
+                self._items.clear()
+                self._fifo_keys.clear()
+                if self._key_field is None:
+                    self._items = deque(raw_items, maxlen=self._capacity)
+                else:
+                    for it, pf in raw_items:
+                        self._push_uniform_locked(it, pf)
             self._total_pushed = int(state.get("total_pushed", len(self)))
 
 

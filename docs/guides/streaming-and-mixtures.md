@@ -101,7 +101,7 @@ pipe.load_state_dict(ckpt)
 from litdata.pipeline import DynamicMixtureController, ReplayBuffer
 
 controller = DynamicMixtureController({"easy": 0.8, "hard": 0.2})
-replay = ReplayBuffer(capacity=10_000, prioritized=True)
+replay = ReplayBuffer(capacity=10_000, prioritized=True, key_field="prompt_id")
 rl_pipe = (
     Pipeline.from_mixture(
         {"easy": easy_ds, "hard": hard_ds},

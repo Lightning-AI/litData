@@ -1185,6 +1185,7 @@ def test_pipeline_state_dict_persists_and_merges_replay_buffer():
 def test_pipeline_state_dict_json_and_torch_weights_only_roundtrip(tmp_path):
     """Pipeline.state_dict() is JSON-serializable and torch.load(weights_only=True)-safe across stateful ops."""
     import json
+    import random
 
     import numpy as np
     import torch
@@ -1238,7 +1239,42 @@ def test_pipeline_state_dict_json_and_torch_weights_only_roundtrip(tmp_path):
     p_json = _make_rl_pipe(rb_json)
     p_json.load_state_dict(ckpt_rl_json)
     _assert_nested_equal(list(p_json), expected_tail_rl)
-    assert rb_json.state_dict()["items"][0][0]["vec"].dtype == np.int32
+    ok_s, sample_item = rb_json.sample(random.Random(0))  # noqa: S311
+    assert ok_s
+    assert sample_item["vec"].dtype == np.int32
+
+    # Standalone ReplayBuffer.state_dict() is also directly JSON- and weights_only=True-safe
+    rb_standalone_state = rb_ref.state_dict()
+    rb_standalone_json = json.loads(json.dumps(rb_standalone_state))
+    rb_from_json = ReplayBuffer(capacity=16, prioritized=True)
+    rb_from_json.load_state_dict(rb_standalone_json)
+    assert len(rb_from_json) == len(rb_ref)
+    pt_rb_path = tmp_path / "replay_only.pt"
+    torch.save({"replay_state": rb_standalone_state}, pt_rb_path)
+    loaded_rb_ckpt = torch.load(pt_rb_path, weights_only=True)
+    rb_from_pt = ReplayBuffer(capacity=16, prioritized=True)
+    rb_from_pt.load_state_dict(loaded_rb_ckpt["replay_state"])
+    assert len(rb_from_pt) == len(rb_ref)
+    for rb_check in (rb_from_json, rb_from_pt):
+        ok_c, item_c = rb_check.sample(random.Random(7))  # noqa: S311
+        assert ok_c
+        assert isinstance(item_c["vec"], np.ndarray)
+        assert item_c["vec"].dtype == np.int32
+        assert item_c["vec"].shape == (2,)
+    # Legacy checkpoints containing raw np.ndarray payloads still load cleanly
+    rb_legacy = ReplayBuffer(capacity=16, prioritized=True)
+    rb_legacy.load_state_dict(
+        {
+            "capacity": 16,
+            "prioritized": True,
+            "total_pushed": 1,
+            "items": [({"prompt_id": "legacy", "vec": np.array([7, 8], dtype=np.int32)}, 2.0)],
+        }
+    )
+    ok_l, item_l = rb_legacy.sample(random.Random(0))  # noqa: S311
+    assert ok_l
+    assert item_l["vec"].dtype == np.int32
+    assert item_l["vec"].tolist() == [7, 8]
 
     # PyTorch weights_only=True round-trip
     pt_path_rl = tmp_path / "pipe_rl.pt"
@@ -1446,3 +1482,87 @@ def test_prioritized_replay_buffer_sumtree_eviction_and_update_priorities():
     restored = pickle.loads(pickle.dumps(rb_big))  # noqa: S301
     assert len(restored) == 2
     assert [it["id"] for it, _ in restored.state_dict()["items"]] == ["huge_a", "huge_b"]
+
+    # 6. Exact capacity=3 prioritized eviction scenario: highest-priority earliest entry is retained
+    rb_cap3 = ReplayBuffer(capacity=3, prioritized=True)
+    rb_cap3.push({"id": "hi_first"}, priority=10.0)
+    rb_cap3.push({"id": "lo_1"}, priority=0.1)
+    rb_cap3.push({"id": "lo_2"}, priority=0.2)
+    rb_cap3.push({"id": "mid_3"}, priority=5.0)
+    assert [(it["id"], p) for it, p in rb_cap3.state_dict()["items"]] == [
+        ("hi_first", 10.0),
+        ("lo_2", 0.2),
+        ("mid_3", 5.0),
+    ]
+
+
+def test_replay_buffer_key_field_deduplication_and_merge() -> None:
+    """Optional key_field updates duplicate keys in place across push, extend, sync, checkpoint, and merge."""
+    import pickle
+    import random
+
+    from litdata.pipeline.checkpoint import merge_replay_buffer_states
+
+    # 1. Prioritized key_field deduplication: pushing the same prompt_id 5x keeps 1 up-to-date entry
+    rb = ReplayBuffer(capacity=3, prioritized=True, key_field="prompt_id")
+    assert rb.key_field == "prompt_id"
+    for step in range(5):
+        rb.push({"prompt_id": "p_frontier", "step": step}, priority=float(step + 1))
+    assert len(rb) == 1
+    assert rb.total_pushed == 5
+    assert rb.state_dict()["key_field"] == "prompt_id"
+    assert [(it["prompt_id"], it["step"], p) for it, p in rb.state_dict()["items"]] == [("p_frontier", 4, 5.0)]
+
+    # Updating an existing key at full capacity must NOT evict another key
+    rb.push({"prompt_id": "p_low", "step": 0}, priority=0.5)
+    rb.push({"prompt_id": "p_mid", "step": 0}, priority=2.0)
+    assert len(rb) == 3
+    rb.push({"prompt_id": "p_frontier", "step": 9}, priority=0.1)
+    assert len(rb) == 3
+    assert {it["prompt_id"]: (it["step"], p) for it, p in rb.state_dict()["items"]} == {
+        "p_frontier": (9, 0.1),
+        "p_low": (0, 0.5),
+        "p_mid": (0, 2.0),
+    }
+    # Now p_frontier (0.1) is the minimum, so pushing a higher-priority new key evicts p_frontier
+    rb.push({"prompt_id": "p_new", "step": 1}, priority=1.0)
+    assert {it["prompt_id"] for it, _ in rb.state_dict()["items"]} == {"p_low", "p_mid", "p_new"}
+    # Re-inserting previously evicted key works cleanly
+    rb.push({"prompt_id": "p_frontier", "step": 10}, priority=8.0)
+    assert {it["prompt_id"] for it, _ in rb.state_dict()["items"]} == {"p_mid", "p_new", "p_frontier"}
+
+    # consume=True releases the key so it can be re-pushed cleanly; pickle preserves key_field
+    rb_copy = pickle.loads(pickle.dumps(rb))  # noqa: S301
+    assert rb_copy.key_field == "prompt_id"
+    ok, consumed = rb_copy.sample(random.Random(1), consume=True)  # noqa: S311
+    assert ok
+    rb_copy.push({"prompt_id": consumed["prompt_id"], "step": 99}, priority=50.0)
+    assert len(rb_copy) == 3
+
+    # 2. Uniform (prioritized=False) key_field deduplication refreshes recency without evicting neighbors
+    rb_u = ReplayBuffer(capacity=3, prioritized=False, key_field="prompt_id")
+    rb_u.extend([{"prompt_id": "a", "v": 1}, {"prompt_id": "b", "v": 1}, {"prompt_id": "c", "v": 1}])
+    rb_u.push({"prompt_id": "a", "v": 2})  # refreshes "a" to tail instead of evicting "b"
+    assert len(rb_u) == 3
+    assert [(it["prompt_id"], it["v"]) for it, _ in rb_u.state_dict()["items"]] == [
+        ("b", 1),
+        ("c", 1),
+        ("a", 2),
+    ]
+    rb_u.push({"prompt_id": "d", "v": 1})  # now evicts oldest ("b")
+    assert [it["prompt_id"] for it, _ in rb_u.state_dict()["items"]] == ["c", "a", "d"]
+
+    # 3. merge_replay_buffer_states collapses duplicate keys across ranks using key_field
+    rb_r0 = ReplayBuffer(capacity=3, prioritized=True, key_field="prompt_id")
+    rb_r0.push({"prompt_id": "p1", "rank": 0}, priority=2.0)
+    rb_r0.push({"prompt_id": "p2", "rank": 0}, priority=1.0)
+    rb_r1 = ReplayBuffer(capacity=3, prioritized=True, key_field="prompt_id")
+    rb_r1.push({"prompt_id": "p1", "rank": 1}, priority=9.0)
+    rb_r1.push({"prompt_id": "p3", "rank": 1}, priority=5.0)
+    merged = merge_replay_buffer_states([rb_r0.state_dict(), rb_r1.state_dict()])
+    assert merged["key_field"] == "prompt_id"
+    assert {it["prompt_id"]: (it["rank"], p) for it, p in merged["items"]} == {
+        "p1": (1, 9.0),
+        "p2": (0, 1.0),
+        "p3": (1, 5.0),
+    }

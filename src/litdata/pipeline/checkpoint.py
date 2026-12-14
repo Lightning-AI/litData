@@ -46,6 +46,7 @@ def merge_replay_buffer_states(states: Sequence[Mapping[str, Any] | None]) -> di
 
     capacity = max((int(s.get("capacity", 0)) for s in valid), default=0)
     prioritized = any(bool(s.get("prioritized", False)) for s in valid)
+    key_field: str | None = next((str(s["key_field"]) for s in valid if s.get("key_field") is not None), None)
 
     non_empty = [s for s in valid if s.get("items")]
     if not non_empty:
@@ -72,22 +73,49 @@ def merge_replay_buffer_states(states: Sequence[Mapping[str, Any] | None]) -> di
         return deepcopy(dict(best))
 
     merged_items: list[tuple[Any, float]] = []
-    merged_counts: dict[bytes, int] = {}
-    for s in non_empty:
-        local_counts: dict[bytes, int] = {}
-        for entry in s.get("items", []):
-            if not (isinstance(entry, (tuple, list)) and len(entry) == 2):
-                continue
-            item, prio = entry[0], float(entry[1])
-            k = _safe_replay_item_key(item, prio)
-            if k is None:
-                merged_items.append((deepcopy(item), prio))
-                continue
-            c = local_counts.get(k, 0) + 1
-            local_counts[k] = c
-            if c > merged_counts.get(k, 0):
-                merged_counts[k] = c
-                merged_items.append((deepcopy(item), prio))
+    if key_field is not None:
+        key_to_idx: dict[Any, int] = {}
+        for s in non_empty:
+            for entry in s.get("items", []):
+                if not (isinstance(entry, (tuple, list)) and len(entry) == 2):
+                    continue
+                item, prio = entry[0], float(entry[1])
+                has_k = False
+                k_val: Any = None
+                if isinstance(item, Mapping) and key_field in item:
+                    cand = item[key_field]
+                    try:
+                        hash(cand)
+                        has_k = True
+                        k_val = cand
+                    except TypeError:
+                        has_k = False
+                if has_k and k_val in key_to_idx:
+                    prev_idx = key_to_idx[k_val]
+                    prev_prio = merged_items[prev_idx][1]
+                    if not prioritized or prio >= prev_prio:
+                        merged_items[prev_idx] = (deepcopy(item), prio)
+                else:
+                    if has_k:
+                        key_to_idx[k_val] = len(merged_items)
+                    merged_items.append((deepcopy(item), prio))
+    else:
+        merged_counts: dict[bytes, int] = {}
+        for s in non_empty:
+            local_counts: dict[bytes, int] = {}
+            for entry in s.get("items", []):
+                if not (isinstance(entry, (tuple, list)) and len(entry) == 2):
+                    continue
+                item, prio = entry[0], float(entry[1])
+                k = _safe_replay_item_key(item, prio)
+                if k is None:
+                    merged_items.append((deepcopy(item), prio))
+                    continue
+                c = local_counts.get(k, 0) + 1
+                local_counts[k] = c
+                if c > merged_counts.get(k, 0):
+                    merged_counts[k] = c
+                    merged_items.append((deepcopy(item), prio))
 
     if capacity > 0 and len(merged_items) > capacity:
         if prioritized:
@@ -105,12 +133,15 @@ def merge_replay_buffer_states(states: Sequence[Mapping[str, Any] | None]) -> di
             merged_items = merged_items[-capacity:]
 
     total_pushed = max(max(int(s.get("total_pushed", 0)) for s in valid), len(merged_items))
-    return {
+    out: dict[str, Any] = {
         "capacity": capacity,
         "prioritized": prioritized,
         "total_pushed": total_pushed,
         "items": merged_items,
     }
+    if key_field is not None:
+        out["key_field"] = key_field
+    return out
 
 
 def lane_progress_key(lane_state: Mapping[str, Any]) -> tuple[int, int, int]:

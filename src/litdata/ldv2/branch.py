@@ -2589,13 +2589,21 @@ class Branch:
         input_columns: list[str] | None = None,
         parent_view: str = "",
         overwrite: bool = False,
+        exist_ok: bool = False,
         max_workers: int | None = None,
         message: str = "",
         author: str = "",
         metadata: dict[str, str] | None = None,
         key_id: int | None = None,
     ) -> Snapshot:
-        """Creates a zero-copy pre-materialized Roaring `LDSV` selection view with ZoneMap pruning."""
+        """Creates a zero-copy pre-materialized Roaring `LDSV` selection view with ZoneMap pruning.
+
+        - Pass ``exist_ok=True`` to return the current head snapshot untouched (zero new MVCC
+          commits) when a view with ``name`` already exists and ``overwrite=False``.
+        - On an empty 0-row / 0-column repository (e.g. immediately after
+          :func:`open_or_create_dataset`), declarative :class:`ColumnExpr` views are registered
+          with 0 selected rows and automatically materialize as soon as rows arrive.
+        """
         self._repo._ensure_cas_verified()
         enc_key_id, _ = self._repo._resolve_write_encryption(key_id)
         view_name = validate_ref_name(name, kind="view")
@@ -2603,7 +2611,9 @@ class Branch:
         base_snap = self._repo.snapshot(ref_doc["snapshot_id"])
 
         if not overwrite and view_name in base_snap.views:
-            raise ViewExistsError(f"Selection view {view_name!r} already exists (pass overwrite=True)")
+            if exist_ok:
+                return base_snap
+            raise ViewExistsError(f"Selection view {view_name!r} already exists (pass overwrite=True or exist_ok=True)")
 
         orig_view_entry = next(
             (v for v in base_snap._root.get("selection_views", []) if v["view_name"] == view_name),
@@ -2628,8 +2638,11 @@ class Branch:
 
         # Map (layer_id, file-local column_id) -> logical column name for base and sidecar ZoneMap pruning
         active = base_snap._active_columns_by_name()
+        is_empty_repo = (
+            not active and base_snap.total_rows == 0 and len(base_snap._root["base_pages"]["page_hashes"]) == 0
+        )
         missing_req = [c for c in req_col_list if c not in active]
-        if missing_req:
+        if missing_req and not is_empty_repo:
             raise KeyError(f"Column(s) {missing_req!r} not found in snapshot {base_snap.id!r}")
         res_map = base_snap._resolution_by_logical_id()
         layers_by_id = base_snap._sidecar_layer_by_id()
@@ -2863,6 +2876,8 @@ class Branch:
                 views_list = new_root.get("selection_views", [])
                 cur_same_view = next((v for v in views_list if v["view_name"] == view_name), None)
                 if not overwrite and cur_same_view is not None:
+                    if exist_ok:
+                        return cur_snap
                     raise ViewExistsError(f"Selection view {view_name!r} added concurrently")
                 if overwrite:
                     if cur_snap.id != base_snap.id and cur_same_view != orig_view_entry:
@@ -2960,7 +2975,14 @@ class Branch:
                         raise ConcurrentCommitConflictError(
                             "Deletion vector changed concurrently; cannot rebase create_view"
                         )
-                    if not self._referenced_columns_unchanged(base_snap, cur_snap, req_col_list):
+                    empty_expr_view = (
+                        is_empty_repo
+                        and isinstance(where, ColumnExpr)
+                        and (weights is None or isinstance(weights, ColumnExpr))
+                    )
+                    if not empty_expr_view and not self._referenced_columns_unchanged(
+                        base_snap, cur_snap, req_col_list
+                    ):
                         raise ConcurrentCommitConflictError(
                             "Referenced columns changed concurrently; cannot rebase create_view"
                         )
