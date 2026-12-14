@@ -1013,3 +1013,112 @@ def test_view_column_projection_and_mixture_dataset_kwargs_grpo_replay(tmp_path)
     )
     assert len(ds_kwargs) == 16
     assert all(set(item.keys()) == {"prompt_id", "tier"} for item in ds_kwargs)
+
+
+def test_pipeline_state_dict_persists_and_merges_replay_buffer():
+    """Pipeline.state_dict/load_state_dict/merge_state_dicts include ReplayBuffer state automatically."""
+    import numpy as np
+
+    records = [{"prompt_id": f"p{i}", "x": i} for i in range(16)]
+
+    # 1. Pipeline without ReplayBuffer emits replay_buffer=None
+    plain_pipe = Pipeline.from_dataset(records, num_lanes=4, shuffle=False)
+    assert plain_pipe.state_dict()["replay_buffer"] is None
+
+    # 2. Single-rank save/restore automatically persists ReplayBuffer into a fresh empty buffer
+    rb1 = ReplayBuffer(capacity=8, prioritized=True)
+    rb1.push({"prompt_id": "r0", "x": 100}, priority=2.0)
+    rb1.push({"prompt_id": "r1", "x": 101}, priority=0.5)
+
+    p1 = (
+        Pipeline.from_dataset(records, num_lanes=4, shuffle=False)
+        .group_repeat(2)
+        .mix_replay(rb1, replay_ratio=0.5, seed=11)
+    )
+    it1 = iter(p1)
+    _ = [next(it1) for _ in range(4)]
+    ckpt = p1.state_dict()
+    assert ckpt["replay_buffer"] is not None
+    assert len(ckpt["replay_buffer"]["items"]) == 2
+    assert ckpt["replay_buffer"]["total_pushed"] == 2
+
+    rb2 = ReplayBuffer(capacity=8, prioritized=True)
+    assert len(rb2) == 0
+    p2 = (
+        Pipeline.from_dataset(records, num_lanes=4, shuffle=False)
+        .group_repeat(2)
+        .mix_replay(rb2, replay_ratio=0.5, seed=11)
+    )
+    p2.load_state_dict(ckpt)
+    assert len(rb2) == 2
+    assert rb2.state_dict()["total_pushed"] == 2
+    assert rb2.state_dict()["items"] == rb1.state_dict()["items"]
+
+    # 3. Legacy checkpoint without replay_buffer key preserves existing buffer untouched
+    legacy_ckpt = dict(ckpt)
+    legacy_ckpt.pop("replay_buffer")
+    rb_legacy = ReplayBuffer(capacity=8)
+    rb_legacy.push({"prompt_id": "keep", "x": 999})
+    p_legacy = (
+        Pipeline.from_dataset(records, num_lanes=4, shuffle=False)
+        .group_repeat(2)
+        .mix_replay(rb_legacy, replay_ratio=0.5, seed=11)
+    )
+    p_legacy.load_state_dict(legacy_ckpt)
+    assert len(rb_legacy) == 1
+
+    # 4. Multi-rank merge: identical synced buffers (with duplicates) do not duplicate
+    rb_sync_a = ReplayBuffer(capacity=8)
+    rb_sync_a.push({"prompt_id": "dup", "arr": np.array([1, 2])})
+    rb_sync_a.push({"prompt_id": "dup", "arr": np.array([1, 2])})
+    rb_sync_b = ReplayBuffer(capacity=8)
+    rb_sync_b.push({"prompt_id": "dup", "arr": np.array([1, 2])})
+    rb_sync_b.push({"prompt_id": "dup", "arr": np.array([1, 2])})
+
+    p_r0 = Pipeline.from_dataset(records, num_lanes=4, shuffle=False, world_size=2, rank=0).mix_replay(rb_sync_a)
+    p_r1 = Pipeline.from_dataset(records, num_lanes=4, shuffle=False, world_size=2, rank=1).mix_replay(rb_sync_b)
+    merged_sync = Pipeline.merge_state_dicts([p_r0.state_dict(), p_r1.state_dict()])
+    assert len(merged_sync["replay_buffer"]["items"]) == 2
+
+    # 5. Multi-rank merge: disjoint rank-local replay buffers (including numpy arrays) union cleanly
+    rb_loc_0 = ReplayBuffer(capacity=8)
+    rb_loc_0.push({"prompt_id": "r0_a", "arr": np.array([10, 20])})
+    rb_loc_1 = ReplayBuffer(capacity=8)
+    rb_loc_1.push({"prompt_id": "r1_a", "arr": np.array([30, 40])})
+
+    p_d0 = Pipeline.from_dataset(records, num_lanes=4, shuffle=False, world_size=2, rank=0).mix_replay(rb_loc_0)
+    p_d1 = Pipeline.from_dataset(records, num_lanes=4, shuffle=False, world_size=2, rank=1).mix_replay(rb_loc_1)
+    merged_disjoint = Pipeline.merge_state_dicts([p_d0.state_dict(), p_d1.state_dict()])
+    merged_ids = {item["prompt_id"] for item, _ in merged_disjoint["replay_buffer"]["items"]}
+    assert merged_ids == {"r0_a", "r1_a"}
+
+    # Restoring merged multi-rank checkpoint onto new 4-rank topology populates each rank's fresh ReplayBuffer
+    rb_resumed = ReplayBuffer(capacity=8)
+    p_resumed = Pipeline.from_dataset(records, num_lanes=4, shuffle=False, world_size=4, rank=0).mix_replay(rb_resumed)
+    p_resumed.load_state_dict(merged_disjoint)
+    assert {item["prompt_id"] for item, _ in rb_resumed.state_dict()["items"]} == {"r0_a", "r1_a"}
+
+    # 6. Mid-epoch rb.push() under runner="process" is captured by pipe.state_dict() and restored cleanly
+    rb_proc = ReplayBuffer(capacity=8)
+    p_proc = (
+        Pipeline.from_dataset(records, num_lanes=4, shuffle=False, num_workers=1, runner="process")
+        .group_repeat(2)
+        .mix_replay(rb_proc, replay_ratio=0.5, seed=7)
+    )
+    it_proc = iter(p_proc)
+    _ = next(it_proc)
+    rb_proc.push({"prompt_id": "mid_epoch_proc", "x": 777})
+    _ = next(it_proc)
+    proc_ckpt = p_proc.state_dict()
+    it_proc.close()
+    assert proc_ckpt["replay_buffer"] is not None
+    assert [it["prompt_id"] for it, _ in proc_ckpt["replay_buffer"]["items"]] == ["mid_epoch_proc"]
+
+    rb_proc_restored = ReplayBuffer(capacity=8)
+    p_proc_restored = (
+        Pipeline.from_dataset(records, num_lanes=4, shuffle=False, num_workers=1, runner="process")
+        .group_repeat(2)
+        .mix_replay(rb_proc_restored, replay_ratio=0.5, seed=7)
+    )
+    p_proc_restored.load_state_dict(proc_ckpt)
+    assert [it["prompt_id"] for it, _ in rb_proc_restored.state_dict()["items"]] == ["mid_epoch_proc"]

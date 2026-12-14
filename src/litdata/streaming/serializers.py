@@ -1754,7 +1754,10 @@ def _decode_image_tensor(data: bytes) -> torch.Tensor:
                 pass
         if _PIL_AVAILABLE:
             return _decode_pil_rgb_chw(data)
-        raise ImportError("torchvision.io is required to decode image bytes without Rust or PIL")
+        raise ImportError(
+            "Decoding this image requires 'torchvision' or 'pillow' (or Rust JPEG decode). "
+            "Install with `pip install 'litdata[vision]'` or `pip install 'litdata[extras]'`."
+        )
 
     _check_image_pixel_limit(data)
     ImageReadMode, decode_image, decode_jpeg = tv_io
@@ -2498,6 +2501,17 @@ class BooleanSerializer(Serializer):
         return isinstance(item, bool)
 
 
+def _import_tifffile() -> Any:
+    try:
+        import tifffile
+    except ImportError as exc:
+        raise ImportError(
+            "Reading or writing TIFF files requires 'tifffile'. "
+            "Install with `pip install 'litdata[vision]'` or `pip install 'litdata[extras]'`."
+        ) from exc
+    return tifffile
+
+
 class TIFFSerializer(Serializer):
     """Serializer for TIFF files using tifffile."""
 
@@ -2505,7 +2519,7 @@ class TIFFSerializer(Serializer):
         if isinstance(item, Tiff) and (item.array is not None or item.image is not None):
             array = item.array if item.array is not None else np.asarray(item.image)
             buffer = io.BytesIO()
-            import tifffile
+            tifffile = _import_tifffile()
 
             tifffile.imwrite(buffer, _as_numpy(array))
             return buffer.getvalue(), "tiff"
@@ -2521,7 +2535,7 @@ class TIFFSerializer(Serializer):
         return data, None
 
     def deserialize(self, data: bytes) -> Any:
-        import tifffile
+        tifffile = _import_tifffile()
 
         return tifffile.imread(io.BytesIO(data))  # This is a NumPy array
 

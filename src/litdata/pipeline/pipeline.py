@@ -1076,6 +1076,9 @@ class Pipeline:
         lanes_str = ",".join(str(lid) for lid in owned)
         return f"l[{lanes_str}]"
 
+    def _get_replay_ops(self) -> list[tuple[int, MixReplayOp]]:
+        return [(idx, op) for idx, op in enumerate(self._ops) if isinstance(op, MixReplayOp)]
+
     def state_dict(self) -> dict[str, Any]:
         """Return a compact O(len(owned_lanes)) elastic checkpoint matching the last yielded output."""
         owned = self._active_owned_lanes
@@ -1103,13 +1106,15 @@ class Pipeline:
                 }
         ctrl_state = self._source.controller.state_dict() if isinstance(self._source, MixtureLaneSource) else None
         ws = self._get_weight_scheduler()
+        replay_ops = self._get_replay_ops()
+        replay_state = replay_ops[0][1].replay_buffer.state_dict() if replay_ops else None
         if self._pending_checkpoint is not None and not self._active_lane_states:
             rr_by_key = deepcopy(dict(self._pending_checkpoint.get("rr_by_key", {})))
             if self._topology_key(owned) not in rr_by_key:
                 rr_by_key[self._topology_key(owned)] = int(self._initial_rr_pos(owned, self._pending_checkpoint, {}))
         else:
             rr_by_key = {self._topology_key(owned): int(self._active_rr_pos)}
-        return {
+        out: dict[str, Any] = {
             "format": PIPELINE_CHECKPOINT_FORMAT,
             "num_lanes": self.num_lanes,
             "seed": self.seed,
@@ -1122,8 +1127,12 @@ class Pipeline:
             "rr_by_key": rr_by_key,
             "controller": ctrl_state,
             "weight_scheduler": ws.state_dict() if ws is not None else None,
+            "replay_buffer": replay_state,
             "lanes": lanes_out,
         }
+        if len(replay_ops) > 1:
+            out["replay_buffers"] = {str(idx): op.replay_buffer.state_dict() for idx, op in replay_ops}
+        return out
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Load a local or merged elastic checkpoint onto the current rank/worker topology."""
@@ -1144,6 +1153,22 @@ class Pipeline:
             else:
                 self._source.controller.mark_live_override(False)
         self._apply_restored_weight_scheduler_state(state.get("weight_scheduler"))
+        replay_ops = self._get_replay_ops()
+        if replay_ops:
+            multi_rb = state.get("replay_buffers")
+            if isinstance(multi_rb, Mapping):
+                restored_ids: set[int] = set()
+                for idx, op in replay_ops:
+                    rb_st = multi_rb.get(str(idx))
+                    if rb_st is None and idx in multi_rb:
+                        rb_st = multi_rb.get(idx)
+                    if isinstance(rb_st, Mapping) and id(op.replay_buffer) not in restored_ids:
+                        op.replay_buffer.load_state_dict(rb_st)
+                        restored_ids.add(id(op.replay_buffer))
+            else:
+                rb_st = state.get("replay_buffer")
+                if isinstance(rb_st, Mapping):
+                    replay_ops[0][1].replay_buffer.load_state_dict(rb_st)
         self._pending_checkpoint = deepcopy(dict(state))
         self._active_lane_states.clear()
         self._active_rr_pos = 0

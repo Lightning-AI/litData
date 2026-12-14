@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import pickle
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any
@@ -22,6 +23,82 @@ from typing import Any
 from litdata.streaming.weight_scheduler import merge_weight_scheduler_states
 
 PIPELINE_CHECKPOINT_FORMAT = "litdata.pipeline.v1"
+
+
+def _safe_replay_item_key(item: Any, priority: float) -> bytes | None:
+    try:
+        return pickle.dumps((item, float(priority)), protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        return None
+
+
+def merge_replay_buffer_states(states: Sequence[Mapping[str, Any] | None]) -> dict[str, Any] | None:
+    """Merge per-rank :class:`ReplayBuffer` checkpoints deterministically.
+
+    - Identical synced buffers across ranks keep a single exact copy (preserving intra-buffer duplicates).
+    - Disjoint or partially-overlapping rank-local buffers are combined via multiset union capped to ``capacity``.
+    """
+    valid = [s for s in states if isinstance(s, Mapping) and s]
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return deepcopy(dict(valid[0]))
+
+    capacity = max((int(s.get("capacity", 0)) for s in valid), default=0)
+    prioritized = any(bool(s.get("prioritized", False)) for s in valid)
+
+    non_empty = [s for s in valid if s.get("items")]
+    if not non_empty:
+        best_empty = max(valid, key=lambda s: int(s.get("total_pushed", 0)))
+        return deepcopy(dict(best_empty))
+
+    key_lists: list[list[bytes] | None] = []
+    for s in non_empty:
+        ks: list[bytes] = []
+        ok = True
+        for entry in s.get("items", []):
+            if not (isinstance(entry, (tuple, list)) and len(entry) == 2):
+                ok = False
+                break
+            k = _safe_replay_item_key(entry[0], float(entry[1]))
+            if k is None:
+                ok = False
+                break
+            ks.append(k)
+        key_lists.append(ks if ok else None)
+
+    if key_lists[0] is not None and all(kl == key_lists[0] for kl in key_lists):
+        best = max(non_empty, key=lambda s: (int(s.get("total_pushed", 0)), len(s.get("items", ()))))
+        return deepcopy(dict(best))
+
+    merged_items: list[tuple[Any, float]] = []
+    merged_counts: dict[bytes, int] = {}
+    for s in non_empty:
+        local_counts: dict[bytes, int] = {}
+        for entry in s.get("items", []):
+            if not (isinstance(entry, (tuple, list)) and len(entry) == 2):
+                continue
+            item, prio = entry[0], float(entry[1])
+            k = _safe_replay_item_key(item, prio)
+            if k is None:
+                merged_items.append((deepcopy(item), prio))
+                continue
+            c = local_counts.get(k, 0) + 1
+            local_counts[k] = c
+            if c > merged_counts.get(k, 0):
+                merged_counts[k] = c
+                merged_items.append((deepcopy(item), prio))
+
+    if capacity > 0 and len(merged_items) > capacity:
+        merged_items = merged_items[-capacity:]
+
+    total_pushed = max(max(int(s.get("total_pushed", 0)) for s in valid), len(merged_items))
+    return {
+        "capacity": capacity,
+        "prioritized": prioritized,
+        "total_pushed": total_pushed,
+        "items": merged_items,
+    }
 
 
 def lane_progress_key(lane_state: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -109,8 +186,18 @@ def merge_pipeline_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str,
                 merged_lanes[key] = deepcopy(dict(lane_st))
 
     merged_ws = merge_weight_scheduler_states([s.get("weight_scheduler") for s in non_empty])
+    merged_rb = merge_replay_buffer_states([s.get("replay_buffer") for s in non_empty])
 
-    return {
+    multi_rb_keys: list[str] = []
+    for s in non_empty:
+        rbs = s.get("replay_buffers")
+        if isinstance(rbs, Mapping):
+            for k in rbs:
+                ks = str(k)
+                if ks not in multi_rb_keys:
+                    multi_rb_keys.append(ks)
+
+    out: dict[str, Any] = {
         "format": PIPELINE_CHECKPOINT_FORMAT,
         "num_lanes": num_lanes,
         "seed": seed,
@@ -119,8 +206,23 @@ def merge_pipeline_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str,
         "rr_by_key": merged_rr,
         "controller": latest_controller,
         "weight_scheduler": merged_ws,
+        "replay_buffer": merged_rb,
         "lanes": merged_lanes,
     }
+    if multi_rb_keys:
+        merged_rbs: dict[str, Any] = {}
+        for ks in multi_rb_keys:
+            per_key_states = [
+                s["replay_buffers"].get(ks)
+                for s in non_empty
+                if isinstance(s.get("replay_buffers"), Mapping) and ks in s["replay_buffers"]
+            ]
+            merged_k = merge_replay_buffer_states(per_key_states)
+            if merged_k is not None:
+                merged_rbs[ks] = merged_k
+        if merged_rbs:
+            out["replay_buffers"] = merged_rbs
+    return out
 
 
 def validate_pipeline_checkpoint(

@@ -46,20 +46,25 @@ classifiers = [
 ]
 dependencies = [
   "torch>=2.4.0",
-  "torchvision",
   "lightning-utilities",
   "filelock",
   "numpy",
   "boto3",
   "requests",
   "urllib3>=1.26",
-  "tifffile",
   "obstore",
 ]
 
 [project.optional-dependencies]
+vision = [
+  "torchvision",
+  "pillow",
+  "tifffile",
+]
 extras = [
   "pillow",
+  "torchvision",
+  "tifffile",
   "viztracer",
   "orjson",
   "pyarrow",
