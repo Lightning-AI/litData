@@ -947,6 +947,7 @@ class Pipeline:
         seed: int = 42,
         consume: bool = False,
         tag_field: str | None = None,
+        group_idx_field: str | None = "group_idx",
     ) -> Pipeline:
         """Interleave trajectories from a live thread-safe :class:`ReplayBuffer` with offline data."""
         return self._clone_with(
@@ -956,6 +957,7 @@ class Pipeline:
                 seed=seed,
                 consume=consume,
                 tag_field=tag_field,
+                group_idx_field=group_idx_field,
             )
         )
 
@@ -1083,6 +1085,29 @@ class Pipeline:
     def merge_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         """Merge checkpoints from arbitrary previous ranks/workers into one canonical O(L) checkpoint."""
         return merge_pipeline_state_dicts(states)
+
+    def sync_state_dicts_distributed(self, *, group: Any = None) -> dict[str, Any]:
+        """All-gather ``self.state_dict()`` across ``torch.distributed`` ranks and return one merged checkpoint.
+
+        Returns ``self.state_dict()`` directly when ``torch.distributed`` is unavailable,
+        uninitialized, or single-rank.
+        """
+        local_state = self.state_dict()
+        try:
+            import torch.distributed as dist
+
+            dist_ready = dist.is_available() and dist.is_initialized()
+        except Exception:
+            dist = None  # type: ignore[assignment]
+            dist_ready = False
+
+        if not dist_ready or dist is None or int(dist.get_world_size(group=group)) <= 1:
+            return local_state
+
+        world_size = int(dist.get_world_size(group=group))
+        gathered: list[dict[str, Any]] = [{} for _ in range(world_size)]
+        dist.all_gather_object(gathered, local_state, group=group)
+        return Pipeline.merge_state_dicts(gathered)
 
     # ------------------------------------------------------------------
     # Iteration & Execution Engine (inline, thread, process runners)

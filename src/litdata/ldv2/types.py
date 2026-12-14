@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import hashlib
 import json
 import math
 import re
-from collections.abc import Sequence
+import struct
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -252,8 +255,8 @@ class RawTypedTensor:
     raw_bytes: bytes
 
 
-_REF_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SNAPSHOT_ID_RE = re.compile(r"^v[0-9]{8,}-[0-9a-f]{32}$")
+_REF_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+SNAPSHOT_ID_RE = re.compile(r"\Av[0-9]{8,}-[0-9a-f]{32}\Z")
 _SNAPSHOT_ID_RE = SNAPSHOT_ID_RE
 
 
@@ -472,41 +475,257 @@ class LiteralExpr(ColumnExpr):
         return set()
 
     def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
-        return np.asarray(self.value)
+        try:
+            return np.asarray(self.value)
+        except ValueError:
+            arr = np.empty((), dtype=object)
+            arr[()] = self.value
+            return arr
 
     def describe(self) -> str:
         return repr(self.value)
 
 
-def _exact_py_compare(op: str, x: Any, y: Any) -> bool:
-    if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
+_EVAL_COL_TYPES: contextvars.ContextVar[Mapping[str, int] | None] = contextvars.ContextVar(
+    "_ldv2_eval_col_types", default=None
+)
+
+
+def eval_column_expr(
+    expr: ColumnExpr,
+    batch: dict[str, Any],
+    active_cols: Mapping[str, Any] | None = None,
+) -> np.ndarray:
+    """Evaluate ``expr`` on ``batch`` with optional column logical-type context (e.g. BF16/F16/F32)."""
+    if not active_cols:
+        return expr.evaluate(batch)
+    col_types: dict[str, int] = {}
+    for cname, meta in active_cols.items():
+        if isinstance(meta, Mapping) and "logical_type_id" in meta:
+            col_types[cname] = int(meta["logical_type_id"])
+        elif isinstance(meta, int):
+            col_types[cname] = meta
+    if not col_types:
+        return expr.evaluate(batch)
+    token = _EVAL_COL_TYPES.set(col_types)
+    try:
+        return expr.evaluate(batch)
+    finally:
+        _EVAL_COL_TYPES.reset(token)
+
+
+def _f64_to_bf16_rne_f32(v: float) -> float | None:
+    """Single-rounding IEEE-754 RNE quantization from f64 to bfloat16 (as exact f32 value).
+
+    Returns ``None`` when finite ``v`` overflows bfloat16 to ±Inf so callers compare in f64
+    without aliasing finite literals to ±Inf (matching Rust ``eval_cmp_scalar`` / ``f64_to_bf16_rne``).
+    """
+    if not math.isfinite(v):
+        return v
+    bits = struct.unpack("<Q", struct.pack("<d", v))[0]
+    sign = (bits >> 48) & 0x8000
+    exp64 = (bits >> 52) & 0x7FF
+    mant64 = bits & 0x000F_FFFF_FFFF_FFFF
+    if exp64 == 0:
+        return -0.0 if sign else 0.0
+    exp_bf = (exp64 - 1023) + 127
+    if exp_bf >= 255:
+        return None
+    if exp_bf <= 0:
+        shift = 46 - exp_bf
+        if shift > 54:
+            return -0.0 if sign else 0.0
+        sig = (1 << 52) | mant64
+        q = sig >> shift
+        rem = sig & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        if rem > half or (rem == half and (q & 1) == 1):
+            q += 1
+        qbits = sign | (0x0080 if q >= 0x80 else q)
+    else:
+        top7 = mant64 >> 45
+        rem = mant64 & ((1 << 45) - 1)
+        half = 1 << 44
+        if rem > half or (rem == half and (top7 & 1) == 1):
+            top7 += 1
+            if top7 >= 0x80:
+                top7 = 0
+                exp_bf += 1
+                if exp_bf >= 255:
+                    return None
+        qbits = sign | (exp_bf << 7) | top7
+    return float(struct.unpack("<f", struct.pack("<I", qbits << 16))[0])
+
+
+@functools.lru_cache(maxsize=8)
+def _fp8_lut(type_id: int) -> np.ndarray:
+    """256-entry float32 LUT matching Rust OCP FP8 decoders bit-for-bit."""
+    lut = np.empty(256, dtype=np.float32)
+    for b in range(256):
+        if type_id == TYPE_FP8_E4M3FN:
+            sign = -1.0 if (b & 0x80) else 1.0
+            exp = (b >> 3) & 0x0F
+            mant = b & 0x07
+            if exp == 0x0F and mant == 0x07:
+                lut[b] = np.float32(np.nan)
+            elif exp == 0:
+                lut[b] = np.float32(sign * mant * (2.0**-9))
+            else:
+                lut[b] = np.float32(sign * (1.0 + mant / 8.0) * (2.0 ** (exp - 7)))
+        elif type_id == TYPE_FP8_E5M2:
+            lut[b] = np.float32(np.frombuffer(struct.pack("<H", b << 8), dtype="<f2")[0])
+        elif type_id == TYPE_FP8_E4M3FNUZ:
+            if b == 0x80:
+                lut[b] = np.float32(np.nan)
+            elif b == 0x00:
+                lut[b] = np.float32(0.0)
+            else:
+                sign = -1.0 if (b & 0x80) else 1.0
+                exp = (b >> 3) & 0x0F
+                mant = b & 0x07
+                if exp == 0:
+                    lut[b] = np.float32(sign * mant * (2.0**-10))
+                else:
+                    lut[b] = np.float32(sign * (1.0 + mant / 8.0) * (2.0 ** (exp - 8)))
+        elif type_id == TYPE_FP8_E5M2FNUZ:
+            if b == 0x80:
+                lut[b] = np.float32(np.nan)
+            elif b == 0x00:
+                lut[b] = np.float32(0.0)
+            else:
+                sign = -1.0 if (b & 0x80) else 1.0
+                exp = (b >> 2) & 0x1F
+                mant = b & 0x03
+                if exp == 0:
+                    lut[b] = np.float32(sign * mant * (2.0**-17))
+                else:
+                    lut[b] = np.float32(sign * (1.0 + mant / 4.0) * (2.0 ** (exp - 16)))
+        elif type_id == TYPE_FP8_E8M0:
+            if b == 0xFF:
+                lut[b] = np.float32(np.nan)
+            elif b == 0:
+                lut[b] = np.frombuffer(struct.pack("<I", 1 << 22), dtype="<f4")[0]
+            else:
+                lut[b] = np.frombuffer(struct.pack("<I", b << 23), dtype="<f4")[0]
+        else:
+            raise ValueError(f"Unsupported FP8 type_id {type_id}")
+    return lut
+
+
+def _decode_fp8_array(type_id: int, raw_u8: np.ndarray) -> np.ndarray:
+    return _fp8_lut(type_id)[raw_u8]
+
+
+def _is_nan_val(v: Any) -> bool:
+    if isinstance(v, (float, np.floating)):
+        return math.isnan(float(v))
+    if isinstance(v, (complex, np.complexfloating)):
+        return math.isnan(float(v.real)) or math.isnan(float(v.imag))
+    return False
+
+
+def _exact_row_composite_eq(a: Any, b: Any) -> bool:
+    """IEEE-754 aware equality for per-row arrays/lists (shape-safe, NaN != NaN)."""
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        try:
+            aa = a if isinstance(a, np.ndarray) else np.asarray(a)
+            bb = b if isinstance(b, np.ndarray) else np.asarray(b)
+        except Exception:
+            return False
+        if aa.shape != bb.shape:
+            return False
+        if aa.dtype != object and bb.dtype != object:
+            return bool(np.array_equal(aa, bb))
+        return all(_exact_row_composite_eq(x, y) for x, y in zip(aa.ravel(), bb.ravel()))
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return False
+        return all(_exact_row_composite_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+        return False
+    if a is None or b is None:
+        return a is b
+    if _is_nan_val(a) or _is_nan_val(b):
+        return False
+    return _exact_py_compare("==", a, b)
+
+
+def _quantize_lit_for_narrow(lit: float, narrow_tid: int | None, arr_scalar: Any) -> float | None:
+    """Quantize a Python ``float`` literal to f16/f32/bf16 when finite and in range; else return None."""
+    if not math.isfinite(lit):
+        return None
+    if narrow_tid == TYPE_BF16:
+        return _f64_to_bf16_rne_f32(lit)
+    if narrow_tid == TYPE_F16 or isinstance(arr_scalar, np.float16):
+        with np.errstate(over="ignore"):
+            q = np.asarray(lit, dtype=np.float16)
+        return float(q) if np.isfinite(q) else None
+    if narrow_tid == TYPE_F32 or isinstance(arr_scalar, np.float32):
+        with np.errstate(over="ignore"):
+            q = np.asarray(lit, dtype=np.float32)
+        return float(q) if np.isfinite(q) else None
+    return None
+
+
+def _exact_py_compare(
+    op: str,
+    x: Any,
+    y: Any,
+    *,
+    left_is_lit: bool = False,
+    right_is_lit: bool = False,
+    left_narrow_tid: int | None = None,
+    right_narrow_tid: int | None = None,
+) -> bool:
+    if isinstance(x, (np.ndarray, list, tuple)) or isinstance(y, (np.ndarray, list, tuple)):
         if op == "==":
-            return bool(np.array_equal(x, y))
+            return _exact_row_composite_eq(x, y)
         if op == "!=":
-            return not bool(np.array_equal(x, y))
-        raise TypeError(f"Ordering comparison {op!r} is unsupported for array values")
-    if isinstance(x, np.floating) and isinstance(y, float):
-        if isinstance(x, (np.float16, np.float32)) and math.isfinite(y):
-            with np.errstate(over="ignore"):
-                qy = np.asarray(y, dtype=type(x))
-            if np.isfinite(qy):
-                x = float(x)
-                y = float(qy)
+            return not _exact_row_composite_eq(x, y)
+        raise TypeError(f"Ordering comparison {op!r} is unsupported for array/list values")
+    if isinstance(x, (complex, np.complexfloating)) or isinstance(y, (complex, np.complexfloating)):
+        if op not in ("==", "!="):
+            raise TypeError(f"Ordering comparison {op!r} is unsupported for complex values")
+        if _is_nan_val(x) or _is_nan_val(y):
+            return op == "!="
+        cx = (
+            complex(x.item() if isinstance(x, np.generic) else x)
+            if isinstance(x, (int, float, complex, np.number))
+            else x
+        )
+        cy = (
+            complex(y.item() if isinstance(y, np.generic) else y)
+            if isinstance(y, (int, float, complex, np.number))
+            else y
+        )
+        if isinstance(cx, complex) and isinstance(cy, complex):
+            # Preserve exact >2^53 int vs complex comparison on real part when imag == 0.
+            if isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)):
+                eq = (cy.imag == 0.0) and (int(x) == cy.real)
+            elif isinstance(y, (int, np.integer)) and not isinstance(y, (bool, np.bool_)):
+                eq = (cx.imag == 0.0) and (cx.real == int(y))
             else:
-                x = float(x)
-        else:
-            x = float(x)
-    elif isinstance(y, np.floating) and isinstance(x, float):
-        if isinstance(y, (np.float16, np.float32)) and math.isfinite(x):
-            with np.errstate(over="ignore"):
-                qx = np.asarray(x, dtype=type(y))
-            if np.isfinite(qx):
-                x = float(qx)
-                y = float(y)
-            else:
-                y = float(y)
-        else:
-            y = float(y)
+                eq = cx == cy
+            return eq if op == "==" else not eq
+        return op == "!="
+    if (
+        right_is_lit
+        and type(y) is float
+        and (left_narrow_tid in (TYPE_F16, TYPE_BF16, TYPE_F32) or isinstance(x, (np.float16, np.float32)))
+    ):
+        qy = _quantize_lit_for_narrow(y, left_narrow_tid, x)
+        x = float(x)
+        if qy is not None:
+            y = qy
+    elif (
+        left_is_lit
+        and type(x) is float
+        and (right_narrow_tid in (TYPE_F16, TYPE_BF16, TYPE_F32) or isinstance(y, (np.float16, np.float32)))
+    ):
+        qx = _quantize_lit_for_narrow(x, right_narrow_tid, y)
+        y = float(y)
+        if qx is not None:
+            x = qx
     else:
         if isinstance(x, np.generic):
             x = x.item()
@@ -525,7 +744,16 @@ def _exact_py_compare(op: str, x: Any, y: Any) -> bool:
     return bool(x >= y)
 
 
-def _null_safe_compare(op: str, lv: np.ndarray, rv: np.ndarray) -> np.ndarray:
+def _null_safe_compare(
+    op: str,
+    lv: np.ndarray,
+    rv: np.ndarray,
+    *,
+    left_is_lit: bool = False,
+    right_is_lit: bool = False,
+    left_narrow_tid: int | None = None,
+    right_narrow_tid: int | None = None,
+) -> np.ndarray:
     a, b = np.broadcast_arrays(lv, rv)
     out = np.zeros(a.shape, dtype=np.bool_)
     flat_a, flat_b, flat_out = a.ravel(), b.ravel(), out.ravel()
@@ -533,7 +761,15 @@ def _null_safe_compare(op: str, lv: np.ndarray, rv: np.ndarray) -> np.ndarray:
         x, y = flat_a[i], flat_b[i]
         if x is None or y is None:
             continue
-        flat_out[i] = _exact_py_compare(op, x, y)
+        flat_out[i] = _exact_py_compare(
+            op,
+            x,
+            y,
+            left_is_lit=left_is_lit,
+            right_is_lit=right_is_lit,
+            left_narrow_tid=left_narrow_tid,
+            right_narrow_tid=right_narrow_tid,
+        )
     return out
 
 
@@ -620,18 +856,114 @@ class BinaryExpr(ColumnExpr):
                 return np.logical_or(lb, rb)
             return np.logical_or(lv, rv)
         if self.op in ("==", "!=", "<", "<=", ">", ">="):
+            col_types = _EVAL_COL_TYPES.get()
+            l_is_lit = isinstance(self.left, LiteralExpr)
+            r_is_lit = isinstance(self.right, LiteralExpr)
+            l_lit = self.left.value if l_is_lit else None
+            r_lit = self.right.value if r_is_lit else None
+            l_tid = col_types.get(self.left.name) if (col_types and isinstance(self.left, ColRef)) else None
+            r_tid = col_types.get(self.right.name) if (col_types and isinstance(self.right, ColRef)) else None
+
+            # Handle per-row composite literal (list/tuple/ndarray) against object or multi-D columns
+            # without broadcasting the literal's inner dimensions across the row axis.
+            if (
+                r_is_lit
+                and isinstance(r_lit, (list, tuple, np.ndarray))
+                and (not isinstance(r_lit, np.ndarray) or r_lit.ndim >= 1)
+            ):
+                if self.op not in ("==", "!="):
+                    raise TypeError(f"Ordering comparison {self.op!r} is unsupported for array/list literals")
+                if lv.dtype == object and lv.ndim == 1:
+                    out = np.zeros(lv.shape, dtype=np.bool_)
+                    for i in range(len(lv)):
+                        if lv[i] is None:
+                            continue
+                        eq = _exact_row_composite_eq(lv[i], r_lit)
+                        out[i] = eq if self.op == "==" else not eq
+                    return out
+                if lv.ndim >= 1:
+                    try:
+                        lit_arr = r_lit if isinstance(r_lit, np.ndarray) else np.asarray(r_lit)
+                    except ValueError:
+                        return (
+                            np.zeros((lv.shape[0],), dtype=np.bool_)
+                            if self.op == "=="
+                            else np.ones((lv.shape[0],), dtype=np.bool_)
+                        )
+                    row_shape = lv.shape[1:]
+                    if lit_arr.shape != row_shape or lit_arr.dtype == object:
+                        if lit_arr.shape != row_shape:
+                            return (
+                                np.zeros((lv.shape[0],), dtype=np.bool_)
+                                if self.op == "=="
+                                else np.ones((lv.shape[0],), dtype=np.bool_)
+                            )
+                        out = np.zeros((lv.shape[0],), dtype=np.bool_)
+                        for i in range(lv.shape[0]):
+                            eq = _exact_row_composite_eq(lv[i], r_lit)
+                            out[i] = eq if self.op == "==" else not eq
+                        return out
+            if (
+                l_is_lit
+                and isinstance(l_lit, (list, tuple, np.ndarray))
+                and (not isinstance(l_lit, np.ndarray) or l_lit.ndim >= 1)
+            ):
+                if self.op not in ("==", "!="):
+                    raise TypeError(f"Ordering comparison {self.op!r} is unsupported for array/list literals")
+                if rv.dtype == object and rv.ndim == 1:
+                    out = np.zeros(rv.shape, dtype=np.bool_)
+                    for i in range(len(rv)):
+                        if rv[i] is None:
+                            continue
+                        eq = _exact_row_composite_eq(l_lit, rv[i])
+                        out[i] = eq if self.op == "==" else not eq
+                    return out
+                if rv.ndim >= 1:
+                    try:
+                        lit_arr = l_lit if isinstance(l_lit, np.ndarray) else np.asarray(l_lit)
+                    except ValueError:
+                        return (
+                            np.zeros((rv.shape[0],), dtype=np.bool_)
+                            if self.op == "=="
+                            else np.ones((rv.shape[0],), dtype=np.bool_)
+                        )
+                    row_shape = rv.shape[1:]
+                    if lit_arr.shape != row_shape or lit_arr.dtype == object:
+                        if lit_arr.shape != row_shape:
+                            return (
+                                np.zeros((rv.shape[0],), dtype=np.bool_)
+                                if self.op == "=="
+                                else np.ones((rv.shape[0],), dtype=np.bool_)
+                            )
+                        out = np.zeros((rv.shape[0],), dtype=np.bool_)
+                        for i in range(rv.shape[0]):
+                            eq = _exact_row_composite_eq(l_lit, rv[i])
+                            out[i] = eq if self.op == "==" else not eq
+                        return out
+
             if has_obj:
-                res = _null_safe_compare(self.op, lv, rv)
+                res = _null_safe_compare(
+                    self.op,
+                    lv,
+                    rv,
+                    left_is_lit=l_is_lit,
+                    right_is_lit=r_is_lit,
+                    left_narrow_tid=l_tid,
+                    right_narrow_tid=r_tid,
+                )
                 if res.ndim > 1:
                     axes = tuple(range(1, res.ndim))
-                    return np.asarray(res.all(axis=axes) if self.op == "==" else res.any(axis=axes), dtype=np.bool_)
+                    if self.op == "==":
+                        return np.asarray(res.all(axis=axes), dtype=np.bool_)
+                    if self.op == "!=":
+                        return np.asarray(res.any(axis=axes), dtype=np.bool_)
+                    raise TypeError(
+                        f"Ordering comparison {self.op!r} is unsupported for multi-dimensional tensor columns"
+                    )
                 return res
-            # Preserve weak Python scalar literals for NumPy 2 NEP-50 (e.g., float32 == 0.1)
-            # and handle exact int64/uint64 vs float64 comparisons without >2^53 precision loss!
-            l_lit = self.left.value if isinstance(self.left, LiteralExpr) else None
-            r_lit = self.right.value if isinstance(self.right, LiteralExpr) else None
-            l_is_num = lv.dtype.kind in ("b", "i", "u", "f")
-            r_is_num = rv.dtype.kind in ("b", "i", "u", "f")
+
+            l_is_num = lv.dtype.kind in ("b", "i", "u", "f", "c")
+            r_is_num = rv.dtype.kind in ("b", "i", "u", "f", "c")
             if l_is_num != r_is_num or (not l_is_num and not r_is_num and lv.dtype.kind != rv.dtype.kind):
                 bshape = np.broadcast_shapes(lv.shape, rv.shape)
                 out_shape = (bshape[0],) if len(bshape) >= 1 else ()
@@ -640,7 +972,11 @@ class BinaryExpr(ColumnExpr):
                 if self.op == "!=":
                     return np.ones(out_shape, dtype=np.bool_)
                 raise TypeError(f"Cannot order-compare incompatible dtypes {lv.dtype} and {rv.dtype}")
-            # Exact comparison when mixing 64-bit integers and floats (matches Rust `eval_binary`)
+            if (lv.dtype.kind == "c" or rv.dtype.kind == "c") and self.op not in ("==", "!="):
+                raise TypeError(f"Ordering comparison {self.op!r} is unsupported for complex values")
+
+            # Exact comparison when mixing 64-bit signed/unsigned integers or big ints with floats/complex
+            # (never allow NumPy to promote int64+uint64 or int64+float64 with >2^53 precision loss).
             l_big_int = lv.dtype in (np.int64, np.uint64) or (
                 isinstance(l_lit, (int, np.integer))
                 and not isinstance(l_lit, (bool, np.bool_))
@@ -651,44 +987,106 @@ class BinaryExpr(ColumnExpr):
                 and not isinstance(r_lit, (bool, np.bool_))
                 and abs(int(r_lit)) > (1 << 53)
             )
-            if (l_big_int and rv.dtype.kind == "f") or (r_big_int and lv.dtype.kind == "f"):
-                la = lv if not isinstance(self.left, LiteralExpr) else np.asarray(l_lit, dtype=object)
-                ra = rv if not isinstance(self.right, LiteralExpr) else np.asarray(r_lit, dtype=object)
-                res = _null_safe_compare(self.op, la, ra)
+            l_signed_int = lv.dtype.kind == "i" or (
+                isinstance(l_lit, (int, np.integer)) and not isinstance(l_lit, (bool, np.bool_)) and int(l_lit) < 0
+            )
+            r_signed_int = rv.dtype.kind == "i" or (
+                isinstance(r_lit, (int, np.integer)) and not isinstance(r_lit, (bool, np.bool_)) and int(r_lit) < 0
+            )
+            l_u64_or_huge = lv.dtype == np.uint64 or (
+                isinstance(l_lit, (int, np.integer))
+                and not isinstance(l_lit, (bool, np.bool_))
+                and int(l_lit) >= (1 << 63)
+            )
+            r_u64_or_huge = rv.dtype == np.uint64 or (
+                isinstance(r_lit, (int, np.integer))
+                and not isinstance(r_lit, (bool, np.bool_))
+                and int(r_lit) >= (1 << 63)
+            )
+            mixed_i64_u64 = (l_signed_int and r_u64_or_huge) or (r_signed_int and l_u64_or_huge)
+            big_int_vs_fc = (l_big_int and rv.dtype.kind in ("f", "c")) or (r_big_int and lv.dtype.kind in ("f", "c"))
+            if mixed_i64_u64 or big_int_vs_fc:
+                la = lv if not l_is_lit else np.asarray(l_lit, dtype=object)
+                ra = rv if not r_is_lit else np.asarray(r_lit, dtype=object)
+                res = _null_safe_compare(
+                    self.op,
+                    la,
+                    ra,
+                    left_is_lit=l_is_lit,
+                    right_is_lit=r_is_lit,
+                    left_narrow_tid=l_tid,
+                    right_narrow_tid=r_tid,
+                )
                 if res.ndim > 1:
                     axes = tuple(range(1, res.ndim))
-                    return np.asarray(res.all(axis=axes) if self.op == "==" else res.any(axis=axes), dtype=np.bool_)
+                    if self.op == "==":
+                        return np.asarray(res.all(axis=axes), dtype=np.bool_)
+                    if self.op == "!=":
+                        return np.asarray(res.any(axis=axes), dtype=np.bool_)
+                    raise TypeError(
+                        f"Ordering comparison {self.op!r} is unsupported for multi-dimensional tensor columns"
+                    )
                 return res
 
-            # NEP-50 weak scalar preservation for narrow float arrays (float16 / float32) when finite literal fits;
-            # out-of-range finite literals compare in float64 so `f32(+inf) == 1e40` stays False (matching Rust)!
-            def _fits_narrow_float(lit: Any, dt: np.dtype[Any]) -> bool:
-                if not isinstance(lit, (int, float)) or isinstance(lit, bool):
-                    return False
-                try:
-                    fv = float(lit)
-                except OverflowError:
-                    return False
-                return (not np.isfinite(fv)) or abs(fv) <= float(np.finfo(dt).max)
+            # Narrow-float (BF16 / F16 / F32) literal handling matching Rust `eval_cmp_scalar`:
+            # - Python `float` literals quantize to BF16/F16/F32 iff finite & in-range (no overflow -> +inf aliasing)
+            # - Python `int` literals (<= 2^53) compare at exact float64 precision (never rounded to f16/f32/bf16)
+            def _quantize_narrow_lit(lit: Any, dt: np.dtype[Any]) -> Any | None:
+                if type(lit) is not float:
+                    return None
+                if not math.isfinite(lit):
+                    return np.asarray(lit, dtype=dt)
+                with np.errstate(over="ignore"):
+                    q = np.asarray(lit, dtype=dt)
+                return q if np.isfinite(q) else None
 
-            l_arg: Any = (
-                l_lit
-                if (
-                    isinstance(self.left, LiteralExpr)
-                    and rv.dtype in (np.float16, np.float32)
-                    and _fits_narrow_float(l_lit, rv.dtype)
-                )
-                else lv
-            )
-            r_arg: Any = (
-                r_lit
-                if (
-                    isinstance(self.right, LiteralExpr)
-                    and lv.dtype in (np.float16, np.float32)
-                    and _fits_narrow_float(r_lit, lv.dtype)
-                )
-                else rv
-            )
+            l_arg: Any = lv
+            r_arg: Any = rv
+            if r_is_lit and l_tid == TYPE_BF16 and type(r_lit) is float:
+                q_bf = _f64_to_bf16_rne_f32(r_lit)
+                if q_bf is not None:
+                    r_arg = np.float32(q_bf)
+                else:
+                    l_arg = lv.astype(np.float64)
+                    r_arg = np.float64(r_lit)
+            elif l_is_lit and r_tid == TYPE_BF16 and type(l_lit) is float:
+                q_bf = _f64_to_bf16_rne_f32(l_lit)
+                if q_bf is not None:
+                    l_arg = np.float32(q_bf)
+                else:
+                    r_arg = rv.astype(np.float64)
+                    l_arg = np.float64(l_lit)
+            elif r_is_lit and lv.dtype in (np.float16, np.float32) and type(r_lit) is float:
+                q_r = _quantize_narrow_lit(r_lit, lv.dtype)
+                if q_r is not None:
+                    r_arg = q_r
+                else:
+                    l_arg = lv.astype(np.float64)
+                    r_arg = np.float64(r_lit)
+            elif l_is_lit and rv.dtype in (np.float16, np.float32) and type(l_lit) is float:
+                q_l = _quantize_narrow_lit(l_lit, rv.dtype)
+                if q_l is not None:
+                    l_arg = q_l
+                else:
+                    r_arg = rv.astype(np.float64)
+                    l_arg = np.float64(l_lit)
+            elif (
+                r_is_lit
+                and isinstance(r_lit, (int, np.integer))
+                and not isinstance(r_lit, (bool, np.bool_))
+                and lv.dtype in (np.float16, np.float32)
+            ):
+                l_arg = lv.astype(np.float64)
+                r_arg = np.float64(int(r_lit))
+            elif (
+                l_is_lit
+                and isinstance(l_lit, (int, np.integer))
+                and not isinstance(l_lit, (bool, np.bool_))
+                and rv.dtype in (np.float16, np.float32)
+            ):
+                r_arg = rv.astype(np.float64)
+                l_arg = np.float64(int(l_lit))
+
             if self.op == "==":
                 res = np.equal(l_arg, r_arg)
             elif self.op == "!=":
@@ -803,21 +1201,30 @@ class IsInExpr(ColumnExpr):
 
     def evaluate(self, batch: dict[str, Any]) -> np.ndarray:
         vals = self.inner.evaluate(batch)
-        non_null = [v for v in self.values if v is not None]
+        col_types = _EVAL_COL_TYPES.get()
+        col_tid = col_types.get(self.inner.name) if (col_types and isinstance(self.inner, ColRef)) else None
+        # Exclude None and IEEE-754 NaN up front (NaN never equals anything, including itself by identity!).
+        non_null = [v for v in self.values if v is not None and not _is_nan_val(v)]
         if not non_null:
             return np.zeros(vals.shape, dtype=np.bool_)
-        if (
-            vals.dtype != object
-            and vals.dtype.kind in ("b", "i", "u", "f")
-            and all(isinstance(v, (bool, int, float, np.number, np.bool_)) for v in non_null)
-        ):
+        if vals.dtype != object and vals.dtype.kind in ("b", "i", "u", "f", "c"):
+            numeric_cands = [v for v in non_null if isinstance(v, (bool, int, float, complex, np.number, np.bool_))]
+            if not numeric_cands:
+                return np.zeros(vals.shape, dtype=np.bool_)
             if vals.dtype.kind in ("i", "u"):
                 # Keep exact integer comparison (never promote int64/uint64 > 2^53 to float64!).
                 info = np.iinfo(vals.dtype)
                 lo_i, hi_i = int(info.min), int(info.max)
                 int_cands: list[int] = []
-                for v in non_null:
-                    if isinstance(v, (bool, np.bool_)):
+                for v in numeric_cands:
+                    if isinstance(v, (complex, np.complexfloating)):
+                        if float(v.imag) != 0.0:
+                            continue
+                        fv = float(v.real)
+                        if not np.isfinite(fv) or fv != int(fv):
+                            continue
+                        iv = int(fv)
+                    elif isinstance(v, (bool, np.bool_)):
                         iv = 1 if bool(v) else 0
                     elif isinstance(v, (int, np.integer)):
                         iv = int(v)
@@ -832,56 +1239,71 @@ class IsInExpr(ColumnExpr):
                     return np.zeros(vals.shape, dtype=np.bool_)
                 return np.isin(vals, np.asarray(int_cands, dtype=vals.dtype))
             if vals.dtype.kind == "f":
-                # IEEE-754 NaN never matches anything; quantize finite candidates to narrow float
-                # dtypes (f16/f32) matching Rust `eval_isin` and NumPy NEP-50 without overflow!
+                # IEEE-754 NaN never matches anything; quantize finite float literals to narrow float
+                # dtypes (bf16/f16/f32) and check integers exactly (matching Rust `eval_isin`).
                 finfo = np.finfo(vals.dtype)
                 f_cands: list[Any] = []
-                exact_big_ints: set[int] = set()
-                for v in non_null:
+                for v in numeric_cands:
+                    if isinstance(v, (complex, np.complexfloating)):
+                        if float(v.imag) != 0.0:
+                            continue
+                        v = float(v.real)
                     if isinstance(v, (bool, np.bool_)):
                         fv = 1.0 if bool(v) else 0.0
                     elif isinstance(v, (int, np.integer)):
                         iv = int(v)
-                        if abs(iv) > (1 << 53):
-                            # Check exact equality: an f16/f32/f64 >= 2^53 is an exact integer iff int(float(q)) == iv.
-                            try:
-                                fv_test = float(iv)
-                            except OverflowError:
-                                continue
-                            if not np.isfinite(fv_test):
-                                continue
+                        try:
+                            fv_test = float(iv)
+                        except OverflowError:
+                            continue
+                        if not math.isfinite(fv_test):
+                            continue
+                        if col_tid == TYPE_BF16:
+                            q_bf = _f64_to_bf16_rne_f32(fv_test)
+                            if q_bf is not None and int(q_bf) == iv:
+                                f_cands.append(q_bf)
+                        elif vals.dtype in (np.float16, np.float32):
                             with np.errstate(over="ignore"):
                                 q_test = np.asarray(fv_test, dtype=vals.dtype)
                             if np.isfinite(q_test) and int(float(q_test)) == iv:
-                                exact_big_ints.add(iv)
                                 f_cands.append(q_test.item())
-                            continue
-                        try:
-                            fv = float(iv)
-                        except OverflowError:
-                            continue
+                        elif abs(iv) <= (1 << 53) or int(fv_test) == iv:
+                            f_cands.append(fv_test)
+                        continue
                     else:
                         fv = float(v)
-                    if np.isnan(fv):
+                    if math.isnan(fv):
                         continue
-                    if vals.dtype in (np.float16, np.float32):
+                    if col_tid == TYPE_BF16:
+                        q_bf = _f64_to_bf16_rne_f32(fv)
+                        if q_bf is not None:
+                            f_cands.append(q_bf)
+                    elif vals.dtype in (np.float16, np.float32):
                         with np.errstate(over="ignore"):
                             q = np.asarray(fv, dtype=vals.dtype)
-                        if np.isfinite(fv) and not np.isfinite(q):
+                        if math.isfinite(fv) and not np.isfinite(q):
                             continue
                         f_cands.append(q.item())
                     else:
-                        if (np.isfinite(fv) and abs(fv) <= float(finfo.max)) or np.isinf(fv):
+                        if (math.isfinite(fv) and abs(fv) <= float(finfo.max)) or math.isinf(fv):
                             f_cands.append(fv)
                 if not f_cands:
                     return np.zeros(vals.shape, dtype=np.bool_)
                 return np.isin(vals, np.asarray(f_cands, dtype=vals.dtype))
+            if vals.dtype.kind == "c":
+                out = np.zeros(vals.shape, dtype=np.bool_)
+                flat_v, flat_o = vals.ravel(), out.ravel()
+                for i in range(flat_v.size):
+                    if _is_nan_val(flat_v[i]):
+                        continue
+                    flat_o[i] = any(_exact_py_compare("==", flat_v[i], c, right_is_lit=True) for c in numeric_cands)
+                return out
             if vals.dtype == np.bool_:
                 bool_cands: list[bool] = []
-                for v in non_null:
+                for v in numeric_cands:
                     if isinstance(v, (bool, np.bool_)):
                         bool_cands.append(bool(v))
-                    elif isinstance(v, (int, np.integer, float, np.floating)) and not isinstance(v, (bool, np.bool_)):
+                    elif isinstance(v, (complex, np.complexfloating, int, np.integer, float, np.floating)):
                         if v == 0:
                             bool_cands.append(False)
                         elif v == 1:
@@ -889,11 +1311,33 @@ class IsInExpr(ColumnExpr):
                 if not bool_cands:
                     return np.zeros(vals.shape, dtype=np.bool_)
                 return np.isin(vals, np.asarray(bool_cands, dtype=np.bool_))
-            return np.isin(vals, np.asarray(non_null, dtype=vals.dtype))
-        allowed = set(non_null)
-        return np.asarray([False if v is None else (v in allowed) for v in vals.ravel()], dtype=np.bool_).reshape(
-            vals.shape
+            return np.isin(vals, np.asarray(numeric_cands, dtype=vals.dtype))
+
+        # Object / string / nullable / composite columns:
+        # Never match NaN by object identity, preserve narrow-float literal quantization,
+        # and handle unhashable list/ndarray values gracefully.
+        flat_vals = vals.ravel()
+        needs_exact_loop = (
+            col_tid in (TYPE_F16, TYPE_BF16, TYPE_F32)
+            or any(isinstance(c, (list, tuple, np.ndarray)) for c in non_null)
+            or any(isinstance(v, (np.float16, np.float32, list, tuple, np.ndarray)) for v in flat_vals)
         )
+        if needs_exact_loop:
+            out = np.zeros(vals.shape, dtype=np.bool_)
+            flat_o = out.ravel()
+            for i in range(flat_vals.size):
+                v = flat_vals[i]
+                if v is None or _is_nan_val(v):
+                    continue
+                flat_o[i] = any(
+                    _exact_py_compare("==", v, c, right_is_lit=True, left_narrow_tid=col_tid) for c in non_null
+                )
+            return out
+        allowed = set(non_null)
+        return np.asarray(
+            [False if (v is None or _is_nan_val(v)) else (v in allowed) for v in flat_vals],
+            dtype=np.bool_,
+        ).reshape(vals.shape)
 
     def describe(self) -> str:
         return f"({self.inner.describe()}.isin({len(self.values)} values))"
@@ -1514,15 +1958,13 @@ _CMP_FLIP = {
 }
 
 
-_RUST_SCALAR_CMP_TYPES = frozenset(
+_RUST_NUMERIC_SCALAR_TYPES = frozenset(
     {
         TYPE_BOOL,
         TYPE_I8,
         TYPE_I16,
         TYPE_I32,
         TYPE_I64,
-        TYPE_TIMESTAMP_US,
-        TYPE_TIMESTAMP_NS,
         TYPE_U8,
         TYPE_U16,
         TYPE_U32,
@@ -1531,10 +1973,10 @@ _RUST_SCALAR_CMP_TYPES = frozenset(
         TYPE_BF16,
         TYPE_F32,
         TYPE_F64,
-        TYPE_UTF8,
-        TYPE_BINARY,
     }
 )
+_TS_TYPES = frozenset({TYPE_TIMESTAMP_US, TYPE_TIMESTAMP_NS})
+_RUST_SCALAR_CMP_TYPES = _RUST_NUMERIC_SCALAR_TYPES | _TS_TYPES | {TYPE_UTF8, TYPE_BINARY}
 _RUST_CMP_COLS_TYPES = _RUST_SCALAR_CMP_TYPES | {TYPE_FIXED_TENSOR}
 
 
@@ -1591,8 +2033,20 @@ def try_compile_pred_to_rust(
             if isinstance(expr.left, ColRef) and isinstance(expr.right, LiteralExpr):
                 if active_cols is not None:
                     cmeta = active_cols.get(expr.left.name)
-                    if cmeta is not None and int(cmeta["logical_type_id"]) not in _RUST_SCALAR_CMP_TYPES:
-                        return None
+                    if cmeta is not None:
+                        ctid = int(cmeta["logical_type_id"])
+                        if ctid not in _RUST_SCALAR_CMP_TYPES:
+                            return None
+                        if expr.op not in ("==", "!="):
+                            lit_v = expr.right.value
+                            if ctid == TYPE_UTF8 and not isinstance(lit_v, str):
+                                return None
+                            if ctid == TYPE_BINARY and not isinstance(lit_v, (bytes, bytearray, memoryview)):
+                                return None
+                            if ctid in _RUST_NUMERIC_SCALAR_TYPES and not isinstance(
+                                lit_v, (bool, int, float, np.number, np.bool_)
+                            ):
+                                return None
                 ev = encode_scalar_for_rust(expr.right.value)
                 if ev is None:
                     return None
@@ -1600,8 +2054,20 @@ def try_compile_pred_to_rust(
             if isinstance(expr.left, LiteralExpr) and isinstance(expr.right, ColRef):
                 if active_cols is not None:
                     cmeta = active_cols.get(expr.right.name)
-                    if cmeta is not None and int(cmeta["logical_type_id"]) not in _RUST_SCALAR_CMP_TYPES:
-                        return None
+                    if cmeta is not None:
+                        ctid = int(cmeta["logical_type_id"])
+                        if ctid not in _RUST_SCALAR_CMP_TYPES:
+                            return None
+                        if expr.op not in ("==", "!="):
+                            lit_v = expr.left.value
+                            if ctid == TYPE_UTF8 and not isinstance(lit_v, str):
+                                return None
+                            if ctid == TYPE_BINARY and not isinstance(lit_v, (bytes, bytearray, memoryview)):
+                                return None
+                            if ctid in _RUST_NUMERIC_SCALAR_TYPES and not isinstance(
+                                lit_v, (bool, int, float, np.number, np.bool_)
+                            ):
+                                return None
                 ev = encode_scalar_for_rust(expr.left.value)
                 if ev is None:
                     return None
@@ -1610,9 +2076,24 @@ def try_compile_pred_to_rust(
                 if active_cols is not None:
                     lm = active_cols.get(expr.left.name)
                     rm = active_cols.get(expr.right.name)
-                    if lm is not None and int(lm["logical_type_id"]) not in _RUST_CMP_COLS_TYPES:
+                    if lm is None or rm is None:
                         return None
-                    if rm is not None and int(rm["logical_type_id"]) not in _RUST_CMP_COLS_TYPES:
+                    ltid = int(lm["logical_type_id"])
+                    rtid = int(rm["logical_type_id"])
+                    if ltid not in _RUST_CMP_COLS_TYPES or rtid not in _RUST_CMP_COLS_TYPES:
+                        return None
+                    if ltid == TYPE_FIXED_TENSOR or rtid == TYPE_FIXED_TENSOR:
+                        if expr.op not in ("==", "!=") or ltid != rtid:
+                            return None
+                        if int(lm.get("elem_dtype_id", 0)) != int(rm.get("elem_dtype_id", 0)):
+                            return None
+                    if (ltid in _TS_TYPES or rtid in _TS_TYPES) and ltid != rtid:
+                        return None
+                    if (
+                        expr.op not in ("==", "!=")
+                        and ltid != rtid
+                        and not (ltid in _RUST_NUMERIC_SCALAR_TYPES and rtid in _RUST_NUMERIC_SCALAR_TYPES)
+                    ):
                         return None
                 return {"op": "CmpCols", "left": expr.left.name, "cmp": _CMP_TO_RUST[expr.op], "right": expr.right.name}
         return None
@@ -2573,6 +3054,8 @@ def decode_default_value_bytes(col_meta: dict[str, Any], num_rows: int) -> Any:
     """Materialize ``num_rows`` copies of a column's ``default_value_bytes``."""
     raw = bytes(col_meta.get("default_value_bytes") or b"")
     ltype = int(col_meta["logical_type_id"])
+    if "flags" in col_meta and (int(col_meta["flags"]) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0:
+        return [None] * num_rows
     if not raw and ltype not in (TYPE_UTF8, TYPE_BINARY):
         return [None] * num_rows
     if ltype == TYPE_UTF8:
@@ -2595,7 +3078,16 @@ def decode_default_value_bytes(col_meta: dict[str, Any], num_rows: int) -> Any:
                 )
             one = one.reshape(shape)
         return np.repeat(one[np.newaxis, ...], num_rows, axis=0)
-    if ltype in TYPE_ID_TO_NP_DTYPE or ltype == TYPE_BF16 or ltype in _FP8_RAW_BYTE_TYPES:
+    if ltype in _FP8_RAW_BYTE_TYPES:
+        one_u8 = _decode_fixed_array(ltype, raw)
+        if len(one_u8) != 1:
+            raise ValueError(
+                f"default_value_bytes length mismatch for scalar column {col_meta.get('name')!r}: "
+                f"decoded {len(one_u8)} elements, expected 1"
+            )
+        one_f32 = _decode_fp8_array(ltype, one_u8)
+        return np.repeat(one_f32, num_rows)
+    if ltype in TYPE_ID_TO_NP_DTYPE or ltype == TYPE_BF16:
         one = _decode_fixed_array(ltype, raw)
         if len(one) != 1:
             raise ValueError(
@@ -2691,9 +3183,15 @@ def decode_rust_column(
                 return [arr[i] if validity[i] else None for i in range(num_rows)]
             return arr
         arr = _decode_fixed_array(ltype, data)
+        if ltype in _FP8_RAW_BYTE_TYPES:
+            arr = _decode_fp8_array(ltype, arr)
         if target_logical_type_id and target_logical_type_id != ltype and target_logical_type_id in TYPE_ID_TO_NP_DTYPE:
             arr = arr.astype(TYPE_ID_TO_NP_DTYPE[target_logical_type_id])
         if validity is not None:
+            # Preserve narrow float scalar dtypes (float16/float32) so nullable narrow-float columns
+            # keep exact NEP-50 / Rust predicate parity and round-trip dtype without widening to f64.
+            if arr.dtype in (np.float16, np.float32):
+                return [arr[i] if validity[i] else None for i in range(num_rows)]
             return [arr[i].item() if validity[i] else None for i in range(num_rows)]
         return arr
 
@@ -2714,7 +3212,10 @@ def decode_rust_column(
 
     if kind == "list_varlen":
         if "py_values" in raw_col:
-            return raw_col["py_values"]
+            out_list = raw_col["py_values"]
+            if target_logical_type_id == TYPE_UTF8:
+                return [None if v is None else json.dumps(v) for v in out_list]
+            return out_list
         edtype = raw_col["elem_dtype_id"]
         levels = raw_col["offset_levels"]
         data = raw_col["data"]
@@ -2730,12 +3231,17 @@ def decode_rust_column(
             for offs in reversed(levels[:-1]):
                 cur = [cur[offs[k] : offs[k + 1]] for k in range(len(offs) - 1)]
         else:
-            cur = _decode_fixed_array(edtype, data).tolist()
+            elem_arr = _decode_fixed_array(edtype, data)
+            if edtype in _FP8_RAW_BYTE_TYPES:
+                elem_arr = _decode_fp8_array(edtype, elem_arr)
+            cur = elem_arr.tolist()
             for offs in reversed(levels):
                 cur = [cur[offs[k] : offs[k + 1]] for k in range(len(offs) - 1)]
-        if validity is None:
-            return cur
-        return [cur[i] if validity[i] else None for i in range(num_rows)]
+        if validity is not None:
+            cur = [cur[i] if validity[i] else None for i in range(num_rows)]
+        if target_logical_type_id == TYPE_UTF8:
+            return [None if v is None else json.dumps(v) for v in cur]
+        return cur
 
     if kind == "var_tensor":
         edtype = raw_col["elem_dtype_id"]

@@ -110,9 +110,9 @@ pub(crate) fn fork_safe_runtime() -> Ldv2Result<&'static tokio::runtime::Runtime
             std::thread::yield_now();
             continue;
         }
+        let _init_guard = crate::ldv2::PidInitGuard::new(&RT_INIT_OWNER, pid);
         if RT_PID.load(Ordering::Acquire) == pid {
             let ptr = RT_PTR.load(Ordering::Acquire);
-            let _ = RT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
             if !ptr.is_null() {
                 return Ok(unsafe { &*ptr });
             }
@@ -126,25 +126,15 @@ pub(crate) fn fork_safe_runtime() -> Ldv2Result<&'static tokio::runtime::Runtime
             .unwrap_or_else(|| {
                 crate::ldv2::resources::ResourceBudget::detect().default_tokio_threads()
             });
-        let rt = match tokio::runtime::Builder::new_multi_thread()
+        let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
             .thread_name("ldv2-io")
             .enable_all()
             .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                let _ =
-                    RT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
-                return Err(Ldv2Error::Io(format!(
-                    "failed to create Tokio runtime: {e}"
-                )));
-            }
-        };
+            .map_err(|e| Ldv2Error::Io(format!("failed to create Tokio runtime: {e}")))?;
         let leaked: *mut tokio::runtime::Runtime = Box::into_raw(Box::new(rt));
         RT_PTR.store(leaked, Ordering::Release);
         RT_PID.store(pid, Ordering::Release);
-        let _ = RT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
         return Ok(unsafe { &*leaked });
     }
 }
@@ -176,37 +166,22 @@ fn fork_safe_http_client() -> Ldv2Result<&'static reqwest::Client> {
             std::thread::yield_now();
             continue;
         }
+        let _init_guard = crate::ldv2::PidInitGuard::new(&CLIENT_INIT_OWNER, pid);
         if CLIENT_PID.load(Ordering::Acquire) == pid {
             let ptr = CLIENT_PTR.load(Ordering::Acquire);
-            let _ =
-                CLIENT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
             if !ptr.is_null() {
                 return Ok(unsafe { &*ptr });
             }
             continue;
         }
         // Forked child or first init: deliberately never drop an inherited parent HTTP client.
-        let client = match reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = CLIENT_INIT_OWNER.compare_exchange(
-                    pid,
-                    0,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
-                return Err(Ldv2Error::Io(format!(
-                    "failed to create reqwest::Client: {e}"
-                )));
-            }
-        };
+            .map_err(|e| Ldv2Error::Io(format!("failed to create reqwest::Client: {e}")))?;
         let leaked: *mut reqwest::Client = Box::into_raw(Box::new(client));
         CLIENT_PTR.store(leaked, Ordering::Release);
         CLIENT_PID.store(pid, Ordering::Release);
-        let _ = CLIENT_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
         return Ok(unsafe { &*leaked });
     }
 }
@@ -1175,14 +1150,9 @@ impl CloudObjectStore {
                 std::thread::yield_now();
                 continue;
             }
+            let _init_guard = crate::ldv2::PidInitGuard::new(&self.client_init_owner, pid);
             if self.client_pid.load(Ordering::Acquire) == pid {
                 let ptr = self.client_ptr.load(Ordering::Acquire);
-                let _ = self.client_init_owner.compare_exchange(
-                    pid,
-                    0,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
                 if !ptr.is_null() {
                     return Ok(Arc::clone(unsafe { &*ptr }));
                 }
@@ -1190,28 +1160,10 @@ impl CloudObjectStore {
             }
             // Forked child: deliberately leak the inherited parent HTTP pool rather than dropping
             // dead Tokio tasks across `fork()`.
-            let built = Self::build_client(&self.normalized_uri, &self.opts);
-            let fresh = match built {
-                Ok((s, _)) => s,
-                Err(e) => {
-                    let _ = self.client_init_owner.compare_exchange(
-                        pid,
-                        0,
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                    );
-                    return Err(e);
-                }
-            };
+            let (fresh, _) = Self::build_client(&self.normalized_uri, &self.opts)?;
             let boxed = Box::into_raw(Box::new(Arc::clone(&fresh)));
             self.client_ptr.store(boxed, Ordering::Release);
             self.client_pid.store(pid, Ordering::Release);
-            let _ = self.client_init_owner.compare_exchange(
-                pid,
-                0,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
             return Ok(fresh);
         }
     }
@@ -1231,7 +1183,10 @@ impl CloudObjectStore {
         if let Some(rest) = uri.strip_prefix("r2://") {
             normalized_uri = format!("s3://{rest}");
             opts.entry("region".into()).or_insert_with(|| "auto".into());
-            if !opts.contains_key("endpoint") && !opts.contains_key("aws_endpoint") {
+            if !opts.contains_key("endpoint")
+                && !opts.contains_key("aws_endpoint")
+                && !opts.contains_key("aws_endpoint_url")
+            {
                 if let Some(ep) = non_empty_env(&["R2_ENDPOINT_URL"]) {
                     opts.insert("endpoint".into(), ep);
                 } else if let Some(acc) = non_empty_env(&["CLOUDFLARE_ACCOUNT_ID"]) {
@@ -1244,6 +1199,7 @@ impl CloudObjectStore {
             if opts
                 .get("endpoint")
                 .or_else(|| opts.get("aws_endpoint"))
+                .or_else(|| opts.get("aws_endpoint_url"))
                 .is_some_and(|e| e.starts_with("http://"))
             {
                 opts.entry("allow_http".into())
@@ -1264,7 +1220,10 @@ impl CloudObjectStore {
                 .or_insert_with(|| "etag".into());
         } else if normalized_uri.starts_with("s3://") {
             // Forward standard & Lightning Studio S3/R2 endpoint env vars when not explicitly passed.
-            if !opts.contains_key("endpoint") && !opts.contains_key("aws_endpoint") {
+            if !opts.contains_key("endpoint")
+                && !opts.contains_key("aws_endpoint")
+                && !opts.contains_key("aws_endpoint_url")
+            {
                 if let Some(ep) =
                     non_empty_env(&["S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"])
                 {
@@ -1285,6 +1244,7 @@ impl CloudObjectStore {
                 } else if opts
                     .get("endpoint")
                     .or_else(|| opts.get("aws_endpoint"))
+                    .or_else(|| opts.get("aws_endpoint_url"))
                     .is_some_and(|e| e.contains("r2.cloudflarestorage.com"))
                 {
                     opts.insert("region".into(), "auto".into());
@@ -1316,6 +1276,75 @@ impl CloudObjectStore {
             client_ptr: AtomicPtr::new(boxed),
             client_init_owner: AtomicU32::new(0),
         })
+    }
+
+    fn canonical_cache_scope(&self) -> String {
+        let mut scope = self.normalized_uri.trim_end_matches('/').to_string();
+        let lookup_ci = |keys: &[&str]| -> Option<String> {
+            for &target in keys {
+                if let Some(v) = self.opts.get(target) {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+                for (k, v) in &self.opts {
+                    if k.eq_ignore_ascii_case(target) {
+                        let t = v.trim();
+                        if !t.is_empty() {
+                            return Some(t.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        };
+        if let Some(ep) = lookup_ci(&[
+            "endpoint",
+            "aws_endpoint",
+            "aws_endpoint_url",
+            "google_endpoint",
+            "azure_endpoint",
+            "azure_storage_endpoint",
+        ])
+        .or_else(|| {
+            if self.normalized_uri.starts_with("gs://") {
+                non_empty_env(&["GOOGLE_STORAGE_ENDPOINT", "STORAGE_EMULATOR_HOST"])
+            } else if self.normalized_uri.starts_with("az://")
+                || self.normalized_uri.starts_with("abfs://")
+                || self.normalized_uri.starts_with("abfss://")
+            {
+                non_empty_env(&["AZURE_STORAGE_ENDPOINT"])
+            } else {
+                None
+            }
+        }) {
+            scope.push_str("|ep=");
+            scope.push_str(ep.trim_end_matches('/'));
+        }
+        if let Some(reg) = lookup_ci(&["region", "aws_region", "aws_default_region"]) {
+            scope.push_str("|reg=");
+            scope.push_str(&reg);
+        }
+        if let Some(acc) = lookup_ci(&[
+            "account_name",
+            "azure_account_name",
+            "azure_storage_account_name",
+        ])
+        .or_else(|| {
+            if self.normalized_uri.starts_with("az://")
+                || self.normalized_uri.starts_with("abfs://")
+                || self.normalized_uri.starts_with("abfss://")
+            {
+                non_empty_env(&["AZURE_STORAGE_ACCOUNT_NAME", "AZURE_STORAGE_ACCOUNT"])
+            } else {
+                None
+            }
+        }) {
+            scope.push_str("|acct=");
+            scope.push_str(&acc);
+        }
+        scope
     }
 
     fn full_path(&self, rel: &str) -> Ldv2Result<ObjPath> {
@@ -1466,10 +1495,9 @@ impl CloudObjectStore {
                 std::thread::yield_now();
                 continue;
             }
+            let _init_guard = crate::ldv2::PidInitGuard::new(&SEM_INIT_OWNER, pid);
             if SEM_PID.load(Ordering::Acquire) == pid {
                 let ptr = SEM_PTR.load(Ordering::Acquire);
-                let _ =
-                    SEM_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
                 if !ptr.is_null() {
                     return Arc::clone(unsafe { &*ptr });
                 }
@@ -1479,7 +1507,6 @@ impl CloudObjectStore {
             let leaked = Box::into_raw(Box::new(Arc::clone(&sem)));
             SEM_PTR.store(leaked, Ordering::Release);
             SEM_PID.store(pid, Ordering::Release);
-            let _ = SEM_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
             return sem;
         }
     }
@@ -2450,6 +2477,35 @@ impl Ldv2Store {
         })
     }
 
+    /// Canonical non-secret namespace scope used to isolate `NodeCache` entries across
+    /// endpoints, regions, cloud accounts, and normalized URI schemes.
+    pub fn canonical_cache_scope(&self) -> String {
+        match &self.backend {
+            StoreBackend::Local(l) => format!("local://{}", l.root.display()),
+            #[cfg(feature = "cloud")]
+            StoreBackend::Cloud(c) => c.canonical_cache_scope(),
+        }
+    }
+
+    /// Opens an `Ldv2Store` and, if `cache_dir` is provided, attaches a `NodeCache` scoped to
+    /// the backend's canonical resolved endpoint/region/account identity.
+    pub fn open_with_cache_dir(
+        uri: &str,
+        storage_options: &HashMap<String, String>,
+        allow_unsafe_local_fs: bool,
+        cache_dir: Option<&Path>,
+        cache_block_size: u64,
+        cache_max_bytes: u64,
+    ) -> Ldv2Result<Self> {
+        let mut store = Self::open(uri, storage_options, allow_unsafe_local_fs, None)?;
+        if let Some(dir) = cache_dir {
+            let scope = store.canonical_cache_scope();
+            let cache = NodeCache::open(dir, &scope, cache_block_size, cache_max_bytes)?;
+            store.cache = Some(Arc::new(cache));
+        }
+        Ok(store)
+    }
+
     pub fn uri(&self) -> &str {
         &self.uri
     }
@@ -2520,6 +2576,45 @@ impl Ldv2Store {
             cache.get_or_fetch_exact(cache_key, || Ok(self.get(rel)?.data))
         } else {
             Ok(self.get(rel)?.data)
+        }
+    }
+
+    /// Reads an immutable object and verifies its BLAKE3-256 hex digest BEFORE writing into `NodeCache`.
+    /// If a cached entry fails verification, evicts it and refetches once from authoritative storage.
+    pub fn get_immutable_cached_blake3(
+        &self,
+        rel: &str,
+        cache_key: &str,
+        expected_blake3_hex: &str,
+    ) -> Ldv2Result<Vec<u8>> {
+        let expected = crate::ldv2::manifest::parse_hex_hash32(expected_blake3_hex)?;
+        if let Some(cache) = &self.cache {
+            if let Some(cached) = cache.try_get_exact(cache_key)? {
+                if blake3::hash(&cached).as_bytes() == &expected {
+                    return Ok(cached);
+                }
+                cache.remove_exact(cache_key);
+            }
+            let fresh = self.get(rel)?.data;
+            let actual = blake3::hash(&fresh);
+            if actual.as_bytes() != &expected {
+                return Err(Ldv2Error::Corruption(format!(
+                    "BLAKE3-256 mismatch for {rel}: expected {expected_blake3_hex}, got {}",
+                    actual.to_hex()
+                )));
+            }
+            let _ = cache.put_verified_exact(cache_key, &fresh);
+            Ok(fresh)
+        } else {
+            let fresh = self.get(rel)?.data;
+            let actual = blake3::hash(&fresh);
+            if actual.as_bytes() != &expected {
+                return Err(Ldv2Error::Corruption(format!(
+                    "BLAKE3-256 mismatch for {rel}: expected {expected_blake3_hex}, got {}",
+                    actual.to_hex()
+                )));
+            }
+            Ok(fresh)
         }
     }
 
@@ -4332,6 +4427,7 @@ type UploadHandle = std::thread::JoinHandle<Ldv2Result<PutResultMeta>>;
 struct UploadQueue {
     handles: std::collections::VecDeque<UploadHandle>,
     reserved: usize,
+    batch_cancel: Arc<AtomicBool>,
 }
 
 /// Bounded async upload queue that overlaps `.ld2` chunk PUTs with packing/compressing the next chunk.
@@ -4339,7 +4435,6 @@ pub struct Ldv2AsyncUploader {
     store: Arc<Ldv2Store>,
     max_inflight: usize,
     owner_pid: u32,
-    cancelled: Arc<AtomicBool>,
     inflight: Mutex<UploadQueue>,
     slot_cv: Condvar,
 }
@@ -4350,10 +4445,10 @@ impl Ldv2AsyncUploader {
             store,
             max_inflight: max_inflight.clamp(1, 16),
             owner_pid: std::process::id(),
-            cancelled: Arc::new(AtomicBool::new(false)),
             inflight: Mutex::new(UploadQueue {
                 handles: std::collections::VecDeque::new(),
                 reserved: 0,
+                batch_cancel: Arc::new(AtomicBool::new(false)),
             }),
             slot_cv: Condvar::new(),
         }
@@ -4422,14 +4517,18 @@ impl Ldv2AsyncUploader {
         };
         if let Some(h) = to_join {
             if let Err(e) = Self::join_one(h) {
-                // Abort remaining queued tasks so a failed batch never poisons a reused store.
+                // Abort remaining queued tasks and rotate the cancel token so a reused uploader
+                // is never permanently poisoned after a single failed upload.
                 self.abort_remaining();
                 return Err(e);
             }
         }
 
         let store = Arc::clone(&self.store);
-        let cancelled = Arc::clone(&self.cancelled);
+        let cancelled = {
+            let guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&guard.batch_cancel)
+        };
         #[cfg(feature = "cloud")]
         let handle = {
             let rt = fork_safe_runtime()?;
@@ -4460,16 +4559,18 @@ impl Ldv2AsyncUploader {
     }
 
     fn abort_remaining(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        if std::process::id() != self.owner_pid {
-            return;
-        }
-        let handles: Vec<UploadHandle> = {
+        let (old_cancel, handles): (Arc<AtomicBool>, Vec<UploadHandle>) = {
             let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            let drained = guard.handles.drain(..).collect();
+            let prev = std::mem::replace(&mut guard.batch_cancel, Arc::new(AtomicBool::new(false)));
+            let drained = if std::process::id() == self.owner_pid {
+                guard.handles.drain(..).collect()
+            } else {
+                Vec::new()
+            };
             self.slot_cv.notify_all();
-            drained
+            (prev, drained)
         };
+        old_cancel.store(true, Ordering::Release);
         for h in handles {
             #[cfg(feature = "cloud")]
             h.abort();
@@ -4505,7 +4606,10 @@ impl Ldv2AsyncUploader {
             }
         }
         match first_err {
-            Some(e) => Err(e),
+            Some(e) => {
+                self.abort_remaining();
+                Err(e)
+            }
             None => Ok(()),
         }
     }
@@ -4513,14 +4617,13 @@ impl Ldv2AsyncUploader {
 
 impl Drop for Ldv2AsyncUploader {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        let q = self.inflight.get_mut().unwrap_or_else(|e| e.into_inner());
+        q.batch_cancel.store(true, Ordering::Release);
         if std::process::id() != self.owner_pid {
-            let q = self.inflight.get_mut().unwrap_or_else(|e| e.into_inner());
             let stale = std::mem::take(&mut q.handles);
             std::mem::forget(stale);
             return;
         }
-        let q = self.inflight.get_mut().unwrap_or_else(|e| e.into_inner());
         for h in q.handles.drain(..) {
             #[cfg(feature = "cloud")]
             h.abort();

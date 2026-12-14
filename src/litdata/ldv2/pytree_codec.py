@@ -61,6 +61,9 @@ if TYPE_CHECKING:
 
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
+_U64_MAX = (1 << 64) - 1
+_MAX_PYTREE_DEPTH = 128
+_MAX_HETERO_DEPTH = 128
 _NATIVE_NP_DTYPES = frozenset(
     {
         np.dtype(np.bool_),
@@ -154,7 +157,11 @@ def _is_native_list(val: list[Any], ser_map: dict[str, Serializer] | None = None
             elif not isinstance(x, (int, np.integer)):
                 return False
         if not has_float:
-            return all(_I64_MIN <= int(x) <= _I64_MAX for x in val)
+            has_neg = any(int(x) < 0 for x in val)
+            has_u64 = any(int(x) > _I64_MAX for x in val)
+            if has_neg and has_u64:
+                return False
+            return all(_I64_MIN <= int(x) <= _U64_MAX for x in val)
         return True
     if isinstance(first, str):
         return all(isinstance(x, str) and not _is_materializable_file_path(x, ser_map) for x in val)
@@ -177,7 +184,8 @@ def _is_native_v2_value(
     if isinstance(val, (bool, np.bool_)):
         return True
     if isinstance(val, (int, np.integer)):
-        return _I64_MIN <= int(val) <= _I64_MAX
+        iv = int(val)
+        return _I64_MIN <= iv <= _U64_MAX
     if isinstance(val, (float, np.floating)):
         return True
     if isinstance(val, (bytes, bytearray, memoryview)):
@@ -313,9 +321,17 @@ def _serialize_one_tagged(val: Any, ser_map: dict[str, Serializer]) -> bytes:
                 buf.extend(eb)
         return _pack_tagged_blob("__ldv2_hetero", bytes(buf))
     for ser_name, serializer in ser_map.items():
+        if ser_name == "pickle" and not getattr(serializer, "_allow_pickle", False):
+            continue
         if serializer.can_serialize(val):
             blob, fmt = serializer.serialize(val)
             return _pack_tagged_blob(fmt or ser_name, bytes(blob))
+    # Plain strings matching an existing non-media file on disk (e.g. '/etc/hosts', 'README.md')
+    # are rejected by StringSerializer.can_serialize() — serialize them as UTF-8 strings rather
+    # than falling back to PickleSerializer or failing.
+    if isinstance(val, str) and "str" in ser_map:
+        blob, fmt = ser_map["str"].serialize(val)
+        return _pack_tagged_blob(fmt or "str", bytes(blob))
     raise ValueError(f"The provided item isn't serializable: {val!r} (type={type(val).__name__})")
 
 
@@ -394,6 +410,25 @@ def _merge_media_codecs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any] 
     is_img_b = fb == "image" or fb.startswith("image:") or fb in ("jpeg", "jpg")
     if is_img_a and is_img_b:
         return {"kind": "media", "format": "image"}
+    return None
+
+
+def _merge_col_codecs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any] | None:
+    if a == b:
+        return a
+    widened_media = _merge_media_codecs(a, b)
+    if widened_media is not None:
+        return widened_media
+    if a.get("kind") == "torch" and b.get("kind") == "torch":
+        from litdata.ldv2.types import SAFE_WIDENINGS, TYPE_NAME_TO_ID
+
+        ta = TYPE_NAME_TO_ID.get(str(a.get("dtype", "")).lower())
+        tb = TYPE_NAME_TO_ID.get(str(b.get("dtype", "")).lower())
+        if ta is not None and tb is not None:
+            if tb in SAFE_WIDENINGS.get(ta, set()):
+                return b
+            if ta in SAFE_WIDENINGS.get(tb, set()):
+                return a
     return None
 
 
@@ -545,11 +580,18 @@ def _pack_column_values(
         ndims = set()
         np_dtypes = set()
         list_elem_kinds = set()
+        has_neg_int = False
+        has_u64_gt_i64 = False
         for v in non_null:
             if isinstance(v, (bool, np.bool_)):
                 kinds.add("bool")
             elif isinstance(v, (int, np.integer)):
                 kinds.add("int")
+                iv = int(v)
+                if iv < 0:
+                    has_neg_int = True
+                elif iv > _I64_MAX:
+                    has_u64_gt_i64 = True
             elif isinstance(v, (float, np.floating)):
                 kinds.add("float")
             elif isinstance(v, str):
@@ -574,7 +616,9 @@ def _pack_column_values(
                         list_elem_kinds.add("str")
                     else:
                         list_elem_kinds.add("bytes")
-        compatible_scalar = kinds <= {"int", "float"} or len(kinds) == 1
+        compatible_scalar = (kinds <= {"int", "float"} or len(kinds) == 1) and not (
+            has_u64_gt_i64 and (has_neg_int or "float" in kinds)
+        )
         compatible_ndarray = len(ndims) <= 1 and len(np_dtypes) <= 1
         compatible_list = len(list_elem_kinds) <= 1 or list_elem_kinds <= {"int", "float"}
         if compatible_scalar and compatible_ndarray and compatible_list:
@@ -706,7 +750,9 @@ def _validate_safe_treespec_json(tree_spec_str: str) -> None:
         raise ValueError("Invalid serialized PyTree spec format")
     _proto, root_node = parsed
 
-    def _walk(node: Any) -> None:
+    def _walk(node: Any, depth: int) -> None:
+        if depth > _MAX_PYTREE_DEPTH:
+            raise ValueError(f"PyTree spec exceeds maximum nesting depth ({_MAX_PYTREE_DEPTH})")
         if not isinstance(node, dict):
             raise ValueError("Invalid PyTree spec node")
         ntype = node.get("type")
@@ -719,9 +765,9 @@ def _validate_safe_treespec_json(tree_spec_str: str) -> None:
         if not isinstance(children, list):
             raise ValueError("Invalid PyTree spec children_spec")
         for ch in children:
-            _walk(ch)
+            _walk(ch, depth + 1)
 
-    _walk(root_node)
+    _walk(root_node, 0)
 
 
 def parse_pytree_spec(pytree_spec_json: str | None, *, allow_pickle: bool = False) -> dict[str, Any] | None:
@@ -776,6 +822,20 @@ def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
         )
     kind = da["kind"]
     if kind == "tagged_row":
+        if da.get("col") != db.get("col"):
+            raise ValueError(
+                "The config isn't consistent between chunks: "
+                f"Incompatible tagged_row column across chunks/workers: {da.get('col')!r} vs {db.get('col')!r}"
+            )
+        if da.get("col_uuid") and db.get("col_uuid") and da.get("col_uuid") != db.get("col_uuid"):
+            raise ValueError(
+                "The config isn't consistent between chunks: Incompatible tagged_row column_uuid "
+                f"across chunks/workers: {da.get('col_uuid')!r} vs {db.get('col_uuid')!r}"
+            )
+        if not da.get("col_uuid") and db.get("col_uuid"):
+            merged_tr = dict(da)
+            merged_tr["col_uuid"] = db["col_uuid"]
+            return json.dumps(merged_tr, separators=(",", ":"), sort_keys=True)
         return spec_a
     if kind == "pytree" and (da.get("tree_spec") != db.get("tree_spec") or da.get("leaf_cols") != db.get("leaf_cols")):
         raise ValueError(
@@ -788,7 +848,7 @@ def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
         if existing is None:
             merged_codecs[cname] = codec
         elif existing != codec:
-            widened = _merge_media_codecs(existing, codec)
+            widened = _merge_col_codecs(existing, codec)
             if widened is not None:
                 merged_codecs[cname] = widened
             else:
@@ -805,7 +865,7 @@ def merge_pytree_specs(spec_a: str | None, spec_b: str | None) -> str:
             if existing is None:
                 merged_by_uuid[cu] = codec
             elif existing != codec:
-                widened = _merge_media_codecs(existing, codec)
+                widened = _merge_col_codecs(existing, codec)
                 if widened is not None:
                     merged_by_uuid[cu] = widened
                 else:
@@ -838,9 +898,16 @@ def bind_pytree_spec_column_uuids(pytree_spec_json: str | None, columns: list[di
         by_uuid = dict(doc.get("col_codecs_by_uuid") or {})
         for cname, codec in doc["col_codecs"].items():
             cu = name_to_uuid.get(cname)
-            if cu and cu not in by_uuid:
+            if not cu:
+                continue
+            if cu not in by_uuid:
                 by_uuid[cu] = codec
                 changed = True
+            elif by_uuid[cu] != codec:
+                widened = _merge_col_codecs(by_uuid[cu], codec)
+                if widened is not None and widened != by_uuid[cu]:
+                    by_uuid[cu] = widened
+                    changed = True
         if by_uuid:
             doc["col_codecs_by_uuid"] = by_uuid
     if doc.get("kind") == "pytree" and doc.get("leaf_cols") and not doc.get("leaf_col_uuids"):
@@ -920,7 +987,9 @@ class PyTreeRowDecoder:
         self._configured[data_format] = serializer
         return serializer
 
-    def _decode_hetero(self, payload: bytes | memoryview) -> Any:
+    def _decode_hetero(self, payload: bytes | memoryview, _depth: int = 0) -> Any:
+        if _depth > _MAX_HETERO_DEPTH:
+            raise ValueError(f"Heterogeneous tagged container exceeds maximum nesting depth ({_MAX_HETERO_DEPTH})")
         mv = payload if isinstance(payload, memoryview) else memoryview(payload)
         if len(mv) < 5:
             raise ValueError("Corrupt heterogeneous tagged container")
@@ -936,9 +1005,9 @@ class PyTreeRowDecoder:
                 off += 8
                 if off + klen + vlen > len(mv):
                     raise ValueError("Truncated heterogeneous dict payload")
-                k = self._decode_tagged(mv[off : off + klen])
+                k = self._decode_tagged(mv[off : off + klen], _depth=_depth + 1)
                 off += klen
-                v = self._decode_tagged(mv[off : off + vlen])
+                v = self._decode_tagged(mv[off : off + vlen], _depth=_depth + 1)
                 off += vlen
                 out_d[k] = v
             return out_d
@@ -951,14 +1020,16 @@ class PyTreeRowDecoder:
                 off += 4
                 if off + elen > len(mv):
                     raise ValueError("Truncated heterogeneous sequence payload")
-                items.append(self._decode_tagged(mv[off : off + elen]))
+                items.append(self._decode_tagged(mv[off : off + elen], _depth=_depth + 1))
                 off += elen
             return tuple(items) if kind == "T" else items
         raise ValueError(f"Unknown heterogeneous container kind {kind!r}")
 
-    def _decode_tagged(self, raw: bytes | bytearray | memoryview | None) -> Any:
+    def _decode_tagged(self, raw: bytes | bytearray | memoryview | None, _depth: int = 0) -> Any:
         if raw is None:
             return None
+        if _depth > _MAX_HETERO_DEPTH:
+            raise ValueError(f"Tagged serialized cell exceeds maximum nesting depth ({_MAX_HETERO_DEPTH})")
         if isinstance(raw, bytes):
             if len(raw) < 2:
                 raise ValueError("Corrupt tagged serialized cell (truncated length prefix)")
@@ -969,7 +1040,7 @@ class PyTreeRowDecoder:
             if fmt == "__ldv2_none":
                 return None
             if fmt == "__ldv2_hetero":
-                return self._decode_hetero(memoryview(raw)[2 + tag_len :])
+                return self._decode_hetero(memoryview(raw)[2 + tag_len :], _depth=_depth + 1)
             return self._get_ser(fmt).deserialize(raw[2 + tag_len :])
         mv = raw if isinstance(raw, memoryview) else memoryview(raw)
         if len(mv) < 2:
@@ -981,7 +1052,7 @@ class PyTreeRowDecoder:
         if fmt == "__ldv2_none":
             return None
         if fmt == "__ldv2_hetero":
-            return self._decode_hetero(mv[2 + tag_len :])
+            return self._decode_hetero(mv[2 + tag_len :], _depth=_depth + 1)
         return self._get_ser(fmt).deserialize(bytes(mv[2 + tag_len :]))
 
     @staticmethod
@@ -995,10 +1066,16 @@ class PyTreeRowDecoder:
             if not arr.flags.writeable:
                 arr = arr.copy()
             if arr.dtype == np.uint16:
-                return torch_mod.from_numpy(arr.view(np.int16)).view(torch_mod.bfloat16)
+                i16 = np.asarray(arr.view(np.int16), dtype=np.int16)
+                if not i16.flags.writeable:
+                    i16 = i16.copy()
+                return torch_mod.from_numpy(i16).view(torch_mod.bfloat16)
             # Native TYPE_BF16 decoded to float32 via (u16 << 16).view(f32): reverse shift is 100% bit-exact!
             if arr.dtype == np.float32:
-                i16 = (arr.view(np.uint32) >> 16).astype(np.uint16).view(np.int16)
+                u32 = np.asarray(arr.view(np.uint32), dtype=np.uint32)
+                i16 = np.asarray((u32 >> np.uint32(16)).astype(np.uint16).view(np.int16), dtype=np.int16)
+                if not i16.flags.writeable:
+                    i16 = i16.copy()
                 return torch_mod.from_numpy(i16).view(torch_mod.bfloat16)
             return torch_mod.from_numpy(arr).to(torch_mod.bfloat16)
         if dtype_str in _TORCH_RAW_TYPED_DTYPES and hasattr(torch_mod, dtype_str):

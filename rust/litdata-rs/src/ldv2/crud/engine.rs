@@ -28,10 +28,11 @@ use crate::ldv2::crypto::KeyRing;
 use crate::ldv2::format::{
     generate_uuid_v4, hex_to_uuid, uuid_to_hex, BlobRefTables, InitSegmentEntry, Ldv2Error,
     Ldv2Result, SidecarProvenance, CODEC_NONE, COL_FLAG_ALIGN_4K, ENC_PACKED_GROUP_MEMBER,
-    FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_BF16, TYPE_BINARY, TYPE_BLOB_REF, TYPE_F16,
-    TYPE_F32, TYPE_F64, TYPE_FIXED_TENSOR, TYPE_FP8_E4M3FN, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2,
-    TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS,
-    TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8, TYPE_UTF8, TYPE_VIDEO_SEGMENT,
+    FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_BF16, TYPE_BINARY, TYPE_BLOB_REF,
+    TYPE_COMPLEX128, TYPE_COMPLEX64, TYPE_F16, TYPE_F32, TYPE_F64, TYPE_FIXED_TENSOR,
+    TYPE_FP8_E4M3FN, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2, TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0, TYPE_I16,
+    TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32,
+    TYPE_U64, TYPE_U8, TYPE_UTF8, TYPE_VIDEO_SEGMENT,
 };
 use crate::ldv2::ldv2_rayon_pool;
 use crate::ldv2::manifest::{
@@ -224,13 +225,15 @@ struct InitSegKey {
 
 /// Deduplicating merger for `BlobRefTables` across compacted chunks (remaps `uri_id`,
 /// `version_id_idx`, and `init_segment_id` cleanly on `BlobRefRow` / `VideoSegmentRow` while
-/// preserving `ns_id = 0` as standalone full-URI and keeping non-colliding `ns_id`s intact).
+/// preserving `ns_id = 0` as standalone full-URI, protecting manifest-passthrough `ns_id`s from
+/// chunk-local namespace collisions in any chunk ordering, and rejecting out-of-bounds indices).
 #[derive(Default)]
 struct BlobRefTableMerger {
     tables: BlobRefTables,
     ns_by_id: HashMap<u32, String>,
     ns_by_prefix: HashMap<String, u32>,
     reserved_ns_ids: HashSet<u32>,
+    passthrough_ns_ids: HashSet<u32>,
     uri_map: HashMap<(u32, String), u32>,
     ver_map: HashMap<String, u32>,
     init_map: HashMap<InitSegKey, u32>,
@@ -246,13 +249,55 @@ impl BlobRefTableMerger {
 
     fn alloc_fresh_ns_id(&self) -> u32 {
         let mut cand = 1u32;
-        while self.ns_by_id.contains_key(&cand) || self.reserved_ns_ids.contains(&cand) {
+        while self.ns_by_id.contains_key(&cand)
+            || self.reserved_ns_ids.contains(&cand)
+            || self.passthrough_ns_ids.contains(&cand)
+        {
             cand = cand.saturating_add(1);
         }
         cand
     }
 
-    fn merge_table(&mut self, src: &BlobRefTables) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    /// Relocates a previously-allocated chunk-local `ns_id` (`old_id`) to a fresh non-colliding
+    /// ID when a later chunk introduces `old_id` as an immutable manifest-passthrough `ns_id`.
+    fn relocate_local_ns_id(&mut self, old_id: u32) {
+        let Some(prefix) = self.ns_by_id.remove(&old_id) else {
+            return;
+        };
+        self.passthrough_ns_ids.insert(old_id);
+        let new_id = self.alloc_fresh_ns_id();
+        self.ns_by_id.insert(new_id, prefix.clone());
+        self.ns_by_prefix.insert(prefix, new_id);
+        for (id, _) in &mut self.tables.ns_table {
+            if *id == old_id {
+                *id = new_id;
+            }
+        }
+        // Rewrite existing uri_table + uri_map entries that belonged to the relocated local ns_id.
+        // Because `old_id` was in `ns_by_id`, no prior passthrough URI could have used `old_id`.
+        let mut new_uri_map = HashMap::with_capacity(self.uri_map.len());
+        for (idx, (ns_id, path)) in self.tables.uri_table.iter_mut().enumerate() {
+            if *ns_id == old_id {
+                *ns_id = new_id;
+            }
+            new_uri_map.insert((*ns_id, path.clone()), idx as u32);
+        }
+        self.uri_map = new_uri_map;
+    }
+
+    fn merge_table(&mut self, src: &BlobRefTables) -> Ldv2Result<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+        let src_local_ns: HashSet<u32> = src.ns_table.iter().map(|&(id, _)| id).collect();
+        // Identify manifest-passthrough `ns_id`s referenced by `src.uri_table` without a local
+        // `src.ns_table` entry, and relocate any previously-allocated local namespace using them.
+        for &(old_ns, _) in &src.uri_table {
+            if old_ns != 0 && !src_local_ns.contains(&old_ns) {
+                if self.ns_by_id.contains_key(&old_ns) {
+                    self.relocate_local_ns_id(old_ns);
+                } else {
+                    self.passthrough_ns_ids.insert(old_ns);
+                }
+            }
+        }
         // Reserve all non-zero ns_ids referenced in this chunk's ns_table or uri_table so
         // fresh collision-resolution IDs never collide with passthrough manifest ns_ids.
         for (old_ns, _) in &src.ns_table {
@@ -270,7 +315,10 @@ impl BlobRefTableMerger {
         for (old_ns, prefix) in &src.ns_table {
             let new_ns = if self.ns_by_id.get(old_ns).is_some_and(|p| p == prefix) {
                 *old_ns
-            } else if *old_ns != 0 && !self.ns_by_id.contains_key(old_ns) {
+            } else if *old_ns != 0
+                && !self.ns_by_id.contains_key(old_ns)
+                && !self.passthrough_ns_ids.contains(old_ns)
+            {
                 self.tables.ns_table.push((*old_ns, prefix.clone()));
                 self.ns_by_id.insert(*old_ns, prefix.clone());
                 self.ns_by_prefix.entry(prefix.clone()).or_insert(*old_ns);
@@ -320,18 +368,24 @@ impl BlobRefTableMerger {
         }
 
         let mut init_remap = Vec::with_capacity(src.init_segment_table.len());
-        for e in &src.init_segment_table {
-            let new_uri = uri_remap
-                .get(e.uri_id as usize)
-                .copied()
-                .unwrap_or(e.uri_id);
+        for (seg_idx, e) in src.init_segment_table.iter().enumerate() {
+            let new_uri = *uri_remap.get(e.uri_id as usize).ok_or_else(|| {
+                Ldv2Error::InvalidFormat(format!(
+                    "init_segment_table[{seg_idx}] uri_id {} out of range (uri_table len {})",
+                    e.uri_id,
+                    uri_remap.len()
+                ))
+            })?;
             let new_ver = if e.version_id_idx == u32::MAX {
                 u32::MAX
             } else {
-                ver_remap
-                    .get(e.version_id_idx as usize)
-                    .copied()
-                    .unwrap_or(e.version_id_idx)
+                *ver_remap.get(e.version_id_idx as usize).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat(format!(
+                        "init_segment_table[{seg_idx}] version_id_idx {} out of range (version_id_table len {})",
+                        e.version_id_idx,
+                        ver_remap.len()
+                    ))
+                })?
             };
             let key = InitSegKey {
                 uri_id: new_uri,
@@ -371,45 +425,82 @@ impl BlobRefTableMerger {
             init_remap.push(new_id);
         }
 
-        (uri_remap, ver_remap, init_remap)
+        Ok((uri_remap, ver_remap, init_remap))
     }
 
-    fn remap_column(&mut self, col: &mut DecodedColumn, src_tables: Option<&BlobRefTables>) {
+    fn remap_column(
+        &mut self,
+        col: &mut DecodedColumn,
+        src_tables: Option<&BlobRefTables>,
+    ) -> Ldv2Result<()> {
         let Some(src) = src_tables else {
-            return;
+            return Ok(());
         };
+        let valid = col.validity.as_deref();
         match &mut col.values {
             DecodedValues::BlobRef(rows) => {
-                let (uri_remap, ver_remap, _) = self.merge_table(src);
-                for r in rows.iter_mut() {
-                    if let Some(&u) = uri_remap.get(r.uri_id as usize) {
-                        r.uri_id = u;
+                let (uri_remap, ver_remap, _) = self.merge_table(src)?;
+                for (i, r) in rows.iter_mut().enumerate() {
+                    if valid.is_some_and(|v| v[i] == 0) {
+                        continue;
                     }
+                    r.uri_id = *uri_remap.get(r.uri_id as usize).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat(format!(
+                            "BlobRef row {i} uri_id {} out of range (uri_table len {})",
+                            r.uri_id,
+                            uri_remap.len()
+                        ))
+                    })?;
                     if r.version_id_idx != u32::MAX {
-                        if let Some(&v) = ver_remap.get(r.version_id_idx as usize) {
-                            r.version_id_idx = v;
-                        }
+                        r.version_id_idx =
+                            *ver_remap.get(r.version_id_idx as usize).ok_or_else(|| {
+                                Ldv2Error::InvalidFormat(format!(
+                                    "BlobRef row {i} version_id_idx {} out of range (version_id_table len {})",
+                                    r.version_id_idx,
+                                    ver_remap.len()
+                                ))
+                            })?;
                     }
                 }
             }
             DecodedValues::VideoSegment(rows) => {
-                let (uri_remap, ver_remap, init_remap) = self.merge_table(src);
-                for r in rows.iter_mut() {
-                    if let Some(&u) = uri_remap.get(r.uri_id as usize) {
-                        r.uri_id = u;
+                let (uri_remap, ver_remap, init_remap) = self.merge_table(src)?;
+                for (i, r) in rows.iter_mut().enumerate() {
+                    if valid.is_some_and(|v| v[i] == 0) {
+                        continue;
                     }
-                    if let Some(&init_id) = init_remap.get(r.init_segment_id as usize) {
-                        r.init_segment_id = init_id;
+                    r.uri_id = *uri_remap.get(r.uri_id as usize).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat(format!(
+                            "VideoSegment row {i} uri_id {} out of range (uri_table len {})",
+                            r.uri_id,
+                            uri_remap.len()
+                        ))
+                    })?;
+                    if r.init_segment_id != u32::MAX {
+                        r.init_segment_id =
+                            *init_remap.get(r.init_segment_id as usize).ok_or_else(|| {
+                                Ldv2Error::InvalidFormat(format!(
+                                    "VideoSegment row {i} init_segment_id {} out of range (init_segment_table len {})",
+                                    r.init_segment_id,
+                                    init_remap.len()
+                                ))
+                            })?;
                     }
                     if r.version_id_idx != u32::MAX {
-                        if let Some(&v) = ver_remap.get(r.version_id_idx as usize) {
-                            r.version_id_idx = v;
-                        }
+                        r.version_id_idx =
+                            *ver_remap.get(r.version_id_idx as usize).ok_or_else(|| {
+                                Ldv2Error::InvalidFormat(format!(
+                                    "VideoSegment row {i} version_id_idx {} out of range (version_id_table len {})",
+                                    r.version_id_idx,
+                                    ver_remap.len()
+                                ))
+                            })?;
                     }
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -641,7 +732,7 @@ fn read_resolved_col_ex(
                         base_reader_slot
                             .as_deref()
                             .and_then(|br| br.blob_ref_tables.as_ref()),
-                    );
+                    )?;
                 }
             }
             c
@@ -703,7 +794,7 @@ fn read_resolved_col_ex(
                                 base_reader_slot
                                     .as_deref()
                                     .and_then(|br| br.blob_ref_tables.as_ref()),
-                            );
+                            )?;
                         }
                     }
                     return match spec {
@@ -754,13 +845,13 @@ fn read_resolved_col_ex(
                             base_reader_slot
                                 .as_deref()
                                 .and_then(|br| br.blob_ref_tables.as_ref()),
-                        );
+                        )?;
                     }
                     if matches!(
                         patch_col.values,
                         DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
                     ) {
-                        m.remap_column(&mut patch_col, sr.blob_ref_tables.as_ref());
+                        m.remap_column(&mut patch_col, sr.blob_ref_tables.as_ref())?;
                     }
                 }
                 // Widen BOTH base_col and patch_col to target `spec` BEFORE sparse merge so a
@@ -776,7 +867,7 @@ fn read_resolved_col_ex(
                         patch_col.values,
                         DecodedValues::BlobRef(_) | DecodedValues::VideoSegment(_)
                     ) {
-                        m.remap_column(&mut patch_col, sr.blob_ref_tables.as_ref());
+                        m.remap_column(&mut patch_col, sr.blob_ref_tables.as_ref())?;
                     }
                 }
                 patch_col
@@ -1935,11 +2026,24 @@ pub fn execute_transform_chunks(
     let snap_hash16 = parse_snap_hash16(&plan.base_snap_hash_hex)?;
 
     let mut all_specs: HashMap<String, &ColSchemaSpec> = HashMap::new();
+    let mut output_col_names: HashSet<&str> = HashSet::new();
     for s in &plan.base_cols {
+        if !output_col_names.insert(s.name.as_str()) {
+            return Err(Ldv2Error::InvalidArgument(format!(
+                "duplicate output column '{}' in TransformPlan.base_cols",
+                s.name
+            )));
+        }
         all_specs.insert(s.name.clone(), s);
     }
     for sl in &plan.sidecar_layers {
         for s in &sl.cols {
+            if !sl.is_base_overlay && !output_col_names.insert(s.name.as_str()) {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "duplicate output column '{}' in TransformPlan.sidecar_layers",
+                    s.name
+                )));
+            }
             all_specs.entry(s.name.clone()).or_insert(s);
         }
     }
@@ -2288,10 +2392,15 @@ pub fn execute_transform_chunks(
                         &mut base_blob_merger,
                         &mut sc_blob_mergers,
                     )?;
+                    let col = loaded_cols.remove(&spec.name).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat(format!(
+                            "missing loaded base column '{}' during transform rewrite",
+                            spec.name
+                        ))
+                    })?;
                     let sliced = if keep_indices.len() == n && !had_prior_dels {
-                        loaded_cols.remove(&spec.name).unwrap()
+                        col
                     } else {
-                        let col = loaded_cols.remove(&spec.name).unwrap();
                         slice_decoded_column(&col, &keep_indices)?
                     };
                     if matches!(
@@ -2389,10 +2498,15 @@ pub fn execute_transform_chunks(
                             &mut base_blob_merger,
                             &mut sc_blob_mergers,
                         )?;
+                        let col = loaded_cols.remove(&spec.name).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat(format!(
+                                "missing loaded sidecar column '{}' during transform rewrite",
+                                spec.name
+                            ))
+                        })?;
                         let sliced = if keep_indices.len() == n && !had_prior_dels {
-                            loaded_cols.remove(&spec.name).unwrap()
+                            col
                         } else {
-                            let col = loaded_cols.remove(&spec.name).unwrap();
                             slice_decoded_column(&col, &keep_indices)?
                         };
                         if matches!(
@@ -2538,18 +2652,27 @@ pub fn execute_transform_chunks(
                     let Some(new_uuid) = new_uuid_opt else {
                         continue; // Chunk dropped!
                     };
-                    let lut_len = keep_indices.last().map(|&m| m as usize + 1).unwrap_or(0);
-                    let mut lut = vec![-1i32; lut_len];
-                    for (new_r, &old_r) in keep_indices.iter().enumerate() {
-                        lut[old_r as usize] = new_r as i32;
-                    }
+                    // Allocation-free two-pointer merge over sorted `ch.bitmap` and `keep_indices`
+                    // (immune to i32 overflow and multi-GiB LUT allocations on large chunks).
                     let mut new_bm = RoaringBitmap::new();
                     let mut new_ws: Option<Vec<f32>> =
                         if has_weights { Some(Vec::new()) } else { None };
+                    let mut keep_pos = 0usize;
+                    let keep_len = keep_indices.len();
                     for (pos, old_r) in ch.bitmap.iter().enumerate() {
-                        let mapped = lut.get(old_r as usize).copied().unwrap_or(-1);
-                        if mapped >= 0 {
-                            new_bm.insert(mapped as u32);
+                        while keep_pos < keep_len && keep_indices[keep_pos] < old_r {
+                            keep_pos += 1;
+                        }
+                        if keep_pos >= keep_len {
+                            break;
+                        }
+                        if keep_indices[keep_pos] == old_r {
+                            let new_r = u32::try_from(keep_pos).map_err(|_| {
+                                Ldv2Error::InvalidFormat(
+                                    "remapped view row index exceeds u32".into(),
+                                )
+                            })?;
+                            new_bm.insert(new_r);
                             if let (Some(ref mut out_w), Some(ref old_w)) =
                                 (&mut new_ws, &ch.weights)
                             {
@@ -2663,7 +2786,7 @@ fn canonical_float_bits(f: f64, logical_type_id: u16) -> Option<u64> {
 
 fn canonicalize_raw_fixed_float_key(bytes: &[u8], elem_dtype_id: u16) -> Option<Vec<u8>> {
     match elem_dtype_id {
-        TYPE_F64 => {
+        TYPE_F64 | TYPE_COMPLEX128 => {
             if !bytes.len().is_multiple_of(8) {
                 return Some(bytes.to_vec());
             }
@@ -2681,7 +2804,7 @@ fn canonicalize_raw_fixed_float_key(bytes: &[u8], elem_dtype_id: u16) -> Option<
             }
             Some(out)
         }
-        TYPE_F32 => {
+        TYPE_F32 | TYPE_COMPLEX64 => {
             if !bytes.len().is_multiple_of(4) {
                 return Some(bytes.to_vec());
             }
@@ -2815,6 +2938,8 @@ fn scalar_to_hashable_for_type(
         ScalarValue::RawFixed(b) => {
             if logical_type_id == TYPE_FIXED_TENSOR {
                 canonicalize_raw_fixed_float_key(b, elem_dtype_id).map(HashableKey::Binary)
+            } else if matches!(logical_type_id, TYPE_COMPLEX64 | TYPE_COMPLEX128) {
+                canonicalize_raw_fixed_float_key(b, logical_type_id).map(HashableKey::Binary)
             } else if is_fp8_scalar && b.len() == 1 {
                 canonical_float_bits(decode_float_to_f64(logical_type_id, b), TYPE_F64)
                     .map(HashableKey::F64Bits)
@@ -3588,7 +3713,7 @@ pub fn execute_compact(
                                             m.remap_column(
                                                 &mut widened,
                                                 br.blob_ref_tables.as_ref(),
-                                            );
+                                            )?;
                                         }
                                     }
                                     widened
@@ -4316,7 +4441,7 @@ mod tests {
             version_id_table: vec![],
             init_segment_table: vec![],
         };
-        let (u1, _, _) = merger.merge_table(&t1);
+        let (u1, _, _) = merger.merge_table(&t1).unwrap();
         assert_eq!(u1, vec![0, 1]);
         assert_eq!(
             merger.tables.uri_table[0],
@@ -4331,7 +4456,7 @@ mod tests {
             version_id_table: vec![],
             init_segment_table: vec![],
         };
-        let (u2, _, _) = merger.merge_table(&t2);
+        let (u2, _, _) = merger.merge_table(&t2).unwrap();
         let (remapped_ns, path_b) = &merger.tables.uri_table[u2[0] as usize];
         assert!(*remapped_ns >= 2);
         assert_ne!(*remapped_ns, 0);
@@ -4341,6 +4466,52 @@ mod tests {
             merger.tables.uri_table[u2[1] as usize],
             (0, "s3://full/other.bin".into())
         );
+    }
+
+    #[test]
+    fn blob_ref_table_merger_protects_manifest_passthrough_ns_ids_in_both_orders() {
+        // Order A: passthrough ns_id=1 arrives first, then local ns_id=1 -> local must relocate.
+        let mut m_a = BlobRefTableMerger::default();
+        let passthrough = BlobRefTables {
+            ns_table: vec![],
+            uri_table: vec![(1, "manifest/a.bin".into())],
+            version_id_table: vec![],
+            init_segment_table: vec![],
+        };
+        let local = BlobRefTables {
+            ns_table: vec![(1, "s3://local/".into())],
+            uri_table: vec![(1, "local/b.bin".into())],
+            version_id_table: vec![],
+            init_segment_table: vec![],
+        };
+        let (ua1, _, _) = m_a.merge_table(&passthrough).unwrap();
+        let (ua2, _, _) = m_a.merge_table(&local).unwrap();
+        assert_eq!(
+            m_a.tables.uri_table[ua1[0] as usize],
+            (1, "manifest/a.bin".into())
+        );
+        let (local_ns_a, local_p_a) = &m_a.tables.uri_table[ua2[0] as usize];
+        assert_ne!(*local_ns_a, 1);
+        assert_eq!(local_p_a, "local/b.bin");
+        assert!(m_a.tables.ns_table.iter().all(|&(id, _)| id != 1));
+
+        // Order B: local ns_id=1 arrives first, then passthrough ns_id=1 -> local must be relocated.
+        let mut m_b = BlobRefTableMerger::default();
+        let (ub1, _, _) = m_b.merge_table(&local).unwrap();
+        let (ub2, _, _) = m_b.merge_table(&passthrough).unwrap();
+        assert_eq!(
+            m_b.tables.uri_table[ub2[0] as usize],
+            (1, "manifest/a.bin".into())
+        );
+        let (local_ns_b, local_p_b) = &m_b.tables.uri_table[ub1[0] as usize];
+        assert_ne!(*local_ns_b, 1);
+        assert_eq!(local_p_b, "local/b.bin");
+        assert!(m_b.tables.ns_table.iter().all(|&(id, _)| id != 1));
+        assert!(m_b
+            .tables
+            .ns_table
+            .iter()
+            .any(|(id, p)| id == local_ns_b && p == "s3://local/"));
     }
 
     #[test]

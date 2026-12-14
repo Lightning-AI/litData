@@ -2145,10 +2145,13 @@ fn apply_zone_map(desc: &mut ColumnDescriptor, zm: &ZoneMapStats) {
 }
 
 fn effective_frame_bytes(opts: &ChunkWriteOptions, encrypted: bool, codec_id: u8) -> usize {
+    let cap = DEFAULT_MAX_FRAME_UNCOMPRESSED_BYTES as usize;
     if encrypted && codec_id == CODEC_NONE {
-        opts.max_frame_uncompressed_bytes.max(4 * 1024 * 1024)
+        opts.max_frame_uncompressed_bytes
+            .max(4 * 1024 * 1024)
+            .min(cap)
     } else {
-        opts.max_frame_uncompressed_bytes.max(1)
+        opts.max_frame_uncompressed_bytes.max(1).min(cap)
     }
 }
 

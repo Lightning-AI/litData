@@ -140,16 +140,80 @@ fn metadata_to_identity(meta: &std::fs::Metadata) -> FileIdentity {
     }
 }
 
+#[cfg(windows)]
+fn windows_file_vol_index(file: &File) -> (u64, u64) {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            hFile: *mut std::ffi::c_void,
+            lpFileInformation: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: `file.as_raw_handle()` is a valid OS file handle and `info` points to properly aligned writable storage.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok != 0 {
+        let info = unsafe { info.assume_init() };
+        let dev = u64::from(info.volume_serial_number);
+        let ino = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+        (dev, ino)
+    } else {
+        (0, 0)
+    }
+}
+
 fn stat_path_identity(path: &Path) -> Result<FileIdentity, ChunkError> {
-    let meta = std::fs::metadata(path).map_err(|e| ChunkError::Io(format!("{path:?}: {e}")))?;
-    Ok(metadata_to_identity(&meta))
+    #[cfg(windows)]
+    {
+        let file = File::open(path).map_err(|e| ChunkError::Io(format!("{path:?}: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| ChunkError::Io(format!("{path:?}: {e}")))?;
+        let mut id = metadata_to_identity(&meta);
+        let (dev, ino) = windows_file_vol_index(&file);
+        id.dev = dev;
+        id.ino = ino;
+        Ok(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = std::fs::metadata(path).map_err(|e| ChunkError::Io(format!("{path:?}: {e}")))?;
+        Ok(metadata_to_identity(&meta))
+    }
 }
 
 fn stat_file_identity(file: &File, path: &str) -> Result<FileIdentity, ChunkError> {
     let meta = file
         .metadata()
         .map_err(|e| ChunkError::Io(format!("fstat {path}: {e}")))?;
-    Ok(metadata_to_identity(&meta))
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut id = metadata_to_identity(&meta);
+    #[cfg(windows)]
+    {
+        let (dev, ino) = windows_file_vol_index(file);
+        id.dev = dev;
+        id.ino = ino;
+    }
+    Ok(id)
 }
 
 #[derive(Clone, Debug)]

@@ -86,7 +86,7 @@ _FORK_GEN = 0
 _FORK_RESET_LOCK = threading.Lock()
 _LIVE_DECODERS_LOCK = threading.Lock()
 _LIVE_DECODERS: weakref.WeakSet[FusedJPEGDecoder] = weakref.WeakSet()
-_FORK_HELD_LOCKS: list[threading.Lock] = []
+_FORK_HELD_TLS = threading.local()
 
 
 def _on_fork_before() -> None:
@@ -101,21 +101,29 @@ def _on_fork_before() -> None:
     cls = globals().get("FusedJPEGDecoder")
     if cls is not None:
         locks.append(cls._CLONE_LOCK)
-    _FORK_HELD_LOCKS.clear()
-    for lk in locks:
-        lk.acquire()
-        _FORK_HELD_LOCKS.append(lk)
+    held: list[threading.Lock] = []
+    try:
+        for lk in locks:
+            lk.acquire()
+            held.append(lk)
+    except BaseException:
+        for lk in reversed(held):
+            lk.release()
+        _FORK_HELD_TLS.locks = []
+        raise
+    _FORK_HELD_TLS.locks = held
 
 
 def _on_fork_parent() -> None:
-    for lk in reversed(_FORK_HELD_LOCKS):
+    held: list[threading.Lock] = getattr(_FORK_HELD_TLS, "locks", [])
+    _FORK_HELD_TLS.locks = []
+    for lk in reversed(held):
         lk.release()
-    _FORK_HELD_LOCKS.clear()
 
 
 def _on_fork_child() -> None:
     global _FORK_GEN, _NATIVE_LOCK, _FORK_RESET_LOCK, _LIVE_DECODERS_LOCK, _DEFAULT_JPEG_DECODER_LOCK
-    _FORK_HELD_LOCKS.clear()
+    _FORK_HELD_TLS.locks = []
     _FORK_GEN += 1
     _NATIVE_LOCK = threading.Lock()
     _FORK_RESET_LOCK = threading.Lock()
@@ -720,6 +728,7 @@ def _jpeg_exif_orientation(data: bytes | bytearray | memoryview) -> int:
     if n < 4 or data[0] != 0xFF or data[1] != 0xD8:
         return 1
     pos = 2
+    exif_app1_count = 0
     while pos < n:
         if data[pos] != 0xFF:
             return 1
@@ -741,6 +750,9 @@ def _jpeg_exif_orientation(data: bytes | bytearray | memoryview) -> int:
         if marker == 0xE1 and seg_len >= 16:
             seg_start = pos + 2
             if data[seg_start : seg_start + 6] == b"Exif\x00\x00":
+                exif_app1_count += 1
+                if exif_app1_count > 1:
+                    return 2
                 orient = _parse_exif_orientation(data, seg_start, pos + seg_len)
                 if orient != 1:
                     return orient
@@ -851,6 +863,8 @@ def _decode_fallback(
             arr = np.asarray(cropped_img, dtype=np.uint8)
     except _ImagePixelLimitError:
         raise
+    except Image.DecompressionBombError as exc:
+        raise _ImagePixelLimitError(f"Image exceeds PIL maximum pixel limit: {exc}") from exc
     except Exception as exc:
         raise ValueError(f"Failed to decode JPEG via PIL: {exc}") from exc
 
@@ -883,6 +897,8 @@ def _decode_native_fallback(
             arr = np.asarray(rgb, dtype=np.uint8)
     except _ImagePixelLimitError:
         raise
+    except Image.DecompressionBombError as exc:
+        raise _ImagePixelLimitError(f"Image exceeds PIL maximum pixel limit: {exc}") from exc
     except Exception as exc:
         raise ValueError(f"Failed to decode JPEG via PIL: {exc}") from exc
 

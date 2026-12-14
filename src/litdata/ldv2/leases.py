@@ -111,13 +111,14 @@ class ReaderLease:
         self._thread: _LeaseHeartbeatThread | None = None
         self._acquired = False
 
-    def _payload(self) -> bytes:
+    def _payload(self, renew_seq: int = 0) -> bytes:
         return json.dumps(
             {
                 "snapshot_id": self.snapshot_id,
                 "job_id": self.job_id,
                 "pid": os.getpid(),
                 "ttl_secs": self.ttl_secs,
+                "renew_seq": renew_seq,
             }
         ).encode("utf-8")
 
@@ -134,13 +135,31 @@ class ReaderLease:
 
     def _renew_cas_locked(self, st: Any) -> None:
         """Renew the reader lease via conditional CAS so a GC-evicted lease is never resurrected."""
-        payload = self._payload()
+        next_seq = getattr(self, "_renew_seq", 0) + 1
+        payload = self._payload(renew_seq=next_seq)
+        t_start = time.monotonic()
         if (self._etag is not None or self._version is not None) and hasattr(st, "put_if_match"):
             try:
                 res = st.put_if_match(self.path, payload, self._etag, self._version, True)
             except Exception as exc:
                 cls_name = type(exc).__name__
                 if isinstance(exc, FileNotFoundError) or "CasConflict" in cls_name:
+                    if "CasConflict" in cls_name:
+                        with contextlib.suppress(Exception):
+                            raw_cur, meta_cur = st.get(self.path)
+                            cur_doc = json.loads(raw_cur.decode("utf-8"))
+                            if cur_doc.get("job_id") == self.job_id and int(cur_doc.get("renew_seq", -1)) >= getattr(
+                                self, "_renew_seq", 0
+                            ):
+                                m = json.loads(meta_cur) if meta_cur else {}
+                                cur_etag, cur_ver = m.get("e_tag"), m.get("version")
+                                res = st.put_if_match(self.path, payload, cur_etag, cur_ver, True)
+                                etag, ver = self._parse_put_etag_version(res)
+                                self._etag = etag
+                                self._version = ver
+                                self._renew_seq = next_seq
+                                self._last_ack_mono = t_start
+                                return
                     self._acquired = False
                     self._stop_evt.set()
                     raise WriterLeaseExpiredError(
@@ -152,17 +171,20 @@ class ReaderLease:
         etag, ver = self._parse_put_etag_version(res)
         self._etag = etag
         self._version = ver
-        self._last_ack_mono = time.monotonic()
+        self._renew_seq = next_seq
+        self._last_ack_mono = t_start
 
     def acquire(self) -> ReaderLease:
         """Executes the Peterson barrier: write lease -> check tombstones + HEAD snapshot."""
         st = self._store_factory()
-        put_res = st.put(self.path, self._payload(), True)
+        t_start = time.monotonic()
+        put_res = st.put(self.path, self._payload(renew_seq=0), True)
         etag, ver = self._parse_put_etag_version(put_res)
         with self._state_lock:
             self._etag = etag
             self._version = ver
-            self._last_ack_mono = time.monotonic()
+            self._renew_seq = 0
+            self._last_ack_mono = t_start
             self._acquired = True
 
         try:
@@ -241,8 +263,12 @@ class ReaderLease:
 
     def release(self) -> None:
         self._stop_evt.set()
+        if os.getpid() != self._owner_pid:
+            # Forked child must never acquire a potentially deadlocked parent `_state_lock` or delete parent leases.
+            self._acquired = False
+            return
         with self._state_lock:
-            should_delete = self._acquired and os.getpid() == self._owner_pid
+            should_delete = self._acquired
             if should_delete:
                 self._acquired = False
                 with contextlib.suppress(Exception):
@@ -299,13 +325,14 @@ class WriterLease:
         self._base_reader_lease: ReaderLease | None = None
         self._acquired = False
 
-    def _meta_bytes(self) -> bytes:
+    def _meta_bytes(self, renew_seq: int = 0) -> bytes:
         return json.dumps(
             {
                 "tx_id": self.tx_id,
                 "pid": os.getpid(),
                 "base_snapshot_id": self.base_snapshot_id,
                 "hb_ttl_secs": self.hb_ttl_secs,
+                "renew_seq": renew_seq,
             }
         ).encode("utf-8")
 
@@ -324,13 +351,31 @@ class WriterLease:
         """Renew `.hb` using conditional CAS when etag/version is known so a GC-deleted
         heartbeat can never be silently resurrected.
         """
-        payload = self._meta_bytes()
+        next_seq = getattr(self, "_hb_renew_seq", 0) + 1
+        payload = self._meta_bytes(renew_seq=next_seq)
+        t_start = time.monotonic()
         if (self._hb_etag is not None or self._hb_version is not None) and hasattr(st, "put_if_match"):
             try:
                 res = st.put_if_match(self.hb_path, payload, self._hb_etag, self._hb_version, True)
             except Exception as exc:
                 cls_name = type(exc).__name__
                 if isinstance(exc, FileNotFoundError) or "CasConflict" in cls_name:
+                    if "CasConflict" in cls_name:
+                        with contextlib.suppress(Exception):
+                            raw_cur, meta_cur = st.get(self.hb_path)
+                            cur_doc = json.loads(raw_cur.decode("utf-8"))
+                            if cur_doc.get("tx_id") == self.tx_id and int(cur_doc.get("renew_seq", -1)) >= getattr(
+                                self, "_hb_renew_seq", 0
+                            ):
+                                m = json.loads(meta_cur) if meta_cur else {}
+                                cur_etag, cur_ver = m.get("e_tag"), m.get("version")
+                                res = st.put_if_match(self.hb_path, payload, cur_etag, cur_ver, True)
+                                etag, ver = self._parse_put_etag_version(res)
+                                self._hb_etag = etag
+                                self._hb_version = ver
+                                self._hb_renew_seq = next_seq
+                                self._last_hb_ack_mono = t_start
+                                return
                     self._acquired = False
                     self._stop_evt.set()
                     raise WriterLeaseExpiredError(
@@ -342,14 +387,16 @@ class WriterLease:
         etag, ver = self._parse_put_etag_version(res)
         self._hb_etag = etag
         self._hb_version = ver
-        self._last_hb_ack_mono = time.monotonic()
+        self._hb_renew_seq = next_seq
+        self._last_hb_ack_mono = t_start
 
     def acquire(self) -> WriterLease:
-        payload = self._meta_bytes()
+        payload = self._meta_bytes(renew_seq=0)
         st = self._store_factory()
         # 1. Write immutable .born FIRST (conditional create -> immutable server LastModified!)
         st.put_if_not_exists(self.born_path, payload, True)
         # 2. Write initial .hb (clean up .born on failure so GC watermark isn't wedged)
+        t_start = time.monotonic()
         try:
             hb_res = st.put_if_not_exists(self.hb_path, payload, True)
         except BaseException:
@@ -360,7 +407,8 @@ class WriterLease:
         with self._state_lock:
             self._hb_etag = etag
             self._hb_version = ver
-            self._last_hb_ack_mono = time.monotonic()
+            self._hb_renew_seq = 0
+            self._last_hb_ack_mono = t_start
             self._acquired = True
 
         # 3. Protect base snapshot if incremental (align heartbeat interval & TTL with writer lease)
@@ -467,8 +515,15 @@ class WriterLease:
     def release(self) -> None:
         """Releases writer lease in safe order: .hb BEFORE .born, then base reader lease."""
         self._stop_evt.set()
+        if os.getpid() != self._owner_pid:
+            # Forked child must never acquire a potentially deadlocked parent `_state_lock` or delete parent leases.
+            self._acquired = False
+            if self._base_reader_lease is not None:
+                self._base_reader_lease.release()
+                self._base_reader_lease = None
+            return
         with self._state_lock:
-            should_delete = self._acquired and os.getpid() == self._owner_pid
+            should_delete = self._acquired
             if should_delete:
                 self._acquired = False
                 # Always delete .hb BEFORE .born while holding _state_lock so no heartbeat PUT

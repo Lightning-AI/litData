@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import math
 import uuid
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -61,8 +62,10 @@ from litdata.ldv2.types import (
     TYPE_UTF8,
     ColumnExpr,
     RawTypedTensor,
+    _f64_to_bf16_rne_f32,
     col,
     decode_default_value_bytes,
+    eval_column_expr,
     try_compile_pred_to_rust,
 )
 
@@ -175,45 +178,69 @@ _BF16_MAX = 3.3895313892515355e38
 def _float_fits_narrow_dtype(tid: int, fv: float) -> bool:
     if not np.isfinite(fv):
         return False
-    af = abs(fv)
     if tid == TYPE_F32:
-        return af <= _F32_MAX
+        with np.errstate(over="ignore"):
+            return bool(np.isfinite(np.asarray(fv, dtype=np.float32)))
     if tid == TYPE_F16:
-        return af <= _F16_MAX
+        with np.errstate(over="ignore"):
+            return bool(np.isfinite(np.asarray(fv, dtype=np.float16)))
     if tid == TYPE_BF16:
-        return af <= _BF16_MAX
+        return _f64_to_bf16_rne_f32(fv) is not None
     return True
 
 
 def _canonicalize_key_for_col(cmeta: dict[str, Any], val: Any) -> Any:
-    """Canonicalize narrow-float / numpy scalar keys so colliding keys deduplicate cleanly."""
+    """Canonicalize narrow-float / numpy scalar keys so colliding keys deduplicate cleanly.
+
+    Returns ``None`` for unmatchable keys (``None``, IEEE-754 ``NaN``, or bool-vs-numeric type
+    mismatches) so they never match existing rows or collide with unrelated keys in Python dicts.
+    """
     if val is None:
         return None
     tid = int(cmeta["logical_type_id"])
     if isinstance(val, np.generic):
         val = val.item()
-    if tid == TYPE_F32 and isinstance(val, (int, float)) and not isinstance(val, bool):
-        fv = float(val)
-        if np.isfinite(fv) and abs(fv) <= _F32_MAX:
-            q = float(np.float32(fv))
-            return 0.0 if q == 0.0 else q
-        return fv
-    if tid == TYPE_F16 and isinstance(val, (int, float)) and not isinstance(val, bool):
-        fv = float(val)
-        if np.isfinite(fv) and abs(fv) <= _F16_MAX:
-            q = float(np.float16(fv))
-            return 0.0 if q == 0.0 else q
-        return fv
-    if tid == TYPE_BF16 and isinstance(val, (int, float)) and not isinstance(val, bool):
-        fv = float(val)
-        if np.isfinite(fv) and abs(fv) <= _BF16_MAX:
-            bits = int(np.array([fv], dtype=np.float32).view(np.uint32)[0])
-            # Round-to-nearest-even to bf16
-            rounding = 0x7FFF + ((bits >> 16) & 1)
-            q_u32 = (bits + rounding) & 0xFFFF0000
-            q = float(np.array([q_u32], dtype=np.uint32).view(np.float32)[0])
-            return 0.0 if q == 0.0 else q
-        return fv
+    if tid == TYPE_BOOL:
+        return bool(val) if isinstance(val, bool) else None
+    if (tid in _INT_BOUNDS or tid in _FLOAT_TYPES) and isinstance(val, bool):
+        return None
+    if isinstance(val, float) and math.isnan(val):
+        return None
+    if tid in (TYPE_F16, TYPE_F32, TYPE_BF16):
+        if isinstance(val, int):
+            try:
+                fv = float(val)
+            except OverflowError:
+                return val
+            if not math.isfinite(fv):
+                return val
+            if tid == TYPE_BF16:
+                q_bf = _f64_to_bf16_rne_f32(fv)
+                if q_bf is not None and int(q_bf) == val:
+                    return 0.0 if q_bf == 0.0 else q_bf
+                return val
+            dt = np.float16 if tid == TYPE_F16 else np.float32
+            with np.errstate(over="ignore"):
+                q_arr = np.asarray(fv, dtype=dt)
+            if np.isfinite(q_arr) and int(float(q_arr)) == val:
+                qf = float(q_arr)
+                return 0.0 if qf == 0.0 else qf
+            return val
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                return val
+            if tid == TYPE_BF16:
+                q_bf = _f64_to_bf16_rne_f32(val)
+                if q_bf is not None:
+                    return 0.0 if q_bf == 0.0 else q_bf
+                return val
+            dt = np.float16 if tid == TYPE_F16 else np.float32
+            with np.errstate(over="ignore"):
+                q_arr = np.asarray(val, dtype=dt)
+            if np.isfinite(q_arr):
+                qf = float(q_arr)
+                return 0.0 if qf == 0.0 else qf
+            return val
     if tid == TYPE_F64 and isinstance(val, float) and val == 0.0:
         return 0.0
     return val
@@ -552,8 +579,8 @@ def _apply_overlay_update_to_root(
     num_pages = len(base_snap._root["base_pages"]["page_hashes"])
 
     # Validate every modified column is eligible for per-column overlay or single-col sidecar update
-    col_target_plan: dict[str, tuple[str, int | None, bool, int | None, int]] = {}
-    # col -> (target_layer_name, existing_layer_id_or_None, force_dense, fallback_base_flid, target_flid)
+    col_target_plan: dict[str, tuple[str, int | None, bool, int, int | None, int]] = {}
+    # col -> (target_layer_name, existing_layer_id_or_None, force_dense, fb_lid, fb_flid, target_flid)
     for cname in modified_cols:
         if cname not in active_cols:
             raise KeyError(f"Column {cname!r} not found in snapshot {base_snap.id!r}")
@@ -562,24 +589,28 @@ def _apply_overlay_update_to_root(
         lid = int(res["layer_id"])
         flid = int(res["file_local_column_id"])
         if lid == 0:
-            col_target_plan[cname] = (overlay_layer_name(cmeta), None, False, flid, 0)
+            col_target_plan[cname] = (overlay_layer_name(cmeta), None, False, 0, flid, 0)
         else:
             layer_cols = sidecar_col_ids_by_layer.get(lid, {})
-            if len(layer_cols) > 1:
-                return None  # Multi-column sidecar layer -> Python CoW sidecar rewrite
             has_fb = (int(res.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0
             fb_lid = int(res.get("fallback_layer_id", 0)) if has_fb else 0
             fb_flid = int(res.get("fallback_file_local_column_id", 0)) if has_fb else 0
-            if has_fb and fb_lid > 0:
-                return None
-            force_dense = not (has_fb and fb_lid == 0)
-            col_target_plan[cname] = (
-                str(layers_by_id[lid]["layer_name"]),
-                lid,
-                force_dense,
-                fb_flid if (has_fb and fb_lid == 0) else None,
-                flid,
-            )
+            if len(layer_cols) > 1:
+                if has_fb:
+                    return None  # Multi-column layer already has a fallback chain -> Python CoW rewrite
+                # Create a per-column dense overlay falling back to this multi-column sidecar layer
+                # so untouched chunks & sibling columns require zero rewrite (enables tx.update/tx.upsert!).
+                col_target_plan[cname] = (overlay_layer_name(cmeta), None, True, lid, flid, 0)
+            else:
+                force_dense = not (has_fb and fb_lid == 0)
+                col_target_plan[cname] = (
+                    str(layers_by_id[lid]["layer_name"]),
+                    lid,
+                    force_dense,
+                    fb_lid if has_fb else 0,
+                    fb_flid if has_fb else None,
+                    flid,
+                )
 
     # Build ColSchemaSpecs for predicate cols and modified cols
     col_specs: dict[str, dict[str, Any]] = {}
@@ -593,7 +624,7 @@ def _apply_overlay_update_to_root(
 
     target_specs: dict[str, dict[str, Any]] = {}
     for cname in modified_cols:
-        _, _, _, _, target_flid = col_target_plan[cname]
+        _, _, _, _, _, target_flid = col_target_plan[cname]
         sp = col_schema_spec_for_rust(active_cols[cname], target_flid, user_codecs=user_codecs)
         if sp is None:
             return None
@@ -621,7 +652,7 @@ def _apply_overlay_update_to_root(
 
         targets: list[dict[str, Any]] = []
         for cname in modified_cols:
-            _, existing_lid, force_dense, fb_base_flid, target_flid = col_target_plan[cname]
+            _, existing_lid, force_dense, fb_lid, fb_flid, target_flid = col_target_plan[cname]
             existing_ov_rel: str | None = None
             existing_ov_flid: int | None = None
             existing_ov_uuid: str | None = None
@@ -648,7 +679,7 @@ def _apply_overlay_update_to_root(
                     "existing_overlay_uuid_hex": existing_ov_uuid,
                     "existing_overlay_footer_auth_hex": existing_ov_auth,
                     "existing_overlay_chunk_bytes": existing_ov_bytes,
-                    "fallback_base_flid": fb_base_flid,
+                    "fallback_base_flid": fb_flid if (fb_lid == 0) else None,
                     "force_dense": force_dense,
                 }
             )
@@ -718,7 +749,7 @@ def _apply_overlay_update_to_root(
     non_null_written_cols: set[str] = set()
     non_empty_list_written_cols: set[str] = set()
     for op in global_ops:
-        for cn, ev in (op.get("updates") or {}).items():
+        for cn, ev in (op.get("patches") or op.get("updates") or {}).items():
             if isinstance(ev, dict) and ev.get("kind") != "Null":
                 non_null_written_cols.add(cn)
                 non_empty_list_written_cols.add(cn)
@@ -731,11 +762,15 @@ def _apply_overlay_update_to_root(
                         non_empty_list_written_cols.add(cn)
 
     sidecar_bytes_delta = 0
+    existing_layer_names = {str(layer["layer_name"]) for layer in root_layers}
     for cname, page_map in outcomes_by_col_page.items():
-        layer_name, existing_lid, _force_dense, fb_base_flid, target_flid = col_target_plan[cname]
+        layer_name, existing_lid, _force_dense, fb_lid, fb_flid, target_flid = col_target_plan[cname]
         if existing_lid is None:
             max_lid += 1
             target_lid = max_lid
+            if layer_name in existing_layer_names:
+                layer_name = f"{layer_name}-{target_lid}"
+            existing_layer_names.add(layer_name)
             target_layer_doc: dict[str, Any] = {
                 "layer_id": target_lid,
                 "layer_name": layer_name,
@@ -750,8 +785,8 @@ def _apply_overlay_update_to_root(
             res_doc["layer_id"] = target_lid
             res_doc["file_local_column_id"] = target_flid
             res_doc["flags"] = int(res_doc.get("flags", 0)) | COL_RES_FLAG_FALLBACK_TO_BASE
-            res_doc["fallback_layer_id"] = 0
-            res_doc["fallback_file_local_column_id"] = int(fb_base_flid or 0)
+            res_doc["fallback_layer_id"] = fb_lid
+            res_doc["fallback_file_local_column_id"] = int(fb_flid or 0)
         else:
             target_lid = existing_lid
             target_layer_doc = existing_layer_by_id[target_lid]
@@ -1031,21 +1066,30 @@ def _plan_overlay_update_inputs(
     if on is not None:
         if on not in active_cols:
             raise KeyError(f"Key column {on!r} not found in snapshot {base_snap.id!r}")
+        key_meta = active_cols[on]
         key_to_patch: dict[Any, dict[str, Any]] = {}
         if isinstance(updates, Mapping):
             for k, patch in updates.items():
                 if not isinstance(patch, Mapping):
                     raise TypeError(f"Update value for key {k!r} must be a dict of column updates")
+                if k is None:
+                    continue
                 if patch:
-                    key_to_patch[k] = dict(patch)
+                    ck = _canonicalize_key_for_col(key_meta, k)
+                    if ck is not None:
+                        key_to_patch[ck] = dict(patch)
         else:
             for rec in updates:
                 if not isinstance(rec, Mapping) or on not in rec:
                     raise KeyError(f"Each record in `update(..., on={on!r})` must contain key column {on!r}")
                 k = rec[on]
+                if k is None:
+                    continue
                 patch = {ck: cv for ck, cv in rec.items() if ck != on}
                 if patch:
-                    key_to_patch[k] = patch
+                    ck = _canonicalize_key_for_col(key_meta, k)
+                    if ck is not None:
+                        key_to_patch[ck] = patch
         if not key_to_patch:
             return ([], [], [], {}, set(), set())
 
@@ -1060,10 +1104,7 @@ def _plan_overlay_update_inputs(
                 ev = encode_patch_value_for_col(active_cols[cname], val)
                 if ev is None:
                     return None
-                if ev["kind"] == "Null":
-                    null_written_cols.add(cname)
                 ep[cname] = ev
-                modified_cols_set.add(cname)
             enc_patches_by_tidx.append(ep)
 
         hits = rust_find_keys(
@@ -1095,6 +1136,9 @@ def _plan_overlay_update_inputs(
         for (ck, lr), tidx in last_hit_by_row.items():
             ep = enc_patches_by_tidx[tidx]
             for cname, ev in ep.items():
+                modified_cols_set.add(cname)
+                if ev["kind"] == "Null":
+                    null_written_cols.add(cname)
                 chunk_patches_by_col.setdefault(ck, {}).setdefault(cname, []).append((lr, ev))
 
         candidate_chunks: list[tuple[int, int, dict[str, Any]]] = []
@@ -1649,9 +1693,32 @@ def try_rust_transform_rewrite(
         cols_by_name = {
             c["name"]: c for c in new_root["schema"]["columns"] if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0
         }
+        non_null_rw_cols: set[str] = set()
+        non_empty_list_rw_cols: set[str] = set()
+        for op in global_ops:
+            for cn, ev in (op.get("patches") or op.get("updates") or {}).items():
+                if isinstance(ev, dict) and ev.get("kind") != "Null":
+                    non_null_rw_cols.add(cn)
+                    non_empty_list_rw_cols.add(cn)
+        for p_idx_rw, slot_map_rw in outcomes_by_page.items():
+            for slot_idx_rw in slot_map_rw:
+                for op in chunk_ops_map.get((p_idx_rw, slot_idx_rw), ()):
+                    for cn, pairs in (op.get("patches_by_col") or {}).items():
+                        for _, ev in pairs:
+                            if isinstance(ev, dict) and ev.get("kind") != "Null":
+                                non_null_rw_cols.add(cn)
+                                non_empty_list_rw_cols.add(cn)
         for cname in null_written_cols:
             if cname in cols_by_name:
                 cols_by_name[cname]["flags"] = int(cols_by_name[cname]["flags"]) | COL_SCHEMA_FLAG_NULLABLE
+        for cname in non_null_rw_cols:
+            if cname in cols_by_name:
+                cols_by_name[cname]["flags"] = int(cols_by_name[cname]["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_ALL_NULL
+        for cname in non_empty_list_rw_cols:
+            if cname in cols_by_name:
+                cols_by_name[cname]["flags"] = (
+                    int(cols_by_name[cname]["flags"]) & ~COL_SCHEMA_FLAG_UNRESOLVED_EMPTY_LIST
+                )
 
         old_row_prefix = [int(x) for x in base_snap._root["base_pages"]["page_row_prefix"]]
         old_chunk_prefix = [int(x) for x in (base_snap._root["base_pages"].get("page_chunk_prefix") or [])]
@@ -1884,6 +1951,7 @@ def _append_records_to_root(
     user_codecs: dict[str, tuple[int, int]] | None,
     enc_key_id: int | None,
     new_ca_keys: list[str],
+    ingest_state: Any = None,
 ) -> int:
     """Appends `records` as fresh base page(s) directly onto `new_root` (padding layers, views, DV)."""
     from litdata.ldv2.branch import _base_column_layout
@@ -1903,23 +1971,25 @@ def _append_records_to_root(
     }
     res_map = {int(r["logical_column_id"]): r for r in new_root["resolution"]}
     base_schema_by_name, base_col_ids = _base_column_layout(active_cols, res_map)
+    is_empty_initial_schema = len(active_cols) == 0
 
-    unknown_keys = {k for r in records for k in r} - set(active_cols.keys())
-    if unknown_keys:
-        raise SchemaEvolutionError(f"Appended/upserted records contain unknown column(s): {sorted(unknown_keys)}")
+    if not is_empty_initial_schema:
+        unknown_keys = {k for r in records for k in r} - set(active_cols.keys())
+        if unknown_keys:
+            raise SchemaEvolutionError(f"Appended/upserted records contain unknown column(s): {sorted(unknown_keys)}")
 
-    required_base = [
-        name
-        for name, c in base_schema_by_name.items()
-        if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
-        and (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0
-    ]
-    for rec in records:
-        missing_req = [c for c in required_base if c not in rec]
-        if missing_req:
-            raise SchemaEvolutionError(
-                f"Appended/upserted record missing required non-nullable column(s): {sorted(missing_req)}"
-            )
+        required_base = [
+            name
+            for name, c in base_schema_by_name.items()
+            if (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
+            and (int(c.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0
+        ]
+        for rec in records:
+            missing_req = [c for c in required_base if c not in rec]
+            if missing_req:
+                raise SchemaEvolutionError(
+                    f"Appended/upserted record missing required non-nullable column(s): {sorted(missing_req)}"
+                )
 
     base_defaults: dict[str, Any] = {}
     for name, c in base_schema_by_name.items():
@@ -1942,8 +2012,6 @@ def _append_records_to_root(
         memoryview,
         np.ndarray,
         np.generic,
-        list,
-        tuple,
         type(None),
     )
     existing_pt_meta = None
@@ -1963,6 +2031,13 @@ def _append_records_to_root(
             and cname not in existing_col_codec_names
         )
 
+    from litdata.ldv2.crud import (
+        _apply_ts_overrides,
+        _is_plain_json_struct,
+        _preserve_existing_col_dtypes,
+        _to_json_plain,
+    )
+
     has_non_native = any(
         not isinstance(v, _NATIVE_TYPES) and not (isinstance(v, (dict, list, tuple)) and _is_json_utf8_col(k))
         for rec in records
@@ -1972,14 +2047,44 @@ def _append_records_to_root(
         isinstance(v, (dict, list, tuple)) and _is_json_utf8_col(k) for rec in records for k, v in rec.items()
     )
 
-    from litdata.ldv2.crud import _apply_ts_overrides, _preserve_existing_col_dtypes
+    def _encode_json_utf8_col(cname: str, col_vals: list[Any]) -> Any:
+        if all(
+            v is None or isinstance(v, str) or (isinstance(v, (dict, list, tuple)) and _is_plain_json_struct(v))
+            for v in col_vals
+        ):
+            return [
+                None if v is None else (v if isinstance(v, str) else json.dumps(_to_json_plain(v))) for v in col_vals
+            ]
+        return _normalize_column_for_v2(
+            cname,
+            col_vals,
+            ser_map_cache=ser_map_cache,
+            pytree_codecs_out=pytree_codecs_updates,
+            col_meta=active_cols.get(cname),
+            existing_pytree_codecs=existing_col_codec_names,
+        )
 
-    if has_non_native or has_json_utf8:
+    if is_empty_initial_schema:
+        inferred_keys = list(dict.fromkeys(k for rec in records for k in rec))
+        if has_non_native:
+            norm_init_cols: dict[str, Any] = {}
+            for cname in inferred_keys:
+                col_vals = [rec.get(cname) for rec in records]
+                norm_init_cols[cname] = _normalize_column_for_v2(
+                    cname,
+                    col_vals,
+                    ser_map_cache=ser_map_cache,
+                    pytree_codecs_out=pytree_codecs_updates,
+                )
+            base_only_recs = [{cname: norm_init_cols[cname][i] for cname in inferred_keys} for i in range(len(records))]
+        else:
+            base_only_recs = list(records)
+    elif has_non_native or has_json_utf8:
         norm_base_cols: dict[str, Any] = {}
         for cname in base_col_ids:
             col_vals = [rec.get(cname, base_defaults.get(cname)) for rec in records]
             if _is_json_utf8_col(cname):
-                norm_base_cols[cname] = [json.dumps(v) if isinstance(v, (dict, list, tuple)) else v for v in col_vals]
+                norm_base_cols[cname] = _encode_json_utf8_col(cname, col_vals)
             elif has_non_native:
                 norm_base_cols[cname] = _normalize_column_for_v2(
                     cname,
@@ -2018,17 +2123,47 @@ def _append_records_to_root(
 
     dir_entries, appended_schemas, added_rows, written_ca = repo._write_chunks_and_pages(
         records=base_only_recs,
-        col_ids=base_col_ids,
+        col_ids=base_col_ids or None,
         chunk_size=chunk_size,
         chunk_bytes=chunk_bytes,
         codecs=user_codecs,
         key_id=enc_key_id,
         nullable_cols=nullable_base,
-        existing_col_schemas=active_cols,
+        existing_col_schemas=active_cols or None,
     )
     if not dir_entries:
         return 0
-    _validate_and_widen_schema(new_root, appended_schemas, active_cols)
+    if is_empty_initial_schema:
+        next_cid = int(new_root["meta"].get("next_column_id", 0))
+        for sd in appended_schemas:
+            lcid = int(sd["logical_column_id"])
+            next_cid = max(next_cid, lcid + 1)
+            new_root["schema"]["columns"].append(
+                {
+                    "column_uuid": list(uuid.uuid4().bytes),
+                    "logical_column_id": lcid,
+                    "name": sd["name"],
+                    "logical_type_id": int(sd["logical_type_id"]),
+                    "elem_dtype_id": int(sd.get("elem_dtype_id", 0)),
+                    "flags": int(sd.get("flags", 0)),
+                    "list_depth": int(sd.get("list_depth", 0)),
+                    "shape": list(sd.get("shape", [])),
+                    "default_value_bytes": [],
+                }
+            )
+            new_root.setdefault("resolution", []).append(
+                {
+                    "logical_column_id": lcid,
+                    "layer_id": 0,
+                    "file_local_column_id": lcid,
+                    "flags": 0,
+                    "fallback_layer_id": 0,
+                    "fallback_file_local_column_id": 0,
+                }
+            )
+        new_root["meta"]["next_column_id"] = next_cid
+    else:
+        _validate_and_widen_schema(new_root, appended_schemas, active_cols)
 
     new_page_hashes, new_page_rows, new_page_chunks, page_ca = repo._pack_and_upload_base_pages(dir_entries)
     new_ca_keys.extend(written_ca)
@@ -2102,7 +2237,7 @@ def _append_records_to_root(
                         dval = None
                     raw_vals = [r.get(cn, dval) for r in chunk_recs]
                     if _is_json_utf8_col(cn):
-                        sc_batch[cn] = [json.dumps(v) if isinstance(v, (dict, list, tuple)) else v for v in raw_vals]
+                        sc_batch[cn] = _encode_json_utf8_col(cn, raw_vals)
                     elif has_non_native:
                         sc_batch[cn] = _normalize_column_for_v2(
                             cn,
@@ -2153,6 +2288,17 @@ def _append_records_to_root(
             slot_cursor += p_count
             layer["sidecar_page_hashes"].append(_encode_and_put_sidecar_page(store, lname, p_slots, new_ca_keys))
         layer["total_bytes"] = int(layer.get("total_bytes", 0)) + layer_added_bytes
+
+    if ingest_state is not None:
+        from litdata.ldv2.pytree_codec import bind_pytree_spec_column_uuids, merge_pytree_specs
+
+        existing_pt = str(new_root["schema"].get("pytree_spec_json", "{}") or "{}")
+        incoming_pt = ingest_state.build_pytree_spec_json(existing_pt)
+        if existing_pt != "{}" or incoming_pt != "{}":
+            merged_spec = merge_pytree_specs(existing_pt, incoming_pt)
+            new_root["schema"]["pytree_spec_json"] = bind_pytree_spec_column_uuids(
+                merged_spec, new_root["schema"]["columns"]
+            )
 
     if pytree_codecs_updates:
         existing_pt = str(new_root["schema"].get("pytree_spec_json", "") or "")
@@ -2221,6 +2367,9 @@ def _apply_upsert_to_root(
             null_key_records.append(dict(rec))
             continue
         ckey = _canonicalize_key_for_col(key_meta, raw_k)
+        if ckey is None:
+            null_key_records.append(dict(rec))
+            continue
         incoming_by_key[ckey] = dict(rec)
     if not incoming_by_key and not null_key_records:
         return (0, 0)
@@ -2436,6 +2585,7 @@ def try_rust_compact(
             json.loads(json.dumps(layer))
             for layer in base_snap._root.get("sidecar_layers", [])
             if int(layer["layer_id"]) not in overlay_layer_ids
+            and bool(sidecar_col_ids_by_layer.get(int(layer["layer_id"])))
         ]
 
     base_col_specs: list[dict[str, Any]] = []
@@ -2850,7 +3000,7 @@ def _plan_expr_rhs_overlay_inputs(
                 else {}
             )
             if where is not None:
-                wmask = np.asarray(where.evaluate(batch), dtype=bool)
+                wmask = np.asarray(eval_column_expr(where, batch, active_cols), dtype=bool)
                 local_mask &= wmask
             hit_rows = np.flatnonzero(local_mask)
             if hit_rows.size == 0:
@@ -2860,7 +3010,7 @@ def _plan_expr_rhs_overlay_inputs(
             for cname, rhs in updates.items():
                 cmeta = active_cols[cname]
                 if isinstance(rhs, ColumnExpr):
-                    eval_vals = rhs.evaluate(batch)
+                    eval_vals = eval_column_expr(rhs, batch, active_cols)
                     is_scalar = isinstance(eval_vals, np.ndarray) and eval_vals.ndim == 0
                     scalar_val = eval_vals.item() if is_scalar else None
                     pairs: list[tuple[int, dict[str, Any]]] = []
@@ -3114,6 +3264,7 @@ def execute_transaction(
                     user_codecs=payload.get("codecs"),
                     enc_key_id=enc_key_id,
                     new_ca_keys=new_ca_keys,
+                    ingest_state=payload.get("ingest_state"),
                 )
                 if n_a > 0:
                     any_change = True

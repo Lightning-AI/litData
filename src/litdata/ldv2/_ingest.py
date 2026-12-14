@@ -15,17 +15,20 @@ from typing import Any
 
 import numpy as np
 
+from litdata.ldv2.exceptions import SchemaEvolutionError
 from litdata.ldv2.types import (
     CODEC_ADAPTIVE,
     CODEC_BITPACK,
     CODEC_LZ4,
     CODEC_NONE,
     CODEC_ZSTD,
+    SAFE_WIDENINGS,
     TYPE_BF16,
     TYPE_FP8_E4M3FN,
     TYPE_FP8_E4M3FNUZ,
     TYPE_FP8_E5M2,
     TYPE_FP8_E5M2FNUZ,
+    TYPE_NAME_TO_ID,
     RawTypedTensor,
 )
 
@@ -215,7 +218,9 @@ def _encode_litdata_media(val: Any) -> tuple[Any, dict[str, Any]]:
             return bytes(raw), {"kind": "media", "format": "jpeg"}
     from litdata.streaming.serializers import _get_serializers
 
-    for s_name, ser in _get_serializers(None).items():
+    for s_name, ser in _get_serializers(None, allow_pickle=False).items():
+        if s_name == "pickle":
+            continue
         if ser.can_serialize(val):
             raw_b, fmt = ser.serialize(val)
             tag = "jpeg" if s_name in ("jpeg", "jpg") else (fmt or s_name)
@@ -327,8 +332,9 @@ def _apply_fn_stream(
         return
 
     max_inflight = workers * 4
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        inflight: deque[Any] = deque()
+    pool = ThreadPoolExecutor(max_workers=workers)
+    inflight: deque[Any] = deque()
+    try:
         for item in items:
             inflight.append(pool.submit(fn, item))
             if len(inflight) >= max_inflight:
@@ -339,6 +345,40 @@ def _apply_fn_stream(
             res = inflight.popleft().result()
             if res is not None:
                 yield res
+    finally:
+        for fut in inflight:
+            fut.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _merge_ingest_codec(col_name: str, existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    if existing == incoming:
+        return existing
+    if existing.get("kind") == "media" and incoming.get("kind") == "media":
+        from litdata.ldv2.pytree_codec import _merge_media_codecs
+
+        widened = _merge_media_codecs(existing, incoming)
+        if widened is not None:
+            return widened
+        raise SchemaEvolutionError(
+            f"Incompatible media formats in column {col_name!r}: "
+            f"{existing.get('format')!r} vs {incoming.get('format')!r}"
+        )
+    if existing.get("kind") == "torch" and incoming.get("kind") == "torch":
+        e_dt = str(existing.get("dtype", "")).lower()
+        i_dt = str(incoming.get("dtype", "")).lower()
+        e_tid = TYPE_NAME_TO_ID.get(e_dt)
+        i_tid = TYPE_NAME_TO_ID.get(i_dt)
+        if e_tid is not None and i_tid is not None:
+            if i_tid in SAFE_WIDENINGS.get(e_tid, set()):
+                return incoming
+            if e_tid in SAFE_WIDENINGS.get(i_tid, set()):
+                return existing
+        raise SchemaEvolutionError(
+            f"Incompatible torch.Tensor dtypes in column {col_name!r}: "
+            f"{existing.get('dtype')!r} vs {incoming.get('dtype')!r}"
+        )
+    raise SchemaEvolutionError(f"Incompatible codecs in column {col_name!r}: {existing!r} vs {incoming!r}")
 
 
 class _IngestState:
@@ -358,13 +398,8 @@ class _IngestState:
         existing = self.col_codecs.get(col_name)
         if existing is None:
             self.col_codecs[col_name] = codec
-        elif (
-            existing.get("kind") == "media"
-            and codec.get("kind") == "media"
-            and existing.get("format") != codec.get("format")
-        ):
-            # Mixed image formats (e.g. RGB JPEG + RGBA PNG) -> widen to auto-sniffing "image" codec!
-            self.col_codecs[col_name] = {"kind": "media", "format": "image"}
+        elif existing != codec:
+            self.col_codecs[col_name] = _merge_ingest_codec(col_name, existing, codec)
 
     def build_pytree_spec_json(self, base_spec_json: str = "{}") -> str:
         base_doc = dict(self._base)
@@ -374,9 +409,13 @@ class _IngestState:
                 base_codecs = dict(parsed.get("col_codecs") or {})
                 merged_b = dict(parsed)
                 merged_b.update(base_doc)
-                if base_codecs:
-                    base_codecs.update(merged_b.get("col_codecs") or {})
-                    merged_b["col_codecs"] = base_codecs
+                if base_codecs or merged_b.get("col_codecs"):
+                    combined = dict(base_codecs)
+                    for cname, codec in (merged_b.get("col_codecs") or {}).items():
+                        combined[cname] = (
+                            _merge_ingest_codec(cname, combined[cname], codec) if cname in combined else codec
+                        )
+                    merged_b["col_codecs"] = combined
                 base_doc = merged_b
         if not base_doc and not self.col_codecs and self.tuple_arity is None:
             return "{}"
@@ -393,7 +432,8 @@ class _IngestState:
             doc.setdefault("kind", self.kind)
         if self.col_codecs:
             merged = dict(doc.get("col_codecs") or {})
-            merged.update(self.col_codecs)
+            for cname, codec in self.col_codecs.items():
+                merged[cname] = _merge_ingest_codec(cname, merged[cname], codec) if cname in merged else codec
             doc["col_codecs"] = merged
         return json.dumps(doc, separators=(",", ":"), sort_keys=True)
 
@@ -420,9 +460,10 @@ def normalize_ingest_source(
     """
     init_pt = pytree_spec_json
     if column_types:
-        from litdata.ldv2.pytree_codec import make_column_types_pytree_spec
+        from litdata.ldv2.pytree_codec import make_column_types_pytree_spec, merge_pytree_specs
 
-        init_pt = make_column_types_pytree_spec(column_types)
+        ct_spec = make_column_types_pytree_spec(column_types)
+        init_pt = merge_pytree_specs(init_pt, ct_spec) if (init_pt and init_pt != "{}") else ct_spec
     state = _IngestState(init_pt)
 
     # 1. Explicit columnar batches iterator (legacy fast path)
@@ -463,20 +504,25 @@ def normalize_ingest_source(
                 ser = data[cname]
                 name_s = str(cname)
                 dt = ser.dtype
-                if isinstance(dt, np.dtype) and dt.kind in ("i", "u", "f", "b"):
-                    # Standard NumPy float columns preserve IEEE-754 NaN faithfully (never rewrite NaN -> None!).
+                if isinstance(dt, np.dtype) and dt.kind in ("i", "u", "f", "b", "c"):
+                    # Standard NumPy float/complex columns preserve IEEE-754 NaN faithfully (never rewrite NaN to None).
                     col_dict[name_s] = ser.to_numpy(copy=False)
+                elif isinstance(dt, pd.DatetimeTZDtype):
+                    utc_arr = ser.dt.tz_convert("UTC").dt.tz_localize(None).to_numpy(copy=False)
+                    unit, _ = np.datetime_data(utc_arr.dtype)
+                    target_arr = utc_arr if unit in ("us", "ns") else utc_arr.astype("datetime64[us]")
+                    if not bool(np.isnat(target_arr).any()):
+                        col_dict[name_s] = target_arr
+                    else:
+                        col_dict[name_s] = [None if np.isnat(v) else v for v in target_arr]
                 elif isinstance(dt, np.dtype) and dt.kind == "M":
                     arr = ser.to_numpy(copy=False)
-                    if not bool(np.isnat(arr).any()):
-                        unit, _ = np.datetime_data(arr.dtype)
-                        if unit in ("us", "ns"):
-                            col_dict[name_s] = arr
-                        else:
-                            col_dict[name_s] = arr.astype("datetime64[us]")
+                    unit, _ = np.datetime_data(arr.dtype)
+                    target_arr = arr if unit in ("us", "ns") else arr.astype("datetime64[us]")
+                    if not bool(np.isnat(target_arr).any()):
+                        col_dict[name_s] = target_arr
                     else:
-                        arr_us = arr.astype("datetime64[us]")
-                        col_dict[name_s] = [None if np.isnat(v) else v for v in arr_us]
+                        col_dict[name_s] = [None if np.isnat(v) else v for v in target_arr]
                 elif getattr(dt, "_is_numeric", False) or getattr(dt, "_is_boolean", False):
                     # Pandas nullable extension dtypes (Int64, Float32, boolean, etc.): map pd.NA -> None.
                     np_base = getattr(dt, "numpy_dtype", None)
@@ -575,8 +621,12 @@ def normalize_ingest_source(
     mapped_stream = _apply_fn_stream(raw_stream, fn, num_workers) if fn is not None else raw_stream
 
     def _iter_normalized_rows() -> Iterator[dict[str, Any]]:
+        seen_kind: str | None = None
         for item in mapped_stream:
             if isinstance(item, Mapping):
+                if seen_kind == "tuple":
+                    raise TypeError("Cannot mix dict and tuple records in the same dataset")
+                seen_kind = "dict"
                 if not _needs_row_normalization(item):
                     yield item if isinstance(item, dict) else dict(item)
                 else:
@@ -589,6 +639,9 @@ def normalize_ingest_source(
                         out_row[ks] = nv
                     yield out_row
             elif isinstance(item, tuple):
+                if seen_kind == "dict":
+                    raise TypeError("Cannot mix dict and tuple records in the same dataset")
+                seen_kind = "tuple"
                 if state.tuple_arity is None:
                     state.tuple_arity = len(item)
                 elif len(item) != state.tuple_arity:

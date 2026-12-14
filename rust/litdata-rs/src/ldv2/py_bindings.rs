@@ -14,7 +14,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::ldv2::cache::{NodeCache, DEFAULT_CACHE_BLOCK_SIZE};
+use crate::ldv2::cache::DEFAULT_CACHE_BLOCK_SIZE;
 use crate::ldv2::codecs::{
     zone_map_can_prune, SimpleZoneOp, ZoneMapStats, ZonePredicate, ZoneValue,
 };
@@ -2013,19 +2013,18 @@ impl PyChunkReaderV2 {
             } else {
                 i32::from_le_bytes(raw[lo_lbl..lo_lbl + 4].try_into().unwrap()) as i64
             };
-            let py_item_ptr = if copy_bytes {
-                PyBytes::new(py, &raw[off..off + len]).into_ptr()
+            let py_item: Bound<'_, PyAny> = if copy_bytes {
+                PyBytes::new(py, &raw[off..off + len]).into_any()
             } else if let Some(cmv_ptr) = mv_ptr {
                 let lo = pyo3::ffi::Py_ssize_t::try_from(off)
                     .map_err(|_| PyValueError::new_err("slice offset overflow"))?;
                 let hi = pyo3::ffi::Py_ssize_t::try_from(off + len)
                     .map_err(|_| PyValueError::new_err("slice end overflow"))?;
                 #[allow(unsafe_code)]
-                let sub_mv = unsafe {
+                unsafe {
                     let ptr = pyo3::ffi::PySequence_GetSlice(cmv_ptr, lo, hi);
                     Bound::from_owned_ptr_or_err(py, ptr)?
-                };
-                sub_mv.into_ptr()
+                }
             } else {
                 let backing = fallback_backing.as_ref().unwrap();
                 let s = Bound::new(
@@ -2037,11 +2036,10 @@ impl PyChunkReaderV2 {
                     },
                 )?;
                 #[allow(unsafe_code)]
-                let mv = unsafe {
+                unsafe {
                     let ptr = pyo3::ffi::PyMemoryView_FromObject(s.as_ptr());
                     Bound::from_owned_ptr_or_err(py, ptr)?
-                };
-                mv.into_ptr()
+                }
             };
             #[allow(unsafe_code)]
             let py_lbl = unsafe {
@@ -2053,7 +2051,7 @@ impl PyChunkReaderV2 {
                 pyo3::ffi::PyList_SET_ITEM(
                     views_list.as_ptr(),
                     out_idx as pyo3::ffi::Py_ssize_t,
-                    py_item_ptr,
+                    py_item.into_ptr(),
                 );
                 pyo3::ffi::PyList_SET_ITEM(
                     labels_list.as_ptr(),
@@ -2150,7 +2148,12 @@ impl PyChunkReaderV2 {
                 .map_err(to_py_err)?;
             let lo = il.base_off + r * il.row_stride;
             let lbl = if is_i64 {
-                i64::from_le_bytes(raw[lo..lo + 8].try_into().unwrap())
+                let v = i64::from_le_bytes(raw[lo..lo + 8].try_into().unwrap());
+                if label_itemsize == 4 && i32::try_from(v).is_err() {
+                    drop(wbuf);
+                    return Ok(None);
+                }
+                v
             } else {
                 i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap()) as i64
             };
@@ -2268,7 +2271,12 @@ impl PyChunkReaderV2 {
                 .map_err(to_py_err)?;
             let lo = il.base_off + r * il.row_stride;
             let lbl = if is_i64 {
-                i64::from_le_bytes(raw[lo..lo + 8].try_into().unwrap())
+                let v = i64::from_le_bytes(raw[lo..lo + 8].try_into().unwrap());
+                if label_itemsize == 4 && i32::try_from(v).is_err() {
+                    drop(wbuf);
+                    return Ok(None);
+                }
+                v
             } else {
                 i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap()) as i64
             };
@@ -2424,7 +2432,7 @@ impl PyChunkReaderV2 {
         let len_addr = len_slice.as_mut_ptr() as usize;
         let lbl_addr = lbl_ptr as usize;
 
-        let res: Ldv2Result<()> = py.detach(move || {
+        let res: Ldv2Result<bool> = py.detach(move || {
             let raw = inner.raw_bytes();
             let raw_base = raw.as_ptr() as usize;
             let num_rows = inner.header.num_rows as usize;
@@ -2438,7 +2446,11 @@ impl PyChunkReaderV2 {
                 inner.verify_fast_fixed_row(&il, r)?;
                 let lo = il.base_off + r * il.row_stride;
                 let lbl = if is_i64 {
-                    i64::from_le_bytes(raw[lo..lo + 8].try_into().unwrap())
+                    let v = i64::from_le_bytes(raw[lo..lo + 8].try_into().unwrap());
+                    if label_itemsize == 4 && i32::try_from(v).is_err() {
+                        return Ok(false);
+                    }
+                    v
                 } else {
                     i32::from_le_bytes(raw[lo..lo + 4].try_into().unwrap()) as i64
                 };
@@ -2465,12 +2477,14 @@ impl PyChunkReaderV2 {
                     dst_lbl[doff..doff + 4].copy_from_slice(&(lbl as i32).to_ne_bytes());
                 }
             }
-            Ok(())
+            Ok(true)
         });
         drop(lbl_wbuf);
         drop(len_wbuf);
         drop(ptr_wbuf);
-        res.map_err(to_py_err)?;
+        if !res.map_err(to_py_err)? {
+            return Ok(None);
+        }
         Ok(Some(PyLdv2BufferSlice {
             backing,
             offset: 0,
@@ -3483,44 +3497,17 @@ impl PyLdv2Store {
         cache_max_bytes: Option<u64>,
     ) -> PyResult<Self> {
         let opts = storage_options.unwrap_or_default();
-        let cache = match cache_dir {
-            Some(dir) => {
-                // Include non-secret endpoint/region/account scope alongside `uri` so two repos
-                // sharing a bucket name on different endpoints or accounts never collide in NodeCache.
-                let endpoint = opts
-                    .get("endpoint")
-                    .or_else(|| opts.get("aws_endpoint"))
-                    .or_else(|| opts.get("azure_endpoint"))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let region = opts
-                    .get("region")
-                    .or_else(|| opts.get("aws_region"))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let account = opts
-                    .get("account_name")
-                    .or_else(|| opts.get("azure_storage_account_name"))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let scope = if endpoint.is_empty() && region.is_empty() && account.is_empty() {
-                    uri.to_string()
-                } else {
-                    format!("{uri}\0ep={endpoint}\0reg={region}\0acct={account}")
-                };
-                let nc = NodeCache::open(
-                    Path::new(dir),
-                    &scope,
-                    cache_block_size.unwrap_or(DEFAULT_CACHE_BLOCK_SIZE),
-                    cache_max_bytes.unwrap_or(10 * 1024 * 1024 * 1024),
-                )
-                .map_err(to_py_err)?;
-                Some(Arc::new(nc))
-            }
-            None => None,
-        };
-        let inner =
-            Arc::new(Ldv2Store::open(uri, &opts, allow_unsafe_local_fs, cache).map_err(to_py_err)?);
+        let inner = Arc::new(
+            Ldv2Store::open_with_cache_dir(
+                uri,
+                &opts,
+                allow_unsafe_local_fs,
+                cache_dir.map(Path::new),
+                cache_block_size.unwrap_or(DEFAULT_CACHE_BLOCK_SIZE),
+                cache_max_bytes.unwrap_or(10 * 1024 * 1024 * 1024),
+            )
+            .map_err(to_py_err)?,
+        );
         let uploader = Ldv2AsyncUploader::new(Arc::clone(&inner), 2);
         Ok(Self { inner, uploader })
     }
@@ -3558,6 +3545,59 @@ impl PyLdv2Store {
             .detach(|| self.inner.get_immutable_cached(rel_path, cache_key))
             .map_err(to_py_err)?;
         Ok(PyBytes::new(py, &data))
+    }
+
+    pub fn get_immutable_cached_blake3<'py>(
+        &self,
+        py: Python<'py>,
+        rel_path: &str,
+        cache_key: &str,
+        expected_blake3_hex: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let data = py
+            .detach(|| {
+                self.inner
+                    .get_immutable_cached_blake3(rel_path, cache_key, expected_blake3_hex)
+            })
+            .map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &data))
+    }
+
+    #[pyo3(signature = (rel_path, cache_key, dek_map=None, require_encryption=false, expected_uuid_hex=None, expected_footer_auth_hex=None))]
+    pub fn open_chunk_reader_remote_verified(
+        &self,
+        py: Python<'_>,
+        rel_path: &str,
+        cache_key: &str,
+        dek_map: Option<&Bound<'_, PyDict>>,
+        require_encryption: bool,
+        expected_uuid_hex: Option<&str>,
+        expected_footer_auth_hex: Option<&str>,
+    ) -> PyResult<PyChunkReaderV2> {
+        let key_ring = parse_key_ring(dek_map)?;
+        let expected_identity: Option<([u8; 16], [u8; 32])> =
+            match (expected_uuid_hex, expected_footer_auth_hex) {
+                (Some(u), Some(a)) if !u.is_empty() && !a.is_empty() => {
+                    let uid = hex_to_uuid(u).map_err(to_py_err)?;
+                    let auth = crate::ldv2::manifest::parse_hex_hash32(a).map_err(to_py_err)?;
+                    Some((uid, auth))
+                }
+                _ => None,
+            };
+        let reader = py
+            .detach(|| {
+                self.inner.open_chunk_reader_remote_verified(
+                    rel_path,
+                    cache_key,
+                    key_ring.as_ref(),
+                    require_encryption,
+                    expected_identity,
+                )
+            })
+            .map_err(to_py_err)?;
+        Ok(PyChunkReaderV2 {
+            inner: Arc::new(reader),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

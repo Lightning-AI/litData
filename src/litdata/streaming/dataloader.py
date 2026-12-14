@@ -896,15 +896,22 @@ def _infer_batch_sample_count(batch: Any, default_bs: int) -> int:
     if isinstance(batch, (list, tuple)):
         if not batch:
             return 0
+        # Scan all elements for a batched tensor/array first so PyTorch default_collate
+        # outputs like (tuple_of_strings, label_tensor), (dict_of_lists, label_tensor),
+        # or [0d_tensor, label_tensor] report the true batch size instead of len(tuple).
+        for el in batch:
+            if isinstance(el, (torch.Tensor, np.ndarray)) and el.ndim > 0:
+                return min(default_bs, int(el.shape[0]))
+        for el in batch:
+            if isinstance(el, dict):
+                tlen = _find_tensor_len(el)
+                if tlen is not None:
+                    return tlen
+                slen = _find_seq_len(el)
+                if slen is not None:
+                    return slen
         first = batch[0]
-        if isinstance(first, (torch.Tensor, np.ndarray)):
-            if first.ndim > 0:
-                return min(default_bs, int(first.shape[0]))
-            return min(default_bs, len(batch))
-        if isinstance(first, list):
-            for el in batch[1:]:
-                if isinstance(el, (torch.Tensor, np.ndarray)) and el.ndim > 0:
-                    return min(default_bs, int(el.shape[0]))
+        if isinstance(first, (list, tuple)):
             n = len(first)
             return min(default_bs, n) if n > 0 else default_bs
         return min(default_bs, len(batch))
@@ -2989,6 +2996,7 @@ class StreamingDataLoader(DataLoader):
 
         """
         self._zero_worker_dataset_state = None
+        self.restore = False
         self.current_epoch = obj["current_epoch"]
 
         world_size = _DistributedEnv.detect().world_size
@@ -3018,22 +3026,35 @@ class StreamingDataLoader(DataLoader):
                         )
 
         elastic = combined_elastic
+        topo_changed_streaming = False
         if isinstance(self.dataset, StreamingDataset):
             ds_state = obj["dataset"]
-            elastic = ds_state.get("resume_mode") == "elastic" or topology_changed(
+            topo_changed_streaming = topology_changed(
                 ds_state,
                 world_size=world_size,
                 num_workers=num_workers,
                 batch_size=batch_size,
             )
-            if elastic:
-                # Local yielded count is for the new grid; the canonical cursor lives on the dataset.
+            already_elastic = ds_state.get("resume_mode") == "elastic"
+            elastic = topo_changed_streaming or already_elastic
+            if topo_changed_streaming:
+                # Topology changed: restripe from the canonical sample_in_epoch on the new grid.
                 self._num_samples_yielded_streaming = 0
                 drop_first = sample_in_epoch_from_state(ds_state)
                 posix = getattr(self.dataset, "posix_fast", None)
                 if posix is None or not posix.window_shuffle:
                     drop_first = _round_down_drop_first(drop_first, world_size, batch_size)
                 self.dataset._elastic_drop_first = drop_first
+            elif already_elastic:
+                # Same-topology resume of an already-elastic run: preserve local worker progress
+                # and keep `_elastic_drop_first` at the base restripe offset (not sample_in_epoch).
+                local_yielded = int(obj["num_samples_yielded"])
+                self._num_samples_yielded_streaming = local_yielded
+                base_drop_first = max(0, sample_in_epoch_from_state(ds_state) - local_yielded * world_size)
+                posix = getattr(self.dataset, "posix_fast", None)
+                if posix is None or not posix.window_shuffle:
+                    base_drop_first = _round_down_drop_first(base_drop_first, world_size, batch_size)
+                self.dataset._elastic_drop_first = base_drop_first
             else:
                 self._num_samples_yielded_streaming = obj["num_samples_yielded"]
         else:
@@ -3043,7 +3064,7 @@ class StreamingDataLoader(DataLoader):
             self._num_cycles = obj["num_cycles"]
 
         # Used to restart on the next DataLoader worker from the previous run.
-        if elastic:
+        if topo_changed_streaming or combined_elastic:
             self._latest_worker_idx = 0
         else:
             self._latest_worker_idx = obj["latest_worker_idx"] + 1
@@ -3117,8 +3138,10 @@ class StreamingDataLoader(DataLoader):
         elif isinstance(self.dataset, StreamingDataset):
             self.dataset.load_state_dict(obj["dataset"])
 
-            # Inform that the dataloader is resuming (skip restore at epoch boundary: drop_first == 0 or >= epoch len).
+            # Inform that the dataloader is resuming (skip restore at epoch boundary:
+            # sample_in_epoch == 0, >= epoch len, or drop_last tail smaller than one global batch).
             if elastic:
+                sample_in_epoch_eff = sample_in_epoch_from_state(obj["dataset"])
                 drop_first_eff = int(self.dataset._elastic_drop_first or 0)
                 be = getattr(self.dataset, "_backend", None)
                 total_epoch_samples = (
@@ -3126,7 +3149,14 @@ class StreamingDataLoader(DataLoader):
                     if be is not None and getattr(be, "format_name", None) == "v2"
                     else len(self.dataset) * max(1, world_size)
                 )
-                if 0 < drop_first_eff < total_epoch_samples:
+                eff_pos = drop_first_eff if topo_changed_streaming else sample_in_epoch_eff
+                remaining_samples = total_epoch_samples - eff_pos
+                has_next_batch = (
+                    remaining_samples >= max(1, world_size * batch_size)
+                    if getattr(self.dataset, "drop_last", False)
+                    else remaining_samples > 0
+                )
+                if 0 < sample_in_epoch_eff < total_epoch_samples and has_next_batch:
                     self.restore = True
                 else:
                     self.dataset._elastic_drop_first = None

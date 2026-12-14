@@ -91,6 +91,17 @@ _LOGGER = logging.getLogger(__name__)
 _UNSET: Any = object()
 RefLike = str | Snapshot | Branch | Tag
 
+_REPO_LOCK_INIT_GUARD = threading.Lock()
+
+
+def _reset_repo_fork_guard() -> None:
+    global _REPO_LOCK_INIT_GUARD
+    _REPO_LOCK_INIT_GUARD = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_repo_fork_guard)
+
 
 class DatasetRepo:
     """Lazy handle to a versioned LDV2 dataset repository (zero `__init__` network I/O!).
@@ -251,7 +262,11 @@ class DatasetRepo:
 
     def _resolve_input_uri(self, uri: Any) -> str:
         """Resolve Lightning `/teamspace/...` mounts or `Dir` objects to direct cloud URIs."""
+        if isinstance(uri, str):
+            uri = uri.strip()
         resolved_uri, dc_id = resolve_teamspace_uri(uri)
+        if isinstance(resolved_uri, str):
+            resolved_uri = resolved_uri.strip()
         if dc_id and not self._data_connection_id:
             self._data_connection_id = dc_id
         return resolved_uri
@@ -320,7 +335,11 @@ class DatasetRepo:
             and not os.environ.get("AWS_ACCESS_KEY_ID")
             and not os.environ.get("R2_ACCESS_KEY_ID")
         ):
+            boto_refresh_at: float | None = None
+            boto_hard_expiry: float | None = None
             with contextlib.suppress(Exception):
+                from datetime import datetime, timezone
+
                 import botocore.session
 
                 session = botocore.session.get_session()
@@ -332,6 +351,25 @@ class DatasetRepo:
                         opts["aws_secret_access_key"] = frozen.secret_key
                         if frozen.token:
                             opts["aws_session_token"] = frozen.token
+                            now_mono = time.monotonic()
+                            expiry_dt = getattr(bcreds, "_expiry_time", None)
+                            if isinstance(expiry_dt, datetime):
+                                exp_utc = (
+                                    expiry_dt.replace(tzinfo=timezone.utc)
+                                    if expiry_dt.tzinfo is None
+                                    else expiry_dt.astimezone(timezone.utc)
+                                )
+                                ttl = (exp_utc - datetime.now(timezone.utc)).total_seconds()
+                                boto_hard_expiry = now_mono + max(0.0, ttl)
+                                if ttl > 330.0:
+                                    boto_refresh_at = now_mono + ttl - 300.0
+                                elif ttl > 10.0:
+                                    boto_refresh_at = now_mono + ttl * 0.5
+                                else:
+                                    boto_refresh_at = now_mono + 5.0
+                            else:
+                                # Temporary STS session token without exposed expiry: refresh periodically.
+                                boto_refresh_at = now_mono + 900.0
                 if "region" not in opts and "aws_region" not in opts:
                     reg = session.get_config_variable("region")
                     if reg:
@@ -350,6 +388,7 @@ class DatasetRepo:
                             opts.setdefault("virtual_hosted_style_request", "false")
                         if ep_s.startswith("http://"):
                             opts.setdefault("allow_http", "true")
+            return opts, boto_refresh_at, boto_hard_expiry
         return opts, None, None
 
     def __getstate__(self) -> dict[str, Any]:
@@ -369,20 +408,42 @@ class DatasetRepo:
         self._live_snapshots = weakref.WeakSet()
         self._live_snapshots_lock = threading.RLock()
 
-    def _register_snapshot(self, snap: Snapshot) -> None:
-        lock = getattr(self, "_live_snapshots_lock", None)
-        live = getattr(self, "_live_snapshots", None)
-        if lock is None or live is None:
+    def _ensure_fork_safe_locks(self) -> None:
+        pid = os.getpid()
+        if (
+            self._store_pid == pid
+            and self._store_lock is not None
+            and self._live_snapshots_lock is not None
+            and self._live_snapshots is not None
+        ):
             return
+        with _REPO_LOCK_INIT_GUARD:
+            if (
+                self._store_pid != pid
+                or self._store_lock is None
+                or self._live_snapshots_lock is None
+                or self._live_snapshots is None
+            ):
+                # Post-fork child or unpickled handle: allocate fresh locks so we never deadlock on a
+                # parent-held mutex and synchronize concurrent post-fork threads via `_REPO_LOCK_INIT_GUARD`.
+                self._store_lock = threading.RLock()
+                self._store_state = (None, None, None)
+                self._live_snapshots = weakref.WeakSet()
+                self._live_snapshots_lock = threading.RLock()
+                self._store_pid = pid
+
+    def _register_snapshot(self, snap: Snapshot) -> None:
+        self._ensure_fork_safe_locks()
+        lock = self._live_snapshots_lock
+        live = self._live_snapshots
         with lock:
             live.add(snap)
 
     def close_open_readers(self) -> None:
         """Close cached local chunk readers held by live snapshots opened from this repo."""
-        lock = getattr(self, "_live_snapshots_lock", None)
-        live = getattr(self, "_live_snapshots", None)
-        if lock is None or live is None:
-            return
+        self._ensure_fork_safe_locks()
+        lock = self._live_snapshots_lock
+        live = self._live_snapshots
         with lock:
             snaps = list(live)
         for snap in snaps:
@@ -390,12 +451,8 @@ class DatasetRepo:
                 snap.close()
 
     def _get_store(self) -> Any:
+        self._ensure_fork_safe_locks()
         pid = os.getpid()
-        if self._store_pid != pid or self._store_lock is None:
-            # Post-fork child starts single-threaded; allocate a fresh lock to avoid inheriting a locked parent mutex.
-            self._store_lock = threading.RLock()
-            self._store_state = (None, None, None)
-            self._store_pid = pid
 
         now_mono = time.monotonic()
         store, refresh_at, _ = self._store_state
@@ -468,7 +525,7 @@ class DatasetRepo:
         return eff_kid_int, bytes(dek)
 
     def _local_root(self) -> str:
-        return _normalize_local_uri(self.uri)
+        return _normalize_local_uri(self.uri.strip())
 
     def cache_stats(self) -> dict[str, int] | None:
         raw = self._get_store().cache_stats_json()
@@ -479,6 +536,21 @@ class DatasetRepo:
         if self._cache_dir is not None:
             return store.get_immutable_cached(rel_path, cache_key)
         data, _ = store.get(rel_path)
+        return data
+
+    def _get_immutable_blake3(self, rel_path: str, cache_key: str, expected_blake3_hex: str) -> bytes:
+        store = self._get_store()
+        if self._cache_dir is not None and hasattr(store, "get_immutable_cached_blake3"):
+            try:
+                return store.get_immutable_cached_blake3(rel_path, cache_key, expected_blake3_hex)
+            except ValueError as exc:
+                if "BLAKE3-256 mismatch" in str(exc) or "Corruption:" in str(exc):
+                    raise VerificationError(str(exc)) from exc
+                raise
+        data, _ = store.get(rel_path)
+        actual = rs.ldv2_blake3_256_hex(data)
+        if actual != expected_blake3_hex:
+            raise VerificationError(f"BLAKE3-256 mismatch for {rel_path} (got {actual})")
         return data
 
     # -------------------------------------------------------------------------
@@ -559,7 +631,7 @@ class DatasetRepo:
         if isinstance(snapshot_id, (Branch, Tag)):
             return snapshot_id.snapshot()
         sid = str(snapshot_id)
-        if "/" in sid or ".." in sid:
+        if not SNAPSHOT_ID_RE.match(sid):
             raise SnapshotNotFoundError(f"Invalid snapshot_id {sid!r}")
         try:
             raw = self._get_immutable(f"snapshots/{sid}.ldm", f"ldsm:{sid}")
@@ -871,22 +943,13 @@ class DatasetRepo:
 
         if mode == "append":
             eff_data: Any = data
-            if transform_fn is not None:
+            eff_col = columnar_batches
+            ingest_st: Any = None
+            if columnar_batches:
+                if transform_fn is not None:
+                    eff_data = (transform_fn(x) for x in data)
+            elif transform_fn is not None:
                 eff_data, eff_col, ingest_st = normalize_ingest_source(data, fn=transform_fn, num_workers=num_workers)
-                return self.branch(bname).append(
-                    eff_data,
-                    chunk_size=chunk_size,
-                    chunk_bytes=chunk_bytes_int,
-                    compression=compression,
-                    codecs=codecs,
-                    message=message,
-                    author=author,
-                    metadata=metadata,
-                    key_id=key_id,
-                    columnar_batches=eff_col,
-                    pytree_spec_json=pytree_spec_json,
-                    _ingest_state=ingest_st,
-                )
             return self.branch(bname).append(
                 eff_data,
                 chunk_size=chunk_size,
@@ -897,8 +960,9 @@ class DatasetRepo:
                 author=author,
                 metadata=metadata,
                 key_id=key_id,
-                columnar_batches=columnar_batches,
+                columnar_batches=eff_col,
                 pytree_spec_json=pytree_spec_json,
+                _ingest_state=ingest_st,
             )
 
         existing_ref: tuple[dict[str, Any], dict[str, Any]] | None = None
@@ -1153,7 +1217,13 @@ class DatasetRepo:
                     existing_ref[1].get("version"),
                     True,
                 )
+            except FileNotFoundError as exc:
+                raise BranchDeletedError(f"Branch {bname!r} was deleted mid-transaction") from exc
             except rs.Ldv2CasConflictError as exc:
+                try:
+                    store.head(f"refs/branches/{bname}")
+                except FileNotFoundError:
+                    raise BranchDeletedError(f"Branch {bname!r} was deleted mid-transaction") from exc
                 raise ConcurrentCommitConflictError(f"Concurrent overwrite on branch {bname!r}") from exc
 
         return Snapshot(self, root_dict)
@@ -1351,7 +1421,7 @@ class DatasetRepo:
                     snap_id = str(ref_doc["snapshot_id"])
                     expected_crc32c = ref_doc.get("snapshot_crc32c")
                 else:
-                    if "/" in base or ".." in base:
+                    if not SNAPSHOT_ID_RE.match(base):
                         raise RefNotFoundError(f"Ref {ref_str!r} not found in {self.uri!r}")
                     try:
                         store.head(f"snapshots/{base}.ldm")
@@ -1375,7 +1445,7 @@ class DatasetRepo:
                 raise VerificationError(f"Failed to decode snapshot while resolving {ref_str!r}: {exc}") from exc
             snap_id = resolved.id
 
-        if "/" in snap_id or ".." in snap_id:
+        if not SNAPSHOT_ID_RE.match(snap_id):
             raise VerificationError(f"Invalid snapshot_id {snap_id!r}")
 
         store = self._get_store()
@@ -1830,8 +1900,8 @@ class DatasetRepo:
         dir_entries: list[dict[str, Any]] = []
         schema_descs: list[dict[str, Any]] = []
         total_rows = 0
-        inferred_col_ids = dict(col_ids) if col_ids is not None else None
-        fixed_col_ids = col_ids is not None
+        inferred_col_ids = dict(col_ids) if col_ids else None
+        fixed_col_ids = bool(col_ids)
         col_defaults: dict[str, Any] = dict(default_values) if default_values is not None else {}
         allowed_missing_cols: set[str] = (set(nullable_cols) if nullable_cols is not None else set()) | set(
             col_defaults.keys()
@@ -2136,6 +2206,7 @@ class DatasetRepo:
         author: str = "",
         metadata: dict[str, str] | None = None,
         key_id: int | None = None,
+        rollback_of_snapshot_id: str | None = None,
     ) -> Snapshot:
         store = self._get_store()
         parent_ids = [parent_ref_doc["snapshot_id"]]
@@ -2154,6 +2225,10 @@ class DatasetRepo:
         new_root["meta"]["seq"] = seq
         new_root["meta"]["parent_snapshot_ids"] = parent_ids
         new_root["meta"]["created_at_unix_ms"] = now_ms
+        if rollback_of_snapshot_id:
+            new_root["meta"]["rollback_of_snapshot_id"] = rollback_of_snapshot_id
+        else:
+            new_root["meta"]["rollback_of_snapshot_id"] = None
         new_root["commit_meta"] = {
             "message": message,
             "author": author,
@@ -2166,6 +2241,7 @@ class DatasetRepo:
 
         # Zombie-writer fence + content-addressed resurrection guard BEFORE CAS flip!
         lease.assert_and_renew_before_commit(newly_written_ca_keys)
+        store = self._get_store()
 
         ref_bytes = _build_ref_json(
             "branch",
@@ -2187,7 +2263,13 @@ class DatasetRepo:
                 parent_ref_meta.get("version"),
                 True,
             )
+        except FileNotFoundError as exc:
+            raise BranchDeletedError(f"Branch {branch_name!r} was deleted mid-transaction") from exc
         except rs.Ldv2CasConflictError as exc:
+            try:
+                store.head(f"refs/branches/{branch_name}")
+            except FileNotFoundError:
+                raise BranchDeletedError(f"Branch {branch_name!r} was deleted mid-transaction") from exc
             raise ConcurrentCommitConflictError(
                 f"CAS conflict committing {snap_id} onto branch {branch_name!r}"
             ) from exc

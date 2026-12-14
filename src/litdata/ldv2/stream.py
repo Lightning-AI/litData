@@ -687,11 +687,13 @@ class _Ldv2StreamingDatasetBase:
         return cols
 
     def _get_flat_tokens_for_chunk(self, chunk_index: int, meta: dict[str, Any]) -> np.ndarray:
-        lru = self._flat_tokens_lru
-        flat = lru.get(chunk_index)
-        if flat is not None:
-            lru.move_to_end(chunk_index)
-            return flat
+        lock = self._lru_lock()
+        with lock:
+            lru = self._flat_tokens_lru
+            flat = lru.get(chunk_index)
+            if flat is not None:
+                lru.move_to_end(chunk_index)
+                return flat
         dyn = meta["dynamic_tokens"]
         assert dyn is not None
         p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_index]
@@ -709,9 +711,12 @@ class _Ldv2StreamingDatasetBase:
         else:
             parts = [np.asarray(x).reshape(-1) for x in cvals if x is not None]
             flat = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
-        lru[chunk_index] = flat
-        if len(lru) > 4:
-            lru.popitem(last=False)
+        with lock:
+            lru = self._flat_tokens_lru
+            lru[chunk_index] = flat
+            lru.move_to_end(chunk_index)
+            if len(lru) > 4:
+                lru.popitem(last=False)
         return flat
 
     def _get_pytree_decoder(self, meta: dict[str, Any], serializers: dict[str, Any] | None = None) -> PyTreeRowDecoder:
@@ -1482,7 +1487,22 @@ class _Ldv2StreamingDatasetBase:
         if pytree_dec is None and eff_serializers and set(col_names) == {"image", "label"}:
             non_pytree_img_dec = eff_serializers.get("jpeg") or eff_serializers.get("jpg")
 
+        schema_by_name = meta.get("schema_by_name", {})
+        eff_item_loader = getattr(self, "_item_loader", None)
+        tok_torch_dtype = meta.get("tok_torch_dtype")
+        is_fixed_tokens = (
+            dyn_tokens is None
+            and len(col_names) == 1
+            and eff_item_loader is not None
+            and type(eff_item_loader).__name__ == "TokensLoader"
+            and col_names[0] in schema_by_name
+            and int(schema_by_name[col_names[0]]["logical_type_id"]) == TYPE_FIXED_TENSOR
+            and (int(schema_by_name[col_names[0]].get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
+        )
+
         def _decode_row_item(row_d: dict[str, Any]) -> Any:
+            if is_fixed_tokens:
+                return self._wrap_token_block(np.asarray(row_d[col_names[0]]), tok_torch_dtype)
             if pytree_dec is not None:
                 return pytree_dec.decode_row(row_d, projected_columns=self._columns)
             if non_pytree_img_dec is not None and isinstance(row_d.get("image"), (bytes, bytearray, memoryview)):
@@ -1622,12 +1642,15 @@ class _SharedReaderPool:
 
     def _reset_if_forked(self) -> None:
         cur_pid = os.getpid()
-        if self._pid != cur_pid:
-            # Child process after fork(): discard inherited parent lock & mmap handles without
-            # acquiring the potentially-locked parent mutex.
-            self._lock = threading.Lock()
-            self._cache = OrderedDict()
-            self._pid = cur_pid
+        if self._pid == cur_pid:
+            return
+        with _STREAM_LOCK_INIT_GUARD:
+            if self._pid != cur_pid:
+                # Child process after fork(): discard inherited parent lock & mmap handles without
+                # acquiring the potentially-locked parent mutex.
+                self._lock = threading.Lock()
+                self._cache = OrderedDict()
+                self._pid = cur_pid
 
     def get_or_open(
         self,
@@ -1915,6 +1938,7 @@ def build_ldv2_canonical_visits(
     w_slices_all: list[list[tuple[int, int, int]]] = []
     w_prefixes: list[list[int]] = []
     seq_lens: list[int] = []
+    init_drop_last = bool(state.get("drop_last", False)) if state else bool(drop_last)
     for r in range(init_world):
         for w in range(init_nw):
             w_slices = _ldv2_compute_worker_slices(
@@ -1925,6 +1949,7 @@ def build_ldv2_canonical_visits(
                 global_rank=r,
                 num_workers=init_nw,
                 worker_id=w,
+                drop_last=init_drop_last,
             )
             w_slices_all.append(w_slices)
             pref = [0]

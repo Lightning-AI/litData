@@ -46,6 +46,7 @@ from litdata.ldv2.types import (
     TYPE_ID_TO_NP_DTYPE,
     TYPE_INT4,
     TYPE_LIST,
+    TYPE_TEMPORAL_ARRAY,
     TYPE_TIMESTAMP_NS,
     TYPE_TIMESTAMP_US,
     TYPE_U8,
@@ -62,6 +63,7 @@ from litdata.ldv2.types import (
     build_schema_from_root,
     decode_default_value_bytes,
     decode_rust_column,
+    eval_column_expr,
 )
 
 if TYPE_CHECKING:
@@ -96,8 +98,7 @@ class Snapshot:
         self._sidecar_layer_by_id_cache: dict[int, dict[str, Any]] = {
             int(layer["layer_id"]): layer for layer in root.get("sidecar_layers", [])
         }
-        self._cache_lock = threading.RLock()
-        self._cache_pid = os.getpid()
+        self._cache_lock_state: tuple[int, Any] = (os.getpid(), threading.RLock())
         self._base_page_cache: dict[int, list[dict[str, Any]]] = {}
         self._base_page_row_offsets_cache: dict[int, list[int]] = {}
         self._sidecar_page_cache: dict[tuple[str, int], list[dict[str, Any] | None]] = {}
@@ -115,17 +116,31 @@ class Snapshot:
     _MAX_LOCAL_READER_CACHE = 128
 
     def __getstate__(self) -> dict[str, Any]:
-        state = self.__dict__.copy()
-        state["_cache_lock"] = None
-        state["_cache_pid"] = None
+        with self._lock():
+            state = self.__dict__.copy()
+        state["_cache_lock_state"] = None
+        state["_base_page_cache"] = {}
+        state["_base_page_row_offsets_cache"] = {}
+        state["_sidecar_page_cache"] = {}
+        state["_view_page_cache"] = {}
+        state["_deletion_page_cache"] = {}
         state["_deletion_native_cache"] = {}
         state["_local_reader_cache"] = OrderedDict()
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
-        self._cache_lock = threading.RLock()
-        self._cache_pid = os.getpid()
+        self._cache_lock_state = (os.getpid(), threading.RLock())
+        if not hasattr(self, "_base_page_cache") or self._base_page_cache is None:
+            self._base_page_cache = {}
+        if not hasattr(self, "_base_page_row_offsets_cache") or self._base_page_row_offsets_cache is None:
+            self._base_page_row_offsets_cache = {}
+        if not hasattr(self, "_sidecar_page_cache") or self._sidecar_page_cache is None:
+            self._sidecar_page_cache = {}
+        if not hasattr(self, "_view_page_cache") or self._view_page_cache is None:
+            self._view_page_cache = {}
+        if not hasattr(self, "_deletion_page_cache") or self._deletion_page_cache is None:
+            self._deletion_page_cache = {}
         if not hasattr(self, "_deletion_native_cache") or self._deletion_native_cache is None:
             self._deletion_native_cache = {}
         if not hasattr(self, "_local_reader_cache") or self._local_reader_cache is None:
@@ -136,18 +151,18 @@ class Snapshot:
 
     def _lock(self) -> Any:
         pid = os.getpid()
-        lock = getattr(self, "_cache_lock", None)
-        if getattr(self, "_cache_pid", None) == pid and lock is not None:
-            return lock
+        state = getattr(self, "_cache_lock_state", None)
+        if state is not None and state[0] == pid:
+            return state[1]
         with _SNAPSHOT_LOCK_INIT_GUARD:
-            lock = getattr(self, "_cache_lock", None)
-            if getattr(self, "_cache_pid", None) != pid or lock is None:
+            state = getattr(self, "_cache_lock_state", None)
+            if state is None or state[0] != pid:
                 lock = threading.RLock()
                 # Drop inherited mmap readers after fork so child workers open fresh mappings.
                 self._local_reader_cache = OrderedDict()
-                self._cache_lock = lock
-                self._cache_pid = pid
-            return lock
+                self._cache_lock_state = (pid, lock)
+                return lock
+            return state[1]
 
     def close(self) -> None:
         """Release cached local mmap chunk readers held by this snapshot."""
@@ -321,7 +336,7 @@ class Snapshot:
             if not items:
                 return []
             if all(isinstance(x, str) for x in items):
-                cols = list(items)
+                cols = list(dict.fromkeys(items))
                 missing = [c for c in cols if c not in self._active_cols_cache]
                 if missing:
                     raise KeyError(f"Columns {missing!r} not found in snapshot {self.id!r}")
@@ -365,10 +380,7 @@ class Snapshot:
         if cached is not None:
             return cached
         h_hex = _uuid_list_to_hex(self._root["base_pages"]["page_hashes"][page_idx])
-        raw = self._repo._get_immutable(f"pages/{h_hex}.ldm", f"page:{h_hex}")
-        actual = rs.ldv2_blake3_256_hex(raw)
-        if actual != h_hex:
-            raise VerificationError(f"BLAKE3-256 mismatch for pages/{h_hex}.ldm (got {actual})")
+        raw = self._repo._get_immutable_blake3(f"pages/{h_hex}.ldm", f"page:{h_hex}", h_hex)
         kind, entries_json = rs.ldv2_decode_dir_page(raw)
         if kind != "base":
             raise VerificationError(f"Expected base LDPG at pages/{h_hex}.ldm")
@@ -416,15 +428,11 @@ class Snapshot:
             with self._lock():
                 self._sidecar_page_cache.setdefault(cache_key, [])
                 return self._sidecar_page_cache[cache_key]
-        raw = self._repo._get_immutable(
+        raw = self._repo._get_immutable_blake3(
             f"sidecar_pages/{layer['layer_name']}/{h_hex}.ldm",
             f"spage:{layer['layer_name']}:{h_hex}",
+            h_hex,
         )
-        actual = rs.ldv2_blake3_256_hex(raw)
-        if actual != h_hex:
-            raise VerificationError(
-                f"BLAKE3-256 mismatch for sidecar_pages/{layer['layer_name']}/{h_hex}.ldm (got {actual})"
-            )
         kind, slots_json = rs.ldv2_decode_dir_page(raw)
         if kind != "sidecar":
             raise VerificationError(f"Expected sidecar LDPG at sidecar_pages/{layer['layer_name']}/{h_hex}.ldm")
@@ -449,15 +457,11 @@ class Snapshot:
             with self._lock():
                 self._view_page_cache.setdefault(cache_key, {})
                 return self._view_page_cache[cache_key]
-        raw = self._repo._get_immutable(
+        raw = self._repo._get_immutable_blake3(
             f"selections/{view['view_name']}/{h_hex}.lds",
             f"vpage:{view['view_name']}:{h_hex}",
+            h_hex,
         )
-        actual = rs.ldv2_blake3_256_hex(raw)
-        if actual != h_hex:
-            raise VerificationError(
-                f"BLAKE3-256 mismatch for selections/{view['view_name']}/{h_hex}.lds (got {actual})"
-            )
         chunks = json.loads(rs.ldv2_decode_ldsv_page(raw, base_rows))
         by_uuid: dict[str, dict[str, Any]] = {c["chunk_uuid_hex"]: c for c in chunks}
         with self._lock():
@@ -491,13 +495,11 @@ class Snapshot:
             with self._lock():
                 native_cache.setdefault(page_idx, None)
                 return native_cache[page_idx]
-        raw = self._repo._get_immutable(
+        raw = self._repo._get_immutable_blake3(
             f"deletions/{h_hex}.ldsv",
             f"dpage:{h_hex}",
+            h_hex,
         )
-        actual = rs.ldv2_blake3_256_hex(raw)
-        if actual != h_hex:
-            raise VerificationError(f"BLAKE3-256 mismatch for deletions/{h_hex}.ldsv (got {actual})")
         page_obj = rs.Ldv2LdsvPage.decode(raw, base_rows)
         with self._lock():
             if page_idx in native_cache:
@@ -679,6 +681,15 @@ class Snapshot:
                 while len(self._local_reader_cache) > self._MAX_LOCAL_READER_CACHE:
                     self._local_reader_cache.popitem(last=False)
             return reader
+        if hasattr(store, "open_chunk_reader_remote_verified"):
+            return store.open_chunk_reader_remote_verified(
+                rel_path,
+                cache_key,
+                self._repo._dek_map,
+                self._repo._require_encryption,
+                expected_uuid_hex,
+                expected_footer_auth_hex,
+            )
         raw = self._repo._get_immutable(rel_path, cache_key)
         reader = rs.ChunkReaderV2.from_bytes(raw, self._repo._dek_map, self._repo._require_encryption)
         if expected_uuid_hex and expected_footer_auth_hex:
@@ -897,6 +908,7 @@ class Snapshot:
         layers_by_id = self._sidecar_layer_by_id()
         sidecar_page_cache = sidecar_page_cache if sidecar_page_cache is not None else {}
 
+        col_names = list(dict.fromkeys(col_names))
         base_cols_to_read: list[tuple[str, dict[str, Any], int]] = []
         sidecar_cols_by_layer: dict[int, list[tuple[str, dict[str, Any], int, dict[str, Any]]]] = {}
 
@@ -971,6 +983,11 @@ class Snapshot:
                 continue
             if slot["base_chunk_uuid_hex"] != cu or int(slot["num_rows"]) != int(base_entry["num_rows"]):
                 raise VerificationError(f"Sidecar {slot['sidecar_uuid_hex']} binding mismatch against base chunk {cu}")
+            if (int(slot.get("file_flags", 0)) & FLAG_SPARSE_PATCH) != 0:
+                raise VerificationError(
+                    f"Fallback sidecar {slot['sidecar_uuid_hex']} has FLAG_SPARSE_PATCH set; "
+                    "chained sparse fallback layers are not supported"
+                )
             resolved_sidecar_reads.append((slot, fb_specs))
 
         # 1. Read base chunk columns (local mmap or zero-footer 1-RTT/2-RTT remote projection)
@@ -1044,6 +1061,56 @@ class Snapshot:
             base_reader_cached: Any = None
             fb_sidecar_readers: dict[int, Any] = {}
             base_rel = f"chunks/{cu[:2]}/{cu}.ld2"
+
+            def _merge_sparse_onto_fill(
+                s_rdr: Any,
+                s_flid: int,
+                l_name: str,
+                meta: dict[str, Any],
+                t_tid: int,
+                t_ed: int | None,
+                req_rows_in: list[int],
+            ) -> Any:
+                fill_col: Any = (
+                    decode_default_value_bytes(meta, len(req_rows_in))
+                    if (int(meta.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0
+                    else [None] * len(req_rows_in)
+                )
+                if not req_rows_in:
+                    return fill_col
+                s_idxs_local = s_rdr.sparse_row_indices() or []
+                rank_map_local = {int(r): pos for pos, r in enumerate(s_idxs_local)}
+                p_pos: list[int] = []
+                p_flags: list[bool] = []
+                for r in req_rows_in:
+                    ppos = rank_map_local.get(r)
+                    if ppos is not None:
+                        p_pos.append(ppos)
+                        p_flags.append(True)
+                    else:
+                        p_flags.append(False)
+                if not p_pos:
+                    return fill_col
+                col_fname = s_rdr.column_id_to_name().get(s_flid, l_name)
+                p_raw_local = s_rdr.take_column_rows(col_fname, p_pos, fast_py=True)
+                p_dec_local = decode_rust_column(p_raw_local, t_tid, t_ed)
+                if (
+                    isinstance(fill_col, np.ndarray)
+                    and isinstance(p_dec_local, np.ndarray)
+                    and fill_col.dtype == p_dec_local.dtype
+                    and fill_col.shape[1:] == p_dec_local.shape[1:]
+                ):
+                    merged_arr_local = fill_col.copy() if not fill_col.flags.writeable else fill_col
+                    merged_arr_local[np.asarray(p_flags, dtype=np.bool_)] = p_dec_local
+                    return merged_arr_local
+                merged_list_local = list(fill_col)
+                pi_local = 0
+                for idx_out, is_p_local in enumerate(p_flags):
+                    if is_p_local:
+                        merged_list_local[idx_out] = p_dec_local[pi_local]
+                        pi_local += 1
+                return merged_list_local
+
             for slot, col_specs_with_res in resolved_sparse_reads:
                 su = slot["sidecar_uuid_hex"]
                 sidecar_rel = f"sidecars/{su[:2]}/{su}.col.ld2"
@@ -1061,22 +1128,28 @@ class Snapshot:
                     sparse_rank_map = {int(r): pos for pos, r in enumerate(s_idxs)}
 
                 for logical_name, c_meta, flid, res in col_specs_with_res:
+                    has_fb = (int(res.get("flags", 0)) & COL_RES_FLAG_FALLBACK_TO_BASE) != 0
                     fb_layer = int(res.get("fallback_layer_id", 0))
                     fb_flid = int(res.get("fallback_file_local_column_id", 0))
                     target_tid = int(c_meta["logical_type_id"])
                     target_ed = (
                         int(c_meta["elem_dtype_id"]) if target_tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
                     )
+                    req_rows = (
+                        list(range(int(base_entry["num_rows"])))
+                        if local_row_indices is None
+                        else [int(r) for r in local_row_indices]
+                    )
+                    if not has_fb:
+                        out[logical_name] = _merge_sparse_onto_fill(
+                            s_reader, flid, logical_name, c_meta, target_tid, target_ed, req_rows
+                        )
+                        continue
                     # Remote zero-amplification fast path: inspect sparse_row_map FIRST!
                     # - If all requested rows are patched -> 0 base HTTP requests!
                     # - Otherwise range-fetch ONLY the single fallback column via `_read_remote_entry_columns`
                     #   instead of downloading the entire 64 MB base chunk!
                     if not store.is_local() and sparse_rows_set is not None and sparse_rank_map is not None:
-                        req_rows = (
-                            list(range(int(base_entry["num_rows"])))
-                            if local_row_indices is None
-                            else [int(r) for r in local_row_indices]
-                        )
                         if not req_rows:
                             col_file_name = s_reader.column_id_to_name().get(flid, logical_name)
                             out[logical_name] = decode_rust_column(
@@ -1116,13 +1189,27 @@ class Snapshot:
                             fb_slots = sidecar_page_cache[fb_ck]
                             fb_slot = fb_slots[chunk_slot] if chunk_slot < len(fb_slots) else None
                             if fb_slot is not None:
+                                if fb_slot["base_chunk_uuid_hex"] != cu or int(fb_slot["num_rows"]) != int(
+                                    base_entry["num_rows"]
+                                ):
+                                    raise VerificationError(
+                                        f"Fallback sidecar {fb_slot['sidecar_uuid_hex']} binding mismatch "
+                                        f"against base chunk {cu}"
+                                    )
+                                if (int(fb_slot.get("file_flags", 0)) & FLAG_SPARSE_PATCH) != 0:
+                                    raise VerificationError(
+                                        f"Fallback sidecar {fb_slot['sidecar_uuid_hex']} has FLAG_SPARSE_PATCH set; "
+                                        "chained sparse fallback layers are not supported"
+                                    )
                                 fsu = fb_slot["sidecar_uuid_hex"]
                                 fb_entry = fb_slot
                                 fb_rel = f"sidecars/{fsu[:2]}/{fsu}.col.ld2"
                                 fb_ckey = f"sidecar:{fsu}"
                                 fb_is_sc = True
                         if fb_entry is None:
-                            _fill_missing_col(logical_name, c_meta)
+                            out[logical_name] = _merge_sparse_onto_fill(
+                                s_reader, flid, logical_name, c_meta, target_tid, target_ed, req_rows
+                            )
                             continue
                         chunk_nrows = int(base_entry["num_rows"])
                         # Coalesce dense/full-scan sparse merges: fetching `row_indices=None` (1 contiguous
@@ -1254,8 +1341,22 @@ class Snapshot:
                             fb_slots = sidecar_page_cache[fb_ck]
                             fb_slot = fb_slots[chunk_slot] if chunk_slot < len(fb_slots) else None
                             if fb_slot is None:
-                                _fill_missing_col(logical_name, c_meta)
+                                out[logical_name] = _merge_sparse_onto_fill(
+                                    s_reader, flid, logical_name, c_meta, target_tid, target_ed, req_rows
+                                )
                                 continue
+                            if fb_slot["base_chunk_uuid_hex"] != cu or int(fb_slot["num_rows"]) != int(
+                                base_entry["num_rows"]
+                            ):
+                                raise VerificationError(
+                                    f"Fallback sidecar {fb_slot['sidecar_uuid_hex']} binding mismatch "
+                                    f"against base chunk {cu}"
+                                )
+                            if (int(fb_slot.get("file_flags", 0)) & FLAG_SPARSE_PATCH) != 0:
+                                raise VerificationError(
+                                    f"Fallback sidecar {fb_slot['sidecar_uuid_hex']} has FLAG_SPARSE_PATCH set; "
+                                    "chained sparse fallback layers are not supported"
+                                )
                             fsu = fb_slot["sidecar_uuid_hex"]
                             fb_reader = self._open_chunk_reader(
                                 f"sidecars/{fsu[:2]}/{fsu}.col.ld2",
@@ -1265,7 +1366,9 @@ class Snapshot:
                             )
                             fb_sidecar_readers[fb_layer] = fb_reader
                     else:
-                        _fill_missing_col(logical_name, c_meta)
+                        out[logical_name] = _merge_sparse_onto_fill(
+                            s_reader, flid, logical_name, c_meta, target_tid, target_ed, req_rows
+                        )
                         continue
                     raw_col = rs.ldv2_read_column_with_sparse_overlay(
                         fb_reader,
@@ -1297,7 +1400,7 @@ class Snapshot:
         if orient not in ("columns", "rows"):
             raise ValueError(f"orient must be 'columns' or 'rows', got {orient!r}")
 
-        col_names = list(columns) if columns is not None else self.columns
+        col_names = list(dict.fromkeys(columns)) if columns is not None else self.columns
         if columns is not None:
             active_names = self._active_columns_by_name()
             missing_cols = [c for c in col_names if c not in active_names]
@@ -1583,6 +1686,9 @@ class Snapshot:
         layers_by_id = self._sidecar_layer_by_id()
         if not layers_by_id:
             return
+        pages = tuple(dict.fromkeys(page_indices))
+        if not pages:
+            return
         needed_layers: set[int] = set()
         for name in col_names:
             c_meta = active.get(name)
@@ -1604,7 +1710,7 @@ class Snapshot:
                 layer = layers_by_id[lid]
                 lname = str(layer["layer_name"])
                 shashes = layer["sidecar_page_hashes"]
-                for p_idx in page_indices:
+                for p_idx in pages:
                     k = (lid, p_idx)
                     if k in sidecar_page_cache:
                         continue
@@ -1639,7 +1745,7 @@ class Snapshot:
                     sidecar_page_cache[(lid, p_idx)] = slots
         for lid in needed_layers:
             layer = layers_by_id[lid]
-            for p_idx in page_indices:
+            for p_idx in pages:
                 k = (lid, p_idx)
                 if k not in sidecar_page_cache:
                     sidecar_page_cache[k] = self._load_sidecar_page(layer, p_idx)
@@ -1657,17 +1763,40 @@ class Snapshot:
         if orient not in ("columns", "rows"):
             raise ValueError(f"orient must be 'columns' or 'rows', got {orient!r}")
         n = max(0, int(n))
-        col_names = list(columns) if columns is not None else self.columns
+        col_names = list(dict.fromkeys(columns)) if columns is not None else self.columns
+        active = self._active_columns_by_name()
+        if columns is not None:
+            missing_cols = [c for c in col_names if c not in active]
+            if missing_cols:
+                raise KeyError(f"Column(s) {missing_cols!r} not found in snapshot {self.id!r}")
+        if view is not None:
+            self._view_entry(view)
         if where is None:
             limit = min(n, int(self._view_entry(view)["total_selected_rows"]) if view is not None else self.total_rows)
             return self.take(list(range(limit)), columns=col_names, view=view, orient=orient)
+        if not isinstance(where, ColumnExpr) and not callable(where):
+            raise TypeError(f"where must be a ColumnExpr or callable, got {type(where).__name__!r}")
+        if isinstance(where, ColumnExpr):
+            missing_pred = [c for c in sorted(where.referenced_columns()) if c not in active]
+            if missing_pred:
+                raise KeyError(f"Column(s) {missing_pred!r} not found in snapshot {self.id!r}")
         if n == 0:
             return [] if orient == "rows" else {c: [] for c in col_names}
+        if not col_names:
+            if orient == "columns":
+                return {}
+            matched = 0
+            probe_cols = self.columns[:1]
+            if probe_cols:
+                for batch in self.iter_batches(columns=probe_cols, view=view, where=where):
+                    matched += len(batch[probe_cols[0]])
+                    if matched >= n:
+                        matched = n
+                        break
+            return [{} for _ in range(matched)]
         collected: dict[str, list[Any]] = {c: [] for c in col_names}
         remaining = n
         for batch in self.iter_batches(columns=col_names, view=view, where=where):
-            if not col_names:
-                break
             b_len = len(batch[col_names[0]])
             take_k = min(remaining, b_len)
             for c in col_names:
@@ -1724,10 +1853,21 @@ class Snapshot:
         if batch_size is not None and int(batch_size) <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size!r}")
 
-        col_names = list(columns) if columns is not None else self.columns
+        col_names = list(dict.fromkeys(columns)) if columns is not None else self.columns
+        active = self._active_columns_by_name()
+        if columns is not None:
+            missing_cols = [c for c in col_names if c not in active]
+            if missing_cols:
+                raise KeyError(f"Column(s) {missing_cols!r} not found in snapshot {self.id!r}")
+        if view is not None:
+            self._view_entry(view)
         pred_is_expr = isinstance(where, ColumnExpr)
         if where is not None and not pred_is_expr and not callable(where):
             raise TypeError(f"where must be a ColumnExpr or callable, got {type(where).__name__!r}")
+        if pred_is_expr:
+            missing_pred = [c for c in sorted(where.referenced_columns()) if c not in active]  # type: ignore[union-attr]
+            if missing_pred:
+                raise KeyError(f"Column(s) {missing_pred!r} not found in snapshot {self.id!r}")
 
         read_cols = list(col_names)
         if pred_is_expr:
@@ -1900,16 +2040,15 @@ class Snapshot:
                 return batch
             chunk_rows = len(next(iter(batch.values()))) if batch else 0
             if isinstance(where, ColumnExpr):
-                raw_mask = where.evaluate(batch)
+                raw_mask = eval_column_expr(where, batch, self._active_columns_by_name())
                 mask = np.asarray(raw_mask, dtype=np.bool_)
             else:
                 raw_mask = where(batch)
                 mask = np.asarray(raw_mask, dtype=np.bool_)
-                if mask.ndim != 1 or mask.shape[0] != chunk_rows:
-                    raise ValueError(
-                        f"Callable `where` predicate must return a 1-D boolean mask of length {chunk_rows}, "
-                        f"got shape {mask.shape}"
-                    )
+            if mask.ndim != 1 or mask.shape[0] != chunk_rows:
+                raise ValueError(
+                    f"`where` predicate must return a 1-D boolean mask of length {chunk_rows}, got shape {mask.shape}"
+                )
             if mask.size == 0 or not bool(mask.any()):
                 return None
             if bool(mask.all()):
@@ -2049,8 +2188,18 @@ class Snapshot:
         prefetch: int | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield individual row dicts ``{col_name: value}`` with optional column projection and ``where=`` filtering."""
-        col_names = list(columns) if columns is not None else self.columns
+        col_names = list(dict.fromkeys(columns)) if columns is not None else self.columns
+        active = self._active_columns_by_name()
+        if columns is not None:
+            missing_cols = [c for c in col_names if c not in active]
+            if missing_cols:
+                raise KeyError(f"Column(s) {missing_cols!r} not found in snapshot {self.id!r}")
+        if view is not None:
+            self._view_entry(view)
         if not col_names:
+            n_empty = self.count(view=view, where=where)
+            for _ in range(n_empty):
+                yield {}
             return
         first_c = col_names[0]
         for batch in self.iter_batches(columns=col_names, view=view, where=where, prefetch=prefetch):
@@ -2086,9 +2235,13 @@ class Snapshot:
         """Reads projected columns into a zero-copy ``pyarrow.Table`` (avoiding per-row Python string/bytes objects)."""
         import pyarrow as pa
 
-        col_names = list(columns) if columns is not None else self.columns
+        col_names = list(dict.fromkeys(columns)) if columns is not None else self.columns
         store = self._repo._get_store()
         active = self._active_columns_by_name()
+        if columns is not None:
+            missing_cols = [c for c in col_names if c not in active]
+            if missing_cols:
+                raise KeyError(f"Column(s) {missing_cols!r} not found in snapshot {self.id!r}")
         res_map = self._resolution_by_logical_id()
         all_base_only = all(
             cname in active and int(res_map[int(active[cname]["logical_column_id"])]["layer_id"]) == 0
@@ -2180,13 +2333,15 @@ class Snapshot:
                     stride = 1
                     for d in shape:
                         stride *= d
+                    if ed in (TYPE_INT4, TYPE_UINT4, TYPE_FP4_E2M1):
+                        stride = (stride + 1) // 2
                     return pa.list_(et, stride)
                 return None
             if tid == TYPE_VAR_TENSOR:
                 ed = int(c_meta.get("elem_dtype_id", 0))
                 et = _pa_type_for_elem(ed)
                 shape = [int(d) for d in (c_meta.get("shape") or [])]
-                depth = max(1, len(shape))
+                depth = 1 if ed in (TYPE_INT4, TYPE_UINT4, TYPE_FP4_E2M1) else max(1, len(shape))
                 if et is not None:
                     t: Any = et
                     for _ in range(depth):
@@ -2203,6 +2358,16 @@ class Snapshot:
                         t = pa.list_(t)
                     return t
                 return None
+            if tid == TYPE_TEMPORAL_ARRAY:
+                return pa.list_(pa.large_binary())
+            if tid in (
+                TYPE_FP8_E4M3FN,
+                TYPE_FP8_E5M2,
+                TYPE_FP8_E4M3FNUZ,
+                TYPE_FP8_E5M2FNUZ,
+                TYPE_FP8_E8M0,
+            ):
+                return pa.float32()
             return _pa_type_for_elem(tid)
 
         def _col_val_to_arrow(val: Any, c_meta: dict[str, Any]) -> Any:
@@ -2220,15 +2385,16 @@ class Snapshot:
                 stride = 1
                 for d in shape:
                     stride *= d
+                ed = int(c_meta.get("elem_dtype_id", 0))
+                if ed in (TYPE_INT4, TYPE_UINT4, TYPE_FP4_E2M1) and stride > 0:
+                    stride = (stride + 1) // 2
                 if isinstance(val, np.ndarray) and val.ndim > 1 and val.dtype != object:
-                    ed = int(c_meta.get("elem_dtype_id", 0))
                     et = _pa_type_for_elem(ed)
                     flat = pa.array(val.reshape(-1), type=et) if et is not None else pa.array(val.reshape(-1))
                     return pa.FixedSizeListArray.from_arrays(flat, int(np.prod(val.shape[1:])))
                 # Nullable FixedTensor (list of ndarrays / None, or object array): build FixedSizeListArray with mask!
                 elems = list(val)
                 n_rows = len(elems)
-                ed = int(c_meta.get("elem_dtype_id", 0))
                 et = _pa_type_for_elem(ed)
                 if stride > 0 and et is not None:
                     np_dt = TYPE_ID_TO_NP_DTYPE.get(ed)
@@ -2375,7 +2541,7 @@ class Snapshot:
         try:
             return self.to_arrow(columns=columns, view=view, where=where, prefetch=prefetch).to_pandas()
         except ImportError:
-            col_names = list(columns) if columns is not None else self.columns
+            col_names = list(dict.fromkeys(columns)) if columns is not None else self.columns
             rows = list(self.iter_rows(columns=col_names, view=view, where=where, prefetch=prefetch))
             return pd.DataFrame(rows, columns=col_names)
 
@@ -2393,7 +2559,7 @@ class Snapshot:
         try:
             return pl.from_arrow(self.to_arrow(columns=columns, view=view, where=where, prefetch=prefetch))
         except ImportError:
-            col_names = list(columns) if columns is not None else self.columns
+            col_names = list(dict.fromkeys(columns)) if columns is not None else self.columns
             cols_acc: dict[str, list[Any]] = {c: [] for c in col_names}
             for batch in self.iter_batches(columns=col_names, view=view, where=where, prefetch=prefetch):
                 for c in col_names:
@@ -2403,7 +2569,7 @@ class Snapshot:
 
     def stats(self, *, columns: list[str] | None = None) -> dict[str, dict[str, Any]]:
         """O(page-metadata) per-column min/max/null statistics from LDV2 directory ZoneMaps (zero chunk reads)."""
-        col_names = list(columns) if columns is not None else self.columns
+        col_names = list(dict.fromkeys(columns)) if columns is not None else self.columns
         active = self._active_columns_by_name()
         res_map = self._resolution_by_logical_id()
         schema = self.schema
@@ -2487,11 +2653,12 @@ class Snapshot:
                             dv = dv.item()
                         if dv is None:
                             has_nulls = True
-                        elif isinstance(dv, bool):
-                            if min_val is None or (dv is False and min_val is True):
-                                min_val = dv
-                            if max_val is None or (dv is True and max_val is False):
-                                max_val = dv
+                        elif tid == TYPE_BOOL or isinstance(dv, bool):
+                            bval = bool(dv)
+                            if min_val is None or bval < bool(min_val):
+                                min_val = bval
+                            if max_val is None or bval > bool(max_val):
+                                max_val = bval
                         elif isinstance(dv, (int, float)) and not (isinstance(dv, float) and math.isnan(dv)):
                             if min_val is None or dv < min_val:
                                 min_val = dv
@@ -2520,18 +2687,16 @@ class Snapshot:
                         if min_b and max_b:
                             lo = _decode_zone_scalar(phys_tid, min_b)
                             hi = _decode_zone_scalar(phys_tid, max_b)
-                            if (
-                                lo is not None
-                                and not (isinstance(lo, float) and math.isnan(lo))
-                                and (min_val is None or lo < min_val)
-                            ):
-                                min_val = lo
-                            if (
-                                hi is not None
-                                and not (isinstance(hi, float) and math.isnan(hi))
-                                and (max_val is None or hi > max_val)
-                            ):
-                                max_val = hi
+                            if lo is None or hi is None:
+                                saw_missing_zm = True
+                            else:
+                                if tid == TYPE_BOOL:
+                                    lo = bool(lo)
+                                    hi = bool(hi)
+                                if not (isinstance(lo, float) and math.isnan(lo)) and (min_val is None or lo < min_val):
+                                    min_val = lo
+                                if not (isinstance(hi, float) and math.isnan(hi)) and (max_val is None or hi > max_val):
+                                    max_val = hi
                         else:
                             saw_missing_zm = True
                         break

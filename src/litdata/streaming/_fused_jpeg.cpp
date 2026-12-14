@@ -1173,6 +1173,7 @@ static int parse_exif_orientation_fast(const uint8_t* data, size_t seg_start, si
 static int jpeg_exif_orientation_fast(const uint8_t* data, size_t n) {
     if (n < 4 || data[0] != 0xFF || data[1] != 0xD8) return 1;
     size_t pos = 2;
+    int exif_app1_count = 0;
     while (pos < n) {
         if (data[pos] != 0xFF) return 1;
         while (pos < n && data[pos] == 0xFF) ++pos;
@@ -1189,6 +1190,7 @@ static int jpeg_exif_orientation_fast(const uint8_t* data, size_t n) {
         if (marker == 0xE1 && seg_len >= 16) {
             size_t seg_start = pos + 2;
             if (std::memcmp(data + seg_start, "Exif\0\0", 6) == 0) {
+                if (++exif_app1_count > 1) return 2;
                 int orient = parse_exif_orientation_fast(data, seg_start, pos + seg_len);
                 if (orient != 1) return orient;
             }
@@ -1245,11 +1247,11 @@ int decode_jpeg_header(
     const uint64_t w = static_cast<uint64_t>(cinfo.image_width);
     const uint64_t h = static_cast<uint64_t>(cinfo.image_height);
     api.destroy_decompress(&any);
-    if (jerr.corrupt_warnings > 0) {
-        return -8;
-    }
     if (w == 0 || h == 0 || w > 65535ULL || h > 65535ULL || w * h > kMaxImagePixels) {
         return -4;
+    }
+    if (jerr.corrupt_warnings > 0) {
+        return -8;
     }
     *out_h = static_cast<int>(h);
     *out_w = static_cast<int>(w);

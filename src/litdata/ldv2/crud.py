@@ -78,6 +78,7 @@ from litdata.ldv2.types import (
     col,
     decode_default_value_bytes,
     default_value_to_zone_map,
+    eval_column_expr,
     infer_and_pack_columns,
 )
 
@@ -176,11 +177,17 @@ def _sanitize_bitpack_codecs(rust_cols: list[dict[str, Any]]) -> None:
 
 
 def _is_native_scalar_or_array(val: Any) -> bool:
-    if val is None or isinstance(val, (bool, int, float, str, bytes, bytearray, memoryview, np.ndarray, np.generic)):
+    from litdata.ldv2.types import RawTypedTensor
+
+    if val is None or isinstance(
+        val, (bool, int, float, str, bytes, bytearray, memoryview, np.ndarray, np.generic, RawTypedTensor)
+    ):
         return True
     if isinstance(val, list):
         return all(
-            e is None or isinstance(e, (bool, int, float, str, bytes, bytearray, memoryview, np.generic)) for e in val
+            e is None
+            or isinstance(e, (bool, int, float, str, bytes, bytearray, memoryview, np.generic, RawTypedTensor))
+            for e in val
         )
     return False
 
@@ -391,7 +398,17 @@ def _preserve_existing_col_dtypes(
                 for v in non_null
             ):
                 fmax = float(np.finfo(np_dt).max)
-                if all((not np.isfinite(float(v))) or abs(float(v)) <= fmax for v in non_null):
+                fits = True
+                for v in non_null:
+                    try:
+                        fv = float(v)
+                    except OverflowError:
+                        fits = False
+                        break
+                    if np.isfinite(fv) and abs(fv) > fmax:
+                        fits = False
+                        break
+                if fits:
                     batch[cname] = [None if v is None else np_dt.type(v) for v in vals]
         else:
             if all(isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)) for v in non_null):
@@ -573,6 +590,17 @@ def _validate_and_widen_schema(
                 f"Updated column {cname!r} is incompatible with schema (expected list, got type_id={i_tid})"
             )
 
+        def _reencode_default_for_widened_dtype(new_dtype_id: int) -> None:
+            if (int(root_col.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) == 0:
+                return
+            if not root_col.get("default_value_bytes"):
+                return
+            new_np_dt = _TYPE_ID_TO_NP_DTYPE.get(new_dtype_id)
+            if new_np_dt is None:
+                return
+            old_dv = decode_default_value_bytes(root_col, 1)[0]
+            root_col["default_value_bytes"] = list(np.asarray(old_dv, dtype=new_np_dt.newbyteorder("<")).tobytes())
+
         def _reconcile_elem_dtype(label: str) -> None:
             b_ed = int(root_col.get("elem_dtype_id", 0))
             i_ed = int(sd.get("elem_dtype_id", 0))
@@ -581,6 +609,7 @@ def _validate_and_widen_schema(
             if b_ed in SAFE_WIDENINGS.get(i_ed, set()):
                 return
             if i_ed in SAFE_WIDENINGS.get(b_ed, set()):
+                _reencode_default_for_widened_dtype(i_ed)
                 root_col["elem_dtype_id"] = i_ed
                 return
             raise SchemaEvolutionError(
@@ -597,6 +626,12 @@ def _validate_and_widen_schema(
                 )
             _reconcile_elem_dtype("tensor")
             if b_tid == TYPE_FIXED_TENSOR and (i_tid == TYPE_VAR_TENSOR or b_shape != s_shape):
+                if (int(root_col.get("flags", 0)) & COL_SCHEMA_FLAG_HAS_DEFAULT) != 0 and root_col.get(
+                    "default_value_bytes"
+                ):
+                    raise SchemaEvolutionError(
+                        f"Cannot widen fixed-shape tensor column {cname!r} with a default value to variable-shape"
+                    )
                 root_col["logical_type_id"] = TYPE_VAR_TENSOR
                 root_col["shape"] = [0] * len(b_shape or s_shape)
         elif b_tid == TYPE_LIST and i_tid == TYPE_LIST:
@@ -613,6 +648,7 @@ def _validate_and_widen_schema(
                 pass
             elif i_tid in SAFE_WIDENINGS.get(b_tid, set()):
                 # Widen schema column safely to accommodate the updated value's type.
+                _reencode_default_for_widened_dtype(i_tid)
                 root_col["logical_type_id"] = i_tid
             else:
                 raise SchemaEvolutionError(
@@ -1003,13 +1039,27 @@ def _patch_column_values(
     row_patches: dict[int, Any],
 ) -> Any:
     """Apply `{local_idx: new_value}` patches to a column while preserving narrow NumPy & RawTypedTensor dtypes."""
-    from litdata.ldv2.types import TYPE_BF16, TYPE_FP8_E4M3FN, TYPE_FP8_E5M2, RawTypedTensor
+    from litdata.ldv2.types import (
+        TYPE_BF16,
+        TYPE_FP8_E4M3FN,
+        TYPE_FP8_E4M3FNUZ,
+        TYPE_FP8_E5M2,
+        TYPE_FP8_E5M2FNUZ,
+        TYPE_FP8_E8M0,
+        RawTypedTensor,
+    )
 
+    fp8_raw_types = (
+        TYPE_FP8_E4M3FN,
+        TYPE_FP8_E5M2,
+        TYPE_FP8_E4M3FNUZ,
+        TYPE_FP8_E5M2FNUZ,
+        TYPE_FP8_E8M0,
+    )
     raw_patch_sample = next((v for v in row_patches.values() if isinstance(v, RawTypedTensor)), None)
     if raw_patch_sample is not None:
         # Preserve RawTypedTensor homogeneity (e.g. torch.bfloat16 / float8_*) during Python CoW rewrites!
         target_edid = raw_patch_sample.elem_dtype_id
-        target_shape = raw_patch_sample.shape
         out_raw: list[Any] = []
         for i in range(nrows):
             if i in row_patches:
@@ -1019,12 +1069,13 @@ def _patch_column_values(
             if cell is None or isinstance(cell, RawTypedTensor):
                 out_raw.append(cell)
             elif isinstance(cell, np.ndarray):
+                cell_shape = tuple(int(d) for d in cell.shape)
                 if target_edid == TYPE_BF16 and cell.dtype == np.float32:
-                    raw_b = (np.ascontiguousarray(cell, dtype=np.float32).view(np.uint32) >> 16).astype("<u2").tobytes()
-                    out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=target_shape, raw_bytes=raw_b))
-                elif target_edid in (TYPE_FP8_E4M3FN, TYPE_FP8_E5M2) and cell.dtype == np.uint8:
+                    raw_b = _f32_to_bf16_rne_bytes(cell)
+                    out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=cell_shape, raw_bytes=raw_b))
+                elif target_edid in fp8_raw_types and cell.dtype == np.uint8:
                     raw_b = np.ascontiguousarray(cell, dtype=np.uint8).tobytes()
-                    out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=target_shape, raw_bytes=raw_b))
+                    out_raw.append(RawTypedTensor(elem_dtype_id=target_edid, shape=cell_shape, raw_bytes=raw_b))
                 else:
                     out_raw.append(cell)
             else:
@@ -2055,7 +2106,7 @@ def branch_update(
                     p_idx, slot_idx, ent, expr_col_list, local_row_indices=local_idxs, sidecar_page_cache=sidecar_cache
                 )
                 eval_vals: dict[str, Any] = {
-                    str(col_k): (v.evaluate(sub_batch) if isinstance(v, ColumnExpr) else v)
+                    str(col_k): (eval_column_expr(v, sub_batch, active_cols) if isinstance(v, ColumnExpr) else v)
                     for col_k, v in updates.items()
                 }
                 for pos_i, li in enumerate(local_idxs):
@@ -2167,7 +2218,7 @@ def branch_update(
                         p_idx, slot_idx, ent, read_cols_w, sidecar_page_cache=sidecar_cache
                     )
                     mask = (
-                        np.asarray(where.evaluate(w_batch), dtype=np.bool_)
+                        np.asarray(eval_column_expr(where, w_batch, active_cols), dtype=np.bool_)
                         if isinstance(where, ColumnExpr)
                         else np.asarray(where(w_batch), dtype=np.bool_)
                     )
@@ -2199,7 +2250,7 @@ def branch_update(
                             sidecar_page_cache=sidecar_cache,
                         )
                     eval_vals = {
-                        str(col_k): (v.evaluate(rhs_batch) if isinstance(v, ColumnExpr) else v)
+                        str(col_k): (eval_column_expr(v, rhs_batch, active_cols) if isinstance(v, ColumnExpr) else v)
                         for col_k, v in updates.items()
                     }
                     per_row: dict[int, dict[str, Any]] = {}
@@ -2388,7 +2439,7 @@ def branch_delete(
                     p_idx, slot_idx, ent, where_col_list, sidecar_page_cache=sidecar_cache
                 )
                 mask = (
-                    np.asarray(pred.evaluate(w_batch), dtype=np.bool_)
+                    np.asarray(eval_column_expr(pred, w_batch, active_cols), dtype=np.bool_)
                     if isinstance(pred, ColumnExpr)
                     else np.asarray(pred(w_batch), dtype=np.bool_)
                 )
@@ -2959,23 +3010,13 @@ def branch_compact(
             kept_layers: list[dict[str, Any]] = []
         else:
             # Always fold base-overlay layers (created by `update`/`upsert`) into base even when fold_sidecars=False!
+            from litdata.ldv2._crud_rust import is_base_overlay_layer
+
             overlay_lids: set[int] = set()
             for layer in new_root.get("sidecar_layers", []):
                 lid = int(layer["layer_id"])
-                lname = str(layer.get("layer_name", ""))
                 l_cids = sidecar_col_ids_by_layer.get(lid, {})
-                is_ov = lname.startswith("overlay-") or (
-                    bool(l_cids)
-                    and all(
-                        (
-                            int(res_map[int(active_cols[c]["logical_column_id"])].get("flags", 0))
-                            & COL_RES_FLAG_FALLBACK_TO_BASE
-                        )
-                        != 0
-                        for c in l_cids
-                    )
-                )
-                if is_ov or not l_cids:
+                if is_base_overlay_layer(layer, active_cols, res_map) or not l_cids:
                     overlay_lids.add(lid)
             target_base_col_ids = {c: base_col_ids[c] for c in base_only_col_names}
             next_base_flid = (max(target_base_col_ids.values()) + 1) if target_base_col_ids else 0

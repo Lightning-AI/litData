@@ -93,6 +93,13 @@ def register_repo_subcommand(subparser: _SubParsersAction) -> None:
         formatter_class=LitFormatter,
     )
     repo_parser.add_argument(
+        "-h",
+        "--help",
+        action="store_true",
+        dest="repo_help",
+        help=argparse.SUPPRESS,
+    )
+    repo_parser.add_argument(
         "repo_args",
         nargs=argparse.REMAINDER,
         help="Subcommand and arguments passed to the LDV2 CLI (e.g. `litdata repo log <uri>`).",
@@ -102,7 +109,7 @@ def register_repo_subcommand(subparser: _SubParsersAction) -> None:
         from litdata.ldv2 import cli as ldv2_cli
 
         raw = list(getattr(args, "repo_args", []) or [])
-        if not raw or raw[0] in ("-h", "--help"):
+        if getattr(args, "repo_help", False) or not raw or raw[0] in ("-h", "--help"):
             ldv2_cli.build_parser().print_help()
             return
         rc = ldv2_cli.main(raw)

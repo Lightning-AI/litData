@@ -284,6 +284,16 @@ class Ldv2Store:
     def check_write_safety(self) -> None: ...
     def get(self, rel_path: str) -> tuple[bytes, str]: ...
     def get_immutable_cached(self, rel_path: str, cache_key: str) -> bytes: ...
+    def get_immutable_cached_blake3(self, rel_path: str, cache_key: str, expected_blake3_hex: str) -> bytes: ...
+    def open_chunk_reader_remote_verified(
+        self,
+        rel_path: str,
+        cache_key: str,
+        dek_map: dict[int, bytes] | None = None,
+        require_encryption: bool = False,
+        expected_uuid_hex: str | None = None,
+        expected_footer_auth_hex: str | None = None,
+    ) -> ChunkReaderV2: ...
     def read_chunk_columns_remote(
         self,
         rel_path: str,
