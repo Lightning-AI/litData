@@ -751,63 +751,71 @@ pub mod py_bindings {
     // JsonSerializer compact binary + legacy JSON codec
     // -------------------------------------------------------------------------
 
-    fn py_to_serde_json(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<serde_json::Value> {
+    fn py_to_serde_json(
+        obj: &Bound<'_, PyAny>,
+        depth: usize,
+    ) -> PyResult<Option<serde_json::Value>> {
         if depth > MAX_NEST_DEPTH {
             return Err(PyValueError::new_err(
                 "nested payload exceeds maximum recursion depth",
             ));
         }
         if obj.is_none() {
-            return Ok(serde_json::Value::Null);
+            return Ok(Some(serde_json::Value::Null));
         }
         if obj.is_instance_of::<PyBool>() {
-            return Ok(serde_json::Value::Bool(obj.extract::<bool>()?));
+            return Ok(Some(serde_json::Value::Bool(obj.extract::<bool>()?)));
         }
         if obj.is_instance_of::<PyInt>() {
             if let Ok(i) = obj.extract::<i64>() {
-                return Ok(serde_json::Value::Number(i.into()));
+                return Ok(Some(serde_json::Value::Number(i.into())));
             }
             if let Ok(u) = obj.extract::<u64>() {
-                return Ok(serde_json::Value::Number(u.into()));
+                return Ok(Some(serde_json::Value::Number(u.into())));
             }
-            return Err(PyValueError::new_err(
-                "integer out of 64-bit JSON range for Rust fallback",
-            ));
+            return Ok(None);
         }
         if obj.is_instance_of::<PyFloat>() {
             let f = obj.extract::<f64>()?;
-            let n = serde_json::Number::from_f64(f)
-                .ok_or_else(|| PyValueError::new_err("non-finite float in JSON fallback"))?;
-            return Ok(serde_json::Value::Number(n));
+            return Ok(serde_json::Number::from_f64(f).map(serde_json::Value::Number));
         }
         if let Ok(s) = obj.cast::<PyString>() {
-            return Ok(serde_json::Value::String(s.to_str()?.to_string()));
+            return Ok(Some(serde_json::Value::String(s.to_str()?.to_string())));
         }
         if let Ok(list) = obj.cast::<PyList>() {
             let mut arr = Vec::with_capacity(list.len());
             for item in list.iter() {
-                arr.push(py_to_serde_json(&item, depth + 1)?);
+                let Some(v) = py_to_serde_json(&item, depth + 1)? else {
+                    return Ok(None);
+                };
+                arr.push(v);
             }
-            return Ok(serde_json::Value::Array(arr));
+            return Ok(Some(serde_json::Value::Array(arr)));
         }
         if let Ok(tuple) = obj.cast::<PyTuple>() {
             let mut arr = Vec::with_capacity(tuple.len());
             for item in tuple.iter() {
-                arr.push(py_to_serde_json(&item, depth + 1)?);
+                let Some(v) = py_to_serde_json(&item, depth + 1)? else {
+                    return Ok(None);
+                };
+                arr.push(v);
             }
-            return Ok(serde_json::Value::Array(arr));
+            return Ok(Some(serde_json::Value::Array(arr)));
         }
         if let Ok(dict) = obj.cast::<PyDict>() {
             let mut map = serde_json::Map::with_capacity(dict.len());
             for (k, v) in dict.iter() {
-                let ks = k
-                    .cast::<PyString>()
-                    .map_err(|_| PyValueError::new_err("non-string dict key"))?;
-                map.insert(ks.to_str()?.to_string(), py_to_serde_json(&v, depth + 1)?);
+                let Ok(ks) = k.cast::<PyString>() else {
+                    return Ok(None);
+                };
+                let Some(val) = py_to_serde_json(&v, depth + 1)? else {
+                    return Ok(None);
+                };
+                map.insert(ks.to_str()?.to_string(), val);
             }
-            return Ok(serde_json::Value::Object(map));
+            return Ok(Some(serde_json::Value::Object(map)));
         }
-        Err(PyValueError::new_err("unsupported type for JSON encode"))
+        Ok(None)
     }
 
     fn serde_json_to_py<'py>(
@@ -865,14 +873,77 @@ pub mod py_bindings {
         Ok(())
     }
 
+    fn json_slice_may_have_bigint(raw: &[u8]) -> bool {
+        let mut run = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for &b in raw {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                run = 0;
+                continue;
+            }
+            if b.is_ascii_digit() {
+                run += 1;
+                if run >= 19 {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
+    }
+
+    fn decode_json_slice_py<'py>(
+        py: Python<'py>,
+        slice: &[u8],
+        depth: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !json_slice_may_have_bigint(slice) {
+            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(slice) {
+                return serde_json_to_py(py, &parsed, depth);
+            }
+        }
+        // Fallback to Python `json.loads` for arbitrary-precision integers (> i64/u64) and
+        // Python-standard non-finite JSON tokens (`NaN`, `Infinity`, `-Infinity`).
+        let s = std::str::from_utf8(slice).map_err(|e| {
+            PyValueError::new_err(format!("JSON decode failed: invalid UTF-8: {e}"))
+        })?;
+        let json_mod = py.import("json")?;
+        json_mod
+            .getattr("loads")?
+            .call1((s,))
+            .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))
+    }
+
     fn encode_json_fallback(
         obj: &Bound<'_, PyAny>,
         out: &mut Vec<u8>,
         depth: usize,
     ) -> PyResult<()> {
-        let val = py_to_serde_json(obj, depth)?;
-        let raw = serde_json::to_vec(&val)
-            .map_err(|e| PyValueError::new_err(format!("JSON encode failed: {e}")))?;
+        let raw: Vec<u8> = match py_to_serde_json(obj, depth)? {
+            Some(val) => serde_json::to_vec(&val)
+                .map_err(|e| PyValueError::new_err(format!("JSON encode failed: {e}")))?,
+            None => {
+                // Delegate arbitrary-precision ints (> u64::MAX / < i64::MIN) and non-finite
+                // floats inside heterogeneous containers to Python's `json.dumps`.
+                let py = obj.py();
+                let json_mod = py.import("json")?;
+                let dumped: String = json_mod.getattr("dumps")?.call1((obj,))?.extract()?;
+                dumped.into_bytes()
+            }
+        };
         let raw_len = checked_u32_len(raw.len(), "JSON payload length")?;
         out.push(NEST_JSON);
         out.extend_from_slice(&raw_len.to_le_bytes());
@@ -986,8 +1057,19 @@ pub mod py_bindings {
         }
         if obj.is_instance_of::<PyFloat>() {
             let f = obj.extract::<f64>()?;
+            let fb = f.to_le_bytes();
+            // Avoid emitting top-level `NEST_F64` (0x09 == '\t') when the 8-byte float payload
+            // also parses as valid JSON starting with `{`/`[`/`"`/whitespace, which collides with
+            // legacy 9-byte tab-prefixed JSON disambiguation in `decode_nested_bytes`.
+            if depth == 0
+                && f.is_finite()
+                && matches!(fb[0], b'{' | b'[' | b'"' | b' ' | b'\t' | b'\n' | b'\r')
+                && serde_json::from_slice::<serde_json::Value>(&fb).is_ok()
+            {
+                return encode_json_fallback(obj, out, depth);
+            }
             out.push(NEST_F64);
-            out.extend_from_slice(&f.to_le_bytes());
+            out.extend_from_slice(&fb);
             return Ok(());
         }
         if let Ok(dict) = obj.cast::<PyDict>() {
@@ -1145,9 +1227,7 @@ pub mod py_bindings {
                 }
                 let slice = &raw[*off..end];
                 *off = end;
-                let parsed: serde_json::Value = serde_json::from_slice(slice)
-                    .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))?;
-                serde_json_to_py(py, &parsed, depth + 1)
+                decode_json_slice_py(py, slice, depth + 1)
             }
             NEST_STRS => {
                 let n = read_u32_le(raw, off)?;
@@ -1387,28 +1467,23 @@ pub mod py_bindings {
                     )));
                 }
                 // Legacy JSON payload
-                let parsed: serde_json::Value = serde_json::from_slice(raw)
-                    .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))?;
                 *off = raw.len();
-                serde_json_to_py(py, &parsed, depth + 1)
+                decode_json_slice_py(py, raw, depth + 1)
             }
         }
     }
 
     fn decode_nested_bytes<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyAny>> {
         if raw.is_empty() || raw[0] > NEST_NONE {
-            let parsed: serde_json::Value = serde_json::from_slice(raw)
-                .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))?;
-            return serde_json_to_py(py, &parsed, 0);
+            return decode_json_slice_py(py, raw, 0);
         }
         // Disambiguate 9-byte leading-tab JSON (e.g. b'\t{"a": 1}') from NEST_F64 (0x09 + 8B float).
         if raw[0] == NEST_F64
             && raw.len() == 9
             && matches!(raw[1], b'{' | b'[' | b'"' | b' ' | b'\t' | b'\n' | b'\r')
+            && serde_json::from_slice::<serde_json::Value>(raw).is_ok()
         {
-            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(raw) {
-                return serde_json_to_py(py, &parsed, 0);
-            }
+            return decode_json_slice_py(py, raw, 0);
         }
         let mut off = 0usize;
         if let Ok(val) = decode_nested_at(py, raw, &mut off, 0) {
@@ -1417,9 +1492,8 @@ pub mod py_bindings {
             }
         }
         // Fallback: legacy raw JSON with leading ASCII whitespace (\t == 0x09, \n == 0x0A).
-        let parsed: serde_json::Value = serde_json::from_slice(raw)
-            .map_err(|e| PyValueError::new_err(format!("JSON decode failed: {e}")))?;
-        serde_json_to_py(py, &parsed, 0)
+        decode_json_slice_py(py, raw, 0)
+            .map_err(|e| PyValueError::new_err(format!("nested_loads: invalid payload: {e}")))
     }
 
     thread_local! {

@@ -53,6 +53,37 @@ __all__ = [
 ]
 
 
+def _is_ldv2_stream_source(source: Any) -> bool:
+    """Return True when ``source`` exposes the native LDV2 chunk-addressed streaming interface."""
+    return (
+        callable(getattr(source, "get_chunk_intervals", None))
+        and callable(getattr(source, "read_chunk_row", None))
+        and callable(getattr(source, "clone_for_worker", None))
+    )
+
+
+def _maybe_stream_ldv2_handle(
+    source: Any,
+    *,
+    shuffle: bool,
+    seed: int,
+    item_loader: Any | None,
+    dataset_kwargs: Mapping[str, Any] | None,
+) -> Any:
+    """Convert LDV2 ``Branch`` / ``Snapshot`` / ``Tag`` handles into an ``Ldv2StreamingDataset``."""
+    try:
+        from litdata.ldv2.branch import Branch
+        from litdata.ldv2.snapshot import Snapshot, Tag
+    except Exception:
+        return source
+    if isinstance(source, (Branch, Snapshot, Tag)):
+        kwargs = dict(dataset_kwargs or {})
+        if item_loader is not None:
+            kwargs.setdefault("item_loader", item_loader)
+        return source.stream(shuffle=shuffle, seed=seed, **kwargs)
+    return source
+
+
 def _resolve_source_plan(
     source: Any,
     *,
@@ -65,12 +96,20 @@ def _resolve_source_plan(
     item_loader: Any | None = None,
     dataset_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[LogicalLanePlan, Callable[[int, int, list[int] | None, bool], Any], Any]:
-    """Turn a path, ``StreamingDataset``, sequence, or iterable into a ``LogicalLanePlan`` + reader."""
+    """Turn a path, ``StreamingDataset``, ``Ldv2StreamingDataset``, sequence, or iterable into a plan + reader."""
     if isinstance(source, (str, os.PathLike)):
         kwargs = dict(dataset_kwargs or {})
         if item_loader is not None:
             kwargs["item_loader"] = item_loader
         source = StreamingDataset(input_dir=os.fspath(source), shuffle=shuffle, seed=seed, **kwargs)
+    else:
+        source = _maybe_stream_ldv2_handle(
+            source,
+            shuffle=shuffle,
+            seed=seed,
+            item_loader=item_loader,
+            dataset_kwargs=dataset_kwargs,
+        )
 
     if isinstance(source, StreamingDataset):
         intervals = source.chunk_intervals()
@@ -99,6 +138,28 @@ def _resolve_source_plan(
             ]
 
         return plan, _read_streaming, source
+
+    if _is_ldv2_stream_source(source):
+        intervals = source.get_chunk_intervals()
+        plan = LogicalLanePlan(
+            intervals,
+            num_lanes=num_lanes,
+            seed=seed,
+            epoch=epoch,
+            shuffle=shuffle,
+            chunk_assignment=chunk_assignment,
+        )
+
+        def _read_ldv2(
+            chunk_index: int,
+            item_index: int,
+            _chunk_indexes: list[int] | None = None,
+            _is_last_index: bool = False,
+            _ds: Any = source,
+        ) -> Any:
+            return _ds.read_chunk_row(chunk_index, item_index, is_global=True)
+
+        return plan, _read_ldv2, source
 
     if not (hasattr(source, "__len__") and hasattr(source, "__getitem__")):
         source = list(source)
@@ -235,6 +296,8 @@ class DatasetLaneSource:
     def close(self) -> None:
         if isinstance(self.dataset, StreamingDataset) and hasattr(self.dataset, "_close_reader"):
             self.dataset._close_reader()
+        elif callable(getattr(self.dataset, "close_readers", None)):
+            self.dataset.close_readers()
 
     def acquire_lane_shared_locks(self, lane_id: int, all_node_lanes: Sequence[int]) -> None:
         """Eagerly acquire shared locks for chunks shared across lanes on this node."""
@@ -315,6 +378,21 @@ class DatasetLaneSource:
                 ]
 
             clone._reader = _read_clone
+        elif _is_ldv2_stream_source(self.dataset):
+            # Thread-private LDV2 clone shares immutable chunk metadata & store with independent LRU caches.
+            w_ds = self.dataset.clone_for_worker()
+            clone.dataset = w_ds
+
+            def _read_ldv2_clone(
+                chunk_index: int,
+                item_index: int,
+                _chunk_indexes: list[int] | None = None,
+                _is_last_index: bool = False,
+                _ds: Any = w_ds,
+            ) -> Any:
+                return _ds.read_chunk_row(chunk_index, item_index, is_global=True)
+
+            clone._reader = _read_ldv2_clone
         else:
             clone.dataset = self.dataset
             clone._reader = self._reader

@@ -112,6 +112,20 @@ def _compute_three_way_merge(
 
     next_layer_id = max((int(layer["layer_id"]) for layer in merged.get("sidecar_layers", [])), default=0) + 1
     src_layer_id_remap: dict[int, int] = {0: 0}
+    removed_dst_layers: set[str] = set()
+    # Handle sidecar layers present in LCA & dst that were removed/rolled back on src:
+    for lname, dl in list(dst_layers.items()):
+        if lname in lca_layers and lname not in src_layers:
+            if not _hashes_match_lca(dst_layers_orig[lname], lca_layers[lname]["sidecar_page_hashes"]):
+                raise MergeConflictError(f"Sidecar layer {lname!r} modified on target but removed on source")
+            removed_dst_layers.add(lname)
+    if removed_dst_layers:
+        merged["sidecar_layers"] = [
+            layer for layer in merged.get("sidecar_layers", []) if layer["layer_name"] not in removed_dst_layers
+        ]
+        for lname in removed_dst_layers:
+            dst_layers.pop(lname, None)
+
     for lname, sl in src_layers.items():
         if lname in dst_layers:
             orig_dst_h = dst_layers_orig[lname]
@@ -136,6 +150,11 @@ def _compute_three_way_merge(
                     raise MergeConflictError(f"Both branches modified sidecar layer {lname!r}")
             src_layer_id_remap[int(sl["layer_id"])] = int(dst_layers[lname]["layer_id"])
         else:
+            if lname in lca_layers:
+                # Layer existed in LCA and was removed on dst: conflict if src modified it, else keep removed.
+                if not _hashes_match_lca(sl["sidecar_page_hashes"], lca_layers[lname]["sidecar_page_hashes"]):
+                    raise MergeConflictError(f"Sidecar layer {lname!r} removed on target but modified on source")
+                continue
             new_l = json.loads(json.dumps(sl))
             new_l["layer_id"] = next_layer_id
             new_l["sidecar_page_hashes"] = _align_src_page_hashes(sl["sidecar_page_hashes"])
@@ -539,18 +558,47 @@ def _compute_three_way_merge(
                         dc["flags"] = int(dc["flags"]) | COL_SCHEMA_FLAG_HAS_DEFAULT
                         if "default_value_bytes" in sc:
                             dc["default_value_bytes"] = list(sc["default_value_bytes"])
+                    else:
+                        dc["flags"] = int(dc["flags"]) & ~COL_SCHEMA_FLAG_HAS_DEFAULT
+                        dc["default_value_bytes"] = []
                 elif src_type_changed and dst_type_changed and (src_type != dst_type or src_unres != dst_unres):
                     raise MergeConflictError(f"Conflicting dtype casts on column {dc['name']!r}")
                 else:
                     # If both sides agreed (or only dst resolved), clear any unresolved flag cleared on either side
                     dc["flags"] = (int(dc["flags"]) & ~unresolved_mask) | (dst_unres & src_unres)
 
-                # Propagate sidecar layer resolution updates (skip tombstoned columns & remap fallback_layer_id!)
-                if (int(dc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
+                # Propagate sidecar layer resolution updates (remap fallback_layer_id; handle tombstone transitions!)
+                if (int(dc["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) != 0:
+                    dc_lcid = int(dc["logical_column_id"])
+                    if dc_lcid in dst_res_by_id:
+                        merged["resolution"] = [
+                            r for r in merged.get("resolution", []) if int(r["logical_column_id"]) != dc_lcid
+                        ]
+                        dst_res_by_id.pop(dc_lcid, None)
+                else:
                     lres = lca_res_by_id.get(int(lc["logical_column_id"]))
                     dres = dst_res_by_id.get(int(dc["logical_column_id"]))
                     sres = src_res_by_id.get(int(sc["logical_column_id"]))
-                    if lres is not None and dres is not None and sres is not None:
+                    if dres is None and sres is not None:
+                        # Source un-tombstoned a column that had no resolution entry on dst (e.g. rollback).
+                        src_lid = int(sres["layer_id"])
+                        if src_lid not in src_layer_id_remap:
+                            raise MergeConflictError(
+                                f"Column {dc['name']!r} on source branch references missing layer_id={src_lid}"
+                            )
+                        src_fb_lid = int(sres.get("fallback_layer_id", 0))
+                        if src_fb_lid > 0 and src_fb_lid not in src_layer_id_remap:
+                            raise MergeConflictError(
+                                f"Column {dc['name']!r} on source branch references missing "
+                                f"fallback_layer_id={src_fb_lid}"
+                            )
+                        new_res = json.loads(json.dumps(sres))
+                        new_res["logical_column_id"] = int(dc["logical_column_id"])
+                        new_res["layer_id"] = src_layer_id_remap[src_lid]
+                        new_res["fallback_layer_id"] = src_layer_id_remap[src_fb_lid] if src_fb_lid > 0 else 0
+                        merged["resolution"].append(new_res)
+                        dst_res_by_id[int(dc["logical_column_id"])] = new_res
+                    elif lres is not None and dres is not None and sres is not None:
                         src_lid = int(sres["layer_id"])
                         if src_lid not in src_layer_id_remap:
                             raise MergeConflictError(
@@ -602,14 +650,81 @@ def _compute_three_way_merge(
                                     f"Conflicting resolution updates on column {dc['name']!r}: "
                                     f"{dst_res_sig!r} vs {src_res_sig!r}"
                                 )
+            else:
+                # Both dst and src contain column_uuid `cu`, but `lca` does not (explicit `base=` or
+                # criss-cross merge): verify schema & resolution agree rather than silently dropping src edits.
+                src_sig = (
+                    sc["name"],
+                    int(sc["logical_type_id"]),
+                    int(sc.get("elem_dtype_id", 0)),
+                    int(sc.get("list_depth", 0)),
+                    tuple(sc.get("shape", [])),
+                    int(sc["flags"]),
+                )
+                dst_sig = (
+                    dc["name"],
+                    int(dc["logical_type_id"]),
+                    int(dc.get("elem_dtype_id", 0)),
+                    int(dc.get("list_depth", 0)),
+                    tuple(dc.get("shape", [])),
+                    int(dc["flags"]),
+                )
+                dres = dst_res_by_id.get(int(dc["logical_column_id"]))
+                sres = src_res_by_id.get(int(sc["logical_column_id"]))
+                d_rsig = (
+                    (
+                        dst_layer_id_to_name.get(int(dres["layer_id"]), ""),
+                        int(dres["file_local_column_id"]),
+                        int(dres.get("flags", 0)),
+                        dst_layer_id_to_name.get(int(dres.get("fallback_layer_id", 0)), ""),
+                        int(dres.get("fallback_file_local_column_id", 0)),
+                    )
+                    if dres is not None
+                    else None
+                )
+                s_rsig = (
+                    (
+                        src_layer_id_to_name.get(int(sres["layer_id"]), ""),
+                        int(sres["file_local_column_id"]),
+                        int(sres.get("flags", 0)),
+                        src_layer_id_to_name.get(int(sres.get("fallback_layer_id", 0)), ""),
+                        int(sres.get("fallback_file_local_column_id", 0)),
+                    )
+                    if sres is not None
+                    else None
+                )
+                if src_sig != dst_sig or d_rsig != s_rsig:
+                    raise MergeConflictError(
+                        f"Both branches define column {dc['name']!r} (uuid={cu}) absent from LCA with conflicting "
+                        f"schema or resolution"
+                    )
 
-    # Verify post-merge active column name uniqueness (catches rename vs add collisions!)
+    # Verify post-merge active column name uniqueness & non-empty base-layer invariants
     seen_active_names: set[str] = set()
+    active_lcids: set[int] = set()
     for c in merged["schema"]["columns"]:
         if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
             if c["name"] in seen_active_names:
                 raise MergeConflictError(f"Post-merge duplicate active column name: {c['name']!r}")
             seen_active_names.add(c["name"])
+            active_lcids.add(int(c["logical_column_id"]))
+    if merged["schema"]["columns"] and not seen_active_names:
+        raise MergeConflictError("Cannot merge: concurrent drop_columns removed all active columns")
+    post_res_by_lcid = {int(r["logical_column_id"]): r for r in merged.get("resolution", [])}
+    for lcid in active_lcids:
+        if lcid not in post_res_by_lcid:
+            raise MergeConflictError(f"Post-merge active column logical_column_id={lcid} has no resolution entry")
+    if active_lcids and int(merged.get("base_pages", {}).get("total_chunks", 0)) > 0:
+        has_base_col = any(
+            int(post_res_by_lcid[lcid]["layer_id"]) == 0
+            or (
+                int(post_res_by_lcid[lcid].get("fallback_layer_id", 0)) == 0
+                and int(post_res_by_lcid[lcid].get("fallback_file_local_column_id", 0)) > 0
+            )
+            for lcid in active_lcids
+        )
+        if not has_base_col:
+            raise MergeConflictError("Cannot merge: concurrent drop_columns removed the last base-layer column")
 
     # If any sidecar layer has missing (`_ZERO_HASH`) pages after padding/alignment and a column
     # backed by that layer has no fallback layer covering missing pages, mark the column nullable

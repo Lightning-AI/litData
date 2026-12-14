@@ -14,11 +14,11 @@ use crate::ldv2::crud::{CmpOp, ColSchemaSpec, CrudPred, ScalarValue};
 use crate::ldv2::format::{
     is_integer_or_timestamp, is_sub_byte_dtype, primitive_byte_width, tensor_row_byte_width,
     Ldv2Error, Ldv2Result, CODEC_BITPACK, CODEC_NONE, TYPE_ARROW_PASSTHROUGH, TYPE_BF16,
-    TYPE_BINARY, TYPE_BLOB_REF, TYPE_BOOL, TYPE_F16, TYPE_F32, TYPE_F64, TYPE_FIXED_TENSOR,
-    TYPE_FP8_E4M3FN, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2, TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0, TYPE_I16,
-    TYPE_I32, TYPE_I64, TYPE_I8, TYPE_LIST, TYPE_TEMPORAL_ARRAY, TYPE_TIMESTAMP_NS,
-    TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U8, TYPE_UTF8, TYPE_VAR_TENSOR,
-    TYPE_VIDEO_SEGMENT,
+    TYPE_BINARY, TYPE_BLOB_REF, TYPE_BOOL, TYPE_COMPLEX128, TYPE_COMPLEX64, TYPE_F16, TYPE_F32,
+    TYPE_F64, TYPE_FIXED_TENSOR, TYPE_FP8_E4M3FN, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2,
+    TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I8, TYPE_LIST,
+    TYPE_TEMPORAL_ARRAY, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32, TYPE_U64,
+    TYPE_U8, TYPE_UTF8, TYPE_VAR_TENSOR, TYPE_VIDEO_SEGMENT,
 };
 use crate::ldv2::reader::{slice_decoded_column, ChunkReaderV2, DecodedColumn, DecodedValues};
 use crate::ldv2::writer::{ColumnInput, ColumnPayload};
@@ -393,7 +393,7 @@ fn fixed_tensor_rows_eq(elem_dtype_id: u16, a: &[u8], b: &[u8]) -> bool {
                 let fy = bf16_to_f32(u16::from_le_bytes(*y));
                 fx == fy
             }),
-        TYPE_F32 => a
+        TYPE_F32 | TYPE_COMPLEX64 => a
             .as_chunks::<4>()
             .0
             .iter()
@@ -403,7 +403,7 @@ fn fixed_tensor_rows_eq(elem_dtype_id: u16, a: &[u8], b: &[u8]) -> bool {
                 let fy = f32::from_le_bytes(*y);
                 fx == fy
             }),
-        TYPE_F64 => a
+        TYPE_F64 | TYPE_COMPLEX128 => a
             .as_chunks::<8>()
             .0
             .iter()
@@ -506,7 +506,7 @@ fn eval_cmp_cols(left: &DecodedColumn, op: CmpOp, right: &DecodedColumn) -> Ldv2
             }
             return Ok(out);
         }
-        // Zero-allocation FIXED_TENSOR vs FIXED_TENSOR comparison (IEEE-754 aware for float dtypes!)
+        // Zero-allocation FIXED_TENSOR vs FIXED_TENSOR / scalar comparison (IEEE-754 aware for float dtypes!)
         (
             DecodedValues::Fixed {
                 row_byte_width: lrw,
@@ -521,28 +521,75 @@ fn eval_cmp_cols(left: &DecodedColumn, op: CmpOp, right: &DecodedColumn) -> Ldv2
         ) if left.logical_type_id == TYPE_FIXED_TENSOR
             || right.logical_type_id == TYPE_FIXED_TENSOR =>
         {
-            if left.logical_type_id != right.logical_type_id
-                || left.elem_dtype_id != right.elem_dtype_id
-            {
-                return Err(Ldv2Error::UnsupportedFeature(format!(
-                    "CmpCols unsupported for mismatched fixed types {} vs {}",
-                    left.logical_type_id, right.logical_type_id
-                )));
-            }
             if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 return Err(Ldv2Error::UnsupportedFeature(
                     "ordering CmpCols unsupported for RawFixed/tensor columns".into(),
                 ));
             }
-            let same_shape = lshape == rshape && lrw == rrw;
+            if left.logical_type_id != right.logical_type_id {
+                // Tensor vs non-tensor scalar are never equal on non-null rows.
+                let res = matches!(op, CmpOp::Ne);
+                for i in 0..n {
+                    if lv.is_some_and(|v| v[i] == 0) || rv.is_some_and(|v| v[i] == 0) {
+                        continue;
+                    }
+                    out[i] = res;
+                }
+                return Ok(out);
+            }
+            let same_shape = lshape == rshape;
+            if left.elem_dtype_id == right.elem_dtype_id {
+                let same_layout = same_shape && lrw == rrw;
+                for i in 0..n {
+                    if lv.is_some_and(|v| v[i] == 0) || rv.is_some_and(|v| v[i] == 0) {
+                        continue;
+                    }
+                    let eq = if same_layout {
+                        let a = &ld[i * *lrw..(i + 1) * *lrw];
+                        let b = &rd[i * *rrw..(i + 1) * *rrw];
+                        fixed_tensor_rows_eq(left.elem_dtype_id, a, b)
+                    } else {
+                        false
+                    };
+                    out[i] = if matches!(op, CmpOp::Eq) { eq } else { !eq };
+                }
+                return Ok(out);
+            }
+            // Cross-dtype FIXED_TENSOR comparison (e.g. f32 tensor vs f64 tensor, i32 vs i64):
+            let lew = primitive_byte_width(left.elem_dtype_id);
+            let rew = primitive_byte_width(right.elem_dtype_id);
+            let num_elems: usize = lshape.iter().map(|&d| d as usize).product();
             for i in 0..n {
                 if lv.is_some_and(|v| v[i] == 0) || rv.is_some_and(|v| v[i] == 0) {
                     continue;
                 }
                 let eq = if same_shape {
-                    let a = &ld[i * *lrw..(i + 1) * *lrw];
-                    let b = &rd[i * *rrw..(i + 1) * *rrw];
-                    fixed_tensor_rows_eq(left.elem_dtype_id, a, b)
+                    if let (Some(lw), Some(rw)) = (lew, rew) {
+                        let a = &ld[i * *lrw..(i + 1) * *lrw];
+                        let b = &rd[i * *rrw..(i + 1) * *rrw];
+                        if a.len() == num_elems * lw && b.len() == num_elems * rw {
+                            (0..num_elems).all(|e| {
+                                match (
+                                    read_num_cell(left.elem_dtype_id, a, lw, e),
+                                    read_num_cell(right.elem_dtype_id, b, rw, e),
+                                ) {
+                                    (Some(NumCell::Int(x)), Some(NumCell::Int(y))) => x == y,
+                                    (Some(NumCell::Float(x)), Some(NumCell::Float(y))) => x == y,
+                                    (Some(NumCell::Int(x)), Some(NumCell::Float(y))) => {
+                                        cmp_i128_f64(x, y, CmpOp::Eq)
+                                    }
+                                    (Some(NumCell::Float(x)), Some(NumCell::Int(y))) => {
+                                        cmp_i128_f64(y, x, CmpOp::Eq)
+                                    }
+                                    _ => false,
+                                }
+                            })
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -1922,12 +1969,16 @@ pub fn widen_decoded_column(
             } else {
                 data
             };
-            let elem_w = primitive_byte_width(target_elem).ok_or_else(|| {
+            if is_sub_byte_dtype(target_elem) && !per_row_elems.is_multiple_of(2) {
+                return Err(Ldv2Error::UnsupportedFeature(format!(
+                    "VAR_TENSOR promotion requires even element count per row for 4-bit elem_dtype={target_elem} (got {per_row_elems})"
+                )));
+            }
+            let row_bytes = tensor_row_byte_width(target_elem, per_row_elems).ok_or_else(|| {
                 Ldv2Error::UnsupportedFeature(format!(
                     "VAR_TENSOR promotion unsupported for elem_dtype={target_elem}"
                 ))
             })?;
-            let row_bytes = per_row_elems * elem_w;
             let mut row_offsets = Vec::with_capacity(n + 1);
             let mut row_shapes = Vec::with_capacity(n * shape.len());
             let mut out_data = Vec::with_capacity(widened.len());
@@ -1991,6 +2042,50 @@ pub fn widen_decoded_column(
                     row_offsets,
                     row_shapes,
                     data: widened,
+                },
+            })
+        }
+        // All-empty TYPE_LIST placeholder -> JSON UTF-8 (when another chunk serialized nested/nullable list as JSON)
+        (TYPE_LIST, TYPE_UTF8) => {
+            let DecodedValues::ListVarLen {
+                offset_levels,
+                data,
+                ..
+            } = col.values
+            else {
+                return Err(Ldv2Error::InvalidFormat(
+                    "expected ListVarLen values for TYPE_LIST".into(),
+                ));
+            };
+            let all_empty = data.is_empty()
+                && offset_levels
+                    .iter()
+                    .all(|lvl| lvl.last().copied() == Some(0));
+            if !all_empty {
+                return Err(Ldv2Error::UnsupportedFeature(
+                    "cannot widen non-empty TYPE_LIST to TYPE_UTF8".into(),
+                ));
+            }
+            let mut offsets = Vec::with_capacity(n + 1);
+            let mut out_data = Vec::with_capacity(n * 2);
+            offsets.push(0u64);
+            for i in 0..n {
+                if col.validity.as_ref().is_none_or(|v| v[i] != 0) {
+                    out_data.extend_from_slice(b"[]");
+                }
+                offsets.push(out_data.len() as u64);
+            }
+            Ok(DecodedColumn {
+                column_id: col.column_id,
+                name: col.name,
+                logical_type_id: TYPE_UTF8,
+                elem_dtype_id: 0,
+                num_rows: n,
+                validity: col.validity,
+                values: DecodedValues::VarLen {
+                    is_utf8: true,
+                    offsets,
+                    data: out_data,
                 },
             })
         }

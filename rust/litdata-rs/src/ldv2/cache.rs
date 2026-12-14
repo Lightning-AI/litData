@@ -8,7 +8,7 @@
 //!   - Strictly ascending `stripe_idx` acquisition order (`0..4096`), eliminating AB-BA deadlocks.
 //!   - Fresh `fd` per lock guard on Linux using **`F_OFD_SETLK`** (auto-released by kernel on
 //!     `SIGKILL` / OOM kill; works cleanly across both threads and multi-GPU processes).
-//!   - Portable striped `Mutex` + advisory `flock` fallback on non-Linux hosts (macOS local dev).
+//!   - Portable sharded per-handle `File::lock()` (`flock`/`LockFileEx`) fallback on non-Linux hosts.
 //! - Crash-safe open-fd eviction (never disturbs active readers; skips `.tmp.<pid>.*` < 1 hour
 //!   or owned by a live PID).
 //! - Full telemetry counters (`CacheStats`).
@@ -22,8 +22,6 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(not(target_os = "linux"))]
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
@@ -150,23 +148,15 @@ impl CacheStats {
 #[cfg(not(target_os = "linux"))]
 const NON_LINUX_LOCK_SHARDS: usize = 16;
 
-/// Striped process-local fallback locks used alongside sharded `File::lock` on non-Linux hosts.
-#[cfg(not(target_os = "linux"))]
-fn local_stripe_mutexes() -> &'static [Mutex<()>] {
-    static STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
-    STRIPES.get_or_init(|| (0..NON_LINUX_LOCK_SHARDS).map(|_| Mutex::new(())).collect())
-}
-
 /// Guard holding one or more `flight.lock` stripes in strictly ascending `stripe_idx` order.
 pub struct StripeLockGuard {
     #[cfg(target_os = "linux")]
     _fd: File,
-    // Declare `_files` before `_guards`: Rust drops struct fields in declaration order, so
-    // cross-process `flock` handles release BEFORE the in-process `MutexGuard`s (strict LIFO).
+    // On macOS/BSD (`flock`) and Windows (`LockFileEx`), each freshly opened `File` has its own
+    // open-file-description/handle lock, providing full cross-thread + cross-process exclusion
+    // without a process-global Mutex (eliminating post-`os.fork()` deadlocks across network I/O).
     #[cfg(not(target_os = "linux"))]
     _files: Vec<File>,
-    #[cfg(not(target_os = "linux"))]
-    _guards: Vec<std::sync::MutexGuard<'static, ()>>,
 }
 
 fn stripe_index(key_hash: &[u8; 16]) -> u16 {
@@ -236,12 +226,8 @@ fn acquire_stripes(lock_dir: &Path, stripes: Vec<u16>) -> Ldv2Result<StripeLockG
     shards.sort_unstable();
     shards.dedup();
 
-    let table = local_stripe_mutexes();
-    let mut guards = Vec::with_capacity(shards.len());
     let mut files = Vec::with_capacity(shards.len());
     for shard in shards {
-        let g = table[shard].lock().unwrap_or_else(|e| e.into_inner());
-        guards.push(g);
         let shard_path = lock_dir.join(format!("flight-{shard:02}.lock"));
         let file = OpenOptions::new()
             .create(true)
@@ -253,10 +239,7 @@ fn acquire_stripes(lock_dir: &Path, stripes: Vec<u16>) -> Ldv2Result<StripeLockG
             .map_err(|e| Ldv2Error::Io(format!("sharded cache lock failed: {e}")))?;
         files.push(file);
     }
-    Ok(StripeLockGuard {
-        _files: files,
-        _guards: guards,
-    })
+    Ok(StripeLockGuard { _files: files })
 }
 
 /// Crash-safe shared node-local cache instance for one dataset namespace.
@@ -380,7 +363,14 @@ impl NodeCache {
             }
         }
         let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf)?;
+        if f.read_exact(&mut buf).is_err() {
+            drop(f);
+            let _ = fs::remove_file(path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
         let mtime = meta.modified().ok();
         drop(f);
         let footer = &buf[payload_len..];

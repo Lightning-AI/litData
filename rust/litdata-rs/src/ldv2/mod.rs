@@ -26,6 +26,28 @@ pub mod py_bindings;
 #[cfg(test)]
 mod tests;
 
+/// RAII guard for PID-tagged atomic spin-init locks: guarantees the owner PID is cleared
+/// on normal return, error return, AND unwind/panic so no init failure can spin-livelock.
+pub(crate) struct PidInitGuard<'a> {
+    owner: &'a AtomicU32,
+    pid: u32,
+}
+
+impl<'a> PidInitGuard<'a> {
+    #[inline]
+    pub(crate) fn new(owner: &'a AtomicU32, pid: u32) -> Self {
+        Self { owner, pid }
+    }
+}
+
+impl Drop for PidInitGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .owner
+            .compare_exchange(self.pid, 0, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
 /// Returns a dedicated, fork-safe Rayon `ThreadPool` for LDV2 encode/decode/hashing work.
 ///
 /// Using a dedicated PID-checked pool rather than Rayon's global thread pool eliminates the
@@ -63,10 +85,10 @@ pub(crate) fn ldv2_rayon_pool() -> &'static rayon::ThreadPool {
             std::thread::yield_now();
             continue;
         }
+        let _init_guard = PidInitGuard::new(&POOL_INIT_OWNER, pid);
 
         if POOL_PID.load(Ordering::Acquire) == pid {
             let ptr = POOL_PTR.load(Ordering::Acquire);
-            let _ = POOL_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
             if !ptr.is_null() {
                 // SAFETY: see above.
                 return unsafe { &*ptr };
@@ -91,14 +113,11 @@ pub(crate) fn ldv2_rayon_pool() -> &'static rayon::ThreadPool {
                     .build()
             })
             .unwrap_or_else(|e| {
-                let _ =
-                    POOL_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
                 panic!("failed to initialize 1-thread LDV2 Rayon fallback pool: {e}")
             });
         let leaked: *mut rayon::ThreadPool = Box::into_raw(Box::new(built));
         POOL_PTR.store(leaked, Ordering::Release);
         POOL_PID.store(pid, Ordering::Release);
-        let _ = POOL_INIT_OWNER.compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
         // SAFETY: `leaked` was allocated via `Box::into_raw` and is intentionally never freed.
         return unsafe { &*leaked };
     }

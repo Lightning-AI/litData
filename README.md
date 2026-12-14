@@ -227,8 +227,8 @@ replay = ReplayBuffer(capacity=10_000, prioritized=True)
 
 rl_pipe = (
     ld.Pipeline.from_mixture({"easy": easy_ds, "hard": hard_ds}, controller=controller, num_lanes=64)
-    .group_repeat(group_size=8, id_field="prompt_id")  # deterministic GRPO / RLOO expansion
-    .mix_replay(replay, replay_ratio=0.2)              # interleave live actor rollouts
+    .mix_replay(replay, replay_ratio=0.2)              # interleave live actor prompts before group expansion
+    .group_repeat(group_size=8, id_field="prompt_id")  # deterministic GRPO / RLOO expansion for fresh & replay prompts
     .batch(batch_size=16)
     .with_runtime(runner="thread", num_workers=4)
 )

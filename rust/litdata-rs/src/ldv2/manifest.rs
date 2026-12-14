@@ -1991,12 +1991,32 @@ pub fn encode_ldsv_page_with_codec(
     let mut data_buf = Vec::new();
     let mut total_rows = 0u64;
     let mut total_weight = 0.0f64;
+    let mut decoded_weight_bytes = 0usize;
 
     for ch in active {
         let surv = u32::try_from(ch.bitmap.len()).map_err(|_| {
             Ldv2Error::InvalidArgument("LDSV chunk surviving rows exceed u32".into())
         })?;
         total_rows += surv as u64;
+        if has_weights {
+            // Mirror `decode_ldsv_page`'s anti-DoS expanded-weight cap so an unreadable page can never be committed.
+            let entry_bytes = (surv as usize).checked_mul(4).ok_or_else(|| {
+                Ldv2Error::InvalidArgument("LDSV decoded weights size overflow".into())
+            })?;
+            decoded_weight_bytes =
+                decoded_weight_bytes
+                    .checked_add(entry_bytes)
+                    .ok_or_else(|| {
+                        Ldv2Error::InvalidArgument(
+                            "LDSV cumulative decoded weights size overflow".into(),
+                        )
+                    })?;
+            if decoded_weight_bytes > MAX_LDSV_PAGE_BYTES {
+                return Err(Ldv2Error::InvalidArgument(format!(
+                    "LDSV cumulative decoded weights ({decoded_weight_bytes} B) exceed MAX_LDSV_PAGE_BYTES ({MAX_LDSV_PAGE_BYTES} B)"
+                )));
+            }
+        }
 
         let bitmap_off = data_start
             .checked_add(data_buf.len())

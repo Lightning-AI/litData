@@ -99,6 +99,69 @@ class ReplayBuffer:
             self._items.extend(validated)
             self._total_pushed += len(validated)
 
+    def sync_distributed(
+        self,
+        items: Iterable[Any] = (),
+        *,
+        priorities: Sequence[float] | None = None,
+        group: Any = None,
+    ) -> int:
+        """All-gather ``items`` across ``torch.distributed`` ranks and append identically on every rank.
+
+        Falls back to a local :meth:`extend` when ``torch.distributed`` is unavailable,
+        uninitialized, or single-rank. Returns the total number of items appended on this rank.
+        """
+        item_list = list(items)
+        if priorities is not None and len(priorities) != len(item_list):
+            raise ValueError(f"priorities length ({len(priorities)}) must match items ({len(item_list)})")
+        validated: list[tuple[Any, float]] = []
+        if priorities is None:
+            validated = [(it, 1.0) for it in item_list]
+        else:
+            for it, p in zip(item_list, priorities):
+                pf = float(p)
+                if not math.isfinite(pf) or pf <= 0.0:
+                    raise ValueError(f"priority must be finite and positive, got {p!r}")
+                validated.append((it, pf))
+
+        try:
+            import torch.distributed as dist
+
+            dist_ready = dist.is_available() and dist.is_initialized()
+        except Exception:
+            dist = None  # type: ignore[assignment]
+            dist_ready = False
+
+        if not dist_ready or dist is None:
+            if validated:
+                with self._lock:
+                    self._items.extend(validated)
+                    self._total_pushed += len(validated)
+            return len(validated)
+
+        world_size = int(dist.get_world_size(group=group))
+        if world_size <= 1:
+            if validated:
+                with self._lock:
+                    self._items.extend(validated)
+                    self._total_pushed += len(validated)
+            return len(validated)
+
+        gathered: list[list[tuple[Any, float]]] = [[] for _ in range(world_size)]
+        dist.all_gather_object(gathered, validated, group=group)
+        merged: list[tuple[Any, float]] = []
+        for rank_pairs in gathered:
+            for it, p in rank_pairs:
+                pf = float(p)
+                if not math.isfinite(pf) or pf <= 0.0:
+                    raise ValueError(f"priority must be finite and positive, got {p!r}")
+                merged.append((it, pf))
+        if merged:
+            with self._lock:
+                self._items.extend(merged)
+                self._total_pushed += len(merged)
+        return len(merged)
+
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
@@ -246,6 +309,7 @@ class MixReplayOp(Operator):
         consume: bool = False,
         tag_field: str | None = None,
         max_consecutive_replay: int = 16,
+        group_idx_field: str | None = "group_idx",
     ) -> None:
         if not (0.0 <= replay_ratio < 1.0):
             raise ValueError(f"replay_ratio must be in [0.0, 1.0), got {replay_ratio}")
@@ -255,6 +319,7 @@ class MixReplayOp(Operator):
         self.consume = bool(consume)
         self.tag_field = tag_field
         self.max_consecutive_replay = max(1, int(max_consecutive_replay))
+        self.group_idx_field = group_idx_field
 
         self.is_stateless = False
         self.parallelism = 1
@@ -281,12 +346,20 @@ class MixReplayOp(Operator):
             return out
         return payload
 
+    def _is_group_boundary(self, payload: Any) -> bool:
+        if self.group_idx_field is None or not isinstance(payload, Mapping) or self.group_idx_field not in payload:
+            return True
+        try:
+            return int(payload[self.group_idx_field]) == 0
+        except (TypeError, ValueError):
+            return True
+
     def process(self, record: PipelineRecord) -> Iterable[PipelineRecord]:
         lid = record.lane_id
         rng = self._ensure_lane(lid)
         emitted: list[PipelineRecord] = []
 
-        if self.replay_ratio > 0.0 and len(self.replay_buffer) > 0:
+        if self.replay_ratio > 0.0 and len(self.replay_buffer) > 0 and self._is_group_boundary(record.payload):
             injected = 0
             while injected < self.max_consecutive_replay and rng.random() < self.replay_ratio:
                 ok, replay_item = self.replay_buffer.sample(rng, consume=self.consume)
@@ -336,6 +409,7 @@ class MixReplayOp(Operator):
             consume=self.consume,
             tag_field=self.tag_field,
             max_consecutive_replay=self.max_consecutive_replay,
+            group_idx_field=self.group_idx_field,
         )
 
     def describe(self) -> str:

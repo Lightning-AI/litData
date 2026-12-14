@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import threading
@@ -53,6 +52,7 @@ from litdata.ldv2.types import (
     ColumnExpr,
     Schema,
     default_value_to_zone_map,
+    eval_column_expr,
     infer_and_pack_columns,
     validate_ref_name,
 )
@@ -232,14 +232,26 @@ class Transaction:
         codecs: dict[str, tuple[int, int]] | None = None,
     ) -> Transaction:
         default_codec = parse_compression(compression)
-        eff_recs_iter, is_col, _ = normalize_ingest_source(records)
+        eff_recs_iter, is_col, ingest_state = normalize_ingest_source(records)
         if is_col:
             mat_recs: list[dict[str, Any]] = []
             for batch in eff_recs_iter:
                 if not batch:
                     continue
+                if not isinstance(batch, Mapping):
+                    raise TypeError(f"Columnar batch must be a mapping, got {type(batch).__name__}")
                 keys = list(batch.keys())
-                n_b = len(batch[keys[0]])
+                lengths: dict[str, int] = {}
+                for bk in keys:
+                    bv = batch[bk]
+                    if isinstance(bv, np.ndarray) and bv.ndim == 0:
+                        raise ValueError(f"Column {bk!r} in columnar batch cannot be a 0-D array")
+                    if isinstance(bv, (str, bytes, bytearray, memoryview)) or not hasattr(bv, "__len__"):
+                        raise TypeError(f"Column {bk!r} in columnar batch must be a sized sequence/array")
+                    lengths[bk] = len(bv)
+                if len(set(lengths.values())) > 1:
+                    raise ValueError(f"Columnar batch columns have mismatched lengths: {lengths}")
+                n_b = lengths[keys[0]]
                 for i in range(n_b):
                     mat_recs.append({k: batch[k][i] for k in keys})
         else:
@@ -257,6 +269,7 @@ class Transaction:
                     "chunk_size": chunk_size,
                     "chunk_bytes": parse_byte_size(chunk_bytes),
                     "codecs": eff_codecs,
+                    "ingest_state": ingest_state,
                 },
             )
         )
@@ -982,7 +995,7 @@ class Branch:
         with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
             dir_entries, appended_schemas, added_rows, new_ca_keys = self._repo._write_chunks_and_pages(
                 records=eff_records,
-                col_ids=col_ids,
+                col_ids=col_ids or None,
                 chunk_size=chunk_size,
                 chunk_bytes=chunk_bytes_int,
                 codecs=codecs,
@@ -991,7 +1004,7 @@ class Branch:
                 columnar_batches=eff_columnar,
                 nullable_cols=nullable_base_cols,
                 default_values=default_base_vals or None,
-                existing_col_schemas=base_schema_by_name,
+                existing_col_schemas=base_schema_by_name or None,
             )
             if not dir_entries:
                 return base_snap
@@ -1127,7 +1140,11 @@ class Branch:
             new_root["schema"]["group_layouts_json"] = _merge_group_layouts_json(
                 new_root["schema"].get("group_layouts_json", "{}"), dir_entries
             )
-            if is_empty_initial_schema and not new_root["schema"]["columns"]:
+            if is_empty_initial_schema:
+                if new_root["schema"]["columns"]:
+                    raise ConcurrentCommitConflictError(
+                        "Empty dataset schema was initialized concurrently; retry append"
+                    )
                 next_cid = int(new_root["meta"].get("next_column_id", 0))
                 for sd in appended_schemas:
                     lcid = int(sd["logical_column_id"])
@@ -1351,12 +1368,14 @@ class Branch:
                     sorted(ref_cols) if ref_cols else (base_snap.columns[:1] if base_snap.columns else [])
                 )
 
+                base_active_cols = base_snap._active_columns_by_name()
+
                 def _expr_enricher(sub_batch: dict[str, Any]) -> dict[str, Any]:
                     n_b = len(next(iter(sub_batch.values()))) if sub_batch else 0
                     out_d: dict[str, Any] = {}
                     for out_k, expr_or_val in expr_only_map.items():
                         if isinstance(expr_or_val, ColumnExpr):
-                            out_d[out_k] = expr_or_val.evaluate(sub_batch)
+                            out_d[out_k] = eval_column_expr(expr_or_val, sub_batch, base_active_cols)
                         else:
                             out_d[out_k] = [expr_or_val] * n_b
                     return out_d
@@ -1398,24 +1417,32 @@ class Branch:
                 tls_enricher.fn = inst
             return inst
 
-        store = self._repo._get_store()
-        is_local = store.is_local()
-        local_root = self._repo._local_root() if is_local else ""
         enc_key_id, dek = self._repo._resolve_write_encryption(key_id)
         target_chunks: set[int] | None = set(chunk_indices) if chunk_indices is not None else None
         workers = max(1, int(max_workers))
 
-        # Capture existing layer's active column schemas when doing subset replace=True
+        # Capture existing layer's active column schemas and full column signature when doing replace=True
         existing_layer_cols_by_name: dict[str, dict[str, Any]] = {}
         existing_layer_orig_hashes: list[list[int]] | None = None
+        existing_layer_col_sig: dict[int, tuple[Any, ...]] | None = None
         if existing_layer_meta is not None:
             existing_layer_orig_hashes = [list(h) for h in existing_layer_meta["sidecar_page_hashes"]]
             old_lid = int(existing_layer_meta["layer_id"])
             res_map = base_snap._resolution_by_logical_id()
+            existing_layer_col_sig = {}
             for c in base_snap._root["schema"]["columns"]:
-                if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
-                    r_ent = res_map.get(int(c["logical_column_id"]))
-                    if r_ent is not None and int(r_ent["layer_id"]) == old_lid:
+                r_ent = res_map.get(int(c["logical_column_id"]))
+                if r_ent is not None and int(r_ent["layer_id"]) == old_lid:
+                    existing_layer_col_sig[int(c["logical_column_id"])] = (
+                        str(c["name"]),
+                        list(c["column_uuid"]),
+                        int(c["logical_type_id"]),
+                        int(c.get("elem_dtype_id", 0)),
+                        int(c.get("flags", 0)),
+                        int(c.get("list_depth", 0)),
+                        list(c.get("shape", [])),
+                    )
+                    if (int(c["flags"]) & COL_SCHEMA_FLAG_TOMBSTONED) == 0:
                         existing_layer_cols_by_name[c["name"]] = c
 
         def _merge_batches(acc_parts: dict[str, list[Any]]) -> dict[str, Any]:
@@ -1441,8 +1468,8 @@ class Branch:
             sidecar_col_ids: dict[str, int] | None = None
             sidecar_col_uuids: dict[str, list[int]] = {}
             schema_lock = threading.Lock()
-            touched_sidecar_dirs: set[str] = set()
-            touched_dirs_lock = threading.Lock()
+            written_local_rels: list[str] = []
+            written_local_lock = threading.Lock()
             base_snap_hash_hex = rs.ldv2_blake3_256_hex(base_snap.id.encode("utf-8"))[:32]
 
             # Preload base pages (and existing sidecar pages if doing subset replace; pad zero-hash pages!)
@@ -1673,19 +1700,17 @@ class Branch:
                 if enc_key_id is not None:
                     w_opts["key_id"] = enc_key_id
 
-                if is_local:
-                    w_opts["sync_file"] = True
-                    sc_dir = os.path.join(local_root, "sidecars", sidecar_uuid[:2])
-                    os.makedirs(sc_dir, exist_ok=True)
-                    sc_abs = os.path.join(sc_dir, f"{sidecar_uuid}.col.ld2")
-                    dir_json = rs.ldv2_write_chunk_file(sc_abs, rust_cols, json.dumps(w_opts), dek)
-                    with touched_dirs_lock:
-                        touched_sidecar_dirs.add(sc_dir)
+                sc_rel = f"sidecars/{sidecar_uuid[:2]}/{sidecar_uuid}.col.ld2"
+                cur_st = self._repo._get_store()
+                if hasattr(cur_st, "write_and_put_chunk"):
+                    if cur_st.is_local() and hasattr(cur_st, "sync_paths"):
+                        w_opts["sync_file"] = False
+                        with written_local_lock:
+                            written_local_rels.append(sc_rel)
+                    dir_json = cur_st.write_and_put_chunk(sc_rel, rust_cols, json.dumps(w_opts), dek, False)
                 else:
                     chunk_bytes, dir_json = rs.ldv2_write_chunk(rust_cols, json.dumps(w_opts), dek)
-                    self._repo._get_store().put(
-                        f"sidecars/{sidecar_uuid[:2]}/{sidecar_uuid}.col.ld2", chunk_bytes, False
-                    )
+                    cur_st.put(sc_rel, chunk_bytes, False)
 
                 dir_obj = json.loads(dir_json)
                 slot_doc: dict[str, Any] = {
@@ -1721,15 +1746,11 @@ class Branch:
                         p_idx, slot_idx, slot_doc = _enrich_one(t)
                         results_by_page[p_idx][slot_idx] = slot_doc
 
-            # Batch-sync touched local sidecar directories once before publishing manifest pages.
-            if is_local and touched_sidecar_dirs:
-                for dpath in touched_sidecar_dirs:
-                    with contextlib.suppress(OSError):
-                        dfd = os.open(dpath, os.O_RDONLY)
-                        try:
-                            os.fsync(dfd)
-                        finally:
-                            os.close(dfd)
+            # Batch-sync written local sidecar files once before publishing manifest pages.
+            if written_local_rels:
+                sync_store = self._repo._get_store()
+                if hasattr(sync_store, "sync_paths"):
+                    sync_store.sync_paths(written_local_rels)
 
             cur_store = self._repo._get_store()
             layer_total_bytes = 0
@@ -1769,6 +1790,10 @@ class Branch:
                         raise ConcurrentCommitConflictError(
                             f"Sidecar layer {layer_name!r} was created concurrently during replace=True"
                         )
+                    if existing_layer_orig_hashes is not None and cur_same_layer is None:
+                        raise ConcurrentCommitConflictError(
+                            f"Sidecar layer {layer_name!r} was removed concurrently during replace=True"
+                        )
                     if cur_same_layer is not None and existing_layer_orig_hashes is not None:
                         n_orig = len(existing_layer_orig_hashes)
                         cur_hashes = cur_same_layer["sidecar_page_hashes"]
@@ -1777,6 +1802,26 @@ class Branch:
                         ):
                             raise ConcurrentCommitConflictError(
                                 f"Sidecar layer {layer_name!r} was modified concurrently during replace=True"
+                            )
+                        cur_lid = int(cur_same_layer["layer_id"])
+                        cur_res_by_lcid = {int(r["logical_column_id"]): r for r in new_root.get("resolution", [])}
+                        cur_layer_col_sig = {
+                            int(c["logical_column_id"]): (
+                                str(c["name"]),
+                                list(c["column_uuid"]),
+                                int(c["logical_type_id"]),
+                                int(c.get("elem_dtype_id", 0)),
+                                int(c.get("flags", 0)),
+                                int(c.get("list_depth", 0)),
+                                list(c.get("shape", [])),
+                            )
+                            for c in new_root["schema"]["columns"]
+                            if int(cur_res_by_lcid.get(int(c["logical_column_id"]), {}).get("layer_id", -1)) == cur_lid
+                        }
+                        if cur_layer_col_sig != existing_layer_col_sig:
+                            raise ConcurrentCommitConflictError(
+                                f"Columns in sidecar layer {layer_name!r} were modified concurrently "
+                                "during replace=True"
                             )
 
                 replaced_layer_ids = (
@@ -1807,7 +1852,8 @@ class Branch:
                 # Pad if concurrent append added pages beyond num_pages
                 cur_num_pages = len(new_root["base_pages"]["page_hashes"])
                 padded_hashes = list(sidecar_page_hashes)
-                if cur_num_pages > len(padded_hashes):
+                padded_for_concurrent_append = cur_num_pages > len(padded_hashes)
+                if padded_for_concurrent_append:
                     padded_hashes.extend([_ZERO_HASH] * (cur_num_pages - len(padded_hashes)))
 
                 # Reject replace=True if any active non-replaced column still depends on the
@@ -1869,7 +1915,7 @@ class Branch:
                     cname = sd["name"]
                     target_uuid = sidecar_col_uuids[cname]
                     preserved_flags = int(sd["flags"])
-                    if is_partial_new_layer:
+                    if is_partial_new_layer or padded_for_concurrent_append:
                         preserved_flags |= COL_SCHEMA_FLAG_NULLABLE
                     if replace and replaced_lcids:
                         # Remove superseded entries from the replaced layer sharing this column_uuid
@@ -1891,6 +1937,10 @@ class Branch:
                                 for r in new_root.get("resolution", [])
                                 if int(r["logical_column_id"]) not in removed_uu_lcids
                             ]
+                    if any(list(c["column_uuid"]) == target_uuid for c in new_root["schema"]["columns"]):
+                        raise ConcurrentCommitConflictError(
+                            f"Column UUID collision for {cname!r} during add_columns rebase"
+                        )
                     lcid = next_cid
                     next_cid += 1
                     new_root["schema"]["columns"].append(
@@ -1944,6 +1994,16 @@ class Branch:
                     cur_snap = self._repo.snapshot(cur_ref_doc["snapshot_id"])
                     if not self._is_append_only_descendant(base_snap, cur_snap):
                         raise ConcurrentCommitConflictError("Branch rewritten; cannot rebase add_columns")
+                    base_dv_h = list((base_snap._root.get("deletion_vector") or {}).get("del_page_hashes") or [])
+                    cur_dv_h = list((cur_snap._root.get("deletion_vector") or {}).get("del_page_hashes") or [])
+                    if len(base_dv_h) < num_pages:
+                        base_dv_h.extend([_ZERO_HASH] * (num_pages - len(base_dv_h)))
+                    if len(cur_dv_h) < num_pages:
+                        cur_dv_h.extend([_ZERO_HASH] * (num_pages - len(cur_dv_h)))
+                    if cur_dv_h[:num_pages] != base_dv_h[:num_pages]:
+                        raise ConcurrentCommitConflictError(
+                            "Deletion vector changed concurrently on existing pages; cannot rebase add_columns"
+                        )
                     if not self._referenced_columns_unchanged(base_snap, cur_snap, eff_input_columns):
                         raise ConcurrentCommitConflictError(
                             "Referenced input_columns changed concurrently; cannot rebase add_columns"
@@ -1976,6 +2036,10 @@ class Branch:
         if not overwrite and view_name in base_snap.views:
             raise ViewExistsError(f"Selection view {view_name!r} already exists (pass overwrite=True)")
 
+        orig_view_entry = next(
+            (v for v in base_snap._root.get("selection_views", []) if v["view_name"] == view_name),
+            None,
+        )
         parent_v_entry = base_snap._view_entry(parent_view) if parent_view else None
 
         if isinstance(where, ColumnExpr):
@@ -2123,7 +2187,7 @@ class Branch:
                         p_idx, t_slot, t_ent, req_col_list, sidecar_page_cache=sidecar_cache
                     )
                     mask = (
-                        np.asarray(where.evaluate(batch), dtype=np.bool_)
+                        np.asarray(eval_column_expr(where, batch, base_snap._active_columns_by_name()), dtype=np.bool_)
                         if isinstance(where, ColumnExpr)
                         else np.asarray(where(batch), dtype=np.bool_)
                     )
@@ -2142,7 +2206,7 @@ class Branch:
                     w_sum_local = float(len(surv_idx))
                     if weights is not None:
                         if isinstance(weights, ColumnExpr):
-                            w_raw = weights.evaluate(batch)
+                            w_raw = eval_column_expr(weights, batch, base_snap._active_columns_by_name())
                         else:
                             try:
                                 w_raw = weights(batch)
@@ -2228,9 +2292,30 @@ class Branch:
             for _attempt in range(8):
                 new_root = json.loads(json.dumps(cur_snap._root))
                 views_list = new_root.get("selection_views", [])
-                if not overwrite and any(v["view_name"] == view_name for v in views_list):
+                cur_same_view = next((v for v in views_list if v["view_name"] == view_name), None)
+                if not overwrite and cur_same_view is not None:
                     raise ViewExistsError(f"Selection view {view_name!r} added concurrently")
                 if overwrite:
+                    if cur_snap.id != base_snap.id and cur_same_view != orig_view_entry:
+                        cur_v_hashes = (
+                            list(cur_same_view.get("view_page_hashes") or []) if cur_same_view is not None else []
+                        )
+                        orig_v_hashes = (
+                            list(orig_view_entry.get("view_page_hashes") or []) if orig_view_entry is not None else []
+                        )
+                        same_unchanged = (
+                            orig_view_entry is not None
+                            and cur_same_view is not None
+                            and cur_same_view.get("parent_view") == orig_view_entry.get("parent_view")
+                            and cur_same_view.get("predicate_desc") == orig_view_entry.get("predicate_desc")
+                            and cur_same_view.get("total_selected_rows") == orig_view_entry.get("total_selected_rows")
+                            and cur_v_hashes[:num_pages] == orig_v_hashes[:num_pages]
+                            and all(h == _ZERO_HASH for h in cur_v_hashes[num_pages:])
+                        )
+                        if not same_unchanged:
+                            raise ConcurrentCommitConflictError(
+                                f"Selection view {view_name!r} was modified concurrently during overwrite=True"
+                            )
                     views_list = [v for v in views_list if v["view_name"] != view_name]
 
                 cur_num_pages = len(new_root["base_pages"]["page_hashes"])
@@ -2365,6 +2450,7 @@ class Branch:
                 author=author,
                 metadata=metadata,
                 key_id=enc_key_id,
+                rollback_of_snapshot_id=target_snap.id,
             )
 
     def merge(

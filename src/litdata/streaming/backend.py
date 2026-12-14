@@ -346,23 +346,40 @@ def create_dataset_backend(
     from litdata.ldv2.snapshot import Snapshot as _Ldv2Snapshot
     from litdata.ldv2.snapshot import Tag as _Ldv2Tag
 
+    explicit_refs = [
+        name
+        for name, val in (("branch", branch), ("tag", tag), ("snapshot", snapshot), ("ref", ref))
+        if val is not None
+    ]
+    if len(explicit_refs) > 1:
+        raise ValueError(f"Pass at most one of branch, tag, snapshot, or ref; got {', '.join(explicit_refs)}.")
+
     direct_repo: Any = None
     if isinstance(input_dir, _Ldv2Repo):
         direct_repo = input_dir
-        if branch is None and tag is None and snapshot is None and ref is None:
+        if not explicit_refs:
             branch = input_dir.active_branch
     elif isinstance(input_dir, _Ldv2Branch):
+        if explicit_refs:
+            raise ValueError(
+                f"Cannot pass {', '.join(explicit_refs)} when input_dir is already a Branch ({input_dir.name!r})."
+            )
         direct_repo = input_dir._repo
-        if branch is None and tag is None and snapshot is None and ref is None:
-            branch = input_dir.name
+        branch = input_dir.name
     elif isinstance(input_dir, _Ldv2Snapshot):
+        if explicit_refs:
+            raise ValueError(
+                f"Cannot pass {', '.join(explicit_refs)} when input_dir is already a Snapshot ({input_dir.id!r})."
+            )
         direct_repo = input_dir._repo
-        if branch is None and tag is None and snapshot is None and ref is None:
-            snapshot = input_dir.id
+        snapshot = input_dir.id
     elif isinstance(input_dir, _Ldv2Tag):
+        if explicit_refs:
+            raise ValueError(
+                f"Cannot pass {', '.join(explicit_refs)} when input_dir is already a Tag ({input_dir.name!r})."
+            )
         direct_repo = input_dir._repo
-        if branch is None and tag is None and snapshot is None and ref is None:
-            tag = input_dir.name
+        tag = input_dir.name
 
     if direct_repo is not None:
         if format not in ("auto", "v2"):

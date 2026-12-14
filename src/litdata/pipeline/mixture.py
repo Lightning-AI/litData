@@ -363,6 +363,86 @@ class DynamicMixtureController:
             self._version += 1
             return list(self._weights)
 
+    def sync_distributed(
+        self,
+        source_rewards: Mapping[str | int, float] | None = None,
+        *,
+        group: Any = None,
+        temperature: float = 1.0,
+        min_weight: float = 0.05,
+        mode: Literal["inverse_reward", "boltzmann", "learning_progress"] = "inverse_reward",
+        ema_alpha: float = 0.3,
+    ) -> list[float]:
+        """Synchronize curriculum weights across ``torch.distributed`` ranks.
+
+        - When ``source_rewards`` is provided, all-gathers per-rank rewards across ``group``,
+          averages each source across reporting ranks in deterministic source order, and calls
+          :meth:`update_from_rewards` identically on every rank.
+        - When ``source_rewards`` is ``None``, broadcasts rank 0's controller state to all ranks.
+        - Acts as a local update (or no-op) when ``torch.distributed`` is unavailable,
+          uninitialized, or single-rank.
+        """
+        try:
+            import torch.distributed as dist
+
+            dist_ready = dist.is_available() and dist.is_initialized()
+        except Exception:
+            dist = None  # type: ignore[assignment]
+            dist_ready = False
+
+        if source_rewards is None:
+            if not dist_ready or dist is None or int(dist.get_world_size(group=group)) <= 1:
+                return self.get_weights()
+            rank = int(dist.get_rank(group=group))
+            src_global = (
+                int(dist.get_global_rank(group, 0)) if group is not None and hasattr(dist, "get_global_rank") else 0
+            )
+            payload: list[dict[str, Any] | None] = [self.state_dict() if rank == 0 else None]
+            dist.broadcast_object_list(payload, src=src_global, group=group)
+            if payload[0] is not None:
+                self.load_state_dict(payload[0])
+            return self.get_weights()
+
+        with self._lock:
+            name_to_idx = {name: i for i, name in enumerate(self._names)}
+            local_canonical: dict[str | int, float] = {}
+            for key, raw_r in source_rewards.items():
+                idx = self._resolve_source_key(key, name_to_idx)
+                r = float(raw_r)
+                if not math.isfinite(r):
+                    raise ValueError(f"Reward for source {key!r} must be finite, got {raw_r!r}")
+                local_canonical[idx] = r
+
+        if not dist_ready or dist is None or int(dist.get_world_size(group=group)) <= 1:
+            return self.update_from_rewards(
+                local_canonical,
+                temperature=temperature,
+                min_weight=min_weight,
+                mode=mode,
+                ema_alpha=ema_alpha,
+            )
+
+        world_size = int(dist.get_world_size(group=group))
+        gathered: list[dict[str | int, float]] = [{} for _ in range(world_size)]
+        dist.all_gather_object(gathered, local_canonical, group=group)
+
+        sums: dict[int, float] = {}
+        counts: dict[int, int] = {}
+        for rank_rewards in gathered:
+            for idx_k, r in rank_rewards.items():
+                idx = int(idx_k)
+                sums[idx] = sums.get(idx, 0.0) + float(r)
+                counts[idx] = counts.get(idx, 0) + 1
+
+        averaged: dict[str | int, float] = {idx: sums[idx] / counts[idx] for idx in sorted(sums)}
+        return self.update_from_rewards(
+            averaged,
+            temperature=temperature,
+            min_weight=min_weight,
+            mode=mode,
+            ema_alpha=ema_alpha,
+        )
+
     def state_dict(self) -> dict[str, Any]:
         with self._lock:
             return {

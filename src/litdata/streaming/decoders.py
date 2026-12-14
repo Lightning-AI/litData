@@ -86,7 +86,7 @@ _FORK_GEN = 0
 _FORK_RESET_LOCK = threading.Lock()
 _LIVE_DECODERS_LOCK = threading.Lock()
 _LIVE_DECODERS: weakref.WeakSet[FusedJPEGDecoder] = weakref.WeakSet()
-_FORK_HELD_LOCKS: list[threading.Lock] = []
+_FORK_HELD_TLS = threading.local()
 
 
 def _on_fork_before() -> None:
@@ -101,21 +101,29 @@ def _on_fork_before() -> None:
     cls = globals().get("FusedJPEGDecoder")
     if cls is not None:
         locks.append(cls._CLONE_LOCK)
-    _FORK_HELD_LOCKS.clear()
-    for lk in locks:
-        lk.acquire()
-        _FORK_HELD_LOCKS.append(lk)
+    held: list[threading.Lock] = []
+    try:
+        for lk in locks:
+            lk.acquire()
+            held.append(lk)
+    except BaseException:
+        for lk in reversed(held):
+            lk.release()
+        _FORK_HELD_TLS.locks = []
+        raise
+    _FORK_HELD_TLS.locks = held
 
 
 def _on_fork_parent() -> None:
-    for lk in reversed(_FORK_HELD_LOCKS):
+    held: list[threading.Lock] = getattr(_FORK_HELD_TLS, "locks", [])
+    _FORK_HELD_TLS.locks = []
+    for lk in reversed(held):
         lk.release()
-    _FORK_HELD_LOCKS.clear()
 
 
 def _on_fork_child() -> None:
     global _FORK_GEN, _NATIVE_LOCK, _FORK_RESET_LOCK, _LIVE_DECODERS_LOCK, _DEFAULT_JPEG_DECODER_LOCK
-    _FORK_HELD_LOCKS.clear()
+    _FORK_HELD_TLS.locks = []
     _FORK_GEN += 1
     _NATIVE_LOCK = threading.Lock()
     _FORK_RESET_LOCK = threading.Lock()
@@ -839,7 +847,9 @@ def _decode_fallback(
         with Image.open(io.BytesIO(raw)) as img:
             w0, h0 = img.size
             if w0 <= 0 or h0 <= 0 or w0 > _MAX_DIM or h0 > _MAX_DIM or w0 * h0 > _MAX_IMAGE_PIXELS:
-                raise _ImagePixelLimitError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
+                raise _ImagePixelLimitError(
+                    f"Failed to decode JPEG: image dimensions {(w0, h0)} exceed maximum allowed pixel limit."
+                )
             img.load()
             transposed = ImageOps.exif_transpose(img)
             rgb = transposed.convert("RGB")
@@ -851,6 +861,8 @@ def _decode_fallback(
             arr = np.asarray(cropped_img, dtype=np.uint8)
     except _ImagePixelLimitError:
         raise
+    except Image.DecompressionBombError as exc:
+        raise _ImagePixelLimitError(f"Failed to decode JPEG via PIL (exceeds maximum pixel limit): {exc}") from exc
     except Exception as exc:
         raise ValueError(f"Failed to decode JPEG via PIL: {exc}") from exc
 
@@ -876,13 +888,17 @@ def _decode_native_fallback(
         with Image.open(io.BytesIO(raw)) as img:
             w0, h0 = img.size
             if w0 <= 0 or h0 <= 0 or w0 > _MAX_DIM or h0 > _MAX_DIM or w0 * h0 > _MAX_IMAGE_PIXELS:
-                raise _ImagePixelLimitError(f"Image dimensions {(w0, h0)} exceed maximum allowed pixel limit.")
+                raise _ImagePixelLimitError(
+                    f"Failed to decode JPEG: image dimensions {(w0, h0)} exceed maximum allowed pixel limit."
+                )
             img.load()
             transposed = ImageOps.exif_transpose(img)
             rgb = transposed.convert("RGB")
             arr = np.asarray(rgb, dtype=np.uint8)
     except _ImagePixelLimitError:
         raise
+    except Image.DecompressionBombError as exc:
+        raise _ImagePixelLimitError(f"Failed to decode JPEG via PIL (exceeds maximum pixel limit): {exc}") from exc
     except Exception as exc:
         raise ValueError(f"Failed to decode JPEG via PIL: {exc}") from exc
 

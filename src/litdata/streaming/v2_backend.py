@@ -440,11 +440,20 @@ class V2DatasetBackend(DatasetBackend):
     def extra_state_dict(self, num_samples_yielded: int) -> tuple[int, dict[str, Any]]:
         ds = self._ds
         base = self._delegate.state_dict()
-        effective_yielded = num_samples_yielded if num_samples_yielded > 0 else int(base.get("rows_yielded", 0))
-        fields: dict[str, Any] = {**base, "format": "ldv2"}
-        if (ds._elastic_drop_first is not None and ds._elastic_drop_first > 0) or (ds._state_dict or {}).get(
+        is_elastic = (ds._elastic_drop_first is not None and ds._elastic_drop_first > 0) or (ds._state_dict or {}).get(
             "resume_mode"
-        ) == "elastic":
+        ) == "elastic"
+        # Under elastic resume, `StreamingDataset.state_dict` computes
+        # `sample_in_epoch = _elastic_drop_first + effective_yielded * world_size`. Never fall back to
+        # stale `_delegate._rows_yielded` when the caller explicitly passed `num_samples_yielded=0`.
+        if num_samples_yielded > 0:
+            effective_yielded = num_samples_yielded
+        elif is_elastic:
+            effective_yielded = 0
+        else:
+            effective_yielded = int(base.get("rows_yielded", 0))
+        fields: dict[str, Any] = {**base, "format": "ldv2"}
+        if is_elastic:
             fields["resume_mode"] = "elastic"
         return effective_yielded, fields
 
@@ -507,10 +516,12 @@ class V2DatasetBackend(DatasetBackend):
         ):
             ds._state_dict = state
             self._delegate._resume_skip = 0
+            self._delegate._rows_yielded = 0
         else:
             ds._state_dict = None
             ds._elastic_drop_first = None
             self._delegate._resume_skip = 0
+            self._delegate._rows_yielded = 0
 
     def reset(self) -> None:
         ds = self._ds
@@ -530,6 +541,7 @@ class V2DatasetBackend(DatasetBackend):
     def on_shuffle_changed(self, shuffle: bool) -> None:
         self._delegate._shuffle = shuffle
         self._shared_plan = None
+        self._delegate._chunk_index_cache = None
 
     def on_epoch_changed(self, current_epoch: int) -> None:
         self._delegate.set_epoch(current_epoch)
