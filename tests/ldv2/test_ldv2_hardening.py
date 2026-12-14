@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import struct
@@ -281,7 +282,8 @@ def test_snapshot_duplicate_columns_validation_and_empty_columns_consistency(tmp
     assert list(snap.take([0, 1], columns=["id", "id"]).keys()) == ["id"]
     assert list(snap.head(2, columns=["id", "id"]).keys()) == ["id"]
     assert list(next(snap.iter_batches(columns=["id", "id"])).keys()) == ["id"]
-    assert snap.to_arrow(columns=["id", "id"]).column_names == ["id"]
+    if importlib.util.find_spec("pyarrow") is not None:
+        assert snap.to_arrow(columns=["id", "id"]).column_names == ["id"]
     assert list(snap.stats(columns=["id", "id"]).keys()) == ["id"]
 
     # Upfront validation even when n=0
@@ -364,6 +366,7 @@ def test_snapshot_sparse_patch_merges_over_missing_fallback_sidecar_slot(tmp_pat
 
 def test_snapshot_to_arrow_4bit_tensors_and_temporal_array_with_null_chunk(tmp_path: Path) -> None:
     """to_arrow() handles 4-bit packed fixed/var tensors across multi-chunk nullable chunks."""
+    pytest.importorskip("pyarrow")
     repo = DatasetRepo(str(tmp_path / "arrow_types"), allow_unsafe_local_fs=True)
     # 5-element int4 tensor packs into ceil(5/2) = 3 bytes!
     q0 = RawTypedTensor(TYPE_INT4, (5,), bytes([0x12, 0x34, 0x50]))
