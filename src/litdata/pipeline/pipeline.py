@@ -22,6 +22,7 @@ import pickle
 import queue
 import sys
 import threading
+import warnings
 import weakref
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -59,8 +60,15 @@ from litdata.pipeline.operators import (
     TokenizeOp,
 )
 from litdata.pipeline.packing import PackingHomogeneity, PackingStrategy, PackOp
-from litdata.pipeline.rl import GroupRepeatOp, MixReplayOp, ReplayBuffer
-from litdata.pipeline.types import CursorAdvance, FlushSentinel, LaneEndSentinel, PipelineRecord
+from litdata.pipeline.rl import BatchGroupsOp, GroupRepeatOp, MixReplayOp, ReplayBuffer
+from litdata.pipeline.types import (
+    CursorAdvance,
+    FlushSentinel,
+    LaneEndSentinel,
+    PipelineRecord,
+    decode_checkpoint_value,
+    encode_checkpoint_value,
+)
 from litdata.streaming.elastic import _balanced_slice
 from litdata.utilities.env import _DistributedEnv
 
@@ -222,7 +230,9 @@ class _LaneExecutor:
             "lane_id": self.lane_id,
             "source": self._committed_source_cursor,
             "ops": [op.lane_state(self.lane_id) for op in self.ops],
-            "ready_payloads": list(self._ready_payloads) if self._ready_payloads else [],
+            "ready_payloads": (
+                [encode_checkpoint_value(p) for p in self._ready_payloads] if self._ready_payloads else []
+            ),
             "outputs_yielded": int(self._outputs_yielded),
             "source_ended": bool(self._source_ended),
             "exhausted": bool(self._exhausted),
@@ -237,7 +247,7 @@ class _LaneExecutor:
         for op, op_st in zip(self.ops, saved_ops):
             if isinstance(op_st, Mapping):
                 op.restore_lane_state(self.lane_id, op_st)
-        self._ready_payloads = deque(deepcopy(state.get("ready_payloads", [])))
+        self._ready_payloads = deque(decode_checkpoint_value(p) for p in state.get("ready_payloads", []))
         self._outputs_yielded = int(state.get("outputs_yielded", 0))
         self._source_ended = bool(state.get("source_ended", False))
         self._exhausted = bool(state.get("exhausted", False))
@@ -449,6 +459,18 @@ class _LaneExecutor:
         return True, payload, snap
 
 
+def _resolve_num_lanes(num_lanes: int, world_size: int | None, align_lanes: bool) -> int:
+    n = int(num_lanes)
+    if n < 1:
+        raise ValueError(f"num_lanes must be >= 1, got {num_lanes}")
+    if not align_lanes:
+        return n
+    eff_ws = int(world_size) if world_size is not None else max(1, int(_DistributedEnv.detect().world_size))
+    if eff_ws > 1 and n % eff_ws != 0:
+        return ((n + eff_ws - 1) // eff_ws) * eff_ws
+    return n
+
+
 class Pipeline:
     """Composable, elastically deterministic data pipeline for Pretraining and RL.
 
@@ -520,6 +542,7 @@ class Pipeline:
         shuffle: bool = True,
         seed: int = 42,
         num_lanes: int = 64,
+        align_lanes: bool = False,
         item_loader: Any | None = None,
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
         flush_every_k_chunks: int = 8,
@@ -532,10 +555,11 @@ class Pipeline:
         **dataset_kwargs: Any,
     ) -> Pipeline:
         """Create a Pipeline streaming directly from a LitData dataset directory or remote path."""
+        eff_lanes = _resolve_num_lanes(num_lanes, world_size, align_lanes)
         source = DatasetLaneSource(
             path,
             name="default",
-            num_lanes=num_lanes,
+            num_lanes=eff_lanes,
             seed=seed,
             shuffle=shuffle,
             chunk_assignment=chunk_assignment,
@@ -562,9 +586,12 @@ class Pipeline:
         shuffle: bool = True,
         seed: int = 42,
         num_lanes: int = 64,
+        align_lanes: bool = False,
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
         flush_every_k_chunks: int = 8,
         virtual_chunk_size: int | None = None,
+        item_loader: Any | None = None,
+        dataset_kwargs: Mapping[str, Any] | None = None,
         num_workers: int = 1,
         runner: RunnerMode = "inline",
         world_size: int | None = None,
@@ -572,16 +599,19 @@ class Pipeline:
         lane_policy: LaneAssignmentPolicy = "contiguous",
         prefetch_factor: int = 2,
     ) -> Pipeline:
-        """Create a Pipeline from a ``StreamingDataset``, indexable sequence, or iterable."""
+        """Create a Pipeline from a ``StreamingDataset``, LDV2 handle/view, indexable sequence, or iterable."""
+        eff_lanes = _resolve_num_lanes(num_lanes, world_size, align_lanes)
         source = DatasetLaneSource(
             dataset,
             name=name,
-            num_lanes=num_lanes,
+            num_lanes=eff_lanes,
             seed=seed,
             shuffle=shuffle,
             chunk_assignment=chunk_assignment,
             flush_every_k_chunks=flush_every_k_chunks,
             virtual_chunk_size=virtual_chunk_size,
+            item_loader=item_loader,
+            dataset_kwargs=dataset_kwargs,
         )
         return cls(
             source,
@@ -616,10 +646,13 @@ class Pipeline:
         exhaustion_policy: ExhaustionPolicy | Sequence[ExhaustionPolicy] | Mapping[str, ExhaustionPolicy] = "stop",
         max_repeats: int | Sequence[int | None] | Mapping[str, int | None] | None = None,
         num_lanes: int = 64,
+        align_lanes: bool = False,
         seed: int = 42,
         shuffle: bool = True,
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
         flush_every_k_chunks: int = 8,
+        item_loader: Any | None = None,
+        dataset_kwargs: Mapping[str, Any] | None = None,
         num_workers: int = 1,
         runner: RunnerMode = "inline",
         world_size: int | None = None,
@@ -627,7 +660,11 @@ class Pipeline:
         lane_policy: LaneAssignmentPolicy = "contiguous",
         prefetch_factor: int = 2,
     ) -> Pipeline:
-        """Create a lane-independent multi-source mixture Pipeline with token-aware, scheduled, or live weights."""
+        """Create a lane-independent multi-source mixture Pipeline with token-aware, scheduled, or live weights.
+
+        Pass ``controller=...`` here (canonical) to bind a live :class:`DynamicMixtureController` at construction.
+        """
+        eff_lanes = _resolve_num_lanes(num_lanes, world_size, align_lanes)
         mix = MixtureLaneSource(
             sources,
             weights=weights,
@@ -640,11 +677,13 @@ class Pipeline:
             calibration_samples=calibration_samples,
             exhaustion_policy=exhaustion_policy,
             max_repeats=max_repeats,
-            num_lanes=num_lanes,
+            num_lanes=eff_lanes,
             seed=seed,
             shuffle=shuffle,
             chunk_assignment=chunk_assignment,
             flush_every_k_chunks=flush_every_k_chunks,
+            item_loader=item_loader,
+            dataset_kwargs=dataset_kwargs,
         )
         return cls(
             mix,
@@ -896,9 +935,24 @@ class Pipeline:
         )
 
     def dynamic_mixture(self, controller: DynamicMixtureController) -> Pipeline:
-        """Attach a thread-safe :class:`DynamicMixtureController` for live mid-epoch RL curriculum steering."""
+        """Attach a thread-safe :class:`DynamicMixtureController` for live mid-epoch RL curriculum steering.
+
+        Prefer passing ``controller=...`` directly to :meth:`Pipeline.from_mixture` when constructing
+        the pipeline; calling ``dynamic_mixture()`` when a different controller is already attached
+        emits a :class:`UserWarning`.
+        """
         if not isinstance(self._source, MixtureLaneSource):
             raise TypeError("dynamic_mixture() requires a Pipeline created via Pipeline.from_mixture(...)")
+        if self._source.has_explicit_controller:
+            if controller is self._source.controller:
+                return self._clone_with()
+            warnings.warn(
+                "Pipeline already has a DynamicMixtureController attached (via from_mixture(..., controller=...) "
+                "or a prior dynamic_mixture(...) call); replacing it with a different controller. "
+                "Prefer passing controller=... once to Pipeline.from_mixture(...).",
+                UserWarning,
+                stacklevel=2,
+            )
         src = self._source.clone_fresh()
         src.set_controller(controller)
         return self._clone_with(source=src)
@@ -947,6 +1001,11 @@ class Pipeline:
         seed: int = 42,
         consume: bool = False,
         tag_field: str | None = None,
+        group_idx_field: str | None = "group_idx",
+        group_size: int | None = None,
+        group_id_field: str = "group_id",
+        group_size_field: str = "group_size",
+        id_field: str = "prompt_id",
     ) -> Pipeline:
         """Interleave trajectories from a live thread-safe :class:`ReplayBuffer` with offline data."""
         return self._clone_with(
@@ -956,8 +1015,64 @@ class Pipeline:
                 seed=seed,
                 consume=consume,
                 tag_field=tag_field,
+                group_idx_field=group_idx_field,
+                group_size=group_size,
+                group_id_field=group_id_field,
+                group_size_field=group_size_field,
+                id_field=id_field,
             )
         )
+
+    def batch_groups(
+        self,
+        num_groups: int,
+        *,
+        group_size: int | None = None,
+        drop_last: bool = False,
+        collate_fn: Callable[[list[Any]], Any] | None = None,
+        group_id_field: str = "group_id",
+        group_idx_field: str = "group_idx",
+        group_size_field: str = "group_size",
+    ) -> Pipeline:
+        """Batch complete GRPO/RLOO prompt groups without ever splitting a group across batch boundaries."""
+        return self._clone_with(
+            extra_op=BatchGroupsOp(
+                num_groups,
+                group_size=group_size,
+                drop_last=drop_last,
+                collate_fn=collate_fn,
+                group_id_field=group_id_field,
+                group_idx_field=group_idx_field,
+                group_size_field=group_size_field,
+            )
+        )
+
+    def _build_mux_should_advance(self) -> Callable[[Any], bool] | None:
+        """Return a lane-advance predicate that keeps unbatched ``group_repeat`` groups atomic across lanes."""
+        last_group_op: GroupRepeatOp | None = None
+        for op in self._ops:
+            if isinstance(op, GroupRepeatOp):
+                last_group_op = op
+            elif isinstance(op, (BatchOp, BatchGroupsOp, PackOp)):
+                last_group_op = None
+        if last_group_op is None or last_group_op.group_size <= 1:
+            return None
+        idx_field = last_group_op.group_idx_field
+        size_field = last_group_op.group_size_field
+        default_size = last_group_op.group_size
+
+        def _should_advance(entry: Any) -> bool:
+            payload = entry[0] if isinstance(entry, tuple) and entry else entry
+            if not isinstance(payload, Mapping) or idx_field not in payload:
+                return True
+            try:
+                g_idx = int(payload[idx_field])
+                g_size = int(payload.get(size_field, default_size))
+            except (TypeError, ValueError):
+                return True
+            return g_idx + 1 >= g_size
+
+        return _should_advance
 
     # ------------------------------------------------------------------
     # Observability
@@ -978,8 +1093,18 @@ class Pipeline:
             f"  Execution  : runner={self._runner!r}, num_workers={self._num_workers}, "
             f"prefetch_factor={self._prefetch_factor}, seed={self.seed}, epoch={self.epoch}",
             f"  Source     : {self._source.describe()}  [est. {_format_bytes(src_mem)}]",
-            "  Stages     :",
         ]
+        if self._world_size > 1 and self.num_lanes % self._world_size != 0:
+            min_lanes = self.num_lanes // self._world_size
+            max_lanes = min_lanes + 1
+            extra_ranks = self.num_lanes % self._world_size
+            lines.append(
+                f"  Warning    : num_lanes={self.num_lanes} is not divisible by world_size={self._world_size} "
+                f"({extra_ranks} rank(s) own {max_lanes} lanes, remaining own {min_lanes}). "
+                "Uneven lane counts can cause DDP collective desync at epoch end; "
+                "pass align_lanes=True or choose num_lanes divisible by world_size."
+            )
+        lines.append("  Stages     :")
         if not self._ops:
             lines.append("    (passthrough - no operators)")
         else:
@@ -1006,6 +1131,9 @@ class Pipeline:
     def _topology_key(self, owned: Sequence[int]) -> str:
         lanes_str = ",".join(str(lid) for lid in owned)
         return f"l[{lanes_str}]"
+
+    def _get_replay_ops(self) -> list[tuple[int, MixReplayOp]]:
+        return [(idx, op) for idx, op in enumerate(self._ops) if isinstance(op, MixReplayOp)]
 
     def state_dict(self) -> dict[str, Any]:
         """Return a compact O(len(owned_lanes)) elastic checkpoint matching the last yielded output."""
@@ -1034,13 +1162,15 @@ class Pipeline:
                 }
         ctrl_state = self._source.controller.state_dict() if isinstance(self._source, MixtureLaneSource) else None
         ws = self._get_weight_scheduler()
+        replay_ops = self._get_replay_ops()
+        replay_state = encode_checkpoint_value(replay_ops[0][1].replay_buffer.state_dict()) if replay_ops else None
         if self._pending_checkpoint is not None and not self._active_lane_states:
             rr_by_key = deepcopy(dict(self._pending_checkpoint.get("rr_by_key", {})))
             if self._topology_key(owned) not in rr_by_key:
                 rr_by_key[self._topology_key(owned)] = int(self._initial_rr_pos(owned, self._pending_checkpoint, {}))
         else:
             rr_by_key = {self._topology_key(owned): int(self._active_rr_pos)}
-        return {
+        out: dict[str, Any] = {
             "format": PIPELINE_CHECKPOINT_FORMAT,
             "num_lanes": self.num_lanes,
             "seed": self.seed,
@@ -1053,8 +1183,14 @@ class Pipeline:
             "rr_by_key": rr_by_key,
             "controller": ctrl_state,
             "weight_scheduler": ws.state_dict() if ws is not None else None,
+            "replay_buffer": replay_state,
             "lanes": lanes_out,
         }
+        if len(replay_ops) > 1:
+            out["replay_buffers"] = {
+                str(idx): encode_checkpoint_value(op.replay_buffer.state_dict()) for idx, op in replay_ops
+            }
+        return out
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Load a local or merged elastic checkpoint onto the current rank/worker topology."""
@@ -1075,6 +1211,22 @@ class Pipeline:
             else:
                 self._source.controller.mark_live_override(False)
         self._apply_restored_weight_scheduler_state(state.get("weight_scheduler"))
+        replay_ops = self._get_replay_ops()
+        if replay_ops:
+            multi_rb = state.get("replay_buffers")
+            if isinstance(multi_rb, Mapping):
+                restored_ids: set[int] = set()
+                for idx, op in replay_ops:
+                    rb_st = multi_rb.get(str(idx))
+                    if rb_st is None and idx in multi_rb:
+                        rb_st = multi_rb.get(idx)
+                    if isinstance(rb_st, Mapping) and id(op.replay_buffer) not in restored_ids:
+                        op.replay_buffer.load_state_dict(decode_checkpoint_value(rb_st))
+                        restored_ids.add(id(op.replay_buffer))
+            else:
+                rb_st = state.get("replay_buffer")
+                if isinstance(rb_st, Mapping):
+                    replay_ops[0][1].replay_buffer.load_state_dict(decode_checkpoint_value(rb_st))
         self._pending_checkpoint = deepcopy(dict(state))
         self._active_lane_states.clear()
         self._active_rr_pos = 0
@@ -1083,6 +1235,29 @@ class Pipeline:
     def merge_state_dicts(states: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         """Merge checkpoints from arbitrary previous ranks/workers into one canonical O(L) checkpoint."""
         return merge_pipeline_state_dicts(states)
+
+    def sync_state_dicts_distributed(self, *, group: Any = None) -> dict[str, Any]:
+        """All-gather ``self.state_dict()`` across ``torch.distributed`` ranks and return one merged checkpoint.
+
+        Returns ``self.state_dict()`` directly when ``torch.distributed`` is unavailable,
+        uninitialized, or single-rank.
+        """
+        local_state = self.state_dict()
+        try:
+            import torch.distributed as dist
+
+            dist_ready = dist.is_available() and dist.is_initialized()
+        except Exception:
+            dist = None  # type: ignore[assignment]
+            dist_ready = False
+
+        if not dist_ready or dist is None or int(dist.get_world_size(group=group)) <= 1:
+            return local_state
+
+        world_size = int(dist.get_world_size(group=group))
+        gathered: list[dict[str, Any]] = [{} for _ in range(world_size)]
+        dist.all_gather_object(gathered, local_state, group=group)
+        return Pipeline.merge_state_dicts(gathered)
 
     # ------------------------------------------------------------------
     # Iteration & Execution Engine (inline, thread, process runners)
@@ -1178,7 +1353,7 @@ class Pipeline:
 
             self._active_lane_states = init_states
             rr_start = self._initial_rr_pos(owned, ckpt, init_states)
-            mux = TailLaneMultiplexer(owned, rr_pos=rr_start)
+            mux = TailLaneMultiplexer(owned, rr_pos=rr_start, should_advance=self._build_mux_should_advance())
             for lid, ex in executors.items():
                 if ex.exhausted:
                     mux.mark_done(lid)
@@ -1258,7 +1433,7 @@ class Pipeline:
                 init_states[lid] = ex.snapshot_state()
             self._active_lane_states = init_states
             rr_start = self._initial_rr_pos(owned, ckpt, init_states)
-            mux = TailLaneMultiplexer(owned, rr_pos=rr_start)
+            mux = TailLaneMultiplexer(owned, rr_pos=rr_start, should_advance=self._build_mux_should_advance())
             for lid, ex in prebuilt_executors.items():
                 if ex.exhausted:
                     mux.mark_done(lid)
@@ -1289,11 +1464,16 @@ class Pipeline:
                     active = [lid for lid in worker_lanes if not executors[lid].exhausted]
                     while active and not stop_event.is_set():
                         next_active: list[int] = []
+                        progressed = False
                         for lid in active:
                             if stop_event.is_set():
                                 return
+                            if lane_queues[lid].full():
+                                next_active.append(lid)
+                                continue
                             ex = executors[lid]
                             has_item, payload, snap = ex.pull_next(capture_snapshot=True)
+                            progressed = True
                             if has_item:
                                 if not _put_with_stop(lane_queues[lid], ("item", payload, snap)):
                                     return
@@ -1302,6 +1482,8 @@ class Pipeline:
                                 if not _put_with_stop(lane_queues[lid], ("end", None, snap)):
                                     return
                         active = next_active
+                        if active and not progressed:
+                            stop_event.wait(0.002)
                 except BaseException as exc:
                     with error_lock:
                         errors.append(exc)

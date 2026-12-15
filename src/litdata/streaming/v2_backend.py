@@ -113,6 +113,7 @@ class V2DatasetBackend(DatasetBackend):
                 global_rank=gr,
                 num_workers=nw,
                 worker_id=w,
+                drop_last=ds.drop_last,
             )
             total_rank_items += sum(end - start for _, start, end in slices)
         return total_rank_items
@@ -142,6 +143,7 @@ class V2DatasetBackend(DatasetBackend):
                 global_rank=gr,
                 num_workers=nw,
                 worker_id=w,
+                drop_last=ds.drop_last,
             )
             w_items = sum(end - start for _, start, end in slices)
             num_batches += (w_items // bs) if ds.drop_last else -(-w_items // bs)
@@ -288,6 +290,7 @@ class V2DatasetBackend(DatasetBackend):
             skip_samples = int(self._delegate._resume_skip)
             self._delegate._resume_skip = 0
 
+        self._delegate._rows_yielded = skip_samples
         self._worker_iter = Ldv2FastWorkerIter(
             plan,
             worker_id=worker_id,
@@ -299,6 +302,7 @@ class V2DatasetBackend(DatasetBackend):
             elastic_visits=elastic_visits,
             delegate=self._delegate,
             jpeg_intra_threads=int(getattr(ds, "_ldv2_jpeg_intra_threads", 1)),
+            drop_last=ds.drop_last,
         )
 
     def _has_custom_getitem(self) -> bool:
@@ -333,9 +337,9 @@ class V2DatasetBackend(DatasetBackend):
                     serializers=serializers,
                     item_loader=item_loader,
                 )
-        elif isinstance(index, int):
+        elif isinstance(index, (int, np.integer)) and not isinstance(index, bool):
             item = self._delegate.read_global_index(
-                index,
+                int(index),
                 serializers=serializers,
                 item_loader=item_loader,
             )
@@ -348,11 +352,14 @@ class V2DatasetBackend(DatasetBackend):
         try:
             if self._has_custom_getitem():
                 chunk_idx, global_idx = self._worker_iter.next_chunked_index()
-                return self._ds[ChunkedIndex(index=global_idx, chunk_index=chunk_idx)]
+                item = self._ds[ChunkedIndex(index=global_idx, chunk_index=chunk_idx)]
+                self._delegate._rows_yielded += 1
+                return item
             return self._worker_iter.__next__()
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
+            self._delegate._rows_yielded = 0
             self._ds.reset_state_dict()
             raise
 
@@ -368,14 +375,19 @@ class V2DatasetBackend(DatasetBackend):
                 if not batch or (drop_last and len(batch) < batch_size):
                     self._ds.current_epoch += 1
                     self._delegate.set_epoch(self._ds.current_epoch)
+                    self._delegate._rows_yielded = 0
                     self._ds.reset_state_dict()
                     raise
+            self._delegate._rows_yielded += len(batch)
             return batch
         try:
-            return self._worker_iter.next_batch(batch_size, drop_last)
+            batch = self._worker_iter.next_batch(batch_size, drop_last)
+            self._delegate._rows_yielded += len(batch)
+            return batch
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
+            self._delegate._rows_yielded = 0
             self._ds.reset_state_dict()
             raise
 
@@ -384,10 +396,16 @@ class V2DatasetBackend(DatasetBackend):
         if self._has_custom_getitem():
             return -1
         try:
-            return self._worker_iter.next_batch_into(slot, batch_size, drop_last)
+            n_written = self._worker_iter.next_batch_into(slot, batch_size, drop_last)
+            if n_written > 0:
+                self._delegate._rows_yielded += n_written
+            elif n_written <= -2:
+                self._delegate._rows_yielded += -2 - n_written
+            return n_written
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
+            self._delegate._rows_yielded = 0
             self._ds.reset_state_dict()
             raise
 
@@ -399,21 +417,43 @@ class V2DatasetBackend(DatasetBackend):
     def next_batch_tensor(self, batch_size: int, drop_last: bool) -> Any:
         assert self._worker_iter is not None, "Call iter(dataset) before _next_batch_tensor()."
         try:
-            return self._worker_iter.next_batch_tensor(batch_size, drop_last)
+            out = self._worker_iter.next_batch_tensor(batch_size, drop_last)
+            if isinstance(out, dict) and out:
+                first_v = next(iter(out.values()))
+                n_out = int(first_v.shape[0]) if hasattr(first_v, "shape") and first_v.ndim > 0 else len(first_v)
+            elif isinstance(out, (tuple, list)) and out:
+                first_v = out[0]
+                n_out = int(first_v.shape[0]) if hasattr(first_v, "shape") and first_v.ndim > 0 else len(first_v)
+            elif hasattr(out, "shape") and out.ndim > 0:
+                n_out = int(out.shape[0])
+            else:
+                n_out = batch_size
+            self._delegate._rows_yielded += n_out
+            return out
         except StopIteration:
             self._ds.current_epoch += 1
             self._delegate.set_epoch(self._ds.current_epoch)
+            self._delegate._rows_yielded = 0
             self._ds.reset_state_dict()
             raise
 
     def extra_state_dict(self, num_samples_yielded: int) -> tuple[int, dict[str, Any]]:
         ds = self._ds
         base = self._delegate.state_dict()
-        effective_yielded = num_samples_yielded if num_samples_yielded > 0 else int(base.get("rows_yielded", 0))
-        fields: dict[str, Any] = {**base, "format": "ldv2"}
-        if (ds._elastic_drop_first is not None and ds._elastic_drop_first > 0) or (ds._state_dict or {}).get(
+        is_elastic = (ds._elastic_drop_first is not None and ds._elastic_drop_first > 0) or (ds._state_dict or {}).get(
             "resume_mode"
-        ) == "elastic":
+        ) == "elastic"
+        # Under elastic resume, `StreamingDataset.state_dict` computes
+        # `sample_in_epoch = _elastic_drop_first + effective_yielded * world_size`. Never fall back to
+        # stale `_delegate._rows_yielded` when the caller explicitly passed `num_samples_yielded=0`.
+        if num_samples_yielded > 0:
+            effective_yielded = num_samples_yielded
+        elif is_elastic:
+            effective_yielded = 0
+        else:
+            effective_yielded = int(base.get("rows_yielded", 0))
+        fields: dict[str, Any] = {**base, "format": "ldv2"}
+        if is_elastic:
             fields["resume_mode"] = "elastic"
         return effective_yielded, fields
 
@@ -476,6 +516,12 @@ class V2DatasetBackend(DatasetBackend):
         ):
             ds._state_dict = state
             self._delegate._resume_skip = 0
+            self._delegate._rows_yielded = 0
+        else:
+            ds._state_dict = None
+            ds._elastic_drop_first = None
+            self._delegate._resume_skip = 0
+            self._delegate._rows_yielded = 0
 
     def reset(self) -> None:
         ds = self._ds
@@ -495,6 +541,7 @@ class V2DatasetBackend(DatasetBackend):
     def on_shuffle_changed(self, shuffle: bool) -> None:
         self._delegate._shuffle = shuffle
         self._shared_plan = None
+        self._delegate._chunk_index_cache = None
 
     def on_epoch_changed(self, current_epoch: int) -> None:
         self._delegate.set_epoch(current_epoch)

@@ -316,7 +316,7 @@ from litdata.streaming.v2_backend import V2DatasetBackend  # noqa: E402
 def create_dataset_backend(
     ds: StreamingDataset,
     *,
-    input_dir: str | Dir | os.PathLike[str],
+    input_dir: str | Dir | os.PathLike[str] | Any,
     cache_dir: str | Dir | os.PathLike[str] | None,
     item_loader: BaseItemLoader | None,
     subsample: float,
@@ -341,6 +341,96 @@ def create_dataset_backend(
     encryption: Any = None,
 ) -> DatasetBackend:
     """Single factory instantiating either ``V1DatasetBackend`` or ``V2DatasetBackend``."""
+    from litdata.ldv2.branch import Branch as _Ldv2Branch
+    from litdata.ldv2.repo import DatasetRepo as _Ldv2Repo
+    from litdata.ldv2.snapshot import Snapshot as _Ldv2Snapshot
+    from litdata.ldv2.snapshot import Tag as _Ldv2Tag
+
+    explicit_refs = [
+        name
+        for name, val in (("branch", branch), ("tag", tag), ("snapshot", snapshot), ("ref", ref))
+        if val is not None
+    ]
+    if len(explicit_refs) > 1:
+        raise ValueError(f"Pass at most one of branch, tag, snapshot, or ref; got {', '.join(explicit_refs)}.")
+
+    direct_repo: Any = None
+    if isinstance(input_dir, _Ldv2Repo):
+        direct_repo = input_dir
+        if not explicit_refs:
+            branch = input_dir.active_branch
+    elif isinstance(input_dir, _Ldv2Branch):
+        if explicit_refs:
+            raise ValueError(
+                f"Cannot pass {', '.join(explicit_refs)} when input_dir is already a Branch ({input_dir.name!r})."
+            )
+        direct_repo = input_dir._repo
+        branch = input_dir.name
+    elif isinstance(input_dir, _Ldv2Snapshot):
+        if explicit_refs:
+            raise ValueError(
+                f"Cannot pass {', '.join(explicit_refs)} when input_dir is already a Snapshot ({input_dir.id!r})."
+            )
+        direct_repo = input_dir._repo
+        snapshot = input_dir.id
+    elif isinstance(input_dir, _Ldv2Tag):
+        if explicit_refs:
+            raise ValueError(
+                f"Cannot pass {', '.join(explicit_refs)} when input_dir is already a Tag ({input_dir.name!r})."
+            )
+        direct_repo = input_dir._repo
+        tag = input_dir.name
+
+    if direct_repo is not None:
+        if format not in ("auto", "v2"):
+            raise ValueError(
+                f"format={format!r} is incompatible with an LDV2 {type(input_dir).__name__} object; "
+                "use format='auto' or format='v2'."
+            )
+        conflicting = [
+            name
+            for name, val in (
+                ("encryption", encryption),
+                ("dek_map", dek_map),
+                ("storage_options", storage_options if storage_options else None),
+                ("cache_dir", cache_dir),
+                ("max_cache_size", max_cache_size),
+            )
+            if val is not None
+        ]
+        if conflicting:
+            raise ValueError(
+                f"Cannot pass repo-level argument(s) {', '.join(conflicting)} when input_dir is already a "
+                f"{type(input_dir).__name__}; configure them on DatasetRepo(...) instead."
+            )
+        from litdata.ldv2.stream import Ldv2StreamingDataset
+
+        delegate = Ldv2StreamingDataset(
+            direct_repo,
+            branch=branch,
+            tag=tag,
+            snapshot_id=snapshot,
+            ref=ref,
+            columns=columns,
+            view=view,
+            shuffle=shuffle,
+            seed=seed,
+            leases=leases,
+            subsample=subsample,
+            item_loader=item_loader,
+            allow_pickle=allow_pickle,
+        )
+        ds.input_dir = _resolve_dir(direct_repo.uri)
+        ds.cache_dir = _resolve_dir(os.fspath(cache_dir) if isinstance(cache_dir, os.PathLike) else cache_dir)
+        ds.subsampled_files = []
+        ds.region_of_interest = []
+        ds.window_direct_io = False
+        ds.posix_fast = None
+        ds.storage_options = storage_options
+        ds.item_loader = item_loader
+        ds._allow_pickle = allow_pickle
+        return V2DatasetBackend(ds, delegate)
+
     fmt, target = detect_dataset_format(
         input_dir,
         format=format,

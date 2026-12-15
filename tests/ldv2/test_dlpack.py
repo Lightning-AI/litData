@@ -604,15 +604,28 @@ def test_python_helpers_and_streaming_dataset_dlpack_end_to_end(tmp_path: Path) 
     rows = [{k: batch[k][i] for k in batch} for i in range(4)]
     repo.optimize(None, rows, chunk_size=4)
     ds = Ldv2StreamingDataset(repo)
-    views = ds.read_chunk_columns_dlpack(0, ["bf16", "fp8", "f32", "id"])
+    dlpack_ro = None if _TORCH_FROM_DLPACK_SUPPORTS_COPY else False
+    views = ds.read_chunk_columns_dlpack(0, ["bf16", "fp8", "f32", "id"], readonly=dlpack_ro)
+    if dlpack_ro is None:
+        # Uncompressed unencrypted local chunks export directly as zero-copy read-only mmap slices.
+        assert views["bf16"].readonly is True
+        assert views["f32"].readonly is True
     assert torch.equal(torch.from_dlpack(views["bf16"]), bf16_rows)
     if _TORCH_SUPPORTS_FP8_DLPACK:
         assert torch.equal(torch.from_dlpack(views["fp8"]).view(torch.uint8), fp8_rows.view(torch.uint8))
     np.testing.assert_array_equal(np.from_dlpack(views["f32"]), f32_rows)
     np.testing.assert_array_equal(np.from_dlpack(views["id"]), i64_col)
 
+    # Explicit readonly=False returns writable owned DLPack views (and matches exact values).
+    rw_views = ds.read_chunk_columns_dlpack(0, ["f32", "id"], readonly=False)
+    assert rw_views["f32"].readonly is False
+    arr_rw = np.from_dlpack(rw_views["f32"])
+    if _NUMPY_DLPACK_WRITABLE:
+        assert arr_rw.flags.writeable is True
+    np.testing.assert_array_equal(arr_rw, f32_rows)
+
     # Subset row_indices via read_chunk_columns_dlpack
-    sub_views = ds.read_chunk_columns_dlpack(0, ["bf16", "id"], row_indices=[3, 1])
+    sub_views = ds.read_chunk_columns_dlpack(0, ["bf16", "id"], row_indices=[3, 1], readonly=dlpack_ro)
     assert torch.equal(torch.from_dlpack(sub_views["bf16"]), bf16_rows[[3, 1]])
     np.testing.assert_array_equal(np.from_dlpack(sub_views["id"]), np.array([40, 20], dtype=np.int64))
 

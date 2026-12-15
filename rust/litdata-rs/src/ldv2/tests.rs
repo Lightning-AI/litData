@@ -751,6 +751,7 @@ fn test_contract2_ldsm_ldpg_299_chunks_and_ldsv() {
             author: "tester".into(),
             metadata: vec![("env".into(), "ci".into())],
         }),
+        deletion_vector: None,
     };
 
     let ldsm_auth = encode_ldsm(&snap, Some((1, &dek))).expect("encode auth LDSM");
@@ -4200,5 +4201,359 @@ fn test_p0_3_wide_schema_avoids_column_group_read_amp() {
     );
     for c in &w_wide.columns {
         assert_eq!(c.encoding_id, ENC_FIXED_WIDTH);
+    }
+}
+
+#[test]
+fn test_mmap_magic_checked_skips_double_hash_and_self_heals() {
+    use crate::ldv2::cache::NodeCache;
+    use crate::ldv2::store::Ldv2Store;
+    use std::sync::Arc;
+
+    let n = 256u32;
+    let payload: Vec<u8> = (0..n)
+        .flat_map(|i| (i.wrapping_mul(2654435761) as i64).to_le_bytes())
+        .collect();
+    let cols = vec![ColumnInput::scalar(0, "x", TYPE_I64, payload.clone())];
+
+    // 1. Modern chunk with stripe CRCs enabled -> is_payload_integrity_protected() == true
+    let w_protected = write_chunk_to_vec(n, cols.clone(), &ChunkWriteOptions::default()).unwrap();
+    let w_other = write_chunk_to_vec(
+        n,
+        vec![ColumnInput::scalar(
+            0,
+            "x",
+            TYPE_I64,
+            vec![0xAB; payload.len()],
+        )],
+        &ChunkWriteOptions::default(),
+    )
+    .unwrap();
+
+    // 2. Legacy unprotected chunk (enable_stripe_crcs=false, unframed, unencrypted)
+    let mut legacy_opts = ChunkWriteOptions::default();
+    legacy_opts.enable_stripe_crcs = false;
+    let w_legacy = write_chunk_to_vec(n, cols, &legacy_opts).unwrap();
+
+    let cdir = tempfile::tempdir().unwrap();
+    let uri = format!(
+        "memory://mmap-magic-opt-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let cache =
+        Arc::new(NodeCache::open(cdir.path(), &uri, 1024 * 1024, 64 * 1024 * 1024).unwrap());
+    let store = Ldv2Store::open(
+        &uri,
+        &std::collections::HashMap::new(),
+        false,
+        Some(Arc::clone(&cache)),
+    )
+    .unwrap();
+    store
+        .put("chunks/protected.ld2", w_protected.bytes.clone(), false)
+        .unwrap();
+    store
+        .put("chunks/legacy.ld2", w_legacy.bytes.clone(), false)
+        .unwrap();
+
+    // Warm cache with protected chunk
+    let r1 = store
+        .open_chunk_reader_remote("chunks/protected.ld2", "k-protected", None, false)
+        .unwrap();
+    assert!(r1.is_payload_integrity_protected());
+    drop(r1);
+
+    // Flip ONLY the trailing 8-byte xxh3_64 digest inside the .ldcb footer (keeping LDCB magic/version).
+    // Because the chunk is end-to-end stripe-CRC protected, try_open_cached_full_chunk MUST skip the
+    // redundant xxh3_64 sweep (0 evictions!) and still open & verify via LDV2 header/footer + stripe CRCs.
+    let mut ldcb_files = walkdir_ldcb(cdir.path());
+    assert_eq!(ldcb_files.len(), 1);
+    let prot_ldcb = ldcb_files.pop().unwrap();
+    {
+        let mut raw = std::fs::read(&prot_ldcb).unwrap();
+        let len = raw.len();
+        raw[len - 1] ^= 0xFF;
+        std::fs::write(&prot_ldcb, &raw).unwrap();
+    }
+    let ev_before = cache.stats.snapshot().cache_corrupt_evictions;
+    let r2 = store
+        .open_chunk_reader_remote("chunks/protected.ld2", "k-protected", None, false)
+        .unwrap();
+    assert_eq!(
+        cache.stats.snapshot().cache_corrupt_evictions,
+        ev_before,
+        "protected chunk mmap hit must skip redundant xxh3_64 sweep"
+    );
+    let dec_ok = r2.read_columns(&["x"]).unwrap();
+    match &dec_ok[0].values {
+        DecodedValues::Fixed { data, .. } => assert_eq!(data.as_slice(), payload.as_slice()),
+        other => panic!("unexpected decoded values: {other:?}"),
+    }
+    drop(r2);
+
+    // Now corrupt a byte INSIDE the column payload in the cached .ldcb file:
+    //  a) Direct reader read MUST reject via stripe CRC32C (never returns silent corruption!)
+    //  b) read_chunk_columns_remote MUST catch stripe Corruption, evict cache, and self-heal from remote!
+    let data_off = if !w_protected.groups.is_empty() {
+        w_protected.groups[0].data_off as usize
+    } else {
+        w_protected.columns[0].data_off as usize
+    };
+    {
+        let mut raw = std::fs::read(&prot_ldcb).unwrap();
+        raw[data_off + 17] ^= 0xFF;
+        std::fs::write(&prot_ldcb, &raw).unwrap();
+    }
+    let r_bad = store
+        .open_chunk_reader_remote("chunks/protected.ld2", "k-protected", None, false)
+        .unwrap();
+    let err = r_bad.read_columns(&["x"]).unwrap_err();
+    assert!(
+        matches!(err, Ldv2Error::Corruption(_)),
+        "expected stripe CRC32C Corruption on mid-payload bitflip, got {err:?}"
+    );
+    drop(r_bad);
+
+    let ev_before_heal = cache.stats.snapshot().cache_corrupt_evictions;
+    let (healed, fetched, _) = store
+        .read_chunk_columns_remote(
+            "chunks/protected.ld2",
+            "k-protected",
+            w_protected.bytes.len() as u64,
+            &[0],
+            &["x".to_string()],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(
+        fetched > 0,
+        "corrupt cached payload must trigger remote re-fetch"
+    );
+    assert!(
+        cache.stats.snapshot().cache_corrupt_evictions > ev_before_heal,
+        "corrupt cached payload must increment cache_corrupt_evictions"
+    );
+    match &healed[0].values {
+        DecodedValues::Fixed { data, .. } => assert_eq!(data.as_slice(), payload.as_slice()),
+        other => panic!("unexpected healed values: {other:?}"),
+    }
+
+    // Swapped valid chunk in cache -> open_chunk_reader_remote_verified MUST detect chunk_uuid /
+    // footer_auth_or_blake3 mismatch, evict the swapped entry, and heal from remote!
+    cache
+        .put_verified_exact("k-protected", &w_other.bytes)
+        .unwrap();
+    let r_verified = store
+        .open_chunk_reader_remote_verified(
+            "chunks/protected.ld2",
+            "k-protected",
+            None,
+            false,
+            Some((
+                w_protected.header.chunk_uuid,
+                w_protected.footer_auth_or_blake3,
+            )),
+        )
+        .unwrap();
+    assert_eq!(r_verified.header.chunk_uuid, w_protected.header.chunk_uuid);
+    drop(r_verified);
+
+    // 3. Legacy unprotected chunk MUST fall back to xxh3_64 verification on cache open,
+    // immediately evicting and healing even a mid-payload bitflip!
+    let r_leg = store
+        .open_chunk_reader_remote("chunks/legacy.ld2", "k-legacy", None, false)
+        .unwrap();
+    assert!(!r_leg.is_payload_integrity_protected());
+    drop(r_leg);
+
+    let leg_data_off = if !w_legacy.groups.is_empty() {
+        w_legacy.groups[0].data_off as usize
+    } else {
+        w_legacy.columns[0].data_off as usize
+    };
+    for entry in walkdir_ldcb(cdir.path()) {
+        let mut raw = std::fs::read(&entry).unwrap();
+        if raw.len() == w_legacy.bytes.len() + 16 && raw[..64] == w_legacy.bytes[..64] {
+            raw[leg_data_off + 11] ^= 0xFF;
+            std::fs::write(&entry, &raw).unwrap();
+        }
+    }
+    let ev_leg_before = cache.stats.snapshot().cache_corrupt_evictions;
+    let r_leg_healed = store
+        .open_chunk_reader_remote("chunks/legacy.ld2", "k-legacy", None, false)
+        .unwrap();
+    assert!(
+        cache.stats.snapshot().cache_corrupt_evictions > ev_leg_before,
+        "legacy unprotected chunk MUST fall back to xxh3_64 and evict mid-payload corruption"
+    );
+    let dec_leg = r_leg_healed.read_columns(&["x"]).unwrap();
+    match &dec_leg[0].values {
+        DecodedValues::Fixed { data, .. } => assert_eq!(data.as_slice(), payload.as_slice()),
+        other => panic!("unexpected legacy healed values: {other:?}"),
+    }
+}
+
+#[test]
+fn test_store_path_guards_and_zone_map_complex64_and_missing_flid() {
+    use crate::ldv2::codecs::{zone_map_can_prune, ZoneMapStats, ZonePredicate, ZoneValue};
+    use crate::ldv2::format::TYPE_COMPLEX64;
+    use crate::ldv2::store::Ldv2Store;
+
+    // 1. LocalPosixStore rejects .commit.lock and .tmp writes, rejects double-slash prefixes,
+    //    and permits GC sweep (list_prefix + delete) of refs/.tmp/ orphans.
+    let dir = tempfile::tempdir().unwrap();
+    let empty_opts = HashMap::new();
+    let store = Ldv2Store::open(dir.path().to_str().unwrap(), &empty_opts, false, None).unwrap();
+    assert!(store
+        .put_if_not_exists(".commit.lock", b"x".to_vec(), false)
+        .is_err());
+    assert!(store
+        .put_if_not_exists("chunks/.tmp.123", b"x".to_vec(), false)
+        .is_err());
+    assert!(store
+        .put_if_not_exists("refs/.tmp/orphan", b"x".to_vec(), false)
+        .is_err());
+    assert!(store.delete(".commit.lock").is_err());
+    assert!(store.list_prefix("refs//").is_err());
+
+    let refs_tmp = dir.path().join("refs").join(".tmp");
+    std::fs::create_dir_all(&refs_tmp).unwrap();
+    std::fs::write(refs_tmp.join("stale.tmp"), b"orphan").unwrap();
+    let listed = store.list_prefix("refs/.tmp/").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, "refs/.tmp/stale.tmp");
+    store.delete("refs/.tmp/stale.tmp").unwrap();
+    assert!(store.list_prefix("refs/.tmp/").unwrap().is_empty());
+
+    // 2. zone_map_can_prune must never prune TYPE_COMPLEX64.
+    let stats = ZoneMapStats {
+        flags: COL_FLAG_HAS_ZONE_MAP,
+        min: [0u8; 8],
+        max: [0u8; 8],
+    };
+    assert!(!zone_map_can_prune(
+        TYPE_COMPLEX64,
+        &stats,
+        ZonePredicate::Eq(ZoneValue::F64(1.0)),
+    ));
+
+    // 3. read_chunk_columns_remote_with_spans_verified rejects missing flid cleanly.
+    let payload: Vec<u8> = [1i64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let chunk = write_chunk_to_vec(
+        3,
+        vec![ColumnInput::scalar(0, "a", TYPE_I64, payload)],
+        &ChunkWriteOptions::default(),
+    )
+    .unwrap();
+    store
+        .put_if_not_exists("chunks/00/missing_flid.ld2", chunk.bytes.clone(), false)
+        .unwrap();
+    let err = store
+        .read_chunk_columns_remote_with_spans_verified(
+            "chunks/00/missing_flid.ld2",
+            "missing_flid_cache",
+            chunk.bytes.len() as u64,
+            &[99],
+            &[],
+            None,
+            None,
+            chunk.footer_off,
+            chunk.footer_len,
+            None,
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("not found in chunk"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn test_zero_copy_dlpack_slice_and_mmap_take_advise() {
+    let dir = tempfile::tempdir().unwrap();
+    let chunk_path = dir.path().join("zc_dlpack.ld2");
+
+    // 4096 rows x 64 f32 = 1 MiB unframed uncompressed standalone tensor + LZ4 scalar + bool
+    let num_rows: u32 = 4096;
+    let dim: usize = 64;
+    let mut tensor_bytes = Vec::with_capacity(num_rows as usize * dim * 4);
+    for r in 0..num_rows {
+        for c in 0..dim {
+            let val = (r as f32) + (c as f32) * 0.01;
+            tensor_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    let ids: Vec<u8> = (0..num_rows as i64).flat_map(|v| v.to_le_bytes()).collect();
+    let mut bool_col =
+        ColumnInput::scalar(2, "flag", TYPE_BOOL, vec![1u8; num_rows as usize]).standalone();
+    bool_col.codec_id = CODEC_NONE;
+    let lz4_col = ColumnInput::scalar(1, "id_lz4", TYPE_I64, ids.clone())
+        .standalone()
+        .with_codec(CODEC_LZ4, 0);
+    let tensor_col = ColumnInput {
+        column_id: 0,
+        name: "x".to_string(),
+        payload: ColumnPayload::FixedTensor {
+            elem_dtype_id: TYPE_F32,
+            shape: vec![dim as u32],
+            data: tensor_bytes.clone(),
+        },
+        validity: None,
+        codec_id: CODEC_NONE,
+        codec_param: 0,
+        force_standalone: true,
+        explicit_group_id: None,
+        align_4k: false,
+    };
+
+    let mut opts = ChunkWriteOptions::default();
+    opts.stripe_shift = Some(16); // 64 KiB stripes
+    let written = write_chunk_to_vec(num_rows, vec![tensor_col, lz4_col, bool_col], &opts).unwrap();
+    std::fs::write(&chunk_path, &written.bytes).unwrap();
+
+    let reader = ChunkReaderV2::open_file(&chunk_path, None).unwrap();
+
+    // 1. Standalone uncompressed f32 tensor returns a true zero-copy mmap slice.
+    let zc = reader
+        .read_column_dlpack_slice("x")
+        .unwrap()
+        .expect("expected zero-copy mmap DLPack slice for uncompressed fixed tensor");
+    assert_eq!(zc.logical_type_id, TYPE_FIXED_TENSOR);
+    assert_eq!(zc.dlpack_dtype_id, TYPE_F32);
+    assert_eq!(zc.shape, vec![i64::from(num_rows), dim as i64]);
+    assert_eq!(zc.len, tensor_bytes.len());
+    assert_eq!(
+        &zc.backing.as_slice()[zc.offset..zc.offset + zc.len],
+        &tensor_bytes[..]
+    );
+
+    // 2. Compressed and BOOL columns return Ok(None) so caller falls back to Owned decode.
+    assert!(reader.read_column_dlpack_slice("id_lz4").unwrap().is_none());
+    assert!(reader.read_column_dlpack_slice("flag").unwrap().is_none());
+
+    // 3. Multi-column mmap take_columns_rows exercises advise_take_rows across striped & framed cols.
+    let take_idx = [3u32, 1024, 2048, 4095];
+    let cols = reader
+        .take_columns_rows(&["x", "id_lz4", "flag"], &take_idx)
+        .unwrap();
+    assert_eq!(cols.len(), 3);
+    assert_eq!(cols[0].num_rows, 4);
+    assert_eq!(cols[1].num_rows, 4);
+    assert_eq!(cols[2].num_rows, 4);
+    match &cols[1].values {
+        DecodedValues::Fixed { data, .. } => {
+            let (chunks, rem) = data.as_chunks::<8>();
+            assert!(rem.is_empty());
+            let got: Vec<i64> = chunks.iter().map(|&c| i64::from_le_bytes(c)).collect();
+            assert_eq!(got, vec![3, 1024, 2048, 4095]);
+        }
+        other => panic!("unexpected decoded values: {other:?}"),
     }
 }

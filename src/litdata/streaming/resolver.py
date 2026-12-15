@@ -31,7 +31,91 @@ from litdata.utilities.uri import CLOUD_SCHEMES, normalize_local_uri
 
 if TYPE_CHECKING:
     from lightning_sdk import Machine
-    from lightning_sdk.lightning_cloud.openapi import V1DataConnection
+
+
+def _wrap_api_value(value: Any) -> Any:
+    """Recursively wrap ProtoJSON dicts for attribute access compatible with OpenAPI models."""
+    if isinstance(value, dict):
+        return _AttrView(value)
+    if isinstance(value, list):
+        return [_wrap_api_value(item) for item in value]
+    return value
+
+
+class _AttrView:
+    """Attribute-access wrapper over ProtoJSON dicts returned by `lightning-sdk >= 2026.12`."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._data:
+            return _wrap_api_value(self._data[name])
+        parts = name.split("_")
+        camel = parts[0] + "".join(p.capitalize() for p in parts[1:])
+        if camel in self._data:
+            return _wrap_api_value(self._data[camel])
+        return None
+
+
+class _LightningApiClientAdapter:
+    """Adapter over `lightning_sdk._api` matching the `LightningClient` RPCs used by resolver."""
+
+    def __init__(self) -> None:
+        from lightning_sdk._api.cloud_space_service import CloudSpaceServiceClient
+        from lightning_sdk._api.cluster_service import ClusterServiceClient
+        from lightning_sdk._api.data_connection_service import DataConnectionServiceClient
+        from lightning_sdk._api.runtime.config import Config
+        from lightning_sdk._api.runtime.transport import Transport
+
+        transport = Transport(Config.load())
+        self._data_connections = DataConnectionServiceClient(transport)
+        self._clusters = ClusterServiceClient(transport)
+        self._cloud_spaces = CloudSpaceServiceClient(transport)
+
+    def data_connection_service_list_data_connections(self, project_id: str) -> Any:
+        resp = self._data_connections.list_data_connections(project_id=project_id, query={})
+        items = resp.get("data_connections") or [] if isinstance(resp, dict) else []
+        return _AttrView({"data_connections": items})
+
+    def cluster_service_list_project_clusters(self, project_id: str) -> Any:
+        resp = self._clusters.list_project_clusters(project_id=project_id, query={})
+        items = resp.get("clusters") or [] if isinstance(resp, dict) else []
+        return _AttrView({"clusters": items})
+
+    def cloud_space_service_list_cloud_spaces(self, *, project_id: str, cluster_id: str | None = None) -> Any:
+        items: list[Any] = []
+        page_token: str | None = None
+        while True:
+            query: dict[str, Any] = {}
+            if cluster_id is not None:
+                query["cluster_id"] = cluster_id
+            if page_token:
+                query["page_token"] = page_token
+            resp = self._cloud_spaces.list_cloud_spaces(project_id=project_id, query=query)
+            if not isinstance(resp, dict):
+                break
+            items.extend(resp.get("cloudspaces") or [])
+            next_token = resp.get("next_page_token") or resp.get("nextPageToken")
+            if not next_token or next_token == page_token:
+                break
+            page_token = str(next_token)
+        return _AttrView({"cloudspaces": items})
+
+
+def _get_lightning_client() -> Any:
+    """Return a Lightning API client compatible with both v1 (`lightning_cloud`) and v2 (`_api`) `lightning-sdk`."""
+    try:
+        from lightning_sdk.lightning_cloud.rest_client import LightningClient
+
+        return LightningClient(max_tries=2)
+    except ModuleNotFoundError:
+        pass
+
+    try:
+        return _LightningApiClientAdapter()
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError("The `lightning_sdk` package is required to resolve `/teamspace/...` paths.") from exc
 
 
 @dataclass
@@ -128,10 +212,6 @@ def _match_studio(target_id: str | None, target_name: str | None, cloudspace: An
 
 
 def _resolve_studio(dir_path: str, target_name: str | None, target_id: str | None) -> Dir:
-    from lightning_sdk.lightning_cloud.rest_client import LightningClient
-
-    client = LightningClient(max_tries=2)
-
     # Get the ids from env variables
     cluster_id = os.getenv("LIGHTNING_CLUSTER_ID", None)
     project_id = os.getenv("LIGHTNING_CLOUD_PROJECT_ID", None)
@@ -142,6 +222,8 @@ def _resolve_studio(dir_path: str, target_name: str | None, target_id: str | Non
 
     if project_id is None:
         raise RuntimeError("The `LIGHTNING_CLOUD_PROJECT_ID` couldn't be found from the environment variables.")
+
+    client = _get_lightning_client()
 
     clusters = client.cluster_service_list_project_clusters(project_id).clusters
 
@@ -177,7 +259,7 @@ def _resolve_studio(dir_path: str, target_name: str | None, target_id: str | Non
 
 
 @lru_cache(maxsize=5)
-def _resolve_data_connection(dir_path: str) -> "V1DataConnection":
+def _resolve_data_connection(dir_path: str) -> Any:
     """Resolve data connection from teamspace path with caching.
 
     Extracts connection name from paths like '/teamspace/s3_connections/my_dataset'
@@ -208,9 +290,7 @@ def _resolve_data_connection(dir_path: str) -> "V1DataConnection":
 
     target_name = path_parts[3]
 
-    from lightning_sdk.lightning_cloud.rest_client import LightningClient
-
-    client = LightningClient(max_tries=2)
+    client = _get_lightning_client()
 
     data_connections = client.data_connection_service_list_data_connections(project_id).data_connections
 
@@ -271,10 +351,6 @@ def _resolve_lightning_storage(dir_path: str) -> Dir:
 
 
 def _resolve_datasets(dir_path: str) -> Dir:
-    from lightning_sdk.lightning_cloud.rest_client import LightningClient
-
-    client = LightningClient(max_tries=2)
-
     # Get the ids from env variables
     cluster_id = os.getenv("LIGHTNING_CLUSTER_ID", None)
     project_id = os.getenv("LIGHTNING_CLOUD_PROJECT_ID", None)
@@ -288,6 +364,8 @@ def _resolve_datasets(dir_path: str) -> Dir:
 
     if studio_id is None:
         raise RuntimeError("The `LIGHTNING_CLOUD_SPACE_ID` couldn't be found from the environment variables.")
+
+    client = _get_lightning_client()
 
     clusters = client.cluster_service_list_project_clusters(project_id).clusters
 
@@ -503,35 +581,64 @@ def _execute(
     if lightning_branch:
         lightning_branch = f" LIGHTNING_BRANCH={lightning_branch} "
 
-    studio = Studio()
-    job = studio._studio_api.create_data_prep_machine_job(
-        command or f"cd {os.getcwd()} &&{lightning_skip_install}{lightning_branch} python {' '.join(sys.argv)}",
-        name=name,
-        num_instances=num_nodes,
-        studio_id=studio._studio.id,
-        teamspace_id=studio._teamspace.id,
-        cloud_account=studio._studio.cluster_id,
-        machine=machine or studio._studio_api.get_machine(studio._studio.id, studio._teamspace.id),
-        interruptible=interruptible,
+    resolved_command = (
+        command or f"cd {os.getcwd()} &&{lightning_skip_install}{lightning_branch} python {' '.join(sys.argv)}"
     )
 
-    has_printed = False
-
-    while True:
-        curr_job = studio._studio_api._client.lightningapp_instance_service_get_lightningapp_instance(
-            project_id=studio._teamspace.id, id=job.id
+    studio = Studio()
+    if hasattr(studio, "_studio_api"):
+        job = studio._studio_api.create_data_prep_machine_job(
+            resolved_command,
+            name=name,
+            num_instances=num_nodes,
+            studio_id=studio._studio.id,
+            teamspace_id=studio._teamspace.id,
+            cloud_account=studio._studio.cluster_id,
+            machine=machine or studio._studio_api.get_machine(studio._studio.id, studio._teamspace.id),
+            interruptible=interruptible,
         )
-        if not has_printed:
-            cloud_url = os.getenv("LIGHTNING_CLOUD_URL", "https://lightning.ai").replace(":443", "")
-            job_url = f"{cloud_url}/{studio.owner.name}/{studio._teamspace.name}"
-            job_url += f"/studios/{studio.name}/app?app_id=litdata&app_tab=Runs&job_name={curr_job.name}"
-            print(f"Find your job at {job_url}")
-            has_printed = True
 
-        if curr_job.status.phase == "LIGHTNINGAPP_INSTANCE_STATE_FAILED":
-            raise RuntimeError(f"job {curr_job.name} failed!")
+        has_printed = False
 
-        if curr_job.status.phase in ["LIGHTNINGAPP_INSTANCE_STATE_STOPPED", "LIGHTNINGAPP_INSTANCE_STATE_COMPLETED"]:
-            break
+        while True:
+            curr_job = studio._studio_api._client.lightningapp_instance_service_get_lightningapp_instance(
+                project_id=studio._teamspace.id, id=job.id
+            )
+            if not has_printed:
+                cloud_url = os.getenv("LIGHTNING_CLOUD_URL", "https://lightning.ai").replace(":443", "")
+                job_url = f"{cloud_url}/{studio.owner.name}/{studio._teamspace.name}"
+                job_url += f"/studios/{studio.name}/app?app_id=litdata&app_tab=Runs&job_name={curr_job.name}"
+                print(f"Find your job at {job_url}")
+                has_printed = True
 
-        sleep(1)
+            if curr_job.status.phase == "LIGHTNINGAPP_INSTANCE_STATE_FAILED":
+                raise RuntimeError(f"job {curr_job.name} failed!")
+
+            if curr_job.status.phase in (
+                "LIGHTNINGAPP_INSTANCE_STATE_STOPPED",
+                "LIGHTNINGAPP_INSTANCE_STATE_COMPLETED",
+            ):
+                break
+
+            sleep(1)
+        return
+
+    # lightning-sdk >= 2026.12 removed `Studio._studio_api`; launch and wait via `Job.run(...)`.
+    from lightning_sdk import Job
+
+    job_v2 = Job.run(
+        name=name,
+        command=resolved_command,
+        machine=machine or studio.machine,
+        studio=studio,
+        num_machines=num_nodes,
+        cloud_account=studio.cloud_account,
+        interruptible=interruptible,
+    )
+    with suppress(Exception):
+        print(f"Find your job at {job_v2.link}")
+
+    job_v2.wait()
+    final_status = str(getattr(job_v2, "status", "")).lower()
+    if "fail" in final_status:
+        raise RuntimeError(f"job {getattr(job_v2, 'name', name)} failed!")

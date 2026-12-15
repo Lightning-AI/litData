@@ -34,12 +34,18 @@ from litdata.ldv2.gc import GcReport
 from litdata.ldv2.leases import ReaderLease, WriterLease
 from litdata.ldv2.repo import (
     Branch,
+    BranchView,
     DatasetRepo,
+    DatasetView,
     DiffReport,
     Snapshot,
+    SnapshotView,
     Tag,
     Transaction,
     VerifyReport,
+    create_dataset,
+    open_dataset,
+    open_or_create_dataset,
 )
 from litdata.ldv2.types import (
     CODEC_ADAPTIVE,
@@ -48,15 +54,25 @@ from litdata.ldv2.types import (
     CODEC_NONE,
     CODEC_ZSTD,
     ColumnExpr,
+    ColumnSchema,
+    Schema,
     col,
 )
 
 __all__ = [
     "DatasetRepo",
+    "create_dataset",
+    "open_dataset",
+    "open_or_create_dataset",
     "Branch",
+    "BranchView",
+    "DatasetView",
     "Tag",
     "Snapshot",
+    "SnapshotView",
     "Transaction",
+    "Schema",
+    "ColumnSchema",
     "DiffReport",
     "VerifyReport",
     "GcReport",

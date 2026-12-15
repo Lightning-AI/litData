@@ -1,6 +1,6 @@
 [package]
 name = "litdata-rs"
-version = "0.2.78"
+version = "0.2.79"
 edition = "2021"
 description = "GIL-free Rust storage and acceleration engine bundled in litdata"
 license = "Apache-2.0"

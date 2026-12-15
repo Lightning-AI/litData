@@ -68,7 +68,7 @@ constexpr int LJ_DCT_ISLOW = 0;
 constexpr int LJ_DCT_IFAST = 1;
 
 constexpr uint64_t kMaxImagePixels = 90000000ULL;
-constexpr size_t kMaxRoiBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxRoiBytes = static_cast<size_t>(kMaxImagePixels) * 4ULL;
 constexpr size_t kScratchHighWaterBytes = 16ULL * 1024ULL * 1024ULL;
 constexpr size_t kScratchAuxHighWaterBytes = 4ULL * 1024ULL * 1024ULL;
 
@@ -399,6 +399,28 @@ bool jpeg_has_adobe_app14(const uint8_t* data, size_t len) noexcept {
         pos += seg_len;
     }
     return false;
+}
+
+static inline void convert_cmyk_rgba_inplace(uint8_t* buf, size_t npix, bool saw_adobe) noexcept {
+    if (saw_adobe) {
+        for (size_t i = 0; i < npix; ++i) {
+            uint8_t* p = buf + i * 4;
+            uint32_t c = p[0], m = p[1], y = p[2], k = p[3];
+            p[0] = static_cast<uint8_t>((c * k + 127) / 255);
+            p[1] = static_cast<uint8_t>((m * k + 127) / 255);
+            p[2] = static_cast<uint8_t>((y * k + 127) / 255);
+            p[3] = 255;
+        }
+    } else {
+        for (size_t i = 0; i < npix; ++i) {
+            uint8_t* p = buf + i * 4;
+            uint32_t c = 255 - p[0], m = 255 - p[1], y = 255 - p[2], k = 255 - p[3];
+            p[0] = static_cast<uint8_t>((c * k + 127) / 255);
+            p[1] = static_cast<uint8_t>((m * k + 127) / 255);
+            p[2] = static_cast<uint8_t>((y * k + 127) / 255);
+            p[3] = 255;
+        }
+    }
 }
 
 // Fast deterministic splitmix64 -> xoshiro256** PRNG for RandomResizedCrop.
@@ -775,6 +797,84 @@ int decode_jpeg_impl(
     }
 
     const int rows_to_read = std::max(1, std::min(sy1, scaled_h) - actual_y0);
+
+    // Zero-resize full-resolution strip fast path: decode in 16-row strips directly into
+    // `out_buf` so 67–90 MP images never hit `kMaxRoiBytes` and cut peak scratch RAM >55%.
+    if (crop_mode == 0 && out_h == orig_h && out_w == orig_w &&
+        scaled_h == orig_h && scaled_w == orig_w &&
+        decoded_w == orig_w && actual_y0 == 0 && crop_x_aligned == 0 &&
+        rows_to_read == orig_h) {
+        constexpr int kStripRows = 16;
+        const int strip_h = std::min(kStripRows, orig_h);
+        const uint64_t strip_bytes_u64 =
+            static_cast<uint64_t>(strip_h) * static_cast<uint64_t>(row_stride);
+        if (strip_bytes_u64 > kMaxRoiBytes ||
+            !safe_resize(sc.roi_buf, static_cast<size_t>(strip_bytes_u64)) ||
+            !safe_resize(sc.row_ptrs, static_cast<size_t>(strip_h))) {
+            api.abort_decompress(&any);
+            api.destroy_decompress(&any);
+            shrink_scratch(sc);
+            return -7;
+        }
+        uint8_t* strip_ptr = sc.roi_buf.data();
+        for (int r = 0; r < strip_h; ++r) {
+            sc.row_ptrs[r] = strip_ptr + static_cast<size_t>(r) * row_stride;
+        }
+
+        const bool saw_adobe = is_cmyk && jpeg_has_adobe_app14(jpeg_data, jpeg_len);
+        const size_t npix_total = static_cast<size_t>(orig_h) * static_cast<size_t>(orig_w);
+        int read_so_far = 0;
+        while (read_so_far < orig_h && cinfo.output_scanline < cinfo.output_height) {
+            int batch = std::min(strip_h, orig_h - read_so_far);
+            lj_dimension got = api.read_scanlines(
+                &any, sc.row_ptrs.data(), static_cast<lj_dimension>(batch));
+            if (got == 0) break;
+            const size_t strip_pix = static_cast<size_t>(got) * static_cast<size_t>(orig_w);
+            if (is_cmyk) {
+                convert_cmyk_rgba_inplace(strip_ptr, strip_pix, saw_adobe);
+            }
+            const size_t pix_off = static_cast<size_t>(read_so_far) * static_cast<size_t>(orig_w);
+            if (layout == 0) {
+                uint8_t* __restrict dst = out_buf + pix_off * 3;
+                const uint8_t* __restrict src = strip_ptr;
+                for (size_t i = 0; i < strip_pix; ++i) {
+                    dst[i * 3 + 0] = src[i * 4 + 0];
+                    dst[i * 3 + 1] = src[i * 4 + 1];
+                    dst[i * 3 + 2] = src[i * 4 + 2];
+                }
+            } else {
+                uint8_t* __restrict d0 = out_buf + pix_off;
+                uint8_t* __restrict d1 = out_buf + npix_total + pix_off;
+                uint8_t* __restrict d2 = out_buf + npix_total * 2 + pix_off;
+                const uint8_t* __restrict src = strip_ptr;
+                for (size_t i = 0; i < strip_pix; ++i) {
+                    d0[i] = src[i * 4 + 0];
+                    d1[i] = src[i * 4 + 1];
+                    d2[i] = src[i * 4 + 2];
+                }
+            }
+            read_so_far += static_cast<int>(got);
+        }
+
+        if (cinfo.output_scanline >= cinfo.output_height) {
+            api.finish_decompress(&any);
+        } else {
+            api.abort_decompress(&any);
+        }
+        api.destroy_decompress(&any);
+
+        if (jerr.corrupt_warnings > 0) {
+            shrink_scratch(sc);
+            return -8;
+        }
+        if (read_so_far != orig_h) {
+            shrink_scratch(sc);
+            return -6;
+        }
+        shrink_scratch(sc);
+        return 0;
+    }
+
     const uint64_t need_bytes_u64 = static_cast<uint64_t>(rows_to_read) * static_cast<uint64_t>(row_stride);
     if (need_bytes_u64 > kMaxRoiBytes) {
         api.abort_decompress(&any);
@@ -823,25 +923,7 @@ int decode_jpeg_impl(
     if (is_cmyk) {
         const bool saw_adobe = jpeg_has_adobe_app14(jpeg_data, jpeg_len);
         const size_t npix = static_cast<size_t>(read_so_far) * static_cast<size_t>(decoded_w);
-        if (saw_adobe) {
-            for (size_t i = 0; i < npix; ++i) {
-                uint8_t* p = roi_ptr + i * 4;
-                uint32_t c = p[0], m = p[1], y = p[2], k = p[3];
-                p[0] = static_cast<uint8_t>((c * k + 127) / 255);
-                p[1] = static_cast<uint8_t>((m * k + 127) / 255);
-                p[2] = static_cast<uint8_t>((y * k + 127) / 255);
-                p[3] = 255;
-            }
-        } else {
-            for (size_t i = 0; i < npix; ++i) {
-                uint8_t* p = roi_ptr + i * 4;
-                uint32_t c = 255 - p[0], m = 255 - p[1], y = 255 - p[2], k = 255 - p[3];
-                p[0] = static_cast<uint8_t>((c * k + 127) / 255);
-                p[1] = static_cast<uint8_t>((m * k + 127) / 255);
-                p[2] = static_cast<uint8_t>((y * k + 127) / 255);
-                p[3] = 255;
-            }
-        }
+        convert_cmyk_rgba_inplace(roi_ptr, npix, saw_adobe);
     }
 
     const size_t out_w_sz = static_cast<size_t>(out_w);
@@ -1067,8 +1149,18 @@ static int parse_exif_orientation_fast(const uint8_t* data, size_t seg_start, si
         if (tag == 0x0112) {
             uint16_t typ = read_u16_endian(data + entry_pos + 2, le);
             uint32_t cnt = read_u32_endian(data + entry_pos + 4, le);
-            if (typ == 3 && cnt == 1) {
-                uint16_t orient = read_u16_endian(data + entry_pos + 8, le);
+            if (cnt == 1) {
+                uint32_t orient = 1;
+                if (typ == 3) {
+                    orient = read_u16_endian(data + entry_pos + 8, le);
+                } else if (typ == 1) {
+                    orient = data[entry_pos + 8];
+                } else if (typ == 4) {
+                    orient = read_u32_endian(data + entry_pos + 8, le);
+                } else {
+                    // Conservative fallback for unusual TIFF types so PIL handles orientation.
+                    return 2;
+                }
                 return (orient >= 1 && orient <= 8) ? int(orient) : 1;
             }
             return 1;
@@ -1081,6 +1173,7 @@ static int parse_exif_orientation_fast(const uint8_t* data, size_t seg_start, si
 static int jpeg_exif_orientation_fast(const uint8_t* data, size_t n) {
     if (n < 4 || data[0] != 0xFF || data[1] != 0xD8) return 1;
     size_t pos = 2;
+    int exif_app1_count = 0;
     while (pos < n) {
         if (data[pos] != 0xFF) return 1;
         while (pos < n && data[pos] == 0xFF) ++pos;
@@ -1097,12 +1190,72 @@ static int jpeg_exif_orientation_fast(const uint8_t* data, size_t n) {
         if (marker == 0xE1 && seg_len >= 16) {
             size_t seg_start = pos + 2;
             if (std::memcmp(data + seg_start, "Exif\0\0", 6) == 0) {
-                return parse_exif_orientation_fast(data, seg_start, pos + seg_len);
+                if (++exif_app1_count > 1) return 2;
+                int orient = parse_exif_orientation_fast(data, seg_start, pos + seg_len);
+                if (orient != 1) return orient;
             }
         }
         pos += seg_len;
     }
     return 1;
+}
+
+// Parse JPEG header only (no Huffman/IDCT decode) to obtain native (height, width)
+// for zero-resize native-resolution decoding. Returns:
+//   0   on success (writes *out_h, *out_w)
+//  -99  if EXIF Orientation != 1 (caller should fall back to EXIF-aware decoder)
+//  < 0  on invalid/corrupt/non-JPEG buffer or dimensions exceeding kMaxImagePixels.
+int decode_jpeg_header(
+    const uint8_t* jpeg_data,
+    size_t jpeg_len,
+    int* out_h,
+    int* out_w
+) {
+    if (!g_api_ready.load(std::memory_order_acquire) || !jpeg_data || jpeg_len < 4 || !out_h || !out_w) {
+        return -1;
+    }
+    if (jpeg_data[0] != 0xFF || jpeg_data[1] != 0xD8) {
+        return -10;
+    }
+    if (jpeg_exif_orientation_fast(jpeg_data, jpeg_len) != 1) {
+        return -99;
+    }
+    const JpegApi& api = g_api;
+    LjDecompressAny any{};
+    LjDecompressV62& cinfo = any.v62;
+    JpegErrorMgr jerr{};
+    cinfo.err = api.std_error(&jerr.pub);
+    jerr.pub.error_exit = jpeg_error_exit_cb;
+    jerr.pub.emit_message = jpeg_emit_message_cb;
+    jerr.pub.output_message = jpeg_output_message_cb;
+    jerr.corrupt_warnings = 0;
+
+    volatile bool in_error = false;
+    if (setjmp(jerr.setjmp_buf)) {
+        if (!in_error) {
+            in_error = true;
+            api.destroy_decompress(&any);
+        }
+        return -2;
+    }
+    api.create_decompress(&any, api.lib_version, api.struct_size);
+    api.mem_src(&any, jpeg_data, static_cast<unsigned long>(jpeg_len));
+    if (api.read_header(&any, LJ_TRUE) != LJ_HEADER_OK) {
+        api.destroy_decompress(&any);
+        return -3;
+    }
+    const uint64_t w = static_cast<uint64_t>(cinfo.image_width);
+    const uint64_t h = static_cast<uint64_t>(cinfo.image_height);
+    api.destroy_decompress(&any);
+    if (w == 0 || h == 0 || w > 65535ULL || h > 65535ULL || w * h > kMaxImagePixels) {
+        return -4;
+    }
+    if (jerr.corrupt_warnings > 0) {
+        return -8;
+    }
+    *out_h = static_cast<int>(h);
+    *out_w = static_cast<int>(w);
+    return 0;
 }
 
 int decode_jpeg_one(
@@ -1126,6 +1279,29 @@ int decode_jpeg_one(
         scale_min, scale_max, ratio_min, ratio_max,
         seed, use_roi_accel, fast_mode
     );
+}
+
+static bool validate_batch_geometry(int count, int out_h, int out_w, size_t out_stride) {
+    if (count <= 0) return true;
+    if (out_h <= 0 || out_w <= 0 || out_h > 65535 || out_w > 65535 ||
+        static_cast<uint64_t>(out_h) * static_cast<uint64_t>(out_w) > kMaxImagePixels) {
+        return false;
+    }
+    const size_t h = static_cast<size_t>(out_h);
+    const size_t w = static_cast<size_t>(out_w);
+    if (h > SIZE_MAX / w || h * w > SIZE_MAX / 3) {
+        return false;
+    }
+    const size_t frame_bytes = h * w * 3;
+    if (count > 1) {
+        if (out_stride < frame_bytes) {
+            return false;
+        }
+        if (static_cast<size_t>(count - 1) > (SIZE_MAX - frame_bytes) / out_stride) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Batch decode `count` JPEGs directly into contiguous output slices `out_base + i * out_stride`
@@ -1154,6 +1330,9 @@ int decode_jpeg_batch(
         (count > 0 && (!jpeg_ptrs || !jpeg_lens || !out_base || !seeds || !rc_out))) {
         return -1;
     }
+    if (!validate_batch_geometry(count, out_h, out_w, out_stride)) {
+        return -1;
+    }
     int non_zero = 0;
     for (int i = 0; i < count; ++i) {
         const uint8_t* ptr = reinterpret_cast<const uint8_t*>(jpeg_ptrs[i]);
@@ -1161,6 +1340,8 @@ int decode_jpeg_batch(
         int rc = 0;
         if (ptr == nullptr || len == 0) {
             rc = -1;
+        } else if (len < 2 || ptr[0] != 0xFF || ptr[1] != 0xD8) {
+            rc = -10;
         } else if (jpeg_exif_orientation_fast(ptr, len) != 1) {
             rc = -99;
         } else {
@@ -1223,6 +1404,8 @@ static inline void run_jpeg_batch_job_chunks(JpegBatchJob* job) noexcept {
             int rc = 0;
             if (ptr == nullptr || len == 0) {
                 rc = -1;
+            } else if (len < 2 || ptr[0] != 0xFF || ptr[1] != 0xD8) {
+                rc = -10;
             } else if (jpeg_exif_orientation_fast(ptr, len) != 1) {
                 rc = -99;
             } else {
@@ -1346,17 +1529,8 @@ int decode_jpeg_batch_mt(
         (count > 0 && (!jpeg_ptrs || !jpeg_lens || !out_base || !seeds || !rc_out))) {
         return -1;
     }
-    if (count > 0) {
-        if (out_h <= 0 || out_w <= 0 || out_h > 65535 || out_w > 65535 ||
-            static_cast<uint64_t>(out_h) * static_cast<uint64_t>(out_w) > kMaxImagePixels) {
-            return -1;
-        }
-        const size_t h = static_cast<size_t>(out_h);
-        const size_t w = static_cast<size_t>(out_w);
-        if (count > 1 &&
-            (h > SIZE_MAX / w || h * w > SIZE_MAX / 3 || out_stride < h * w * 3)) {
-            return -1;
-        }
+    if (!validate_batch_geometry(count, out_h, out_w, out_stride)) {
+        return -1;
     }
     if (num_threads <= 1 || count <= 4) {
         return decode_jpeg_batch(

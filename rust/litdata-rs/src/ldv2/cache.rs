@@ -8,7 +8,7 @@
 //!   - Strictly ascending `stripe_idx` acquisition order (`0..4096`), eliminating AB-BA deadlocks.
 //!   - Fresh `fd` per lock guard on Linux using **`F_OFD_SETLK`** (auto-released by kernel on
 //!     `SIGKILL` / OOM kill; works cleanly across both threads and multi-GPU processes).
-//!   - Portable striped `Mutex` + advisory `flock` fallback on non-Linux hosts (macOS local dev).
+//!   - Portable sharded per-handle `File::lock()` (`flock`/`LockFileEx`) fallback on non-Linux hosts.
 //! - Crash-safe open-fd eviction (never disturbs active readers; skips `.tmp.<pid>.*` < 1 hour
 //!   or owned by a live PID).
 //! - Full telemetry counters (`CacheStats`).
@@ -22,8 +22,6 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(not(target_os = "linux"))]
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
@@ -49,47 +47,55 @@ fn cache_key_hash16(bytes: &[u8]) -> [u8; 16] {
 pub(crate) fn atomic_rename_replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lpExistingFileName: *const u16,
+                lpNewFileName: *const u16,
+                dwFlags: u32,
+            ) -> i32;
+        }
         let is_transient = |e: &std::io::Error| {
             matches!(
                 e.kind(),
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
             ) || matches!(e.raw_os_error(), Some(5 | 32 | 33))
         };
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let mut last_err = None;
         for attempt in 0..8u32 {
-            match fs::rename(tmp, dst) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    match fs::remove_file(dst) {
-                        Ok(()) => {}
-                        Err(re) if re.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(re) if is_transient(&re) => {
-                            last_err = Some(re);
-                            std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
-                            continue;
-                        }
-                        Err(re) => return Err(re),
-                    }
-                    match fs::rename(tmp, dst) {
-                        Ok(()) => return Ok(()),
-                        Err(re)
-                            if re.kind() == std::io::ErrorKind::AlreadyExists
-                                || is_transient(&re) =>
-                        {
-                            last_err = Some(re);
-                            std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
-                        }
-                        Err(re) => return Err(re),
-                    }
-                }
-                Err(e) if is_transient(&e) => {
-                    last_err = Some(e);
-                    std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
-                }
-                Err(e) => return Err(e),
+            // SAFETY: both pointers reference NUL-terminated UTF-16 buffers valid for the call.
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
             }
+            let err = std::io::Error::last_os_error();
+            if is_transient(&err) {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+                continue;
+            }
+            return Err(err);
         }
-        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
     }
     #[cfg(not(windows))]
     {
@@ -142,23 +148,15 @@ impl CacheStats {
 #[cfg(not(target_os = "linux"))]
 const NON_LINUX_LOCK_SHARDS: usize = 16;
 
-/// Striped process-local fallback locks used alongside sharded `File::lock` on non-Linux hosts.
-#[cfg(not(target_os = "linux"))]
-fn local_stripe_mutexes() -> &'static [Mutex<()>] {
-    static STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
-    STRIPES.get_or_init(|| (0..NON_LINUX_LOCK_SHARDS).map(|_| Mutex::new(())).collect())
-}
-
 /// Guard holding one or more `flight.lock` stripes in strictly ascending `stripe_idx` order.
 pub struct StripeLockGuard {
     #[cfg(target_os = "linux")]
     _fd: File,
-    // Declare `_files` before `_guards`: Rust drops struct fields in declaration order, so
-    // cross-process `flock` handles release BEFORE the in-process `MutexGuard`s (strict LIFO).
+    // On macOS/BSD (`flock`) and Windows (`LockFileEx`), each freshly opened `File` has its own
+    // open-file-description/handle lock, providing full cross-thread + cross-process exclusion
+    // without a process-global Mutex (eliminating post-`os.fork()` deadlocks across network I/O).
     #[cfg(not(target_os = "linux"))]
     _files: Vec<File>,
-    #[cfg(not(target_os = "linux"))]
-    _guards: Vec<std::sync::MutexGuard<'static, ()>>,
 }
 
 fn stripe_index(key_hash: &[u8; 16]) -> u16 {
@@ -228,12 +226,8 @@ fn acquire_stripes(lock_dir: &Path, stripes: Vec<u16>) -> Ldv2Result<StripeLockG
     shards.sort_unstable();
     shards.dedup();
 
-    let table = local_stripe_mutexes();
-    let mut guards = Vec::with_capacity(shards.len());
     let mut files = Vec::with_capacity(shards.len());
     for shard in shards {
-        let g = table[shard].lock().unwrap_or_else(|e| e.into_inner());
-        guards.push(g);
         let shard_path = lock_dir.join(format!("flight-{shard:02}.lock"));
         let file = OpenOptions::new()
             .create(true)
@@ -245,10 +239,7 @@ fn acquire_stripes(lock_dir: &Path, stripes: Vec<u16>) -> Ldv2Result<StripeLockG
             .map_err(|e| Ldv2Error::Io(format!("sharded cache lock failed: {e}")))?;
         files.push(file);
     }
-    Ok(StripeLockGuard {
-        _files: files,
-        _guards: guards,
-    })
+    Ok(StripeLockGuard { _files: files })
 }
 
 /// Crash-safe shared node-local cache instance for one dataset namespace.
@@ -372,7 +363,14 @@ impl NodeCache {
             }
         }
         let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf)?;
+        if f.read_exact(&mut buf).is_err() {
+            drop(f);
+            let _ = fs::remove_file(path);
+            self.stats
+                .cache_corrupt_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
         let mtime = meta.modified().ok();
         drop(f);
         let footer = &buf[payload_len..];
@@ -525,14 +523,12 @@ impl NodeCache {
         }
     }
 
-    /// Zero-copy `mmap` lookup for immutable full-chunk `.ldcb` entries.
-    /// Verifies the trailing `LDCB` footer and `xxh3_64` digest directly over the mapped payload
-    /// (evicting corrupt entries automatically) while avoiding a 64 MB heap allocation and copy.
     #[cfg(unix)]
-    pub fn try_mmap_verified_entry(
+    fn try_mmap_entry_inner(
         &self,
         cache_key: &str,
-    ) -> Ldv2Result<Option<(Arc<Mmap>, usize)>> {
+        verify_xxh3: bool,
+    ) -> Ldv2Result<Option<(Arc<Mmap>, usize, u64)>> {
         let key_hash = cache_key_hash16(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
         let f = match File::open(&path) {
@@ -565,11 +561,8 @@ impl NodeCache {
         let magic = &footer[0..4];
         let ver_flags = u32::from_le_bytes(footer[4..8].try_into().unwrap());
         let expected_hash = u64::from_le_bytes(footer[8..16].try_into().unwrap());
-        let actual_hash = xxh3_64(&mmap[..payload_len]);
-        if magic != CACHE_FOOTER_MAGIC
-            || ver_flags != CACHE_FOOTER_VER_FLAGS
-            || actual_hash != expected_hash
-        {
+        let magic_ok = magic == CACHE_FOOTER_MAGIC && ver_flags == CACHE_FOOTER_VER_FLAGS;
+        if !magic_ok || (verify_xxh3 && xxh3_64(&mmap[..payload_len]) != expected_hash) {
             drop(mmap);
             drop(f);
             let _ = fs::remove_file(&path);
@@ -590,7 +583,33 @@ impl NodeCache {
         self.stats
             .cache_hit_bytes
             .fetch_add(payload_len as u64, Ordering::Relaxed);
-        Ok(Some((Arc::new(mmap), payload_len)))
+        Ok(Some((Arc::new(mmap), payload_len, expected_hash)))
+    }
+
+    /// Zero-copy `mmap` lookup for immutable full-chunk `.ldcb` entries.
+    /// Verifies the trailing `LDCB` footer and `xxh3_64` digest directly over the mapped payload
+    /// (evicting corrupt entries automatically) while avoiding a 64 MB heap allocation and copy.
+    #[cfg(unix)]
+    pub fn try_mmap_verified_entry(
+        &self,
+        cache_key: &str,
+    ) -> Ldv2Result<Option<(Arc<Mmap>, usize)>> {
+        Ok(self
+            .try_mmap_entry_inner(cache_key, true)?
+            .map(|(mmap, payload_len, _)| (mmap, payload_len)))
+    }
+
+    /// Fast zero-copy `mmap` lookup that validates the trailing `LDCB` magic/version footer and
+    /// returns `(mmap, payload_len, expected_xxh3)` without sweeping the entire payload with
+    /// `xxh3_64`. ONLY safe when the caller verifies LDV2 header/footer integrity immediately and
+    /// either confirms every payload region is end-to-end CRC32C/AEAD-protected or falls back to
+    /// verifying `xxh3_64(&mmap[..payload_len]) == expected_xxh3`.
+    #[cfg(unix)]
+    pub fn try_mmap_magic_checked(
+        &self,
+        cache_key: &str,
+    ) -> Ldv2Result<Option<(Arc<Mmap>, usize, u64)>> {
+        self.try_mmap_entry_inner(cache_key, false)
     }
 
     #[cfg(not(unix))]
@@ -598,6 +617,14 @@ impl NodeCache {
         &self,
         _cache_key: &str,
     ) -> Ldv2Result<Option<(Arc<memmap2::Mmap>, usize)>> {
+        Ok(None)
+    }
+
+    #[cfg(not(unix))]
+    pub fn try_mmap_magic_checked(
+        &self,
+        _cache_key: &str,
+    ) -> Ldv2Result<Option<(Arc<memmap2::Mmap>, usize, u64)>> {
         Ok(None)
     }
 
@@ -615,11 +642,14 @@ impl NodeCache {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Fast cached entry lookup that validates the 16-byte `LDCB` magic/version trailer but skips
-    /// `xxh3_64` hashing. ONLY safe when the caller immediately verifies every returned byte
-    /// against an authenticated LDV2 CRC32C / BLAKE3 / AES-256-GCM tag and evicts + re-fetches
-    /// on mismatch.
-    pub fn try_get_magic_checked(&self, cache_key: &str) -> Ldv2Result<Option<Vec<u8>>> {
+    /// Fast cached entry lookup that validates the 16-byte `LDCB` magic/version trailer and
+    /// returns `(payload, expected_xxh3)` without computing `xxh3_64`. ONLY safe when the caller
+    /// verifies every returned byte via CRC32C / BLAKE3 / AES-256-GCM or checks `expected_xxh3`
+    /// on fallback, evicting and re-fetching on mismatch.
+    pub fn try_get_magic_checked_with_hash(
+        &self,
+        cache_key: &str,
+    ) -> Ldv2Result<Option<(Vec<u8>, u64)>> {
         let key_hash = cache_key_hash16(cache_key.as_bytes());
         let path = self.entry_path(&key_hash);
         let mut f = match File::open(&path) {
@@ -651,6 +681,7 @@ impl NodeCache {
         let footer = &buf[payload_len..];
         let magic = &footer[0..4];
         let ver_flags = u32::from_le_bytes(footer[4..8].try_into().unwrap());
+        let expected_hash = u64::from_le_bytes(footer[8..16].try_into().unwrap());
         if magic != CACHE_FOOTER_MAGIC || ver_flags != CACHE_FOOTER_VER_FLAGS {
             let _ = fs::remove_file(&path);
             self.stats
@@ -670,7 +701,17 @@ impl NodeCache {
         self.stats
             .cache_hit_bytes
             .fetch_add(payload_len as u64, Ordering::Relaxed);
-        Ok(Some(buf))
+        Ok(Some((buf, expected_hash)))
+    }
+
+    /// Fast cached entry lookup that validates the 16-byte `LDCB` magic/version trailer but skips
+    /// `xxh3_64` hashing. ONLY safe when the caller immediately verifies every returned byte
+    /// against an authenticated LDV2 CRC32C / BLAKE3 / AES-256-GCM tag and evicts + re-fetches
+    /// on mismatch.
+    pub fn try_get_magic_checked(&self, cache_key: &str) -> Ldv2Result<Option<Vec<u8>>> {
+        Ok(self
+            .try_get_magic_checked_with_hash(cache_key)?
+            .map(|(buf, _)| buf))
     }
 
     /// Lock-free verified lookup of a cached entry without fetching on miss.

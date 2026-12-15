@@ -33,6 +33,7 @@ LDV2_SCOPED_PREFIXES = (
     "sidecars/",
     "sidecar_pages/",
     "selections/",
+    "deletions/",
 )
 
 
@@ -59,7 +60,7 @@ def _evaluate_paired_writer_leases(
     server_now_ms: int,
     writer_ttl_ms: int = WRITER_HB_TTL_MS,
     store: Any = None,
-) -> tuple[int | None, list[tuple[str, str | None, str | None]]]:
+) -> tuple[int | None, list[tuple[str, tuple[str, int, str | None] | None, tuple[str, int, str | None] | None]]]:
     """Evaluates paired ``(<tx>.born, <tx>.hb)`` writer leases using server-clock TTLs.
 
     Returns:
@@ -81,7 +82,7 @@ def _evaluate_paired_writer_leases(
 
     all_txs = set(borns.keys()) | set(hbs.keys())
     min_active_born_ms: int | None = None
-    expired_pairs: list[tuple[str, str | None, str | None]] = []
+    expired_pairs: list[tuple[str, tuple[str, int, str | None] | None, tuple[str, int, str | None] | None]] = []
 
     for tx in sorted(all_txs):
         born_ent = borns.get(tx)
@@ -89,7 +90,9 @@ def _evaluate_paired_writer_leases(
 
         eff_ttl_ms = writer_ttl_ms
         hb_mtime_ms = int(hb_ent["last_modified_unix_ms"]) if hb_ent is not None else 0
+        hb_etag = hb_ent.get("e_tag") if hb_ent is not None else None
         born_mtime_ms = int(born_ent["last_modified_unix_ms"]) if born_ent is not None else 0
+        born_etag = born_ent.get("e_tag") if born_ent is not None else None
         if store is not None:
             for kind, meta_ent in (("hb", hb_ent), ("born", born_ent)):
                 if meta_ent is None:
@@ -101,13 +104,25 @@ def _evaluate_paired_writer_leases(
                     if hb_ttl_secs is not None and float(hb_ttl_secs) > 0:
                         eff_ttl_ms = max(eff_ttl_ms, int(float(hb_ttl_secs) * 1000) + READER_LEASE_GRACE_MS)
                     if meta_json:
-                        get_mtime_ms = int(json.loads(meta_json).get("last_modified_unix_ms", 0))
+                        m = json.loads(meta_json)
+                        get_mtime_ms = int(m.get("last_modified_unix_ms", 0))
                         if kind == "hb":
                             hb_mtime_ms = max(hb_mtime_ms, get_mtime_ms)
+                            hb_etag = m.get("e_tag", hb_etag)
                         else:
                             born_mtime_ms = max(born_mtime_ms, get_mtime_ms)
+                            born_etag = m.get("e_tag", born_etag)
                     break
                 except FileNotFoundError:
+                    # Lease file was cleanly deleted between LIST and GET — do not treat stale listing as live!
+                    if kind == "hb":
+                        hb_ent = None
+                        hb_mtime_ms = 0
+                        hb_etag = None
+                    else:
+                        born_ent = None
+                        born_mtime_ms = 0
+                        born_etag = None
                     continue
                 except Exception as exc:
                     raise GcAbortedError(
@@ -118,7 +133,28 @@ def _evaluate_paired_writer_leases(
         born_recent = born_ent is not None and (server_now_ms - born_mtime_ms) <= eff_ttl_ms
 
         # CRITICAL FAIL-CLOSED INVARIANT:
-        # An unexpired .hb without a matching .born means we lost the birth watermark -> ABORT!
+        # An unexpired .hb without a matching .born in the initial LIST might reflect a concurrent
+        # WriterLease.acquire() that created .born then .hb while LIST was paginating. Probe .born
+        # directly via HEAD before aborting fail-closed.
+        if hb_unexpired and born_ent is None and store is not None:
+            born_path = f"leases/writers/{tx}.born"
+            try:
+                bmeta = json.loads(store.head(born_path))
+                born_ent = {
+                    "path": born_path,
+                    "last_modified_unix_ms": int(bmeta["last_modified_unix_ms"]),
+                    "e_tag": bmeta.get("e_tag"),
+                }
+                born_mtime_ms = int(born_ent["last_modified_unix_ms"])
+                born_etag = born_ent.get("e_tag")
+                born_recent = (server_now_ms - born_mtime_ms) <= eff_ttl_ms
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                raise GcAbortedError(
+                    f"Fail-closed GC abort: failed probing writer birth marker {born_path!r}: {exc}"
+                ) from exc
+
         if hb_unexpired and born_ent is None:
             assert hb_ent is not None
             raise GcAbortedError(
@@ -128,14 +164,14 @@ def _evaluate_paired_writer_leases(
 
         if hb_unexpired or born_recent:
             assert born_ent is not None
-            b_ms = born_ent["last_modified_unix_ms"]
+            b_ms = born_mtime_ms
             min_active_born_ms = b_ms if min_active_born_ms is None else min(min_active_born_ms, b_ms)
-        else:
+        elif hb_ent is not None or born_ent is not None:
             expired_pairs.append(
                 (
                     tx,
-                    hb_ent["path"] if hb_ent is not None else None,
-                    born_ent["path"] if born_ent is not None else None,
+                    (hb_ent["path"], hb_mtime_ms, hb_etag) if hb_ent is not None else None,
+                    (born_ent["path"], born_mtime_ms, born_etag) if born_ent is not None else None,
                 )
             )
 
@@ -146,26 +182,33 @@ def _evaluate_reader_leases(
     store: Any,
     reader_entries: list[dict[str, Any]],
     server_now_ms: int,
-) -> tuple[set[str], list[str]]:
-    """Returns `(pinned_snapshot_ids, expired_reader_lease_paths)`."""
+) -> tuple[set[str], list[tuple[str, int, str | None]]]:
+    """Returns `(pinned_snapshot_ids, expired_reader_lease_specs)`."""
     pinned: set[str] = set()
-    expired: list[str] = []
-    for ent in reader_entries:
+    expired: list[tuple[str, int, str | None]] = []
+    valid_entries = [ent for ent in reader_entries if len(ent["path"].split("/")) >= 4]
+    if not valid_entries:
+        return pinned, expired
+
+    for ent in valid_entries:
         path = ent["path"]
         parts = path.split("/")
         # Expected: leases/readers/<snapshot_id>/<job_id>.json
-        if len(parts) < 4:
-            continue
         snap_id = parts[2]
         ttl_ms = DEFAULT_READER_TTL_MS
         get_mtime_ms = 0
+        eff_etag = ent.get("e_tag")
         try:
+            # Always read via `store.get` (not `get_many`) so fresh server `last_modified_unix_ms`
+            # and `e_tag` metadata are preserved for accurate expiry & Phase-4 resurrection checks.
             raw, meta_json = store.get(path)
             doc = json.loads(raw.decode("utf-8"))
             if "ttl_secs" in doc:
                 ttl_ms = int(float(doc["ttl_secs"]) * 1000)
             if meta_json:
-                get_mtime_ms = int(json.loads(meta_json).get("last_modified_unix_ms", 0))
+                m = json.loads(meta_json)
+                get_mtime_ms = int(m.get("last_modified_unix_ms", 0))
+                eff_etag = m.get("e_tag", eff_etag)
         except FileNotFoundError:
             continue
         except Exception as exc:
@@ -175,7 +218,7 @@ def _evaluate_reader_leases(
         if (server_now_ms - eff_mtime_ms) <= (ttl_ms + READER_LEASE_GRACE_MS):
             pinned.add(snap_id)
         else:
-            expired.append(path)
+            expired.append((path, eff_mtime_ms, eff_etag))
     return pinned, expired
 
 
@@ -201,12 +244,13 @@ def _compute_live_snapshots_and_keys(
     require_encryption: bool,
     writer_ttl_ms: int = WRITER_HB_TTL_MS,
     heartbeat_cb: Callable[[], None] | None = None,
+    orphan_grace_ms: int = 0,
 ) -> tuple[
     set[str],  # live_snapshots
     set[str],  # live_object_keys
     int | None,  # min_active_writer_born_ms
-    list[tuple[str, str | None, str | None]],  # expired_writer_pairs
-    list[str],  # expired_reader_paths
+    list[tuple[str, tuple[str, int, str | None] | None, tuple[str, int, str | None] | None]],  # expired_writer_pairs
+    list[tuple[str, int, str | None]],  # expired_reader_specs
 ]:
     """Executes the mandatory Peterson sequential scan order:
     STEP A: list `leases/writers/*` and `leases/readers/*` FIRST
@@ -310,6 +354,24 @@ def _compute_live_snapshots_and_keys(
                     if parent_sid not in visited:
                         queue.append((parent_sid, depth + 1, child_seq))
 
+    # 3. Unreferenced grace-period snapshots (`mtime >= watermark`): any snapshot that will survive
+    #    GC due to `orphan_grace_ms` or an active writer birth watermark MUST also protect all of
+    #    its older pages, chunks, sidecars, selection views, and deletion vectors so GC never leaves
+    #    a surviving snapshot dangling or races with a concurrent ReaderLease Peterson barrier.
+    watermark_ms = server_now_ms - orphan_grace_ms
+    if min_active_born_ms is not None:
+        watermark_ms = min(watermark_ms, min_active_born_ms - BIRTH_WATERMARK_MARGIN_MS)
+    for ent in _list_prefix(store, "snapshots/"):
+        p = ent["path"]
+        if not p.endswith(".ldm"):
+            continue
+        if int(ent["last_modified_unix_ms"]) >= watermark_ms:
+            sid = p[len("snapshots/") : -len(".ldm")]
+            if sid not in live_snapshots:
+                res = _load(sid)
+                if res is not None:
+                    live_snapshots.add(sid)
+
     # --- STEP D: Collect all reachable object keys across every live snapshot ---
     live_keys: set[str] = set()
     seen_base_pages: set[str] = set()
@@ -323,6 +385,8 @@ def _compute_live_snapshots_and_keys(
 
         # Base directory pages -> base chunks
         for h_bytes in snap["base_pages"]["page_hashes"]:
+            if heartbeat_cb is not None:
+                heartbeat_cb()
             h_hex = bytes(h_bytes).hex()
             if h_hex == _ZERO_HASH_HEX:
                 continue
@@ -349,6 +413,8 @@ def _compute_live_snapshots_and_keys(
         for layer in snap.get("sidecar_layers", []):
             lname = layer["layer_name"]
             for h_bytes in layer["sidecar_page_hashes"]:
+                if heartbeat_cb is not None:
+                    heartbeat_cb()
                 h_hex = bytes(h_bytes).hex()
                 if h_hex == _ZERO_HASH_HEX:
                     continue
@@ -383,6 +449,15 @@ def _compute_live_snapshots_and_keys(
                     continue
                 live_keys.add(f"selections/{vname}/{h_hex}.lds")
 
+        # Deletion vector pages (LDSV tombstones)
+        dv = snap.get("deletion_vector")
+        if dv:
+            for h_bytes in dv.get("del_page_hashes", []):
+                h_hex = bytes(h_bytes).hex()
+                if h_hex == _ZERO_HASH_HEX:
+                    continue
+                live_keys.add(f"deletions/{h_hex}.ldsv")
+
     return (
         live_snapshots,
         live_keys,
@@ -396,9 +471,10 @@ def _acquire_or_takeover_gc_lock(store: Any, gc_tx: str, server_now_ms: int) -> 
     """Acquires CAS-fenced `gc/lock`, taking over an expired lock ONLY after 30 min (`GC_LOCK_TAKEOVER_MS`)."""
     payload = json.dumps({"gc_tx": gc_tx, "acquired_at_unix_ms": server_now_ms}).encode("utf-8")
     for _attempt in range(2):
+        t_start = time.monotonic()
         try:
             res = json.loads(store.put_if_not_exists("gc/lock", payload, True))
-            return res.get("e_tag"), res.get("version"), time.monotonic()
+            return res.get("e_tag"), res.get("version"), t_start
         except rs.Ldv2CasConflictError:
             # Check if existing lock is expired past gc_lock_ttl + max_request_auth_lifetime (30m)
             try:
@@ -412,13 +488,14 @@ def _acquire_or_takeover_gc_lock(store: Any, gc_tx: str, server_now_ms: int) -> 
                     f"Another GC coordinator holds gc/lock "
                     f"(age={age_ms / 1000:.1f}s <= {GC_LOCK_TAKEOVER_MS / 1000:.0f}s)"
                 )
+            t_takeover = time.monotonic()
             try:
                 res = json.loads(store.put_if_match("gc/lock", payload, meta.get("e_tag"), meta.get("version"), True))
                 # Clean up stale tombstones from the abandoned GC after takeover
                 for ent in _list_prefix(store, "gc/"):
                     if ent["path"].startswith("gc/tombstone-"):
                         store.delete(ent["path"])
-                return res.get("e_tag"), res.get("version"), time.monotonic()
+                return res.get("e_tag"), res.get("version"), t_takeover
             except rs.Ldv2CasConflictError as exc:
                 raise GcAbortedError("Lost CAS race attempting gc/lock takeover") from exc
     raise GcAbortedError("Lost CAS race acquiring gc/lock")
@@ -432,7 +509,8 @@ def _renew_gc_lock(
     last_ack_mono: float,
 ) -> tuple[str | None, str | None, float]:
     """Renews `gc/lock` via CAS and enforces the monotonic zombie-GC fence (`<= 10 min`)."""
-    elapsed = time.monotonic() - last_ack_mono
+    t_start = time.monotonic()
+    elapsed = t_start - last_ack_mono
     if elapsed > GC_LOCK_ZOMBIE_LIMIT_SECS:
         raise GcAbortedError(
             f"GC monotonic lock fence tripped ({elapsed:.1f}s > {GC_LOCK_ZOMBIE_LIMIT_SECS:.0f}s); aborting"
@@ -440,7 +518,7 @@ def _renew_gc_lock(
     payload = json.dumps({"gc_tx": gc_tx, "renewed_at_unix_ms": store.server_time_unix_ms()}).encode("utf-8")
     try:
         res = json.loads(store.put_if_match("gc/lock", payload, etag, version, True))
-        return res.get("e_tag"), res.get("version"), time.monotonic()
+        return res.get("e_tag"), res.get("version"), t_start
     except rs.Ldv2CasConflictError as exc:
         raise GcAbortedError("Lost gc/lock CAS during renewal; aborting fail-closed") from exc
 
@@ -476,6 +554,7 @@ def run_gc(
             dek_map,
             require_encryption,
             writer_ttl_ms=writer_ttl_ms,
+            orphan_grace_ms=orphan_grace_ms,
         )
         watermark_ms = server_now_ms - orphan_grace_ms
         if min_born_ms is not None:
@@ -488,17 +567,17 @@ def run_gc(
                     if p.startswith("snapshots/") and p.endswith(".ldm"):
                         report.candidate_snapshots.append(p[len("snapshots/") : -len(".ldm")])
                         report.deleted_snapshots.append(p)
-                    elif p.startswith(("pages/", "sidecar_pages/", "selections/")):
+                    elif p.startswith(("pages/", "sidecar_pages/", "selections/", "deletions/")):
                         report.deleted_pages.append(p)
                     else:
                         report.deleted_chunks.append(p)
                     report.bytes_reclaimed += int(ent["size"])
-        for _, hb_p, born_p in exp_writers:
-            if hb_p:
-                report.deleted_leases.append(hb_p)
-            if born_p:
-                report.deleted_leases.append(born_p)
-        report.deleted_leases.extend(exp_readers)
+        for _, hb_meta, born_meta in exp_writers:
+            if hb_meta:
+                report.deleted_leases.append(hb_meta[0])
+            if born_meta:
+                report.deleted_leases.append(born_meta[0])
+        report.deleted_leases.extend(p for p, _, _ in exp_readers)
         for tmp_prefix in (".cas_probe/", "refs/.tmp/"):
             for ent in _list_prefix(cur_store, tmp_prefix):
                 if (server_now_ms - int(ent["last_modified_unix_ms"])) > orphan_grace_ms:
@@ -538,6 +617,7 @@ def run_gc(
             require_encryption,
             writer_ttl_ms=writer_ttl_ms,
             heartbeat_cb=_renew_if_needed,
+            orphan_grace_ms=orphan_grace_ms,
         )
         watermark_1 = server_now_ms - orphan_grace_ms
         if min_born_1 is not None:
@@ -588,6 +668,7 @@ def run_gc(
             require_encryption,
             writer_ttl_ms=writer_ttl_ms,
             heartbeat_cb=_renew_if_needed,
+            orphan_grace_ms=orphan_grace_ms,
         )
         report.live_snapshots = live_snaps_3
         watermark_3 = server_now_3 - orphan_grace_ms
@@ -619,7 +700,7 @@ def run_gc(
                 continue
             if path.startswith("snapshots/"):
                 snaps_to_del.append((path, sz_1))
-            elif path.startswith(("pages/", "sidecar_pages/", "selections/")):
+            elif path.startswith(("pages/", "sidecar_pages/", "selections/", "deletions/")):
                 pages_to_del.append((path, sz_1))
             else:
                 chunks_to_del.append((path, sz_1))
@@ -647,22 +728,39 @@ def run_gc(
                     else:
                         report.deleted_chunks.append(path)
 
-        # Sweep expired paired writer leases (ALWAYS deleting .hb BEFORE .born!)
-        cur_store = store_factory()
-        for _, hb_p, born_p in exp_writers_3:
-            _renew_if_needed()
-            if hb_p:
-                cur_store.delete(hb_p)
-                report.deleted_leases.append(hb_p)
-            if born_p:
-                cur_store.delete(born_p)
-                report.deleted_leases.append(born_p)
+        def _lease_unchanged(st: Any, spec: tuple[str, int, str | None]) -> bool:
+            lpath, exp_mtime_ms, exp_etag = spec
+            try:
+                cur_meta = json.loads(st.head(lpath))
+            except FileNotFoundError:
+                return False
+            except Exception:
+                return False
+            if int(cur_meta["last_modified_unix_ms"]) != exp_mtime_ms:
+                return False
+            return not (exp_etag is not None and cur_meta.get("e_tag") != exp_etag)
 
-        # Sweep expired reader leases
-        for rp in exp_readers_3:
+        # Sweep expired paired writer leases (ALWAYS deleting .hb BEFORE .born, guarded by (mtime, etag)!)
+        cur_store = store_factory()
+        for _, hb_spec, born_spec in exp_writers_3:
             _renew_if_needed()
-            cur_store.delete(rp)
-            report.deleted_leases.append(rp)
+            hb_ok = True
+            if hb_spec is not None:
+                if _lease_unchanged(cur_store, hb_spec):
+                    cur_store.delete(hb_spec[0])
+                    report.deleted_leases.append(hb_spec[0])
+                else:
+                    hb_ok = False
+            if hb_ok and born_spec is not None and _lease_unchanged(cur_store, born_spec):
+                cur_store.delete(born_spec[0])
+                report.deleted_leases.append(born_spec[0])
+
+        # Sweep expired reader leases (guarded by (mtime, etag) so concurrently renewed leases survive!)
+        for rp_spec in exp_readers_3:
+            _renew_if_needed()
+            if _lease_unchanged(cur_store, rp_spec):
+                cur_store.delete(rp_spec[0])
+                report.deleted_leases.append(rp_spec[0])
 
         # Sweep stale .cas_probe/* and refs/.tmp/* older than orphan_grace_hours
         for tmp_prefix in (".cas_probe/", "refs/.tmp/"):
@@ -682,6 +780,12 @@ def run_gc(
         if owns_lock and (time.monotonic() - last_ack_mono) < GC_LOCK_ZOMBIE_LIMIT_SECS:
             with contextlib.suppress(Exception):
                 s = store_factory()
-                raw_lock, _ = s.get("gc/lock")
-                if json.loads(raw_lock.decode("utf-8")).get("gc_tx") == gc_tx:
+                raw_lock, lock_meta_json = s.get("gc/lock")
+                lock_meta = json.loads(lock_meta_json) if lock_meta_json else {}
+                cur_lock_etag = lock_meta.get("e_tag")
+                if (
+                    json.loads(raw_lock.decode("utf-8")).get("gc_tx") == gc_tx
+                    and (lock_etag is None or cur_lock_etag == lock_etag)
+                    and (time.monotonic() - last_ack_mono) < GC_LOCK_ZOMBIE_LIMIT_SECS
+                ):
                     s.delete("gc/lock")

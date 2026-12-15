@@ -71,7 +71,7 @@ class StreamingDataset(IterableDataset):
 
     def __init__(
         self,
-        input_dir: "str | Dir",
+        input_dir: "str | Dir | Any",
         cache_dir: "str | Dir | None" = None,
         item_loader: BaseItemLoader | None = None,
         shuffle: bool = False,

@@ -23,6 +23,7 @@ from litdata.ldv2._helpers import _ZERO_HASH_HEX, _uuid_list_to_hex, rs
 from litdata.ldv2.leases import ReaderLease
 from litdata.ldv2.pytree_codec import PyTreeRowDecoder, parse_pytree_spec, resolve_column_codecs
 from litdata.ldv2.types import (
+    COL_SCHEMA_FLAG_NULLABLE,
     COL_SCHEMA_FLAG_TOMBSTONED,
     DLPACK_SUPPORTED_TYPE_IDS,
     TYPE_BINARY,
@@ -48,7 +49,17 @@ from litdata.ldv2.types import (
 if TYPE_CHECKING:
     from litdata.ldv2.repo import DatasetRepo
 
+_STREAM_LOCK_INIT_GUARD = threading.RLock()
 _BUILD_DATASET_CLS_LOCK = threading.Lock()
+
+
+def _reset_stream_init_guard_in_child() -> None:
+    global _STREAM_LOCK_INIT_GUARD
+    _STREAM_LOCK_INIT_GUARD = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_stream_init_guard_in_child)
 
 
 class _Ldv2StreamingDatasetBase:
@@ -62,7 +73,7 @@ class _Ldv2StreamingDatasetBase:
         branch: str | None = None,
         tag: str | None = None,
         ref: str | None = None,
-        columns: list[str] | None = None,
+        columns: Sequence[str] | None = None,
         view: str | None = None,
         shuffle: bool = False,
         seed: int = 42,
@@ -71,6 +82,8 @@ class _Ldv2StreamingDatasetBase:
         chunk_row_selection: list[tuple[int, list[int] | None]] | None = None,
         item_loader: Any = None,
         allow_pickle: bool = False,
+        transform: Any = None,
+        serializers: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self._repo = repo
@@ -83,6 +96,8 @@ class _Ldv2StreamingDatasetBase:
         self._chunk_row_selection = chunk_row_selection
         self._item_loader = item_loader
         self._allow_pickle = bool(allow_pickle)
+        self._transform = transform
+        self._serializers = dict(serializers) if serializers is not None else None
         self._epoch = 0
         self._rows_yielded = 0
         self._resume_skip = 0
@@ -95,6 +110,9 @@ class _Ldv2StreamingDatasetBase:
 
         self._reader_lease: ReaderLease | None = None
         self._owner_pid = os.getpid()
+        self._reader_lru_lock = threading.RLock()
+        self._reader_lru_pid = os.getpid()
+        self._owns_snapshot = True
         self._chunk_index_cache: tuple[str, str | None, dict[str, Any]] | None = None
         self._row_reader_lru: OrderedDict[int, Any] = OrderedDict()
         self._row_decoded_lru: OrderedDict[int, dict[str, Any]] = OrderedDict()
@@ -103,6 +121,24 @@ class _Ldv2StreamingDatasetBase:
         self._pytree_decoders: dict[int, PyTreeRowDecoder] = {}
         self._phys_matches_cache: dict[tuple[int, tuple[str, ...]], bool] = {}
         self._maybe_acquire_reader_lease()
+
+    def _lru_lock(self) -> Any:
+        pid = os.getpid()
+        lock = getattr(self, "_reader_lru_lock", None)
+        if getattr(self, "_reader_lru_pid", None) == pid and lock is not None:
+            return lock
+        with _STREAM_LOCK_INIT_GUARD:
+            lock = getattr(self, "_reader_lru_lock", None)
+            if getattr(self, "_reader_lru_pid", None) != pid or lock is None:
+                lock = threading.RLock()
+                # Drop inherited mmap readers after fork so child workers open fresh mappings.
+                self._row_reader_lru = OrderedDict()
+                self._row_decoded_lru = OrderedDict()
+                if hasattr(self, "_flat_tokens_lru"):
+                    self._flat_tokens_lru = OrderedDict()
+                self._reader_lru_lock = lock
+                self._reader_lru_pid = pid
+            return lock
 
     def _resolve_distributed_snapshot(self, *, branch: str | None, tag: str | None, ref: str | None) -> str:
         rank = 0
@@ -206,19 +242,43 @@ class _Ldv2StreamingDatasetBase:
     def set_epoch(self, epoch: int) -> None:
         self._epoch = int(epoch)
 
-    def close_readers(self) -> None:
-        self._row_reader_lru.clear()
-        self._row_decoded_lru.clear()
-        if hasattr(self, "_flat_tokens_lru"):
-            self._flat_tokens_lru.clear()
-        self._sidecar_page_cache.clear()
-        if hasattr(self, "_phys_matches_cache"):
-            self._phys_matches_cache.clear()
+    def close_readers(self, *, _from_del: bool = False) -> None:
+        pid = os.getpid()
+        lock = getattr(self, "_reader_lru_lock", None)
+        if _from_del and (lock is None or getattr(self, "_reader_lru_pid", None) != pid):
+            # Finalizing an unreachable (or partially initialized / post-fork) instance:
+            # clear caches directly without acquiring `_STREAM_LOCK_INIT_GUARD` or allocating during GC.
+            for attr in (
+                "_row_reader_lru",
+                "_row_decoded_lru",
+                "_flat_tokens_lru",
+                "_sidecar_page_cache",
+                "_phys_matches_cache",
+            ):
+                d = getattr(self, attr, None)
+                if d is not None:
+                    d.clear()
+        else:
+            with self._lru_lock():
+                self._row_reader_lru.clear()
+                self._row_decoded_lru.clear()
+                if hasattr(self, "_flat_tokens_lru"):
+                    self._flat_tokens_lru.clear()
+                self._sidecar_page_cache.clear()
+                if hasattr(self, "_phys_matches_cache"):
+                    self._phys_matches_cache.clear()
+        if getattr(self, "_owns_snapshot", True):
+            cached = getattr(self, "_chunk_index_cache", None)
+            if cached is not None:
+                snap = cached[2].get("snap") if isinstance(cached[2], dict) else None
+                if snap is not None and hasattr(snap, "close"):
+                    snap.close()
 
-    def close(self) -> None:
-        self.close_readers()
-        if self._reader_lease is not None and os.getpid() == self._owner_pid:
-            self._reader_lease.release()
+    def close(self, *, _from_del: bool = False) -> None:
+        self.close_readers(_from_del=_from_del)
+        lease = getattr(self, "_reader_lease", None)
+        if lease is not None and os.getpid() == getattr(self, "_owner_pid", None):
+            lease.release()
             self._reader_lease = None
 
     def __enter__(self) -> _Ldv2StreamingDatasetBase:
@@ -229,12 +289,14 @@ class _Ldv2StreamingDatasetBase:
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
-            self.close()
+            self.close(_from_del=True)
 
     def __getstate__(self) -> dict[str, Any]:
         # PyTorch DataLoader spawn/fork pickling: workers NEVER own reader leases or open mmaps!
         state = self.__dict__.copy()
         state["_reader_lease"] = None
+        state["_reader_lru_lock"] = None
+        state["_reader_lru_pid"] = None
         state["_row_reader_lru"] = OrderedDict()
         state["_row_decoded_lru"] = OrderedDict()
         state["_flat_tokens_lru"] = OrderedDict()
@@ -247,6 +309,10 @@ class _Ldv2StreamingDatasetBase:
         self.__dict__.update(state)
         self._reader_lease = None
         self._owner_pid = os.getpid()
+        self._reader_lru_lock = threading.RLock()
+        self._reader_lru_pid = os.getpid()
+        if not hasattr(self, "_owns_snapshot"):
+            self._owns_snapshot = True
         if not hasattr(self, "_chunk_index_cache"):
             self._chunk_index_cache = None
         if not hasattr(self, "_row_reader_lru"):
@@ -280,12 +346,18 @@ class _Ldv2StreamingDatasetBase:
         clone._chunk_row_selection = getattr(self, "_chunk_row_selection", None)
         clone._item_loader = getattr(self, "_item_loader", None)
         clone._allow_pickle = getattr(self, "_allow_pickle", False)
+        clone._transform = getattr(self, "_transform", None)
+        s = getattr(self, "_serializers", None)
+        clone._serializers = dict(s) if s is not None else None
         clone._epoch = self._epoch
         clone._rows_yielded = self._rows_yielded
         clone._resume_skip = self._resume_skip
         clone._snapshot_id = self._snapshot_id
         clone._reader_lease = None
         clone._owner_pid = os.getpid()
+        clone._reader_lru_lock = threading.RLock()
+        clone._reader_lru_pid = clone._owner_pid
+        clone._owns_snapshot = False
         clone._chunk_index_cache = self._chunk_index_cache
         clone._row_reader_lru = OrderedDict()
         clone._row_decoded_lru = OrderedDict()
@@ -316,7 +388,7 @@ class _Ldv2StreamingDatasetBase:
                 schema_by_name[c["name"]] = c
 
         pytree_spec_json = snap._root.get("schema", {}).get("pytree_spec_json", "{}") or "{}"
-        pytree_meta = parse_pytree_spec(pytree_spec_json)
+        pytree_meta = parse_pytree_spec(pytree_spec_json, allow_pickle=bool(getattr(self, "_allow_pickle", False)))
         has_pytree = pytree_meta is not None
 
         # Detect dynamic TokensLoader(block_size=B) over variable-length or non-matching fixed token tensors.
@@ -381,12 +453,17 @@ class _Ldv2StreamingDatasetBase:
                     dyn_tok_layer_id = int(res_entry["layer_id"])
                     dyn_tok_flid = int(res_entry["file_local_column_id"])
 
+        has_dv = snap._has_active_deletions()
         for p_idx in needed_pages:
             page_entries = snap._load_base_page(p_idx)
             v_chunks: dict[str, dict[str, Any]] | None = None
+            del_map: dict[str, set[int]] | None = None
             if v_entry is not None:
                 base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in page_entries}
                 v_chunks = snap._load_view_page(v_entry, p_idx, base_rows)
+            elif has_dv:
+                base_rows = {e["chunk_uuid_hex"]: int(e["num_rows"]) for e in page_entries}
+                del_map = snap._load_deletion_page(p_idx, base_rows)
             for slot_idx, ent in enumerate(page_entries):
                 nrows = int(ent["num_rows"])
                 if nrows <= 0:
@@ -399,6 +476,12 @@ class _Ldv2StreamingDatasetBase:
                     surviving = list(vc["rows"])
                     if not surviving:
                         continue
+                elif del_map:
+                    dset = del_map.get(ent["chunk_uuid_hex"])
+                    if dset:
+                        surviving = [r for r in range(nrows) if r not in dset]
+                        if not surviving:
+                            continue
                 cu = ent["chunk_uuid_hex"]
                 local_path = os.path.join(local_root, "chunks", cu[:2], f"{cu}.ld2") if is_local else None
                 if dyn_tokens_cfg is not None:
@@ -546,6 +629,7 @@ class _Ldv2StreamingDatasetBase:
             "total_rows": cursor,
         }
         self._chunk_index_cache = (self._snapshot_id, self._view, meta)
+        self._owns_snapshot = True
         return meta
 
     def get_chunk_intervals(self) -> list[list[int]]:
@@ -560,25 +644,33 @@ class _Ldv2StreamingDatasetBase:
         expected_uuid_hex: str | None = None,
         expected_footer_auth_hex: str | None = None,
     ) -> Any:
-        lru = self._row_reader_lru
-        reader = lru.get(chunk_index)
-        if reader is not None:
-            lru.move_to_end(chunk_index)
-            return reader
+        with self._lru_lock():
+            lru = self._row_reader_lru
+            reader = lru.get(chunk_index)
+            if reader is not None:
+                lru.move_to_end(chunk_index)
+                return reader
         reader = rs.ChunkReaderV2.open_file(local_path, self._repo._dek_map, self._repo._require_encryption)
         if expected_uuid_hex and expected_footer_auth_hex:
             reader.verify_manifest_identity(expected_uuid_hex, expected_footer_auth_hex)
-        lru[chunk_index] = reader
-        if len(lru) > 8:
-            lru.popitem(last=False)
+        with self._lru_lock():
+            lru = self._row_reader_lru
+            existing = lru.get(chunk_index)
+            if existing is not None:
+                lru.move_to_end(chunk_index)
+                return existing
+            lru[chunk_index] = reader
+            if len(lru) > 64:
+                lru.popitem(last=False)
         return reader
 
     def _get_decoded_cols_for_chunk(self, chunk_index: int, meta: dict[str, Any]) -> dict[str, Any]:
-        lru = self._row_decoded_lru
-        cols = lru.get(chunk_index)
-        if cols is not None:
-            lru.move_to_end(chunk_index)
-            return cols
+        with self._lru_lock():
+            lru = self._row_decoded_lru
+            cols = lru.get(chunk_index)
+            if cols is not None:
+                lru.move_to_end(chunk_index)
+                return cols
         p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_index]
         cols = meta["snap"]._read_chunk_columns(
             p_idx,
@@ -587,17 +679,21 @@ class _Ldv2StreamingDatasetBase:
             meta["col_names"],
             sidecar_page_cache=self._sidecar_page_cache,
         )
-        lru[chunk_index] = cols
-        if len(lru) > 4:
-            lru.popitem(last=False)
+        with self._lru_lock():
+            lru = self._row_decoded_lru
+            lru[chunk_index] = cols
+            if len(lru) > 4:
+                lru.popitem(last=False)
         return cols
 
     def _get_flat_tokens_for_chunk(self, chunk_index: int, meta: dict[str, Any]) -> np.ndarray:
-        lru = self._flat_tokens_lru
-        flat = lru.get(chunk_index)
-        if flat is not None:
-            lru.move_to_end(chunk_index)
-            return flat
+        lock = self._lru_lock()
+        with lock:
+            lru = self._flat_tokens_lru
+            flat = lru.get(chunk_index)
+            if flat is not None:
+                lru.move_to_end(chunk_index)
+                return flat
         dyn = meta["dynamic_tokens"]
         assert dyn is not None
         p_idx, slot_idx, ent, _, _ = meta["entries"][chunk_index]
@@ -615,9 +711,12 @@ class _Ldv2StreamingDatasetBase:
         else:
             parts = [np.asarray(x).reshape(-1) for x in cvals if x is not None]
             flat = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
-        lru[chunk_index] = flat
-        if len(lru) > 4:
-            lru.popitem(last=False)
+        with lock:
+            lru = self._flat_tokens_lru
+            lru[chunk_index] = flat
+            lru.move_to_end(chunk_index)
+            if len(lru) > 4:
+                lru.popitem(last=False)
         return flat
 
     def _get_pytree_decoder(self, meta: dict[str, Any], serializers: dict[str, Any] | None = None) -> PyTreeRowDecoder:
@@ -744,12 +843,27 @@ class _Ldv2StreamingDatasetBase:
             flid = int(res_map[int(lc["logical_column_id"])]["file_local_column_id"])
             phys_names.append(id_to_name.get(flid, cn))
 
+        if effective_rows is None and hasattr(reader, "read_columns_dlpack"):
+            expected_ltypes = [int(schema_by_name[cn]["logical_type_id"]) for cn in req_cols]
+            views = reader.read_columns_dlpack(phys_names, readonly=readonly, expected_ltypes=expected_ltypes)
+            out: dict[str, Any] = {}
+            for cn, view in zip(req_cols, views):
+                lc = schema_by_name[cn]
+                expected_ltype = int(lc["logical_type_id"])
+                if expected_ltype == TYPE_FIXED_TENSOR and int(view.dtype_id) != int(lc.get("elem_dtype_id", 0)):
+                    raise ValueError(
+                        f"Tensor column {cn!r} requires elem_dtype conversion "
+                        f"({view.dtype_id} -> {lc.get('elem_dtype_id', 0)}) and cannot be zero-copy DLPack"
+                    )
+                out[cn] = view
+            return out
+
         raw_cols = (
             reader.read_columns(phys_names, fast_py=False)
             if effective_rows is None
             else reader.take_columns_rows(phys_names, effective_rows, fast_py=False)
         )
-        out: dict[str, Any] = {}
+        out = {}
         for cn, raw_col in zip(req_cols, raw_cols):
             lc = schema_by_name[cn]
             expected_ltype = int(lc["logical_type_id"])
@@ -777,6 +891,8 @@ class _Ldv2StreamingDatasetBase:
         item_loader: Any = None,
     ) -> Any:
         """O(1) chunk-addressed sample read for ``Pipeline``, ``CombinedStreamingDataset``, and random indexing."""
+        if serializers is None:
+            serializers = getattr(self, "_serializers", None)
         meta = self._ensure_chunk_index()
         entries = meta["entries"]
         if chunk_index < 0 or chunk_index >= len(entries):
@@ -812,13 +928,16 @@ class _Ldv2StreamingDatasetBase:
         tok_torch_dtype = meta.get("tok_torch_dtype")
 
         eff_item_loader = item_loader if item_loader is not None else getattr(self, "_item_loader", None)
-        # Detect specialized payload shapes matching StreamingDataset fast-path conventions
+        # Detect specialized payload shapes matching StreamingDataset fast-path conventions.
+        # Guard against nullable columns: raw fixed-byte / image_label
+        # fast paths cannot represent NULL values and must fall back to the general decoder!
         is_tokens = (
             len(col_names) == 1
             and eff_item_loader is not None
             and type(eff_item_loader).__name__ == "TokensLoader"
             and col_names[0] in schema_by_name
             and int(schema_by_name[col_names[0]]["logical_type_id"]) == TYPE_FIXED_TENSOR
+            and (int(schema_by_name[col_names[0]].get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
         )
         is_image_label = (
             not has_pytree
@@ -829,6 +948,8 @@ class _Ldv2StreamingDatasetBase:
             and "label" in schema_by_name
             and int(schema_by_name["image"]["logical_type_id"]) == TYPE_BINARY
             and int(schema_by_name["label"]["logical_type_id"]) in (TYPE_I32, TYPE_I64)
+            and (int(schema_by_name["image"].get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
+            and (int(schema_by_name["label"].get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
         )
         is_vlm = (
             not has_pytree
@@ -903,13 +1024,29 @@ class _Ldv2StreamingDatasetBase:
                         )
             elif is_image_label:
                 if _phys_matches(["image", "label"]):
-                    pair = reader.take_bytes_slices_and_i32("image", "label", [local_row])
-                    if pair is not None:
-                        slices, labels = pair
-                        assert serializers is not None
-                        dec = serializers.get("jpeg") or serializers.get("jpg")
-                        assert dec is not None
-                        return (dec.deserialize(memoryview(slices[0])), int(labels[0]))
+                    assert serializers is not None
+                    dec = serializers.get("jpeg") or serializers.get("jpg")
+                    assert dec is not None
+                    is_passthrough = _is_passthrough_bytes_decoder(dec)
+                    wants_bytes = not (
+                        type(dec).__name__ == "FusedJPEGDecoder" or getattr(dec, "accepts_memoryview", False)
+                    )
+                    if hasattr(reader, "take_bytes_views_and_i64"):
+                        pair = reader.take_bytes_views_and_i64(
+                            "image", "label", [local_row], is_passthrough or wants_bytes, None
+                        )
+                        if pair is not None:
+                            views, labels = pair
+                            return (views[0] if is_passthrough else dec.deserialize(views[0]), labels[0])
+                    else:
+                        pair = reader.take_bytes_slices_and_i32("image", "label", [local_row])
+                        if pair is not None:
+                            slices, labels = pair
+                            raw_in: Any = (
+                                slices[0].tobytes() if (is_passthrough or wants_bytes) else memoryview(slices[0])
+                            )
+                            val = raw_in if is_passthrough else dec.deserialize(raw_in)
+                            return (val, int(labels[0]))
             elif is_vlm and _phys_matches(["id", "text", "images"]):
                 batch = reader.take_vlm_batch_fast("id", "text", "images", [local_row])
                 if batch is not None:
@@ -923,7 +1060,13 @@ class _Ldv2StreamingDatasetBase:
             assert serializers is not None
             dec = serializers.get("jpeg") or serializers.get("jpg")
             assert dec is not None
-            return (dec.deserialize(memoryview(cols["image"][local_row])), int(cols["label"][local_row]))
+            raw_val = cols["image"][local_row]
+            wants_bytes = not (type(dec).__name__ == "FusedJPEGDecoder" or getattr(dec, "accepts_memoryview", False))
+            if _is_passthrough_bytes_decoder(dec):
+                val = bytes(raw_val)
+            else:
+                val = dec.deserialize(bytes(raw_val) if wants_bytes else memoryview(raw_val))
+            return (val, int(cols["label"][local_row]))
         row_d = {c: _unwrap_scalar(cols[c][local_row]) for c in col_names}
         if has_pytree:
             return self._get_pytree_decoder(meta, serializers).decode_row(row_d, projected_columns=self._columns)
@@ -946,8 +1089,13 @@ class _Ldv2StreamingDatasetBase:
         chunk_index = bisect.bisect_right(meta["begins"], index) - 1
         return self.read_chunk_row(chunk_index, index, is_global=True, serializers=serializers, item_loader=item_loader)
 
-    def __getitem__(self, index: int) -> Any:
-        return self.read_global_index(index)
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self))
+            return [self[i] for i in range(start, stop, step)]
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
+            raise TypeError(f"Index must be int or slice, got {type(index).__name__}")
+        return self._apply_user_transform(self.read_global_index(int(index)))
 
     def __len__(self) -> int:
         il = getattr(self, "_item_loader", None)
@@ -971,6 +1119,10 @@ class _Ldv2StreamingDatasetBase:
         num_workers: int = 1,
     ) -> Ldv2SharedPlan:
         """Load the immutable LDSM chunk directory ONCE for zero-TTFB multi-worker streaming."""
+        if serializers is None:
+            serializers = getattr(self, "_serializers", None)
+        if transform is None:
+            transform = getattr(self, "_transform", None)
         eff_item_loader = item_loader if item_loader is not None else getattr(self, "_item_loader", None)
         if item_loader is not None and self._item_loader is None:
             self._item_loader = item_loader
@@ -1067,7 +1219,11 @@ class _Ldv2StreamingDatasetBase:
             for cname, cmeta in schema_by_name.items()
             if cmeta.get("column_uuid")
         }
-        pytree_meta = parse_pytree_spec(pytree_spec_json) if has_pytree else None
+        pytree_meta = (
+            parse_pytree_spec(pytree_spec_json, allow_pickle=bool(getattr(self, "_allow_pickle", False)))
+            if has_pytree
+            else None
+        )
         resolved_codecs = resolve_column_codecs(pytree_meta, list(col_names), col_uuid_by_name) if pytree_meta else {}
         col_media_formats: dict[str, str] = {
             cn: str(cd["format"])
@@ -1112,7 +1268,11 @@ class _Ldv2StreamingDatasetBase:
             and chunks
         ):
             c0 = schema_by_name.get(col_names[0])
-            if c0 is not None and int(c0["logical_type_id"]) == TYPE_FIXED_TENSOR:
+            if (
+                c0 is not None
+                and int(c0["logical_type_id"]) == TYPE_FIXED_TENSOR
+                and (int(c0.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
+            ):
                 np_dt = _LDV2_ELEM_DTYPE_TO_NP.get(int(c0.get("elem_dtype_id", 0)))
                 shape = tuple(int(d) for d in (c0.get("shape") or []))
                 if np_dt is not None and shape:
@@ -1131,31 +1291,42 @@ class _Ldv2StreamingDatasetBase:
                 and pytree_meta is not None
                 and pytree_meta.get("kind") == "pytree"
                 and len(col_names) == 2
-                and serializers
             ):
                 leaf_cols = list(pytree_meta.get("leaf_cols") or [])
                 if pytree_meta.get("leaf_col_uuids") and col_uuid_by_name:
                     name_by_uuid = {u: n for n, u in col_uuid_by_name.items()}
                     leaf_cols = [name_by_uuid.get(u, c) for u, c in zip(pytree_meta["leaf_col_uuids"], leaf_cols)]
                 ts = pytree_meta.get("_parsed_tree_spec")
-                if (
-                    len(leaf_cols) == 2
-                    and ts is not None
+                children_specs = getattr(ts, "children_specs", None) if ts is not None else None
+                is_flat_2tuple = (
+                    ts is not None
                     and getattr(ts, "type", None) is tuple
                     and getattr(ts, "num_leaves", 0) == 2
-                ):
+                    and (
+                        children_specs is None
+                        or (len(children_specs) == 2 and all(c.is_leaf() for c in children_specs))
+                    )
+                )
+                if len(leaf_cols) == 2 and list(col_names) == leaf_cols and is_flat_2tuple:
                     c_img, c_lbl = leaf_cols[0], leaf_cols[1]
                     mfmt = col_media_formats.get(c_img, "")
                     ci = schema_by_name.get(c_img)
                     cl = schema_by_name.get(c_lbl)
+                    lbl_codec = resolved_codecs.get(c_lbl)
+                    lbl_dtype_ok = lbl_codec is None or (
+                        lbl_codec.get("kind") == "torch" and lbl_codec.get("dtype") == "int64"
+                    )
                     dec = _resolve_media_serializer(mfmt, serializers) if mfmt else None
                     if (
                         mfmt in ("jpeg", "jpg", "image:jpg", "image:jpeg")
                         and dec is not None
+                        and lbl_dtype_ok
                         and ci is not None
                         and cl is not None
                         and int(ci["logical_type_id"]) == TYPE_BINARY
                         and int(cl["logical_type_id"]) in (TYPE_I32, TYPE_I64)
+                        and (int(ci.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
+                        and (int(cl.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
                     ):
                         mode = "image_label"
                         image_label_cols = (c_img, c_lbl)
@@ -1173,6 +1344,8 @@ class _Ldv2StreamingDatasetBase:
                         and cl is not None
                         and int(ci["logical_type_id"]) == TYPE_BINARY
                         and int(cl["logical_type_id"]) in (TYPE_I32, TYPE_I64)
+                        and (int(ci.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
+                        and (int(cl.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
                     ):
                         mode = "image_label"
                         image_label_cols = ("image", "label")
@@ -1212,12 +1385,14 @@ class _Ldv2StreamingDatasetBase:
 
         col_types: dict[str, tuple[int, int | None]] = {}
         col_shapes: dict[str, tuple[int, ...]] = {}
+        col_nullable: dict[str, bool] = {}
         for cname in col_names:
             cd = schema_by_name.get(cname)
             if cd is not None:
                 tid = int(cd["logical_type_id"])
                 ed = int(cd["elem_dtype_id"]) if tid in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR) else None
                 col_types[cname] = (tid, ed)
+                col_nullable[cname] = bool(int(cd.get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE)
                 raw_shape = cd.get("shape")
                 if tid == TYPE_FIXED_TENSOR and raw_shape:
                     col_shapes[cname] = tuple(int(d) for d in raw_shape)
@@ -1236,6 +1411,7 @@ class _Ldv2StreamingDatasetBase:
             col_names=list(col_names),
             col_types=col_types,
             col_shapes=col_shapes,
+            col_nullable=col_nullable,
             mode=mode,
             shuffle=self._shuffle,
             seed=self._seed,
@@ -1268,6 +1444,16 @@ class _Ldv2StreamingDatasetBase:
             chunk_identities=chunk_identities,
         )
 
+    def _apply_user_transform(self, item: Any) -> Any:
+        t = getattr(self, "_transform", None)
+        if t is None:
+            return item
+        if isinstance(t, list):
+            for fn in t:
+                item = fn(item)
+            return item
+        return t(item)
+
     def __iter__(self) -> Iterator[Any]:
         meta = self._ensure_chunk_index()
         snap = meta["snap"]
@@ -1275,7 +1461,8 @@ class _Ldv2StreamingDatasetBase:
         entries = meta["entries"]
         has_pytree = bool(meta.get("has_pytree"))
         dyn_tokens = meta.get("dynamic_tokens")
-        pytree_dec = self._get_pytree_decoder(meta) if has_pytree else None
+        eff_serializers = getattr(self, "_serializers", None)
+        pytree_dec = self._get_pytree_decoder(meta, eff_serializers) if has_pytree else None
 
         # Multi-rank + multi-worker PyTorch DataLoader sharding (balanced across DDP ranks)
         world_size, global_rank = 1, 0
@@ -1296,9 +1483,48 @@ class _Ldv2StreamingDatasetBase:
         except ImportError:
             pass
 
+        non_pytree_img_dec: Any = None
+        if pytree_dec is None and eff_serializers and set(col_names) == {"image", "label"}:
+            non_pytree_img_dec = eff_serializers.get("jpeg") or eff_serializers.get("jpg")
+
+        schema_by_name = meta.get("schema_by_name", {})
+        eff_item_loader = getattr(self, "_item_loader", None)
+        tok_torch_dtype = meta.get("tok_torch_dtype")
+        is_fixed_tokens = (
+            dyn_tokens is None
+            and len(col_names) == 1
+            and eff_item_loader is not None
+            and type(eff_item_loader).__name__ == "TokensLoader"
+            and col_names[0] in schema_by_name
+            and int(schema_by_name[col_names[0]]["logical_type_id"]) == TYPE_FIXED_TENSOR
+            and (int(schema_by_name[col_names[0]].get("flags", 0)) & COL_SCHEMA_FLAG_NULLABLE) == 0
+        )
+
+        def _decode_row_item(row_d: dict[str, Any]) -> Any:
+            if is_fixed_tokens:
+                return self._wrap_token_block(np.asarray(row_d[col_names[0]]), tok_torch_dtype)
+            if pytree_dec is not None:
+                return pytree_dec.decode_row(row_d, projected_columns=self._columns)
+            if non_pytree_img_dec is not None and isinstance(row_d.get("image"), (bytes, bytearray, memoryview)):
+                raw_img = row_d["image"]
+                if _is_passthrough_bytes_decoder(non_pytree_img_dec):
+                    img_v: Any = bytes(raw_img)
+                else:
+                    wants_b = not (
+                        type(non_pytree_img_dec).__name__ == "FusedJPEGDecoder"
+                        or getattr(non_pytree_img_dec, "accepts_memoryview", False)
+                    )
+                    img_v = non_pytree_img_dec.deserialize(bytes(raw_img) if wants_b else memoryview(raw_img))
+                return (img_v, int(row_d["label"]))
+            return row_d
+
         skip_remaining = self._resume_skip
         self._resume_skip = 0
-        self._rows_yielded = skip_remaining
+        if num_workers > 1 and skip_remaining > 0:
+            # Distribute total rows already yielded evenly across DataLoader workers instead of
+            # letting every worker skip all `skip_remaining` rows.
+            base_skip, rem_skip = divmod(skip_remaining, num_workers)
+            skip_remaining = base_skip + (1 if worker_id < rem_skip else 0)
         epoch_seed = self._seed + self._epoch * 0x9E37_79B9
 
         chunk_lengths = list(meta["entry_eff_lens"])
@@ -1311,6 +1537,9 @@ class _Ldv2StreamingDatasetBase:
             num_workers=num_workers,
             worker_id=worker_id,
         )
+        worker_total_rows = sum(max(0, e - s) for _, s, e in slices)
+        skip_remaining = min(skip_remaining, worker_total_rows)
+        self._rows_yielded = skip_remaining
         sidecar_cache: dict[tuple[int, int], list[dict[str, Any] | None]] = {}
 
         for s_idx, slice_start, slice_end in slices:
@@ -1349,7 +1578,7 @@ class _Ldv2StreamingDatasetBase:
                 for b_idx in order:
                     self._rows_yielded += 1
                     block = flat[b_idx * bs_tok : (b_idx + 1) * bs_tok].copy()
-                    yield self._wrap_token_block(block, tok_dt)
+                    yield self._apply_user_transform(self._wrap_token_block(block, tok_dt))
             elif len(order) < int(ent["num_rows"]):
                 cols = snap._read_chunk_columns(
                     p_idx, slot_idx, ent, col_names, local_row_indices=order, sidecar_page_cache=sidecar_cache
@@ -1357,21 +1586,13 @@ class _Ldv2StreamingDatasetBase:
                 for i in range(len(order)):
                     self._rows_yielded += 1
                     row_d = {c: _unwrap_scalar(cols[c][i]) for c in col_names}
-                    yield (
-                        pytree_dec.decode_row(row_d, projected_columns=self._columns)
-                        if pytree_dec is not None
-                        else row_d
-                    )
+                    yield self._apply_user_transform(_decode_row_item(row_d))
             else:
                 cols = snap._read_chunk_columns(p_idx, slot_idx, ent, col_names, sidecar_page_cache=sidecar_cache)
                 for r in order:
                     self._rows_yielded += 1
                     row_d = {c: _unwrap_scalar(cols[c][r]) for c in col_names}
-                    yield (
-                        pytree_dec.decode_row(row_d, projected_columns=self._columns)
-                        if pytree_dec is not None
-                        else row_d
-                    )
+                    yield self._apply_user_transform(_decode_row_item(row_d))
 
 
 def _unwrap_scalar(v: Any) -> Any:
@@ -1421,12 +1642,15 @@ class _SharedReaderPool:
 
     def _reset_if_forked(self) -> None:
         cur_pid = os.getpid()
-        if self._pid != cur_pid:
-            # Child process after fork(): discard inherited parent lock & mmap handles without
-            # acquiring the potentially-locked parent mutex.
-            self._lock = threading.Lock()
-            self._cache = OrderedDict()
-            self._pid = cur_pid
+        if self._pid == cur_pid:
+            return
+        with _STREAM_LOCK_INIT_GUARD:
+            if self._pid != cur_pid:
+                # Child process after fork(): discard inherited parent lock & mmap handles without
+                # acquiring the potentially-locked parent mutex.
+                self._lock = threading.Lock()
+                self._cache = OrderedDict()
+                self._pid = cur_pid
 
     def get_or_open(
         self,
@@ -1493,30 +1717,47 @@ def _resolve_torch_dtype_for_np(np_dt: np.dtype[Any]) -> Any:
 
 
 def _resolve_media_serializer(fmt: str, serializers: dict[str, Any] | None) -> Any:
-    """Resolve an optimization-time media format tag (e.g. ``jpeg``, ``image:jpg``) against caller ``serializers``."""
-    if not serializers or not fmt:
+    """Resolve an optimization-time media format tag (e.g. ``jpeg``, ``image:jpg``) against caller ``serializers``.
+
+    Defaults JPEG media formats (``jpeg``, ``jpg``, ``image:jpg``, ``image:jpeg``) to our
+    native GIL-free ``FusedJPEGDecoder()`` when the caller did not specify an override.
+    """
+    if not fmt:
         return None
-    if fmt in serializers:
-        return serializers[fmt]
-    if ":" in fmt:
-        prefix, sub_type = fmt.split(":", 1)
-        if sub_type in serializers:
-            return serializers[sub_type]
-        if sub_type in ("jpg", "jpeg"):
-            if "jpeg" in serializers:
-                return serializers["jpeg"]
-            if "jpg" in serializers:
-                return serializers["jpg"]
-        if prefix in serializers:
-            return serializers[prefix]
-        return None
-    if fmt in ("jpg", "jpeg"):
-        alt = "jpeg" if fmt == "jpg" else "jpg"
-        if alt in serializers:
-            return serializers[alt]
-        if "image" in serializers:
-            return serializers["image"]
+    if serializers:
+        if fmt in serializers:
+            return serializers[fmt]
+        if ":" in fmt:
+            prefix, sub_type = fmt.split(":", 1)
+            if sub_type in serializers:
+                return serializers[sub_type]
+            if sub_type in ("jpg", "jpeg"):
+                if "jpeg" in serializers:
+                    return serializers["jpeg"]
+                if "jpg" in serializers:
+                    return serializers["jpg"]
+            if prefix in serializers:
+                return serializers[prefix]
+        elif fmt in ("jpg", "jpeg"):
+            alt = "jpeg" if fmt == "jpg" else "jpg"
+            if alt in serializers:
+                return serializers[alt]
+            if "image" in serializers:
+                return serializers["image"]
+    if fmt in ("jpeg", "jpg", "image:jpg", "image:jpeg"):
+        from litdata.streaming.decoders import _get_default_jpeg_decoder
+
+        return _get_default_jpeg_decoder()
     return None
+
+
+def _is_passthrough_bytes_decoder(dec: Any) -> bool:
+    """Return ``True`` when ``dec`` is an unmodified ``BytesSerializer`` or marks ``passthrough_bytes=True``."""
+    if dec is None:
+        return False
+    from litdata.streaming.serializers import BytesSerializer
+
+    return type(dec) is BytesSerializer or bool(getattr(dec, "passthrough_bytes", False))
 
 
 @dataclass(frozen=True)
@@ -1554,6 +1795,7 @@ class Ldv2SharedPlan:
     allow_pickle: bool = False
     projected_columns: list[str] | None = None
     col_shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    col_nullable: dict[str, bool] = field(default_factory=dict)
     reader_pool: _SharedReaderPool = field(default_factory=_SharedReaderPool, compare=False, repr=False)
     chunk_identities: list[tuple[str, str]] | None = None
 
@@ -1583,13 +1825,15 @@ def _ldv2_compute_worker_slices(
     global_rank: int,
     num_workers: int,
     worker_id: int,
+    drop_last: bool = False,
 ) -> list[tuple[int, int, int]]:
     """Assign ``[(chunk_idx, start_in_chunk, end_in_chunk), ...]`` to a worker.
 
     Single-rank with ``n_chunks >= num_workers`` uses zero-overlap chunk-granularity sharding
     for maximum locality. Multi-rank DDP (``world_size > 1``) or ``n_chunks < total_workers``
-    uses balanced row-interval slicing so every DDP rank receives identical row and batch
-    counts (preventing DDP ``all_reduce`` hangs even on skewed or single-chunk datasets).
+    uses balanced row-interval slicing; when ``drop_last=True``, every rank receives identical
+    row counts (`total_rows // ws`), and when ``drop_last=False``, any remainder `total_rows % ws`
+    is distributed across the first `rem_r` ranks so zero samples are lost.
     """
     n_chunks = len(chunk_lengths)
     if n_chunks == 0:
@@ -1607,8 +1851,17 @@ def _ldv2_compute_worker_slices(
     total_rows = sum(chunk_lengths[s_idx] for s_idx in shard_order)
     if total_rows == 0:
         return []
-    per_rank = total_rows // ws if ws > 1 else total_rows
-    rank_start = gr * per_rank
+    if ws > 1:
+        if drop_last:
+            per_rank = total_rows // ws
+            rank_start = gr * per_rank
+        else:
+            base_r, rem_r = divmod(total_rows, ws)
+            per_rank = base_r + (1 if gr < rem_r else 0)
+            rank_start = gr * base_r + min(gr, rem_r)
+    else:
+        per_rank = total_rows
+        rank_start = 0
     base_w = per_rank // nw
     rem_w = per_rank % nw
     w_offset = wid * base_w + min(wid, rem_w)
@@ -1685,6 +1938,7 @@ def build_ldv2_canonical_visits(
     w_slices_all: list[list[tuple[int, int, int]]] = []
     w_prefixes: list[list[int]] = []
     seq_lens: list[int] = []
+    init_drop_last = bool(state.get("drop_last", False)) if state else bool(drop_last)
     for r in range(init_world):
         for w in range(init_nw):
             w_slices = _ldv2_compute_worker_slices(
@@ -1695,6 +1949,7 @@ def build_ldv2_canonical_visits(
                 global_rank=r,
                 num_workers=init_nw,
                 worker_id=w,
+                drop_last=init_drop_last,
             )
             w_slices_all.append(w_slices)
             pref = [0]
@@ -1852,6 +2107,7 @@ class Ldv2FastWorkerIter:
         elastic_visits: list[tuple[int, list[int]]] | None = None,
         delegate: Ldv2StreamingDataset | None = None,
         jpeg_intra_threads: int = 1,
+        drop_last: bool = False,
     ) -> None:
         self._plan = plan
         self._delegate = delegate
@@ -1883,6 +2139,7 @@ class Ldv2FastWorkerIter:
                 global_rank=self._global_rank,
                 num_workers=self._num_workers,
                 worker_id=worker_id,
+                drop_last=drop_last,
             )
         else:
             self._my_shards = []
@@ -1983,13 +2240,17 @@ class Ldv2FastWorkerIter:
             elif _resolve_torch_dtype_for_np(np.dtype(plan.token_np_dtype)) is not None:
                 self._direct_batch_mode = "tokens"
             return
-        if (
-            plan.mode == "image_label"
-            and plan.jpeg_decoder is not None
-            and hasattr(plan.jpeg_decoder, "decode_batch_ptrs_into")
-        ):
-            self._direct_batch_mode = "image_label"
-            return
+        if plan.mode == "image_label" and plan.jpeg_decoder is not None:
+            if (
+                hasattr(plan.jpeg_decoder, "decode_batch_ptrs_into")
+                and getattr(plan.jpeg_decoder, "out_h", None) is not None
+                and getattr(plan.jpeg_decoder, "out_w", None) is not None
+            ):
+                self._direct_batch_mode = "image_label"
+                return
+            if _is_passthrough_bytes_decoder(plan.jpeg_decoder):
+                self._direct_batch_mode = "image_label_raw"
+                return
         is_native_flat_dict = not plan.pytree_spec_json or plan.pytree_spec_json == "{}"
         is_typed_native_dict = plan.has_only_native_dict_codecs
         if (
@@ -2012,6 +2273,9 @@ class Ldv2FastWorkerIter:
                     if (
                         ser is not None
                         and hasattr(ser, "decode_batch_ptrs_into")
+                        and getattr(ser, "out_h", None) is not None
+                        and getattr(ser, "out_w", None) is not None
+                        and not plan.col_nullable.get(cname, False)
                         and mfmt
                         in (
                             "jpeg",
@@ -2033,6 +2297,9 @@ class Ldv2FastWorkerIter:
                 elif tid in (TYPE_BINARY, TYPE_UTF8):
                     varlen_cols.append(cname)
                 else:
+                    if plan.col_nullable.get(cname, False):
+                        # Direct dense tensor buffer cannot represent Python None values!
+                        return
                     eff_tid = ed if tid == TYPE_FIXED_TENSOR else tid
                     np_type = _LDV2_ELEM_DTYPE_TO_NP.get(eff_tid) if eff_tid is not None else None
                     if np_type is None:
@@ -2170,7 +2437,7 @@ class Ldv2FastWorkerIter:
 
     def _advance_shard(self) -> bool:
         row_maps = self._plan.chunk_row_maps
-        use_del = self._plan.use_delegate_cols
+        use_del: bool = self._plan.use_delegate_cols
         if self._elastic_visits is not None:
             while self._shard_cursor < len(self._elastic_visits):
                 s_idx, local_rows = self._elastic_visits[self._shard_cursor]
@@ -2489,33 +2756,65 @@ class Ldv2FastWorkerIter:
                         items.append(self._apply_transform(val))
             elif mode == "image_label":
                 img_col, lbl_col = plan.image_label_cols
-                pair = reader.take_bytes_slices_and_i32(img_col, lbl_col, rows) if reader is not None else None
                 dec = plan.jpeg_decoder
+                is_passthrough = _is_passthrough_bytes_decoder(dec)
+                wants_bytes = dec is not None and getattr(dec, "accepts_memoryview", True) is False
+                need_copy_bytes = is_passthrough or wants_bytes
+                pair = None
+                if reader is not None:
+                    if hasattr(reader, "take_bytes_views_and_i64"):
+                        if not need_copy_bytes and self._chunk_mv is None and hasattr(reader, "raw_mmap_memoryview"):
+                            self._chunk_mv = reader.raw_mmap_memoryview()
+                        pair = reader.take_bytes_views_and_i64(
+                            img_col,
+                            lbl_col,
+                            rows,
+                            need_copy_bytes,
+                            None if need_copy_bytes else self._chunk_mv,
+                        )
+                    else:
+                        raw_pair = reader.take_bytes_slices_and_i32(img_col, lbl_col, rows)
+                        if raw_pair is not None:
+                            raw_slices, raw_labels = raw_pair
+                            pair = (
+                                [s.tobytes() if need_copy_bytes else memoryview(s) for s in raw_slices],
+                                [int(lbl) for lbl in raw_labels],
+                            )
                 if pair is not None:
-                    slices, labels = pair
-                    if dec is not None:
+                    views, labels = pair
+                    if is_passthrough:
+                        if plan.transform is None:
+                            items.extend(zip(views, labels))
+                        else:
+                            for b, lbl in zip(views, labels):
+                                items.append(self._apply_transform((b, lbl)))
+                    elif dec is not None:
                         deser = dec.deserialize
                         if plan.transform is None:
-                            items.extend((deser(memoryview(s)), int(lbl)) for s, lbl in zip(slices, labels))
+                            items.extend((deser(mv), lbl) for mv, lbl in zip(views, labels))
                         else:
-                            for s, lbl in zip(slices, labels):
-                                items.append(self._apply_transform((deser(memoryview(s)), int(lbl))))
+                            for mv, lbl in zip(views, labels):
+                                items.append(self._apply_transform((deser(mv), lbl)))
                     else:
                         import io
 
                         from PIL import Image
 
-                        for s, lbl in zip(slices, labels):
-                            img = Image.open(io.BytesIO(s.tobytes()))
-                            items.append(self._apply_transform((img, int(lbl))))
+                        for mv, lbl in zip(views, labels):
+                            img = Image.open(io.BytesIO(mv))
+                            items.append(self._apply_transform((img, lbl)))
                 else:
                     cols = self._get_decoded_cols()
                     imgs_col = cols[img_col]
                     lbls_col = cols[lbl_col]
-                    if dec is not None:
+                    if is_passthrough:
+                        for r in rows:
+                            items.append(self._apply_transform((bytes(imgs_col[r]), int(lbls_col[r]))))
+                    elif dec is not None:
                         deser = dec.deserialize
                         for r in rows:
-                            items.append(self._apply_transform((deser(memoryview(imgs_col[r])), int(lbls_col[r]))))
+                            raw_img = bytes(imgs_col[r]) if wants_bytes else memoryview(imgs_col[r])
+                            items.append(self._apply_transform((deser(raw_img), int(lbls_col[r]))))
                     else:
                         import io
 
@@ -2581,7 +2880,12 @@ class Ldv2FastWorkerIter:
         mode = plan.mode
         if mode == "image_label":
             dec = plan.jpeg_decoder
-            if dec is None or not hasattr(dec, "decode_into"):
+            if (
+                dec is None
+                or not hasattr(dec, "decode_into")
+                or getattr(dec, "out_h", None) is None
+                or getattr(dec, "out_w", None) is None
+            ):
                 return -1
             if not (isinstance(slot, (list, tuple)) and len(slot) == 2):
                 return -1
@@ -2930,6 +3234,47 @@ class Ldv2FastWorkerIter:
             written += take
         return [img_out, lbl_out]
 
+    def _next_batch_image_label_raw_tensor(self, batch_size: int, drop_last: bool) -> list[Any]:
+        import torch
+
+        img_col, lbl_col = self._plan.image_label_cols
+        lbl_out = torch.empty((batch_size,), dtype=torch.int64)
+        lbl_u8 = lbl_out.view(torch.uint8).numpy().reshape(-1)
+        imgs_out: list[bytes] | None = None
+        written = 0
+        while written < batch_size:
+            avail = self._row_len - self._row_pos
+            if avail <= 0:
+                if not self._advance_shard():
+                    if written == 0 or (drop_last and written < batch_size):
+                        raise StopIteration
+                    return [imgs_out if imgs_out is not None else [], lbl_out[:written]]
+                avail = self._row_len - self._row_pos
+            take = min(batch_size - written, avail)
+            rows = self._take_row_indices(take)
+            chunk_imgs: list[bytes] | None = None
+            if self._reader is not None and hasattr(self._reader, "take_bytes_and_i64_into"):
+                chunk_imgs = self._reader.take_bytes_and_i64_into(img_col, lbl_col, rows, lbl_u8, written, 8)
+            if chunk_imgs is not None:
+                if imgs_out is None:
+                    imgs_out = chunk_imgs
+                else:
+                    imgs_out.extend(chunk_imgs)
+                written += take
+                continue
+            cols = self._get_decoded_cols()
+            imgs_col = cols[img_col]
+            lbls_col = cols[lbl_col]
+            chunk_list = [bytes(imgs_col[r]) for r in rows]
+            if imgs_out is None:
+                imgs_out = chunk_list
+            else:
+                imgs_out.extend(chunk_list)
+            for i, r in enumerate(rows):
+                lbl_out[written + i] = int(lbls_col[r])
+            written += take
+        return [imgs_out if imgs_out is not None else [], lbl_out]
+
     def _next_batch_dict_tensor(self, batch_size: int, drop_last: bool) -> dict[str, Any]:
         import torch
 
@@ -3068,6 +3413,8 @@ class Ldv2FastWorkerIter:
         dmode = self._direct_batch_mode
         if dmode == "image_label":
             return self._next_batch_image_label_tensor(batch_size, drop_last)
+        if dmode == "image_label_raw":
+            return self._next_batch_image_label_raw_tensor(batch_size, drop_last)
         if dmode == "dict":
             return self._next_batch_dict_tensor(batch_size, drop_last)
         plan = self._plan

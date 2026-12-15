@@ -222,12 +222,40 @@ fn cgroup_available_ram_bytes() -> Option<u64> {
     None
 }
 
-/// Read available host RAM from `/proc/meminfo` on Linux (`MemAvailable`, fallback `MemTotal`).
+/// Read available host RAM from `/proc/meminfo` on Linux (`MemAvailable`, fallback `MemTotal`)
+/// or `sysctl hw.memsize` on macOS.
 fn host_available_ram_bytes() -> Option<u64> {
-    let text = fs::read_to_string("/proc/meminfo").ok()?;
-    parse_proc_meminfo_available(&text)
+    #[cfg(target_os = "macos")]
+    {
+        let mut mem: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let name = b"hw.memsize\0";
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr().cast::<libc::c_char>(),
+                (&mut mem as *mut u64).cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && mem > 0 {
+            return Some(mem);
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string("/proc/meminfo").ok()?;
+        parse_proc_meminfo_available(&text)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_proc_meminfo_available(text: &str) -> Option<u64> {
     let mut mem_total: Option<u64> = None;
     for line in text.lines() {

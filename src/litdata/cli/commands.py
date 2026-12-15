@@ -86,8 +86,18 @@ def register_repo_subcommand(subparser: _SubParsersAction) -> None:
     repo_parser = subparser.add_parser(
         "repo",
         add_help=False,
-        help="LDV2 dataset repository commands (info, log, diff, branch, tag, rollback, verify, gc, inspect).",
+        help=(
+            "LDV2 dataset repository commands (info, schema, views, log, diff, "
+            "branch, tag, rollback, verify, gc, inspect, compact)."
+        ),
         formatter_class=LitFormatter,
+    )
+    repo_parser.add_argument(
+        "-h",
+        "--help",
+        action="store_true",
+        dest="repo_help",
+        help=argparse.SUPPRESS,
     )
     repo_parser.add_argument(
         "repo_args",
@@ -99,7 +109,7 @@ def register_repo_subcommand(subparser: _SubParsersAction) -> None:
         from litdata.ldv2 import cli as ldv2_cli
 
         raw = list(getattr(args, "repo_args", []) or [])
-        if not raw or raw[0] in ("-h", "--help"):
+        if getattr(args, "repo_help", False) or not raw or raw[0] in ("-h", "--help"):
             ldv2_cli.build_parser().print_help()
             return
         rc = ldv2_cli.main(raw)
