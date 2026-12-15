@@ -21,6 +21,8 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Sequence
 from contextlib import suppress
 from copy import deepcopy
+from functools import cached_property
+from itertools import accumulate
 from pathlib import Path
 from time import time
 from typing import Any, Optional
@@ -747,6 +749,45 @@ class ChunksConfig:
             raise RuntimeError("The config should be defined.")
         return self._config
 
+    @cached_property
+    def _keyed_view(self) -> tuple[list[int], dict[int, list[int]]] | None:
+        """Map original chunks to all their occurrences in this view, lazily on the first key lookup."""
+        original = self._original_chunks_for_size_map
+        if len(original) == len(self.intervals) and all(
+            self._to_original_chunk_index(i) == i
+            and iv.chunk_start == iv.roi_start_idx
+            and iv.chunk_end == iv.roi_end_idx
+            for i, iv in enumerate(self.intervals)
+        ):
+            return None
+
+        ends = list(accumulate(int(chunk["chunk_size"]) for chunk in original))
+        locations: dict[int, list[int]] = defaultdict(list)
+        for local in range(len(self.intervals)):
+            locations[self._to_original_chunk_index(local)].append(local)
+        return ends, locations
+
+    def _resolve_key_location(self, global_index: int, chunk_index: int, chunk_offset: int) -> ChunkedIndex | None:
+        """Translate a root keys/ entry to an included row, even if a chunk occurs more than once."""
+        view = self._keyed_view
+        if view is None:
+            if chunk_index < 0:
+                return ChunkedIndex(*self._get_chunk_index_from_index(global_index))
+            return ChunkedIndex(index=chunk_offset, chunk_index=chunk_index)
+
+        ends, locations = view
+        if chunk_index < 0:  # Older key stores only contain the global row index.
+            chunk_index = bisect.bisect_right(ends, global_index)
+        if chunk_index not in locations:
+            return None
+        offset = global_index - (ends[chunk_index - 1] if chunk_index else 0)
+        for local in locations[chunk_index]:
+            interval = self.intervals[local]
+            index = interval.chunk_start + offset
+            if interval.roi_start_idx <= index < interval.roi_end_idx:
+                return ChunkedIndex(index=index, chunk_index=local)
+        return None
+
     def _get_chunk_index_from_index(self, index: int) -> tuple[int, int]:
         if self.zero_based_roi is None:
             # zero_based_roi is a list of tuples (start, end),
@@ -894,6 +935,7 @@ class ChunksConfig:
         state["_chunk_meta_list"] = None
         state["_chunk_meta_cache"] = {}
         state["_filename_to_size_map"] = None
+        state.pop("_keyed_view", None)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
