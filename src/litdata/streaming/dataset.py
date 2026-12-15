@@ -1039,7 +1039,7 @@ class StreamingDataset(IterableDataset):
             start, stop, step = index.indices(len(self))
             _my_indices = list(range(start, stop, step))
             _my_cache_indices = [ChunkedIndex(*self.cache._get_chunk_index_from_index(idx)) for idx in _my_indices]
-            return [self.cache[chnk_idx] for chnk_idx in _my_cache_indices]
+            return [self._apply_transform(self.cache[chnk_idx]) for chnk_idx in _my_cache_indices]
         tracing_sample = is_tracing(CAT_SAMPLE)
         if tracing_sample:
             emit_trace(
