@@ -130,6 +130,31 @@ def test_cache_pickle_opt_in_is_scoped_to_the_reader(tmp_path):
     assert trusted[0] == sample
 
 
+def test_cache_round_trips_numpy_arrays_without_raw_layout(tmp_path):
+    # e.g. ``pd.Series(["a", "b"]).to_numpy()`` is an object array
+    sample = {
+        "words": np.array(["hello", "world"], dtype=object),
+        "grid": np.array([["a", "b"], ["c", "d"]], dtype=object),
+        "text": np.array(["ab", "c"]),
+        "ids": np.arange(3),
+    }
+    cache = Cache(str(tmp_path), chunk_size=1)
+    cache[0] = sample
+    cache.done()
+    cache.merge()
+
+    data_format = json.loads((tmp_path / _INDEX_FILENAME).read_text())["config"]["data_format"]
+    assert data_format == ["pickle", "pickle", "pickle", "no_header_numpy:3"]
+
+    with pytest.raises(ValueError, match="allow_pickle=True"):
+        StreamingDataset(str(tmp_path))[0]
+
+    restored = StreamingDataset(str(tmp_path), allow_pickle=True)[0]
+    for key, value in sample.items():
+        assert restored[key].dtype == value.dtype
+        np.testing.assert_array_equal(restored[key], value)
+
+
 def test_item_shuffle_window_on_dataset(tmpdir, monkeypatch):
     monkeypatch.delenv("LITDATA_ITEM_SHUFFLE_WINDOW", raising=False)
     monkeypatch.setenv("LITDATA_POSIX_FAST", "0")
