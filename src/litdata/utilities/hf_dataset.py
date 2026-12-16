@@ -101,13 +101,21 @@ def index_hf_dataset(dataset_url: str, cache_dir: str | None = None, storage_opt
 
 
 def _optimize_hf_output_has_index(output_dir: str, storage_options: dict | None = None) -> bool:
-    """True when ``output_dir`` already has ``index.json`` (local or remote)."""
+    """True when ``output_dir`` already contains a complete v1 (``index.json``) or LDV2 dataset."""
     from litdata.processing.utilities import construct_storage_options, read_index_file_content
+    from litdata.streaming.backend import is_complete_dataset_dir
     from litdata.streaming.resolver import _resolve_dir
 
     resolved = _resolve_dir(output_dir)
     merged = construct_storage_options(storage_options or {}, resolved)
-    return read_index_file_content(resolved, merged) is not None
+    if resolved.url is None and resolved.path is not None:
+        return is_complete_dataset_dir(resolved.path, storage_options=merged)
+    if read_index_file_content(resolved, merged) is not None:
+        return True
+    try:
+        return is_complete_dataset_dir(resolved, storage_options=merged)
+    except Exception:
+        return False
 
 
 def optimize_hf(
@@ -126,7 +134,7 @@ def optimize_hf(
     storage_options: dict | None = None,
     **optimize_kwargs: Any,
 ) -> str:
-    """Convert a Hugging Face dataset into LitData chunks (``chunk-*.bin`` + ``index.json``).
+    """Convert a Hugging Face dataset into LitData chunks (LDV2 by default, or ``format="v1"``).
 
     1. Resolve Hub parquet (native layout or ``refs/convert/parquet``).
     2. Index once and persist ``index.json`` under ``{hf_cache}/hf-index/<hash>/``.
@@ -139,7 +147,7 @@ def optimize_hf(
        ``{bytes, path}`` media stays Arrow binary (no ``Image`` / ``Audio`` /
        ``Video`` wrap).
 
-    Later calls reuse ``output_dir`` when it already has ``index.json``
+    Later calls reuse ``output_dir`` when it already contains a complete LitData dataset
     (local path, ``s3://`` / ``gs://`` / ``r2://``, or lightning storage).
 
     Example::
@@ -159,7 +167,7 @@ def optimize_hf(
         fn: Optional picklable ``row dict -> sample``. Default writes the row as-is.
         num_workers: Optimize workers. Default is ``min(n_files, cpu count)``.
         columns: Optional parquet column projection.
-        overwrite: Rebuild even if ``output_dir/index.json`` exists.
+        overwrite: Rebuild even if ``output_dir`` already contains a completed dataset.
         cache_dir: Root for the persisted HF index and parquet files. Default is
             a sibling of the chunk cache (``/cache/hf-*`` on Studio, not ``/cache/chunks``).
         storage_options: Hub token / extras (or set ``HF_TOKEN``).

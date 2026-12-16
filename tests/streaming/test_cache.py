@@ -159,6 +159,7 @@ def _fabric_cache_for_image_dataset(fabric, num_workers, tmpdir):
     _cache_for_image_dataset(num_workers, tmpdir, fabric=fabric)
 
 
+@pytest.mark.timeout(240)
 @pytest.mark.skipif(
     condition=not _PIL_AVAILABLE or sys.platform == "win32" or not _LIGHTNING_AVAILABLE,
     reason="Requires: 'pil'",

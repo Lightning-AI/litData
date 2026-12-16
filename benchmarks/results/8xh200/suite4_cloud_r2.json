@@ -1,0 +1,139 @@
+{
+  "timestamp_utc": "2026-12-12T20:42:40Z",
+  "env": {
+    "python": "3.13.13",
+    "gil_enabled": true,
+    "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "cpu_count": 192,
+    "torch": "2.14.1+cu130",
+    "cuda": true,
+    "gpu": "NVIDIA H200",
+    "packages": {
+      "litdata": "0.2.78",
+      "numpy": "2.5.5",
+      "pyarrow": "26.0.1",
+      "polars": "2.2.0",
+      "duckdb": "2.0.1",
+      "vortex": "0.97.0",
+      "lance": "15.0.0",
+      "safetensors": "0.8.0",
+      "webdataset": "1.0.2",
+      "streaming": null,
+      "grain": null,
+      "datasets": null
+    }
+  },
+  "suites": {
+    "cloud": {
+      "n_rows": 200000,
+      "chunk_size": 10000,
+      "raw_mib": 61.8,
+      "endpoint": "https://<r2-account>.r2.cloudflarestorage.com",
+      "full_scan_cold": {
+        "LDV2 (NodeCache cold)": {
+          "mib_s": 33.7,
+          "time_ms": 1835.7,
+          "rx_mib": 71.473
+        },
+        "Lance (v2 R2)": {
+          "mib_s": 24.0,
+          "time_ms": 2577.0,
+          "rx_mib": 60.079
+        },
+        "Vortex (R2)": {
+          "mib_s": 37.4,
+          "time_ms": 1652.7,
+          "rx_mib": 52.55
+        },
+        "Parquet (PyArrow R2)": {
+          "mib_s": 33.6,
+          "time_ms": 1841.8,
+          "rx_mib": 77.089
+        },
+        "Polars (Parquet R2)": {
+          "mib_s": 57.6,
+          "time_ms": 1072.6,
+          "rx_mib": 77.428
+        }
+      },
+      "full_scan_warm": {
+        "LDV2 (NodeCache warm)": {
+          "mib_s": 134.5,
+          "time_ms": 459.3,
+          "rx_mib": 0.006
+        }
+      },
+      "proj_2col_cold": {
+        "LDV2 (NodeCache cold)": {
+          "rows_s": 150433.0,
+          "time_ms": 1329.5,
+          "rx_mib": 4.071
+        },
+        "Lance (v2 R2)": {
+          "rows_s": 278091.0,
+          "time_ms": 719.2,
+          "rx_mib": 1.226
+        },
+        "Vortex (R2)": {
+          "rows_s": 396093.0,
+          "time_ms": 504.9,
+          "rx_mib": 0.952
+        },
+        "Parquet (PyArrow R2)": {
+          "rows_s": 148548.0,
+          "time_ms": 1346.4,
+          "rx_mib": 2.398
+        },
+        "Polars (Parquet R2)": {
+          "rows_s": 650437.0,
+          "time_ms": 307.5,
+          "rx_mib": 2.805
+        }
+      },
+      "take_1_cold": {
+        "LDV2 (cold open+take)": {
+          "time_ms": 851.6,
+          "rx_mib": 0.403
+        },
+        "LDV2 (1-RTT span take)": {
+          "time_ms": 614.9,
+          "rx_mib": 0.353
+        },
+        "Lance (v2 R2)": {
+          "time_ms": 678.0,
+          "rx_mib": 0.088
+        },
+        "Vortex (R2)": {
+          "time_ms": 702.2,
+          "rx_mib": 0.975
+        },
+        "Parquet (PyArrow R2)": {
+          "time_ms": 913.2,
+          "rx_mib": 3.2
+        }
+      },
+      "take_10_cold": {
+        "LDV2 (cold open+take)": {
+          "time_ms": 1164.5,
+          "rx_mib": 3.075
+        },
+        "LDV2 (1-RTT span take)": {
+          "time_ms": 649.7,
+          "rx_mib": 3.136
+        },
+        "Lance (v2 R2)": {
+          "time_ms": 793.0,
+          "rx_mib": 0.251
+        },
+        "Vortex (R2)": {
+          "time_ms": 754.4,
+          "rx_mib": 8.08
+        },
+        "Parquet (PyArrow R2)": {
+          "time_ms": 1991.4,
+          "rx_mib": 12.555
+        }
+      }
+    }
+  }
+}

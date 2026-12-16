@@ -167,9 +167,8 @@ class FullShuffle(Shuffle):
         batch_size: int,
         seed_shift: int,
     ) -> tuple[Any, Any]:
-        indexes = range(len(chunk_intervals))
-        shuffled_indexes = np.random.RandomState([self.seed, seed_shift]).permutation(indexes)
-        shuffled_chunk_intervals = np.asarray(chunk_intervals)[shuffled_indexes].tolist()
+        shuffled_indexes = np.random.RandomState([self.seed, seed_shift]).permutation(len(chunk_intervals)).tolist()
+        shuffled_chunk_intervals = [chunk_intervals[i] for i in shuffled_indexes]
         return _associate_chunks_and_intervals_to_workers(
             distributed_env, shuffled_indexes, shuffled_chunk_intervals, self.drop_last, num_workers, batch_size
         )
@@ -184,6 +183,9 @@ class FullShuffle(Shuffle):
         chunks = getattr(config, "_chunks", None) if config is not None else None
         if not chunks:
             return [0] * len(self.cache.get_chunk_intervals())
+        arr_fn = getattr(chunks, "chunk_bytes_array", None)
+        if callable(arr_fn):
+            return arr_fn().tolist()
         return [int(chunk["chunk_bytes"]) for chunk in chunks]
 
     def _max_cache_size(self) -> int:

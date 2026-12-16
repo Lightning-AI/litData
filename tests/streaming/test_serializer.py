@@ -20,7 +20,6 @@ from unittest import mock
 
 import numpy as np
 import pytest
-import tifffile
 import torch
 from lightning_utilities.core.imports import RequirementCache
 
@@ -566,9 +565,12 @@ def test_image_array_quality():
     jpeg, _ = JPEGSerializer().serialize(Jpeg(array=array, quality=80))
     assert jpeg[:2] == b"\xff\xd8"
 
-    tiff, name = TIFFSerializer().serialize(Tiff(array=np.zeros((4, 4), dtype=np.uint8)))
-    assert name == "tiff"
-    assert tifffile.imread(io.BytesIO(tiff)).shape == (4, 4)
+    if _TIFFFILE_AVAILABLE:
+        import tifffile
+
+        tiff, name = TIFFSerializer().serialize(Tiff(array=np.zeros((4, 4), dtype=np.uint8)))
+        assert name == "tiff"
+        assert tifffile.imread(io.BytesIO(tiff)).shape == (4, 4)
 
 
 def test_jpeg_tiff_file_types(tmpdir):
@@ -692,6 +694,8 @@ def test_can_serialize_tensor():
 
 @pytest.mark.skipif(not _TIFFFILE_AVAILABLE, reason="Requires: ['tifffile']")
 def test_tiff_serializer():
+    import tifffile
+
     serializer = TIFFSerializer()
 
     # Create a synthetic multispectral image
@@ -720,6 +724,15 @@ def test_tiff_serializer():
 
     # Clean up
     os.remove(file_path)
+
+
+def test_tiff_serializer_missing_dep_error():
+    serializer = TIFFSerializer()
+    with mock.patch.dict(sys.modules, {"tifffile": None}):
+        with pytest.raises(ImportError, match=r"litdata\[vision\]"):
+            serializer.deserialize(b"II*\x00")
+        with pytest.raises(ImportError, match=r"litdata\[vision\]"):
+            serializer.serialize(Tiff(array=np.zeros((2, 2), dtype=np.uint8)))
 
 
 def test_boolean_serializer():
