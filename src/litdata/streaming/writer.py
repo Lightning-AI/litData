@@ -554,7 +554,7 @@ class BinaryWriter:
             assert num_items.item() <= self._chunk_size
 
         dim: int | None = None
-        if items[0].dim:
+        if items[0].dim is not None:
             dim = sum([item.dim if item.dim is not None else 0 for item in items])
 
         chunk_info: dict[str, Any] = {

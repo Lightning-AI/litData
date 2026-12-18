@@ -21,6 +21,7 @@ import pytest
 import torch
 from lightning_utilities.core.imports import RequirementCache
 
+from litdata import StreamingDataset, TokensLoader
 from litdata.streaming.compression import _ZSTD_AVAILABLE
 from litdata.streaming.reader import BinaryReader
 from litdata.streaming.sampler import ChunkedIndex
@@ -110,6 +111,19 @@ def test_binary_writer_with_ints_and_chunk_size(tmpdir):
     for i in range(100):
         data = reader.read(ChunkedIndex(i, chunk_index=i // 25))
         assert data == {"i": i, "i+1": i + 1, "i+2": i + 2}
+
+
+def test_binary_writer_tokens_with_empty_first_tensor(tmp_path):
+    writer = BinaryWriter(str(tmp_path), chunk_size=8, item_loader=TokensLoader())
+    writer[0] = torch.empty(0, dtype=torch.int32)
+    writer[1] = torch.arange(4, dtype=torch.int32)
+    writer.done()
+    writer.merge()
+
+    dataset = StreamingDataset(str(tmp_path), item_loader=TokensLoader(block_size=2))
+
+    assert len(dataset) == 2
+    assert [block.tolist() for block in dataset] == [[0, 1], [2, 3]]
 
 
 @pytest.mark.skipif(condition=not _PIL_AVAILABLE or sys.platform == "darwin", reason="Requires: ['pil']")
