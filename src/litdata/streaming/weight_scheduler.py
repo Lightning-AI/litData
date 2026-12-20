@@ -695,10 +695,7 @@ class LossAdaptiveWeightScheduler(WeightScheduler):
 
         # Exponentiated gradient update (numerically stable via max subtraction)
         max_ex = max(excess)
-        updated = [
-            w * math.exp(self.eta * (excess[i] - max_ex)) if i in parsed else w
-            for i, w in enumerate(self._last_weights)
-        ]
+        updated = [w * math.exp(self.eta * (excess[i] - max_ex)) for i, w in enumerate(self._last_weights)]
         normed = _normalize_weights(updated)
         floor_total = self.min_weight * self._num_sources
         floored = [self.min_weight + (1.0 - floor_total) * w for w in normed]

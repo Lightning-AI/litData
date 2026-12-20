@@ -130,6 +130,31 @@ def test_cache_pickle_opt_in_is_scoped_to_the_reader(tmp_path):
     assert trusted[0] == sample
 
 
+def test_cache_round_trips_numpy_arrays_without_raw_layout(tmp_path):
+    # e.g. ``pd.Series(["a", "b"]).to_numpy()`` is an object array
+    sample = {
+        "words": np.array(["hello", "world"], dtype=object),
+        "grid": np.array([["a", "b"], ["c", "d"]], dtype=object),
+        "text": np.array(["ab", "c"]),
+        "ids": np.arange(3),
+    }
+    cache = Cache(str(tmp_path), chunk_size=1)
+    cache[0] = sample
+    cache.done()
+    cache.merge()
+
+    data_format = json.loads((tmp_path / _INDEX_FILENAME).read_text())["config"]["data_format"]
+    assert data_format == ["pickle", "pickle", "pickle", "no_header_numpy:3"]
+
+    with pytest.raises(ValueError, match="allow_pickle=True"):
+        StreamingDataset(str(tmp_path))[0]
+
+    restored = StreamingDataset(str(tmp_path), allow_pickle=True)[0]
+    for key, value in sample.items():
+        assert restored[key].dtype == value.dtype
+        np.testing.assert_array_equal(restored[key], value)
+
+
 def test_item_shuffle_window_on_dataset(tmpdir, monkeypatch):
     monkeypatch.delenv("LITDATA_ITEM_SHUFFLE_WINDOW", raising=False)
     monkeypatch.setenv("LITDATA_POSIX_FAST", "0")
@@ -1994,3 +2019,37 @@ def test_dataset_transform_inheritance(tmpdir, shuffle):
     # Verify that the transform is applied correctly
     for i, item in enumerate(complete_data):
         assert item == i * 2, f"Expected {i * 2}, got {item}"
+
+
+def test_dataset_slice_applies_transform(tmpdir):
+    """Verify slice access applies callable, list, and subclass transforms (#964)."""
+    data_dir = os.path.join(tmpdir, "data_dir")
+    cache_dir = os.path.join(tmpdir, "cache_dir")
+    os.makedirs(data_dir)
+    os.makedirs(cache_dir)
+
+    cache = Cache(str(data_dir), chunk_size=2)
+    for i in range(6):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    ds_single = StreamingDataset(input_dir=str(data_dir), cache_dir=str(cache_dir), shuffle=False, transform=lambda x: x * 2)
+    assert ds_single[:] == [0, 2, 4, 6, 8, 10]
+    assert ds_single[1:5:2] == [2, 6]
+    assert ds_single[5:5] == []
+
+    ds_list = StreamingDataset(
+        input_dir=str(data_dir),
+        cache_dir=str(cache_dir),
+        shuffle=False,
+        transform=[lambda x: x * 2, lambda x: x + 1],
+    )
+    assert ds_list[:3] == [1, 3, 5]
+
+    class SubclassDataset(StreamingDataset):
+        def transform(self, item):
+            return item + 10
+
+    ds_sub = SubclassDataset(input_dir=str(data_dir), cache_dir=str(cache_dir), shuffle=False)
+    assert ds_sub[2:5] == [12, 13, 14]
