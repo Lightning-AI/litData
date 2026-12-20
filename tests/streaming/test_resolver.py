@@ -1,32 +1,75 @@
 import datetime
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import pytest
-from lightning_sdk.lightning_cloud import login
-from lightning_sdk.lightning_cloud.openapi import (
-    Externalv1Cluster,
-    V1AwsDataConnection,
-    V1AWSDirectV1,
-    V1CloudSpace,
-    V1ClusterSpec,
-    V1DataConnection,
-    V1ListCloudSpacesResponse,
-    V1ListClustersResponse,
-    V1ListDataConnectionsResponse,
-    V1S3FolderDataConnection,
-)
 
 from litdata.streaming import resolver
+
+
+def _make_aws_dc(source: str, available_in_non_aws_providers: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(source=source, available_in_non_aws_providers=available_in_non_aws_providers)
+
+
+def _make_s3_folder_dc(source: str) -> SimpleNamespace:
+    return SimpleNamespace(source=source)
+
+
+def _make_data_connection(
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    aws: object = None,
+    gcp: object = None,
+    s3_folder: object = None,
+    gcs_folder: object = None,
+    r2: object = None,
+    type: str | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=id,
+        name=name,
+        aws=aws,
+        gcp=gcp,
+        s3_folder=s3_folder,
+        gcs_folder=gcs_folder,
+        r2=r2,
+        type=type,
+    )
+
+
+def _make_list_data_connections_response(data_connections: list[object]) -> SimpleNamespace:
+    return SimpleNamespace(data_connections=data_connections)
+
+
+def _make_cloudspace(
+    *,
+    name: str | None = None,
+    id: str | None = None,
+    cluster_id: str | None = None,
+    display_name: str | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(name=name, id=id, cluster_id=cluster_id, display_name=display_name)
+
+
+def _make_list_cloud_spaces_response(cloudspaces: list[object]) -> SimpleNamespace:
+    return SimpleNamespace(cloudspaces=cloudspaces)
+
+
+def _make_cluster(*, id: str, bucket_name: str) -> SimpleNamespace:
+    return SimpleNamespace(id=id, spec=SimpleNamespace(aws_v1=SimpleNamespace(bucket_name=bucket_name)))
+
+
+def _make_list_clusters_response(clusters: list[object]) -> SimpleNamespace:
+    return SimpleNamespace(clusters=clusters)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_resolve_data_connection(monkeypatch, lightning_cloud_mock):
     """Test the _resolve_data_connection helper function with caching."""
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
+    resolver._resolve_data_connection.cache_clear()
 
     with pytest.raises(RuntimeError, match="`LIGHTNING_CLOUD_PROJECT_ID` couldn't be found"):
         resolver._resolve_data_connection("/teamspace/s3_connections/test_dataset")
@@ -34,8 +77,8 @@ def test_resolve_data_connection(monkeypatch, lightning_cloud_mock):
     monkeypatch.setenv("LIGHTNING_CLOUD_PROJECT_ID", "project_id")
 
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
-        data_connections=[V1DataConnection(name="test_dataset", aws=V1AwsDataConnection(source="s3://test-bucket"))],
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
+        data_connections=[_make_data_connection(name="test_dataset", aws=_make_aws_dc(source="s3://test-bucket"))],
     )
 
     client_cls_mock = mock.MagicMock()
@@ -48,7 +91,7 @@ def test_resolve_data_connection(monkeypatch, lightning_cloud_mock):
     assert data_connection.aws.source == "s3://test-bucket"
 
     # Test caching - second call should use cached result
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
         data_connections=[],  # Empty list should not affect cached result
     )
 
@@ -63,13 +106,10 @@ def test_resolve_data_connection(monkeypatch, lightning_cloud_mock):
     with pytest.raises(ValueError, match="Invalid dir_path format"):
         resolver._resolve_data_connection("invalid/path")
 
-    auth.clear()
-
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_src_resolver_s3_connections(monkeypatch, lightning_cloud_mock):
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
+    resolver._resolve_data_connection.cache_clear()
 
     with pytest.raises(
         RuntimeError, match="`LIGHTNING_CLOUD_PROJECT_ID` couldn't be found from the environment variables."
@@ -79,8 +119,8 @@ def test_src_resolver_s3_connections(monkeypatch, lightning_cloud_mock):
     monkeypatch.setenv("LIGHTNING_CLOUD_PROJECT_ID", "project_id")
 
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
-        data_connections=[V1DataConnection(name="imagenet", aws=V1AwsDataConnection(source="s3://imagenet-bucket"))],
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
+        data_connections=[_make_data_connection(name="imagenet", aws=_make_aws_dc(source="s3://imagenet-bucket"))],
     )
 
     client_cls_mock = mock.MagicMock()
@@ -93,7 +133,7 @@ def test_src_resolver_s3_connections(monkeypatch, lightning_cloud_mock):
     # Test missing data connection
     resolver._resolve_data_connection.cache_clear()
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
         data_connections=[],
     )
 
@@ -104,8 +144,6 @@ def test_src_resolver_s3_connections(monkeypatch, lightning_cloud_mock):
     with pytest.raises(ValueError, match="name `imagenet`"):
         assert resolver._resolve_dir("/teamspace/s3_connections/imagenet")
 
-    auth.clear()
-
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_src_resolver_s3_connections_non_aws_providers(monkeypatch, lightning_cloud_mock):
@@ -114,17 +152,14 @@ def test_src_resolver_s3_connections_non_aws_providers(monkeypatch, lightning_cl
     That id is what makes the S3 client mint temporary project-role credentials (same mechanism
     as R2 / lightning_storage). AWS-only S3 connections must leave it unset.
     """
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
-
     monkeypatch.setenv("LIGHTNING_CLOUD_PROJECT_ID", "project_id")
 
     # Available on non-AWS providers -> data_connection_id is threaded through.
     resolver._resolve_data_connection.cache_clear()
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
         data_connections=[
-            V1DataConnection(
+            _make_data_connection(
                 id="data_connection_id",
                 name="imagenet",
                 aws=mock.MagicMock(source="s3://imagenet-bucket", available_in_non_aws_providers=True),
@@ -143,9 +178,9 @@ def test_src_resolver_s3_connections_non_aws_providers(monkeypatch, lightning_cl
     # AWS-only (flag unset) -> no data_connection_id, so ambient credentials are used.
     resolver._resolve_data_connection.cache_clear()
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
         data_connections=[
-            V1DataConnection(
+            _make_data_connection(
                 id="data_connection_id",
                 name="imagenet",
                 aws=mock.MagicMock(source="s3://imagenet-bucket", available_in_non_aws_providers=False),
@@ -161,14 +196,10 @@ def test_src_resolver_s3_connections_non_aws_providers(monkeypatch, lightning_cl
     assert resolved.data_connection_id is None
 
     resolver._resolve_data_connection.cache_clear()
-    auth.clear()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_src_resolver_studios(monkeypatch, lightning_cloud_mock):
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
-
     with pytest.raises(RuntimeError, match="`LIGHTNING_CLUSTER_ID`"):
         resolver._resolve_dir("/teamspace/studios/other_studio")
 
@@ -180,16 +211,14 @@ def test_src_resolver_studios(monkeypatch, lightning_cloud_mock):
     monkeypatch.setenv("LIGHTNING_CLOUD_PROJECT_ID", "project_id")
 
     client_mock = mock.MagicMock()
-    client_mock.cloud_space_service_list_cloud_spaces.return_value = V1ListCloudSpacesResponse(
-        cloudspaces=[V1CloudSpace(name="other_studio", id="other_studio_id", cluster_id="cluster_id_of_other_studio")],
+    client_mock.cloud_space_service_list_cloud_spaces.return_value = _make_list_cloud_spaces_response(
+        cloudspaces=[
+            _make_cloudspace(name="other_studio", id="other_studio_id", cluster_id="cluster_id_of_other_studio")
+        ],
     )
 
-    client_mock.cluster_service_list_project_clusters.return_value = V1ListClustersResponse(
-        clusters=[
-            Externalv1Cluster(
-                id="cluster_id_of_other_studio", spec=V1ClusterSpec(aws_v1=V1AWSDirectV1(bucket_name="my_bucket"))
-            )
-        ],
+    client_mock.cluster_service_list_project_clusters.return_value = _make_list_clusters_response(
+        clusters=[_make_cluster(id="cluster_id_of_other_studio", bucket_name="my_bucket")],
     )
 
     client_cls_mock = mock.MagicMock()
@@ -222,11 +251,11 @@ def test_src_resolver_studios(monkeypatch, lightning_cloud_mock):
     assert called
 
     client_mock = mock.MagicMock()
-    client_mock.cloud_space_service_list_cloud_spaces.return_value = V1ListCloudSpacesResponse(
+    client_mock.cloud_space_service_list_cloud_spaces.return_value = _make_list_cloud_spaces_response(
         cloudspaces=[],
     )
 
-    client_mock.cluster_service_list_project_clusters.return_value = V1ListClustersResponse(
+    client_mock.cluster_service_list_project_clusters.return_value = _make_list_clusters_response(
         clusters=[],
     )
 
@@ -237,20 +266,16 @@ def test_src_resolver_studios(monkeypatch, lightning_cloud_mock):
     with pytest.raises(ValueError, match="other_studio`"):
         resolver._resolve_dir("/teamspace/studios/other_studio")
 
-    auth.clear()
-
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_src_resolver_s3_folders(monkeypatch, lightning_cloud_mock):
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
-
+    resolver._resolve_data_connection.cache_clear()
     monkeypatch.setenv("LIGHTNING_CLOUD_PROJECT_ID", "project_id")
 
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
         data_connections=[
-            V1DataConnection(name="debug_folder", s3_folder=V1S3FolderDataConnection(source="s3://imagenet-bucket"))
+            _make_data_connection(name="debug_folder", s3_folder=_make_s3_folder_dc(source="s3://imagenet-bucket"))
         ],
     )
 
@@ -261,14 +286,10 @@ def test_src_resolver_s3_folders(monkeypatch, lightning_cloud_mock):
     expected = "s3://imagenet-bucket"
     assert resolver._resolve_dir("/teamspace/s3_folders/debug_folder").url == expected
     assert resolver._resolve_dir("/teamspace/s3_folders/debug_folder/a/b/c").url == expected + "/a/b/c"
-    auth.clear()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_src_resolver_datasets(monkeypatch, lightning_cloud_mock):
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
-
     assert resolver._resolve_dir("s3://bucket_name").url == "s3://bucket_name"
 
     with pytest.raises(RuntimeError, match="`LIGHTNING_CLUSTER_ID`"):
@@ -287,16 +308,14 @@ def test_src_resolver_datasets(monkeypatch, lightning_cloud_mock):
     monkeypatch.setenv("LIGHTNING_CLOUD_SPACE_ID", "cloud_space_id")
 
     client_mock = mock.MagicMock()
-    client_mock.cloud_space_service_list_cloud_spaces.return_value = V1ListCloudSpacesResponse(
-        cloudspaces=[V1CloudSpace(name="other_studio", id="cloud_space_id", cluster_id="cluster_id_of_other_studio")],
+    client_mock.cloud_space_service_list_cloud_spaces.return_value = _make_list_cloud_spaces_response(
+        cloudspaces=[
+            _make_cloudspace(name="other_studio", id="cloud_space_id", cluster_id="cluster_id_of_other_studio")
+        ],
     )
 
-    client_mock.cluster_service_list_project_clusters.return_value = V1ListClustersResponse(
-        clusters=[
-            Externalv1Cluster(
-                id="cluster_id_of_other_studio", spec=V1ClusterSpec(aws_v1=V1AWSDirectV1(bucket_name="my_bucket"))
-            )
-        ],
+    client_mock.cluster_service_list_project_clusters.return_value = _make_list_clusters_response(
+        clusters=[_make_cluster(id="cluster_id_of_other_studio", bucket_name="my_bucket")],
     )
 
     client_cls_mock = mock.MagicMock()
@@ -308,11 +327,11 @@ def test_src_resolver_datasets(monkeypatch, lightning_cloud_mock):
     assert resolver._resolve_dir("/teamspace/datasets/imagenet/train").url == f"{expected}/train"
 
     client_mock = mock.MagicMock()
-    client_mock.cloud_space_service_list_cloud_spaces.return_value = V1ListCloudSpacesResponse(
+    client_mock.cloud_space_service_list_cloud_spaces.return_value = _make_list_cloud_spaces_response(
         cloudspaces=[],
     )
 
-    client_mock.cluster_service_list_project_clusters.return_value = V1ListClustersResponse(
+    client_mock.cluster_service_list_project_clusters.return_value = _make_list_clusters_response(
         clusters=[],
     )
 
@@ -323,14 +342,9 @@ def test_src_resolver_datasets(monkeypatch, lightning_cloud_mock):
     with pytest.raises(ValueError, match="cloud_space_id`"):
         resolver._resolve_dir("/teamspace/datasets/imagenet")
 
-    auth.clear()
-
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_dst_resolver_dataset_path(monkeypatch, lightning_cloud_mock):
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
-
     assert resolver._resolve_dir("something").url is None
 
     monkeypatch.setenv("LIGHTNING_CLUSTER_ID", "cluster_id")
@@ -339,14 +353,12 @@ def test_dst_resolver_dataset_path(monkeypatch, lightning_cloud_mock):
 
     client_mock = mock.MagicMock()
 
-    client_mock.cluster_service_list_project_clusters.return_value = V1ListClustersResponse(
-        clusters=[
-            Externalv1Cluster(id="cluster_id", spec=V1ClusterSpec(aws_v1=V1AWSDirectV1(bucket_name="my_bucket")))
-        ],
+    client_mock.cluster_service_list_project_clusters.return_value = _make_list_clusters_response(
+        clusters=[_make_cluster(id="cluster_id", bucket_name="my_bucket")],
     )
 
-    client_mock.cloud_space_service_list_cloud_spaces.return_value = V1ListCloudSpacesResponse(
-        cloudspaces=[V1CloudSpace(name="other_studio", id="cloud_space_id", cluster_id="cluster_id")],
+    client_mock.cloud_space_service_list_cloud_spaces.return_value = _make_list_cloud_spaces_response(
+        cloudspaces=[_make_cloudspace(name="other_studio", id="cloud_space_id", cluster_id="cluster_id")],
     )
 
     client_cls_mock = mock.MagicMock()
@@ -367,8 +379,6 @@ def test_dst_resolver_dataset_path(monkeypatch, lightning_cloud_mock):
         resolver._resolve_dir("/teamspace/datasets/something/else").url
         == "s3://my_bucket/projects/project_id/datasets/something/else"
     )
-
-    auth.clear()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
@@ -431,6 +441,42 @@ def test_execute(phase, monkeypatch, lightning_sdk_mock):
         ].kwargs
     )
     assert generated_kwargs == {"project_id": "teamspace_id", "id": "job_id"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
+@pytest.mark.parametrize(("status", "should_fail"), [("Completed", False), ("Stopped", False), ("Failed", True)])
+def test_execute_lightning_sdk_v2(status, should_fail, monkeypatch, lightning_sdk_mock):
+    """`_execute` launches and waits via `lightning_sdk.Job.run` when `Studio._studio_api` is absent."""
+    studio = SimpleNamespace(machine="CPU_X_16", cloud_account="aws-account-1")
+    job = SimpleNamespace(
+        name="job_v2",
+        link="https://lightning.ai/org/teamspace/jobs/job_v2?app_id=mmt",
+        status=status,
+        wait=mock.MagicMock(),
+    )
+    job_cls = mock.MagicMock()
+    job_cls.run.return_value = job
+
+    monkeypatch.setattr(resolver, "_LIGHTNING_SDK_AVAILABLE", True)
+    lightning_sdk_mock.Studio = mock.MagicMock(return_value=studio)
+    lightning_sdk_mock.Job = job_cls
+    monkeypatch.setattr(sys, "argv", ["prep.py", "--fast"])
+
+    if should_fail:
+        with pytest.raises(RuntimeError, match="job job_v2 failed!"):
+            resolver._execute("my-job", 4, interruptible=True)
+    else:
+        resolver._execute("my-job", 4, interruptible=True)
+
+    job.wait.assert_called_once_with()
+    run_kwargs = job_cls.run.call_args.kwargs
+    assert run_kwargs["name"] == "my-job"
+    assert "&& python prep.py --fast" in run_kwargs["command"]
+    assert run_kwargs["machine"] == "CPU_X_16"
+    assert run_kwargs["studio"] is studio
+    assert run_kwargs["num_machines"] == 4
+    assert run_kwargs["cloud_account"] == "aws-account-1"
+    assert run_kwargs["interruptible"] is True
 
 
 def test_assert_dir_is_empty(monkeypatch):
@@ -520,8 +566,7 @@ def test_has_time_template():
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_src_resolver_gcs_connections(monkeypatch, lightning_cloud_mock):
     """Test GCS connections resolver."""
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
+    resolver._resolve_data_connection.cache_clear()
 
     with pytest.raises(
         RuntimeError, match="`LIGHTNING_CLOUD_PROJECT_ID` couldn't be found from the environment variables."
@@ -531,8 +576,8 @@ def test_src_resolver_gcs_connections(monkeypatch, lightning_cloud_mock):
     monkeypatch.setenv("LIGHTNING_CLOUD_PROJECT_ID", "project_id")
 
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
-        data_connections=[V1DataConnection(name="my_dataset", gcp=mock.MagicMock(source="gs://my-gcs-bucket"))],
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
+        data_connections=[_make_data_connection(name="my_dataset", gcp=mock.MagicMock(source="gs://my-gcs-bucket"))],
     )
 
     client_cls_mock = mock.MagicMock()
@@ -544,28 +589,24 @@ def test_src_resolver_gcs_connections(monkeypatch, lightning_cloud_mock):
 
     # Test missing data connection
     resolver._resolve_data_connection.cache_clear()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
         data_connections=[],
     )
 
     with pytest.raises(ValueError, match="name `my_dataset`"):
         resolver._resolve_dir("/teamspace/gcs_connections/my_dataset")
 
-    auth.clear()
-
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_src_resolver_gcs_folders(monkeypatch, lightning_cloud_mock):
     """Test GCS folders resolver."""
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
-
+    resolver._resolve_data_connection.cache_clear()
     monkeypatch.setenv("LIGHTNING_CLOUD_PROJECT_ID", "project_id")
 
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
         data_connections=[
-            V1DataConnection(name="debug_folder", gcs_folder=mock.MagicMock(source="gs://my-gcs-bucket"))
+            _make_data_connection(name="debug_folder", gcs_folder=mock.MagicMock(source="gs://my-gcs-bucket"))
         ],
     )
 
@@ -577,14 +618,11 @@ def test_src_resolver_gcs_folders(monkeypatch, lightning_cloud_mock):
     assert resolver._resolve_dir("/teamspace/gcs_folders/debug_folder").url == expected
     assert resolver._resolve_dir("/teamspace/gcs_folders/debug_folder/a/b/c").url == expected + "/a/b/c"
 
-    auth.clear()
-
 
 @pytest.mark.skipif(sys.platform == "win32", reason="windows isn't supported")
 def test_src_resolver_lightning_storage(monkeypatch, lightning_cloud_mock):
     """Test lightning_storage resolver with r2 source."""
-    auth = login.Auth()
-    auth.save(user_id="7c8455e3-7c5f-4697-8a6d-105971d6b9bd", api_key="e63fae57-2b50-498b-bc46-d6204cbf330e")
+    resolver._resolve_data_connection.cache_clear()
 
     with pytest.raises(
         RuntimeError, match="`LIGHTNING_CLOUD_PROJECT_ID` couldn't be found from the environment variables."
@@ -594,9 +632,11 @@ def test_src_resolver_lightning_storage(monkeypatch, lightning_cloud_mock):
     monkeypatch.setenv("LIGHTNING_CLOUD_PROJECT_ID", "project_id")
 
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
         data_connections=[
-            V1DataConnection(id="data_connection_id", name="my_dataset", r2=mock.MagicMock(source="r2://my-r2-bucket"))
+            _make_data_connection(
+                id="data_connection_id", name="my_dataset", r2=mock.MagicMock(source="r2://my-r2-bucket")
+            )
         ],
     )
 
@@ -612,7 +652,7 @@ def test_src_resolver_lightning_storage(monkeypatch, lightning_cloud_mock):
     # Test missing data connection
     resolver._resolve_data_connection.cache_clear()
     client_mock = mock.MagicMock()
-    client_mock.data_connection_service_list_data_connections.return_value = V1ListDataConnectionsResponse(
+    client_mock.data_connection_service_list_data_connections.return_value = _make_list_data_connections_response(
         data_connections=[],
     )
 
@@ -623,7 +663,131 @@ def test_src_resolver_lightning_storage(monkeypatch, lightning_cloud_mock):
     with pytest.raises(ValueError, match="name `my_dataset`"):
         resolver._resolve_dir("/teamspace/lightning_storage/my_dataset")
 
-    auth.clear()
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Studio paths are POSIX paths")
+def test_resolver_lightning_sdk_v2_api_adapter(monkeypatch):
+    """Resolver falls back cleanly to `lightning_sdk._api` when `lightning_sdk.lightning_cloud` is absent."""
+    resolver._resolve_data_connection.cache_clear()
+
+    # Force `lightning_sdk.lightning_cloud` imports to fail with ModuleNotFoundError (as in lightning-sdk >= 2026.12).
+    monkeypatch.setitem(sys.modules, "lightning_sdk.lightning_cloud", None)
+    monkeypatch.setitem(sys.modules, "lightning_sdk.lightning_cloud.rest_client", None)
+
+    sdk_mod = ModuleType("lightning_sdk")
+    api_mod = ModuleType("lightning_sdk._api")
+    rt_mod = ModuleType("lightning_sdk._api.runtime")
+    cfg_mod = ModuleType("lightning_sdk._api.runtime.config")
+    tr_mod = ModuleType("lightning_sdk._api.runtime.transport")
+    dc_mod = ModuleType("lightning_sdk._api.data_connection_service")
+    cl_mod = ModuleType("lightning_sdk._api.cluster_service")
+    cs_mod = ModuleType("lightning_sdk._api.cloud_space_service")
+
+    class _FakeConfig:
+        @classmethod
+        def load(cls):
+            return cls()
+
+    class _FakeTransport:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+    class _FakeDataConnectionServiceClient:
+        def __init__(self, transport):
+            self.transport = transport
+
+        def list_data_connections(self, *, project_id, query=None):
+            assert project_id == "proj_v2"
+            return {
+                "data_connections": [
+                    {
+                        "id": "dc_s3",
+                        "name": "s3_ds",
+                        "aws": {"source": "s3://v2-bucket", "availableInNonAwsProviders": True},
+                    },
+                    {
+                        "id": "dc_r2",
+                        "name": "r2_ds",
+                        "r2": {"source": "r2://v2-r2-bucket"},
+                    },
+                ]
+            }
+
+    class _FakeClusterServiceClient:
+        def __init__(self, transport):
+            self.transport = transport
+
+        def list_project_clusters(self, *, project_id, query=None):
+            assert project_id == "proj_v2"
+            return {
+                "clusters": [
+                    {
+                        "id": "cl_v2",
+                        "spec": {
+                            "aws_v1": {"bucket_name": "v2-aws-bucket"},
+                            "google_cloud_v1": {"bucket_name": "v2-gcp-bucket"},
+                        },
+                    }
+                ]
+            }
+
+    class _FakeCloudSpaceServiceClient:
+        def __init__(self, transport):
+            self.transport = transport
+
+        def list_cloud_spaces(self, *, project_id, query=None):
+            assert project_id == "proj_v2"
+            if (query or {}).get("page_token") == "page2":
+                return {
+                    "cloudspaces": [
+                        {"id": "cs_2", "name": "studio_v2", "cluster_id": "cl_v2", "display_name": "Studio V2"}
+                    ]
+                }
+            return {
+                "cloudspaces": [{"id": "cs_1", "name": "other", "cluster_id": "cl_v2"}],
+                "next_page_token": "page2",
+            }
+
+    cfg_mod.Config = _FakeConfig
+    tr_mod.Transport = _FakeTransport
+    dc_mod.DataConnectionServiceClient = _FakeDataConnectionServiceClient
+    cl_mod.ClusterServiceClient = _FakeClusterServiceClient
+    cs_mod.CloudSpaceServiceClient = _FakeCloudSpaceServiceClient
+
+    for name, mod in [
+        ("lightning_sdk", sdk_mod),
+        ("lightning_sdk._api", api_mod),
+        ("lightning_sdk._api.runtime", rt_mod),
+        ("lightning_sdk._api.runtime.config", cfg_mod),
+        ("lightning_sdk._api.runtime.transport", tr_mod),
+        ("lightning_sdk._api.data_connection_service", dc_mod),
+        ("lightning_sdk._api.cluster_service", cl_mod),
+        ("lightning_sdk._api.cloud_space_service", cs_mod),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    monkeypatch.setenv("LIGHTNING_CLOUD_PROJECT_ID", "proj_v2")
+    monkeypatch.setenv("LIGHTNING_CLUSTER_ID", "cl_v2")
+    monkeypatch.setenv("LIGHTNING_CLOUD_SPACE_ID", "cs_2")
+
+    s3_dir = resolver._resolve_dir("/teamspace/s3_connections/s3_ds/train")
+    assert s3_dir.url == "s3://v2-bucket/train"
+    assert s3_dir.data_connection_id == "dc_s3"
+
+    r2_dir = resolver._resolve_dir("/teamspace/lightning_storage/r2_ds/sub")
+    assert r2_dir.url == "r2://v2-r2-bucket/sub"
+    assert r2_dir.data_connection_id == "dc_r2"
+
+    studio_dir = resolver._resolve_dir("/teamspace/studios/studio_v2/data")
+    assert studio_dir.url == "s3://v2-aws-bucket/projects/proj_v2/cloudspaces/cs_2/code/content/data"
+
+    monkeypatch.setenv("LIGHTNING_CLOUD_PROVIDER", "gcp")
+    studio_gcp = resolver._resolve_dir("/teamspace/studios/studio_v2/data")
+    assert studio_gcp.url == "gs://v2-gcp-bucket/projects/proj_v2/cloudspaces/cs_2/code/content/data"
+
+    dataset_dir = resolver._resolve_dir("/teamspace/datasets/my_ds/split")
+    assert dataset_dir.url == "s3://v2-aws-bucket/projects/proj_v2/datasets/my_ds/split"
+
+    resolver._resolve_data_connection.cache_clear()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Studio paths are POSIX paths")

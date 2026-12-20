@@ -140,7 +140,7 @@ pip install -r requirements.txt
 
 ## License
 
-This project is licensed under the [APACHE 2.0 License](https://github.com/Lightning-AI/litData/blob/main/LICENSE).
+This project is licensed under the [APACHE 2.0 License](../../LICENSE).
 
 ______________________________________________________________________
 

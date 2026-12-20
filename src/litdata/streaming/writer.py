@@ -17,8 +17,10 @@ import os
 import re
 import struct
 import warnings
+from contextlib import suppress
 from dataclasses import dataclass
 from multiprocessing import Queue
+from queue import Full
 from time import sleep, time
 from typing import Any
 
@@ -348,7 +350,8 @@ class BinaryWriter:
             if worker_rank is not None:
                 msg = f"Rank {worker_rank} inferred the following `{data_format}` data format."
                 if self.msg_queue is not None:
-                    self.msg_queue.put_nowait(msg)
+                    with suppress(Full):
+                        self.msg_queue.put_nowait(msg)
                 else:
                     print(msg, flush=True)
             self._data_format = data_format
@@ -522,10 +525,11 @@ class BinaryWriter:
             data = bytes(data)
             if is_arrow_footer_type(self._types) and _data_format_is_arrow_safe(self._data_format):
                 data = append_arrow_row_footer(data, samples, ipc_compression=self._ipc_codec())
-            elif self._compression_level == "batch":
-                data = pack_framed_zstd(data, self._in_file_zstd_codec(), self._resolved_batch_size())
-            elif self._compression_level == "sample":
-                data = pack_sample_zstd(data, self._in_file_zstd_codec())
+            if data[-8:] != _ARROW_FOOTER_MAGIC:
+                if self._compression_level == "batch":
+                    data = pack_framed_zstd(data, self._in_file_zstd_codec(), self._resolved_batch_size())
+                elif self._compression_level == "sample":
+                    data = pack_sample_zstd(data, self._in_file_zstd_codec())
 
         # Whether to encrypt the data at the chunk level
         if self._encryption and self._encryption.level == EncryptionLevel.CHUNK:
@@ -621,7 +625,7 @@ class BinaryWriter:
             n_rows = int(chunk_info["chunk_size"])
             if n_rows:
                 self._nested_on_disk_bpi = int(chunk_info["chunk_bytes"]) / n_rows
-        elif is_in_file_compression(self._compression_level):
+        elif is_in_file_compression(self._compression_level) and data[-8:] != _ARROW_FOOTER_MAGIC:
             self._framed_compression_used = True
         filename = self.get_chunk_filename(file_compression=use_file_compression)
         chunk_info["filename"] = filename
