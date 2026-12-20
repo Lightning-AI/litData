@@ -1720,3 +1720,102 @@ def test_checkpoint_encoding_torch_tensors_nan_inf_and_byte_arrays(tmp_path) -> 
     assert encode_checkpoint_value(enc1) == enc1
     with pytest.raises(ValueError, match="Unsupported checkpoint torch dtype"):
         decode_checkpoint_value({"__litdata_torch_tensor__": True, "dtype": "load", "shape": [1], "data": [1]})
+
+
+def test_default_collate_heterogeneous_lists_and_numeric_edge_cases() -> None:
+    """default_collate preserves mixed/ragged lists and avoids numeric overflow or silent truncation."""
+    from litdata.pipeline.operators import default_collate
+
+    # Heterogeneous lists that start with a number must NOT crash, coerce to <U strings, or produce dtype=object
+    mixed_nested = [[1, 2], [3, [4, 5]]]
+    assert default_collate(mixed_nested) == mixed_nested
+
+    mixed_str = [[1, 2], [3, "a"]]
+    res_str = default_collate(mixed_str)
+    assert isinstance(res_str, list)
+    assert res_str == mixed_str
+
+    mixed_none = [[1, 2], [3, None]]
+    res_none = default_collate(mixed_none)
+    assert isinstance(res_none, list)
+    assert res_none == mixed_none
+
+    mixed_bool_int = [[True, False], [1, 0]]
+    res_bool_int = default_collate(mixed_bool_int)
+    assert isinstance(res_bool_int, list)
+    assert res_bool_int == mixed_bool_int
+
+    # Unsigned 64-bit integers and out-of-range ints must not raise OverflowError
+    u64_vals = [2**63, 2**64 - 1]
+    res_u64 = default_collate(u64_vals)
+    assert isinstance(res_u64, np.ndarray)
+    assert res_u64.dtype == np.uint64
+    np.testing.assert_array_equal(res_u64, np.array(u64_vals, dtype=np.uint64))
+
+    mixed_sign_u64 = [-1, 2**63]
+    assert default_collate(mixed_sign_u64) == mixed_sign_u64
+
+    huge_ints = [10**30, 10**30 + 1]
+    assert default_collate(huge_ints) == huge_ints
+
+    # Mixed int + float scalars must collate identically regardless of element order
+    int_then_float = default_collate([1, 2.5])
+    float_then_int = default_collate([1.0, 2])
+    assert isinstance(int_then_float, np.ndarray)
+    assert int_then_float.dtype == np.float64
+    np.testing.assert_array_equal(int_then_float, np.array([1.0, 2.5], dtype=np.float64))
+    assert isinstance(float_then_int, np.ndarray)
+    assert float_then_int.dtype == np.float64
+
+    # Complex scalars must not silently drop their imaginary component
+    float_and_complex = [1.0, np.complex128(1 + 2j)]
+    res_complex = default_collate(float_and_complex)
+    assert isinstance(res_complex, list)
+    assert res_complex == float_and_complex
+
+    # Overflowing int+float promotion must fall back cleanly to list
+    overflow_float = [1.0, 10**400]
+    assert default_collate(overflow_float) == overflow_float
+
+    # NumPy bool scalars and homogeneous lists still collate into compact typed arrays
+    res_np_bool = default_collate([np.bool_(True), np.bool_(False)])
+    assert isinstance(res_np_bool, np.ndarray)
+    assert res_np_bool.dtype == np.bool_
+    np.testing.assert_array_equal(res_np_bool, np.array([True, False], dtype=np.bool_))
+
+    res_list_int = default_collate([[1, 2], [3, 4]])
+    assert isinstance(res_list_int, np.ndarray)
+    assert res_list_int.dtype == np.int64
+    np.testing.assert_array_equal(res_list_int, np.array([[1, 2], [3, 4]], dtype=np.int64))
+
+    res_list_bool = default_collate([[True, False], [np.bool_(False), np.bool_(True)]])
+    assert isinstance(res_list_bool, np.ndarray)
+    assert res_list_bool.dtype == np.bool_
+    np.testing.assert_array_equal(res_list_bool, np.array([[True, False], [False, True]], dtype=np.bool_))
+
+    res_list_u64 = default_collate([[2**63, 2**63 + 1], [2**63 + 2, 2**64 - 1]])
+    assert isinstance(res_list_u64, np.ndarray)
+    assert res_list_u64.dtype == np.uint64
+
+    res_list_huge = default_collate([[1, 10**30], [2, 3]])
+    assert isinstance(res_list_huge, list)
+    assert res_list_huge == [[1, 10**30], [2, 3]]
+
+
+def test_pipeline_batch_preserves_mixed_lists_and_u64_ids() -> None:
+    """Pipeline.batch() handles mixed list metadata and uint64 IDs without crashing or corrupting values."""
+    records = [
+        {"hash": 2**63 + 1, "meta": [1, "tag_a"], "nested": [1, 2], "score": 1},
+        {"hash": 2**63 + 2, "meta": [2, "tag_b"], "nested": [3, [4, 5]], "score": 2.5},
+    ]
+    batches = list(Pipeline.from_dataset(records, num_lanes=1, shuffle=False).batch(2))
+    assert len(batches) == 1
+    b = batches[0]
+    assert isinstance(b["hash"], np.ndarray)
+    assert b["hash"].dtype == np.uint64
+    np.testing.assert_array_equal(b["hash"], np.array([2**63 + 1, 2**63 + 2], dtype=np.uint64))
+    assert b["meta"] == [[1, "tag_a"], [2, "tag_b"]]
+    assert b["nested"] == [[1, 2], [3, [4, 5]]]
+    assert isinstance(b["score"], np.ndarray)
+    assert b["score"].dtype == np.float64
+    np.testing.assert_array_equal(b["score"], np.array([1.0, 2.5], dtype=np.float64))
