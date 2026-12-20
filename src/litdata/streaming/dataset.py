@@ -1318,7 +1318,8 @@ class StreamingDataset(IterableDataset):
 
         The key store is read from the dataset root (local cache if present, else
         the remote URL). Remote lookups use Polars ``scan_parquet`` with predicate
-        pushdown so shards stay in object storage.
+        pushdown so shards stay in object storage. For V1 datasets, keys outside
+        the selected rows raise ``KeyError``.
         """
         from litdata.utilities.keys_index import KeyIndex, has_keys_index
 
@@ -1343,11 +1344,10 @@ class StreamingDataset(IterableDataset):
         global_index, chunk_index, chunk_offset = self._key_index.resolve(key)
         if is_v2:
             return self[int(global_index)]
-        if chunk_index >= 0:
-            chunked = ChunkedIndex(index=chunk_offset, chunk_index=chunk_index)
-        else:
-            assert self.cache is not None
-            chunked = ChunkedIndex(*self.cache._get_chunk_index_from_index(global_index))
+        assert self.cache is not None
+        chunked = self.cache._reader.config._resolve_key_location(global_index, chunk_index, chunk_offset)
+        if chunked is None:
+            raise KeyError(key)
         return self[chunked]
 
     def __next__(self) -> Any:
