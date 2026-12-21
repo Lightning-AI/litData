@@ -1455,6 +1455,12 @@ def test_uniform_replay_matches_fifo_after_wraparound(capacity: int) -> None:
 def test_uniform_replay_bulk_overwrite_and_resume() -> None:
     import random
 
+    # Partially filled ring crossing capacity in a single batch smaller than capacity.
+    partial = ReplayBuffer(capacity=5)
+    partial.extend([0, 1])
+    partial.extend([2, 3, 4, 5])
+    assert partial.state_dict()["items"] == [(i, 1.0) for i in range(1, 6)]
+
     rb = ReplayBuffer(capacity=5)
     rb.extend(list(range(8)))
     rb.extend([8, 9, 10])
@@ -1471,6 +1477,8 @@ def test_uniform_replay_bulk_overwrite_and_resume() -> None:
 
 
 def test_uniform_replay_wrapped_key_refresh_and_priority_order() -> None:
+    import random
+
     rb = ReplayBuffer(capacity=3, key_field="id")
     rb.extend([{"id": i} for i in range(5)])
     rb.push({"id": 3, "new": True})
@@ -1485,6 +1493,17 @@ def test_uniform_replay_wrapped_key_refresh_and_priority_order() -> None:
     assert visited == [4, 3, 5]
     assert rb.state_dict()["items"] == [({"id": 4}, 2.0), ({"id": 3, "new": True}, 2.0), ({"id": 5}, 2.0)]
     rb.push({"id": 6})
+
+    # Switch to deque mode via consume=True, then verify key refresh and update_priorities still work.
+    ok, consumed = rb.sample(random.Random(0), consume=True)  # noqa: S311
+    assert ok
+    remaining_ids = [it["id"] for it, _ in rb.state_dict()["items"]]
+    assert consumed["id"] not in remaining_ids
+    refreshed_id = remaining_ids[0]
+    rb.push({"id": refreshed_id, "refreshed": True}, priority=3.0)
+    assert [it["id"] for it, _ in rb.state_dict()["items"]] == [*remaining_ids[1:], refreshed_id]
+    assert rb.update_priorities(lambda _item, p: p + 1.0) == len(remaining_ids)
+
     rb.clear()
     rb.push({"id": 4})
     assert rb.state_dict()["items"] == [({"id": 4}, 1.0)]

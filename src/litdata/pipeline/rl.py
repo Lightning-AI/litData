@@ -63,6 +63,8 @@ class _SplitMix64Rng:
 class _UniformRing:
     """Bounded FIFO with constant-time lookup by logical (oldest-first) index."""
 
+    __slots__ = ("_capacity", "_data", "_head")
+
     def __init__(self, capacity: int) -> None:
         self._capacity = capacity
         self._data: list[tuple[Any, float]] = []
