@@ -146,7 +146,12 @@ def test_optimize_numpy_scalars_read_without_pickle(tmpdir, monkeypatch):
     monkeypatch.setenv("DATA_OPTIMIZER_DATA_CACHE_FOLDER", str(tmpdir / "data"))
 
     optimize(
-        fn=_numpy_scalar_optimize_fn, inputs=list(range(4)), output_dir=data_dir, num_workers=1, chunk_bytes="64MB"
+        fn=_numpy_scalar_optimize_fn,
+        inputs=list(range(4)),
+        output_dir=data_dir,
+        num_workers=1,
+        chunk_bytes="64MB",
+        format="v1",
     )
 
     with open(os.path.join(data_dir, _INDEX_FILENAME)) as f:
