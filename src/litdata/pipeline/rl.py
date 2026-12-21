@@ -20,8 +20,9 @@ import math
 import random
 import threading
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
+from itertools import chain, islice
 from typing import Any
 
 from litdata.pipeline.operators import Operator, default_collate
@@ -59,11 +60,66 @@ class _SplitMix64Rng:
                 return x % stop
 
 
+class _UniformRing:
+    """Bounded FIFO with constant-time lookup by logical (oldest-first) index."""
+
+    __slots__ = ("_capacity", "_data", "_head")
+
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self._data: list[tuple[Any, float]] = []
+        self._head = 0
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __getitem__(self, index: int) -> tuple[Any, float]:
+        if self._head:
+            index = (self._head + index) % self._capacity
+        return self._data[index]
+
+    def __iter__(self) -> Iterator[tuple[Any, float]]:
+        if not self._head:
+            return iter(self._data)
+        return chain(islice(self._data, self._head, None), islice(self._data, self._head))
+
+    def append(self, entry: tuple[Any, float]) -> None:
+        if len(self._data) < self._capacity:
+            self._data.append(entry)
+        else:
+            self._data[self._head] = entry
+            self._head = (self._head + 1) % self._capacity
+
+    def extend(self, entries: list[tuple[Any, float]]) -> None:
+        if len(entries) >= self._capacity:
+            self._data = entries[-self._capacity :]
+            self._head = 0
+            return
+        room = self._capacity - len(self._data)
+        if len(entries) <= room:
+            self._data.extend(entries)
+            return
+        if room:
+            self._data.extend(entries[:room])
+            entries = entries[room:]
+
+        # Once full, a batch spans at most two contiguous slices.
+        end = self._head + len(entries)
+        if end <= self._capacity:
+            self._data[self._head : end] = entries
+        else:
+            first = self._capacity - self._head
+            self._data[self._head :] = entries[:first]
+            self._data[: end - self._capacity] = entries[first:]
+        self._head = end % self._capacity
+
+
 class ReplayBuffer:
     """Thread-safe bounded online replay buffer for RL rollouts & trajectories.
 
     Safe to push from live actor/rollout threads while training workers stream concurrently
-    (including under Python 3.14t free-threading). Supports O(1) uniform FIFO ring sampling,
+    (including under Python 3.14t free-threading). Supports O(1) uniform FIFO ring sampling
+    for non-consuming workloads (switches to a deque on the first consuming draw until clear or reload),
     O(log N) prioritized SumTree sampling with priority-consistent eviction (ties broken in
     favor of recency), optional key-based deduplication (``key_field``), in-place priority
     updates, and JSON / ``torch.load(..., weights_only=True)``-safe checkpoint serialization.
@@ -82,7 +138,7 @@ class ReplayBuffer:
         self._prioritized = bool(prioritized)
         self._key_field: str | None = str(key_field) if key_field is not None else None
         self._lock = threading.RLock()
-        self._items: deque[tuple[Any, float]] = deque(maxlen=self._capacity)
+        self._items: _UniformRing | deque[tuple[Any, float]] = _UniformRing(self._capacity)
         self._fifo_keys: set[Any] = set()
         self._total_pushed: int = 0
         self._default_rng: random.Random | None = None
@@ -187,6 +243,13 @@ class ReplayBuffer:
         heapq.heappush(self._min_heap, (p, seq, slot))
         self._compact_min_heap_if_needed()
 
+    def _replace_uniform_locked(self, entries: list[tuple[Any, float]]) -> None:
+        if isinstance(self._items, deque):
+            self._items = deque(entries, maxlen=self._capacity)
+        else:
+            self._items = _UniformRing(self._capacity)
+            self._items.extend(entries)
+
     def _push_uniform_locked(self, item: Any, p: float) -> None:
         if self._key_field is None:
             self._items.append((item, p))
@@ -201,7 +264,7 @@ class ReplayBuffer:
                     continue
                 kept.append((existing_item, existing_p))
             kept.append((item, p))
-            self._items = deque(kept, maxlen=self._capacity)
+            self._replace_uniform_locked(kept)
             return
         if len(self._items) == self._capacity:
             evicted_item, _ = self._items[0]
@@ -211,17 +274,6 @@ class ReplayBuffer:
         self._items.append((item, p))
         if has_key:
             self._fifo_keys.add(key)
-
-    def _ordered_prioritized_items_locked(self) -> list[tuple[Any, float]]:
-        if self._size == 0 or not self._tree:
-            return []
-        occupied = [
-            (self._seqs[s], self._slots[s], self._priorities[s])
-            for s in range(self._capacity)
-            if self._priorities[s] > 0.0
-        ]
-        occupied.sort(key=lambda t: t[0])
-        return [(it, float(p)) for _, it, p in occupied]
 
     def __getstate__(self) -> dict[str, Any]:
         # Serialize only occupied items (compact for process-worker spawn even at large capacity).
@@ -334,20 +386,20 @@ class ReplayBuffer:
 
             if not self._items:
                 return 0
-            updated_deque: list[tuple[Any, float]] = []
+            updated_items: list[tuple[Any, float]] = []
             count = 0
             for it, cur_p in self._items:
                 new_p_raw = fn(it, cur_p)
                 if new_p_raw is None:
-                    updated_deque.append((it, cur_p))
+                    updated_items.append((it, cur_p))
                 else:
                     new_p = float(new_p_raw)
                     if not math.isfinite(new_p) or new_p <= 0.0:
                         raise ValueError(f"priority must be finite and positive, got {new_p_raw!r}")
-                    updated_deque.append((it, new_p))
+                    updated_items.append((it, new_p))
                     count += 1
             if count:
-                self._items = deque(updated_deque, maxlen=self._capacity)
+                self._replace_uniform_locked(updated_items)
             return count
 
     def sync_distributed(
@@ -436,7 +488,7 @@ class ReplayBuffer:
 
     def clear(self) -> None:
         with self._lock:
-            self._items.clear()
+            self._items = _UniformRing(self._capacity)
             self._fifo_keys.clear()
             self._tree = []
             self._slots = []
@@ -467,6 +519,10 @@ class ReplayBuffer:
                 idx = rng.randrange(n)
                 item, _ = self._items[idx]
                 if consume:
+                    # Keep the deque path for repeated removals. Convert once in FIFO
+                    # order so idx still names the same entry after a wraparound.
+                    if isinstance(self._items, _UniformRing):
+                        self._items = deque(self._items, maxlen=self._capacity)
                     del self._items[idx]
                     if self._key_field is not None:
                         has_k, k = self._extract_key(item)
@@ -525,9 +581,21 @@ class ReplayBuffer:
     def state_dict(self) -> dict[str, Any]:
         """Return a JSON- and ``torch.load(..., weights_only=True)``-safe checkpoint dict."""
         with self._lock:
+            slot_order: list[int] = []
             if self._prioritized:
-                ordered = self._ordered_prioritized_items_locked()
-                items_out = [(encode_checkpoint_value(it), float(p)) for it, p in ordered]
+                # Keep items in eviction tie-break order, but remember which SumTree
+                # leaf each draw would hit, including after a consume and refill.
+                slot_order = [s for s, p in enumerate(self._priorities) if p > 0.0]
+                slot_order.sort(key=self._seqs.__getitem__)
+                items_out = [(encode_checkpoint_value(self._slots[s]), self._priorities[s]) for s in slot_order]
+                # Untouched free slots already follow the default allocation order.
+                # Only copy the part of the stack that has been rearranged.
+                for i, slot in enumerate(self._free_slots):
+                    if slot != self._capacity - 1 - i:
+                        slot_order.extend(reversed(self._free_slots[i:]))
+                        break
+                while slot_order and slot_order[-1] == len(slot_order) - 1:
+                    slot_order.pop()
             else:
                 items_out = [(encode_checkpoint_value(it), float(p)) for it, p in self._items]
             out: dict[str, Any] = {
@@ -536,6 +604,8 @@ class ReplayBuffer:
                 "total_pushed": self._total_pushed,
                 "items": items_out,
             }
+            if slot_order:
+                out["slot_order"] = slot_order
             if self._key_field is not None:
                 out["key_field"] = self._key_field
             return out
@@ -543,6 +613,20 @@ class ReplayBuffer:
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Restore buffer contents from a checkpoint dict produced by :meth:`state_dict`."""
         with self._lock:
+            has_matching_capacity = type(state.get("capacity")) is int and state.get("capacity") == self._capacity
+            raw_slot_order = state.get("slot_order") if self._prioritized and has_matching_capacity else None
+            slot_order: list[int] | None = None
+            if raw_slot_order is not None:
+                if not isinstance(raw_slot_order, (list, tuple)):
+                    raise ValueError("Invalid replay buffer slot_order")
+                n = len(raw_slot_order)
+                if (
+                    n > self._capacity
+                    or any(type(s) is not int or not 0 <= s < n for s in raw_slot_order)
+                    or len(set(raw_slot_order)) != n
+                ):
+                    raise ValueError("Invalid replay buffer slot_order")
+                slot_order = list(raw_slot_order)
             raw_kf = state.get("key_field")
             if raw_kf is not None:
                 self._key_field = str(raw_kf)
@@ -558,15 +642,20 @@ class ReplayBuffer:
                 self._min_heap = []
                 self._size = 0
                 self._next_seq = 0
+                if slot_order:
+                    self._ensure_prioritized_storage()
+                    # Push pops from the end. Restore the allocation order before
+                    # rebuilding the tree, eviction heap and key index as usual.
+                    self._free_slots[-len(slot_order) :] = reversed(slot_order)
                 for it, pf in raw_items:
                     if not math.isfinite(pf) or pf <= 0.0:
                         pf = 1.0
                     self._push_prioritized_locked(it, pf)
             else:
-                self._items.clear()
+                self._items = _UniformRing(self._capacity)
                 self._fifo_keys.clear()
                 if self._key_field is None:
-                    self._items = deque(raw_items, maxlen=self._capacity)
+                    self._items.extend(raw_items)
                 else:
                     for it, pf in raw_items:
                         self._push_uniform_locked(it, pf)
