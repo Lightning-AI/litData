@@ -1,0 +1,36 @@
+{
+  "D6_structured_urls_utf8": {
+    "raw_mb": 33.44,
+    "ldv2_NONE_to_arrow_mib_s": 2378.9,
+    "ldv2_NONE_to_arrow_ms": 14.06,
+    "ldv2_NONE_py_list_mib_s": 699.0,
+    "ldv2_NONE_py_list_ms": 47.84,
+    "ldv2_LZ4_to_arrow_mib_s": 3040.2,
+    "ldv2_LZ4_to_arrow_ms": 11.0,
+    "ldv2_LZ4_py_list_mib_s": 677.8,
+    "ldv2_LZ4_py_list_ms": 49.33,
+    "ldv2_ZSTD_to_arrow_mib_s": 3055.9,
+    "ldv2_ZSTD_to_arrow_ms": 10.94,
+    "ldv2_ZSTD_py_list_mib_s": 700.2,
+    "ldv2_ZSTD_py_list_ms": 47.76,
+    "vortex_to_arrow_mib_s": 12087.4,
+    "vortex_to_arrow_ms": 2.77
+  },
+  "D7_nlp_captions_utf8": {
+    "raw_mb": 55.38,
+    "ldv2_NONE_to_arrow_mib_s": 1983.1,
+    "ldv2_NONE_to_arrow_ms": 27.93,
+    "ldv2_NONE_py_list_mib_s": 605.0,
+    "ldv2_NONE_py_list_ms": 91.53,
+    "ldv2_LZ4_to_arrow_mib_s": 1436.7,
+    "ldv2_LZ4_to_arrow_ms": 38.55,
+    "ldv2_LZ4_py_list_mib_s": 633.4,
+    "ldv2_LZ4_py_list_ms": 87.44,
+    "ldv2_ZSTD_to_arrow_mib_s": 1445.0,
+    "ldv2_ZSTD_to_arrow_ms": 38.32,
+    "ldv2_ZSTD_py_list_mib_s": 632.9,
+    "ldv2_ZSTD_py_list_ms": 87.5,
+    "vortex_to_arrow_mib_s": 14431.7,
+    "vortex_to_arrow_ms": 3.84
+  }
+}

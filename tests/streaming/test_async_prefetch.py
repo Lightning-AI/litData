@@ -113,8 +113,11 @@ def test_apply_async_pre_download_floor(monkeypatch):
 
 
 def test_adaptive_pre_download_covers_many_remote_chunks(monkeypatch):
+    from litdata.utilities import resources as resources_mod
+
     monkeypatch.setenv("LITDATA_ASYNC_CHUNK_PREFETCH", "1")
     monkeypatch.setenv("LITDATA_ASYNC_MIN_PRE_DOWNLOAD", "0")
+    monkeypatch.setattr(resources_mod, "effective_available_ram_bytes", lambda: 32 * 1024**3)
     chunks_64 = [{"chunk_bytes": 64 * 1024 * 1024} for _ in range(36)]
     # 3GB / 64MB = 48, capped at n_chunks then 32.
     assert adaptive_pre_download(8, remote_dir="r2://b/x", chunks=chunks_64) == 32
@@ -123,6 +126,9 @@ def test_adaptive_pre_download_covers_many_remote_chunks(monkeypatch):
     tiny = [{"chunk_bytes": 16} for _ in range(4)]
     assert adaptive_pre_download(8, remote_dir="r2://b/x", chunks=tiny) == 4
     assert adaptive_pre_download(8, remote_dir=None, chunks=chunks_64) == 8
+    # Constrained containers cap prefetch proportionally to available RAM (~15%).
+    monkeypatch.setattr(resources_mod, "effective_available_ram_bytes", lambda: 8 * 1024**3)
+    assert adaptive_pre_download(8, remote_dir="r2://b/x", chunks=chunks_64) == 19
 
 
 def test_downloader_supports_adownload_detects_override():

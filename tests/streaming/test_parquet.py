@@ -286,7 +286,7 @@ def test_optimize_hf_media_bytes_stay_arrow_binary(tmp_path, monkeypatch):
     )
     monkeypatch.setattr("litdata.utilities.hf_dataset._prepare_optimize_inputs", lambda *a, **k: [str(pq_path)])
     out = tmp_path / "media-opt"
-    optimize_hf("org/media", output_dir=str(out), chunk_size=10, num_workers=1, compression="zstd")
+    optimize_hf("org/media", output_dir=str(out), chunk_size=10, num_workers=1, compression="zstd", format="v1")
     ds = StreamingDataset(str(out))
     assert len(ds) == 2
     row = ds[0]
@@ -326,7 +326,7 @@ def test_optimize_hf_variable_length_lists(tmp_path, monkeypatch):
     monkeypatch.setattr("litdata.utilities.hf_dataset.resolve_hf_dataset_url", lambda *a, **k: "hf://datasets/org/qa")
     monkeypatch.setattr("litdata.utilities.hf_dataset._prepare_optimize_inputs", lambda *a, **k: [str(pq_path)])
     out = tmp_path / "qa-opt"
-    optimize_hf("org/qa", output_dir=str(out), chunk_size=10, num_workers=1)
+    optimize_hf("org/qa", output_dir=str(out), chunk_size=10, num_workers=1, format="v1")
     ds = StreamingDataset(str(out))
     assert len(ds) == 3
     assert ds[0]["answers"] == ["one"]

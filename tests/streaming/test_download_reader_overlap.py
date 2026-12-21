@@ -280,7 +280,7 @@ def test_try_decompress_publishes_complete_bin(tmpdir):
 
     from litdata.streaming.serializers import _get_serializers
 
-    cache_dir = str(tmpdir / "cache")
+    cache_dir = str(tmpdir / "cache.zstd")
     os.makedirs(cache_dir)
     cache = Cache(cache_dir, chunk_size=10, compression="zstd", compression_level="chunk")
     for i in range(10):
