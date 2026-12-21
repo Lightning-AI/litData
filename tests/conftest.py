@@ -260,6 +260,11 @@ def azure_mock(monkeypatch):
 
 @pytest.fixture
 def lightning_cloud_mock(monkeypatch):
+    if "lightning_sdk" not in sys.modules:
+        try:
+            import lightning_sdk  # noqa: F401
+        except ModuleNotFoundError:
+            monkeypatch.setitem(sys.modules, "lightning_sdk", ModuleType("lightning_sdk"))
     lightning_cloud = ModuleType("lightning_sdk.lightning_cloud")
     monkeypatch.setitem(sys.modules, "lightning_sdk.lightning_cloud", lightning_cloud)
     rest_client = ModuleType("rest_client")

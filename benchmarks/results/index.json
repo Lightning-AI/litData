@@ -1,0 +1,179 @@
+{
+  "description": "Structured per-hardware-SKU benchmark results for LitData v2 (zero manual flags, cgroup- & topology-aware AutoTuner).",
+  "dataset_r2": {
+    "bucket": "s3://<r2-bucket>/imagenet-1m/formats/",
+    "images": 1281167,
+    "raw_gib": 136.83,
+    "shards": 2320
+  },
+  "skus": {
+    "1xh200": {
+      "hardware": {
+        "gpu_count": 1,
+        "gpu_model": "NVIDIA H200",
+        "vcpus": 24,
+        "numa_nodes": 1,
+        "ram_total_gib": 108.1
+      },
+      "zero_flag_autotuned": {
+        "snapshot_cold_r2_img_s": 4130.0,
+        "snapshot_cold_r2_rss_gib": 1.79,
+        "snapshot_warm_nvme_img_s": 11492.7,
+        "ddp_h2d_py313_cold_r2_img_s": 1825.9,
+        "ddp_h2d_py313_cold_r2_threads": 156,
+        "ddp_h2d_py313_warm_nvme_img_s": 3419.1,
+        "ddp_h2d_py313_warm_nvme_threads": 148,
+        "ddp_h2d_py314t_cold_r2_img_s": 3315.1,
+        "ddp_h2d_py314t_warm_nvme_img_s": 4691.3,
+        "ddp_h2d_py314t_warm_nvme_rss_gib": 3.68,
+        "ddp_h2d_py314t_warm_nvme_threads": 169
+      },
+      "files": [
+        "litdata_vs_world.json",
+        "resource_verify.json",
+        "zephon.json"
+      ],
+      "competitive_highlights": {
+        "nvme_cold_scan_v2_none_mib_s": 2957.0,
+        "nvme_cold_scan_v2_aes_mib_s": 2960.6,
+        "nvme_cold_scan_vortex_mib_s": 1671.5,
+        "nvme_cold_scan_lance_mib_s": 1219.0,
+        "nvme_cold_scan_parquet_mib_s": 944.8,
+        "gpu_h2d_f32_emb_v2_gib_s": 4.24,
+        "gpu_h2d_f32_emb_safetensors_gib_s": 1.52,
+        "llm_tokens_v2_py313_w4_samples_s": 1263360.7,
+        "vlm_jpeg_v2_py313_w4_samples_s": 55096.2,
+        "checkpoint_resume_v2_ms": 2.54,
+        "checkpoint_resume_mds_ms": 73.1,
+        "checkpoint_resume_grain_ms": 109.66
+      }
+    },
+    "2xh200": {
+      "hardware": {
+        "gpu_count": 2,
+        "gpu_model": "NVIDIA H200",
+        "vcpus": 48,
+        "numa_nodes": 2,
+        "ram_total_gib": 216.4
+      },
+      "zero_flag_autotuned": {
+        "snapshot_cold_r2_img_s": 4678.8,
+        "snapshot_cold_r2_rss_gib": 2.06,
+        "snapshot_warm_nvme_img_s": 14678.0,
+        "ddp_h2d_py313_cold_r2_img_s": 3286.4,
+        "ddp_h2d_py313_cold_r2_threads": 292,
+        "ddp_h2d_py313_warm_nvme_img_s": 6688.6,
+        "ddp_h2d_py313_warm_nvme_threads": 276,
+        "ddp_h2d_py314t_cold_r2_img_s": 4143.8,
+        "ddp_h2d_py314t_warm_nvme_img_s": 8441.0,
+        "ddp_h2d_py314t_warm_nvme_rss_gib": 6.28,
+        "ddp_h2d_py314t_warm_nvme_threads": 132
+      },
+      "files": [
+        "litdata_vs_world.json",
+        "resource_verify.json",
+        "zephon.json"
+      ],
+      "competitive_highlights": {
+        "nvme_cold_scan_v2_none_mib_s": 5408.3,
+        "nvme_cold_scan_v2_aes_mib_s": 5461.6,
+        "nvme_cold_scan_vortex_mib_s": 2631.5,
+        "nvme_cold_scan_lance_mib_s": 1852.2,
+        "nvme_cold_scan_parquet_mib_s": 1478.1,
+        "gpu_h2d_f32_emb_v2_gib_s": 6.78,
+        "gpu_h2d_f32_emb_safetensors_gib_s": 2.3,
+        "llm_tokens_v2_py313_w4_samples_s": 1327923.5,
+        "vlm_jpeg_v2_py313_w4_samples_s": 126417.2,
+        "checkpoint_resume_v2_ms": 1.5,
+        "checkpoint_resume_mds_ms": 67.75,
+        "checkpoint_resume_grain_ms": 93.25
+      }
+    },
+    "4xh200": {
+      "hardware": {
+        "gpu_count": 4,
+        "gpu_model": "NVIDIA H200",
+        "vcpus": 96,
+        "numa_nodes": 4,
+        "ram_total_gib": 433.0
+      },
+      "zero_flag_autotuned": {
+        "snapshot_cold_r2_img_s": 3588.3,
+        "snapshot_cold_r2_rss_gib": 2.01,
+        "snapshot_warm_nvme_img_s": 13249.5,
+        "ddp_h2d_py313_cold_r2_img_s": 4703.4,
+        "ddp_h2d_py313_cold_r2_threads": 549,
+        "ddp_h2d_py313_warm_nvme_img_s": 8646.6,
+        "ddp_h2d_py313_warm_nvme_threads": 516,
+        "ddp_h2d_py314t_cold_r2_img_s": 3447.4,
+        "ddp_h2d_py314t_warm_nvme_img_s": 12312.1,
+        "ddp_h2d_py314t_warm_nvme_rss_gib": 11.91,
+        "ddp_h2d_py314t_warm_nvme_threads": 237
+      },
+      "files": [
+        "litdata_vs_world.json",
+        "resource_verify.json",
+        "zephon.json"
+      ],
+      "competitive_highlights": {
+        "nvme_cold_scan_v2_none_mib_s": 5975.6,
+        "nvme_cold_scan_v2_aes_mib_s": 5085.8,
+        "nvme_cold_scan_vortex_mib_s": 2203.9,
+        "nvme_cold_scan_lance_mib_s": 1540.3,
+        "nvme_cold_scan_parquet_mib_s": 1177.8,
+        "gpu_h2d_f32_emb_v2_gib_s": 5.54,
+        "gpu_h2d_f32_emb_safetensors_gib_s": 1.96,
+        "llm_tokens_v2_py313_w4_samples_s": 1123446.1,
+        "vlm_jpeg_v2_py313_w4_samples_s": 109086.9,
+        "checkpoint_resume_v2_ms": 1.99,
+        "checkpoint_resume_mds_ms": 77.35,
+        "checkpoint_resume_grain_ms": 125.33
+      }
+    },
+    "8xh200": {
+      "hardware": {
+        "gpu_count": 8,
+        "gpu_model": "NVIDIA H200",
+        "vcpus": 192,
+        "numa_nodes": 8,
+        "ram_total_gib": 866.1
+      },
+      "zero_flag_autotuned": {
+        "snapshot_cold_r2_img_s": 3434.7,
+        "snapshot_cold_r2_rss_gib": 2.91,
+        "snapshot_warm_nvme_img_s": 12143.6,
+        "ddp_h2d_py313_cold_r2_img_s": 6536.7,
+        "ddp_h2d_py313_cold_r2_threads": 1027,
+        "ddp_h2d_py313_warm_nvme_img_s": 12517.0,
+        "ddp_h2d_py313_warm_nvme_threads": 966,
+        "ddp_h2d_py314t_cold_r2_img_s": 6206.2,
+        "ddp_h2d_py314t_warm_nvme_img_s": 23382.8,
+        "ddp_h2d_py314t_warm_nvme_rss_gib": 22.26,
+        "ddp_h2d_py314t_warm_nvme_threads": 403
+      },
+      "competitive_highlights": {
+        "llm_tokens_v2_py314t_w4_samples_s": 3055450.3,
+        "llm_tokens_v2_py313_w8_samples_s": 1196875.8,
+        "vlm_jpeg_v2_py314t_w8_samples_s": 647161.8,
+        "vlm_jpeg_v2_py313_w0_samples_s": 138822.8,
+        "checkpoint_resume_v2_ms": 1.46,
+        "checkpoint_resume_mds_ms": 59.0,
+        "checkpoint_resume_grain_ms": 127.5
+      },
+      "files": [
+        "deep_anyblob_r2.json",
+        "deep_vortex_arena.json",
+        "hf_hub_v2.json",
+        "r2_imagenet1m_full.json",
+        "resource_verify.json",
+        "strings_to_arrow.json",
+        "suite1_storage_nvme.json",
+        "suite3_loaders_py313.json",
+        "suite3_loaders_py314t.json",
+        "suite4_cloud_r2.json",
+        "zephon.json",
+        "zephon_threads.json"
+      ]
+    }
+  }
+}
