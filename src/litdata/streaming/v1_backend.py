@@ -394,7 +394,7 @@ class V1DatasetBackend(DatasetBackend):
     def split(self, splits: list[float], *, seed: int, shuffle: bool) -> list[StreamingDataset]:
         ds = self._ds
         dummy_ds = ds._deepcopy()
-        dummy_subsampled_chunk_filename = set(dummy_ds.subsampled_files)
+        dummy_subsampled_chunk_filename = list(dummy_ds.subsampled_files)
         dummy_subsampled_roi = dummy_ds.region_of_interest
 
         input_dir = dummy_ds.input_dir
@@ -404,7 +404,14 @@ class V1DatasetBackend(DatasetBackend):
 
         data = load_index_file(input_dir.path)
         original_chunks = data["chunks"]
-        subsampled_chunks = [chunk for chunk in original_chunks if chunk["filename"] in dummy_subsampled_chunk_filename]
+        # Keep the dataset's own chunk order so each chunk stays paired with its region of interest.
+        chunk_by_filename = {chunk["filename"]: chunk for chunk in original_chunks}
+        missing_chunk_filename = next(
+            (filename for filename in dummy_subsampled_chunk_filename if filename not in chunk_by_filename), None
+        )
+        if missing_chunk_filename is not None:
+            raise ValueError(f"Couldn't find chunk file {missing_chunk_filename} in the index file.")
+        subsampled_chunks = [chunk_by_filename[filename] for filename in dummy_subsampled_chunk_filename]
 
         new_datasets = [ds._deepcopy() for _ in splits]
         dataset_length = sum(my_roi[1] - my_roi[0] for my_roi in dummy_subsampled_roi)
