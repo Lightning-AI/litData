@@ -67,6 +67,7 @@ from litdata.raw.indexer import BaseIndexer, FileIndexer, FileMetadata
 from litdata.streaming.downloader import Downloader, get_downloader
 from litdata.streaming.resolver import Dir, _resolve_dir
 from litdata.utilities.dataset_utilities import generate_md5_hash, get_default_cache_dir
+from litdata.utilities.path_safety import _join_within_root
 
 logger = logging.getLogger(__name__)
 
@@ -778,7 +779,7 @@ class CacheManager:
         """Create cache directory if it doesn't exist."""
         if cache_dir is None:
             cache_dir = get_default_cache_dir()
-        cache_path = os.path.join(cache_dir, generate_md5_hash(input_dir))
+        cache_path = _join_within_root(cache_dir, generate_md5_hash(input_dir), "dataset cache directory")
         os.makedirs(cache_path, exist_ok=True)
         return cache_path
 
@@ -789,9 +790,9 @@ class CacheManager:
             raise ValueError(f"File path {remote_file_path} does not start with input dir {remote_base_path}")
 
         relative_path = remote_file_path[len(remote_base_path) :]
-        local_path = Path(self.cache_dir) / relative_path
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        return str(local_path)
+        local_path = _join_within_root(self.cache_dir, relative_path, "raw file path")
+        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+        return local_path
 
     def _path_is_cached(self, local_path: str) -> bool:
         if local_path in self._present_paths:

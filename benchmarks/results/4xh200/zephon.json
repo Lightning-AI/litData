@@ -1,0 +1,158 @@
+{
+  "zephon_version": "0.3.0",
+  "llm_tokens": {
+    "parquet_default": {
+      "samples": 99968,
+      "time_s": 70.557,
+      "samples_s": 1416.8,
+      "mib_s": 5.5,
+      "ttfb_ms": 395.31
+    },
+    "parquet_thread_w4": {
+      "samples": 99968,
+      "time_s": 67.9709,
+      "samples_s": 1470.7,
+      "mib_s": 5.7,
+      "ttfb_ms": 176.44
+    },
+    "parquet_thread_w8": {
+      "samples": 99968,
+      "time_s": 36.4949,
+      "samples_s": 2739.2,
+      "mib_s": 10.7,
+      "ttfb_ms": 257.56
+    },
+    "parquet_process_w4": {
+      "samples": 99968,
+      "time_s": 67.1346,
+      "samples_s": 1489.1,
+      "mib_s": 5.8,
+      "ttfb_ms": 1904.07
+    },
+    "vortex_default": {
+      "samples": 99968,
+      "time_s": 2.3115,
+      "samples_s": 43248.3,
+      "mib_s": 168.9,
+      "ttfb_ms": 15.42
+    },
+    "vortex_thread_w4": {
+      "samples": 99968,
+      "time_s": 2.4044,
+      "samples_s": 41577.1,
+      "mib_s": 162.4,
+      "ttfb_ms": 9.85
+    },
+    "vortex_thread_w8": {
+      "samples": 99968,
+      "time_s": 2.3456,
+      "samples_s": 42618.5,
+      "mib_s": 166.5,
+      "ttfb_ms": 11.11
+    },
+    "vortex_process_w4": {
+      "samples": 99968,
+      "time_s": 4.4102,
+      "samples_s": 22667.2,
+      "mib_s": 88.5,
+      "ttfb_ms": 1709.2
+    },
+    "lance_default": {
+      "samples": 99968,
+      "time_s": 1.9932,
+      "samples_s": 50154.5,
+      "mib_s": 195.9,
+      "ttfb_ms": 16.48
+    },
+    "lance_thread_w4": {
+      "samples": 99968,
+      "time_s": 2.239,
+      "samples_s": 44649.3,
+      "mib_s": 174.4,
+      "ttfb_ms": 8.78
+    },
+    "litdata_v1_default": {
+      "samples": 24960,
+      "time_s": 0.695,
+      "samples_s": 35915.7,
+      "mib_s": 140.3,
+      "ttfb_ms": 36.47
+    },
+    "litdata_v1_thread_w4": {
+      "samples": 24960,
+      "time_s": 0.841,
+      "samples_s": 29680.7,
+      "mib_s": 115.9,
+      "ttfb_ms": 119.54
+    }
+  },
+  "vlm_jpeg": {
+    "parquet_default": {
+      "samples": 19968,
+      "time_s": 5.1898,
+      "samples_s": 3847.5,
+      "mib_s": 184.3,
+      "ttfb_ms": 230.41
+    },
+    "parquet_thread_w4": {
+      "samples": 19968,
+      "time_s": 5.3569,
+      "samples_s": 3727.6,
+      "mib_s": 178.5,
+      "ttfb_ms": 146.22
+    },
+    "parquet_thread_w8": {
+      "samples": 19968,
+      "time_s": 4.0257,
+      "samples_s": 4960.1,
+      "mib_s": 237.6,
+      "ttfb_ms": 233.05
+    },
+    "vortex_default": {
+      "samples": 19968,
+      "time_s": 0.5567,
+      "samples_s": 35870.6,
+      "mib_s": 1718.1,
+      "ttfb_ms": 15.54
+    },
+    "vortex_thread_w4": {
+      "samples": 19968,
+      "time_s": 0.6527,
+      "samples_s": 30595.1,
+      "mib_s": 1465.4,
+      "ttfb_ms": 10.09
+    },
+    "vortex_thread_w8": {
+      "samples": 19968,
+      "time_s": 0.5721,
+      "samples_s": 34903.8,
+      "mib_s": 1671.8,
+      "ttfb_ms": 11.56
+    },
+    "vortex_process_w4": {
+      "samples": 19968,
+      "time_s": 3.0141,
+      "samples_s": 6624.9,
+      "mib_s": 317.3,
+      "ttfb_ms": 1650.62
+    },
+    "litdata_v1_default": {
+      "error": "ValueError: At least one dataset must contain samples"
+    },
+    "litdata_v1_thread_w4": {
+      "error": "ValueError: At least one dataset must contain samples"
+    }
+  },
+  "checkpointing": {
+    "parquet": {
+      "save_ms": 2.903,
+      "resume_ms": 4852.565,
+      "state_bytes": 181192
+    },
+    "vortex": {
+      "save_ms": 2.387,
+      "resume_ms": 269.171,
+      "state_bytes": 181192
+    }
+  }
+}

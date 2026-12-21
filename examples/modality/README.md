@@ -10,4 +10,4 @@ python examples/modality/parquet.py
 
 Audio and video need torchcodec (`pip install torchcodec`), which is not included in `litdata[extras]`. Mesh, Pdf, Nifti, and Tiff need trimesh, pdfplumber, nibabel, and tifffile. Parquet needs pyarrow (and Polars for `ParquetLoader`).
 
-`optimize.py` / `stream.py` write several types in one sample. PyG details: [README — PyG graphs](../../README.md#pyg-graphs).
+`optimize.py` / `stream.py` write several types in one sample. PyG details: [PyG graphs guide](../../docs/guides/formats-and-modalities.md#pyg-graphs).

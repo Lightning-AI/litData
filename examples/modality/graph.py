@@ -32,7 +32,7 @@ if __name__ == "__main__":
         mode="overwrite",
     )
 
-    dataset = StreamingDataset("example_optimize_dataset/graph")
+    dataset = StreamingDataset("example_optimize_dataset/graph", allow_pickle=True)
     sample = dataset[0]
     graph = sample["graph"]  # PyG Data or Graph
     print(graph.x.shape, graph.edge_index.shape, graph.y)

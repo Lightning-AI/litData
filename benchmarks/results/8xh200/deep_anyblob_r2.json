@@ -1,0 +1,175 @@
+{
+  "timestamp_utc": "2026-12-12T20:40:36Z",
+  "python": "3.13.13 (main, May 10 2026, 19:26:54) [Clang 22.1.3 ]",
+  "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+  "cpu_count": 192,
+  "anyblob_r2_deep": {
+    "prefix": "s3://<r2-bucket>/bench-anyblob",
+    "experiments": {
+      "exp_a_split_64m": {
+        "ldv2_single_64m_get": {
+          "median_ms": 982.49,
+          "p95_ms": 1318.79,
+          "throughput_mib_s": 65.1
+        },
+        "split_16m_x_4": {
+          "parts": 4,
+          "median_ms": 636.95,
+          "p95_ms": 907.17,
+          "throughput_mib_s": 100.5,
+          "speedup_vs_single": 1.54
+        },
+        "split_8m_x_8": {
+          "parts": 8,
+          "median_ms": 655.61,
+          "p95_ms": 1194.15,
+          "throughput_mib_s": 97.6,
+          "speedup_vs_single": 1.5
+        },
+        "split_4m_x_16": {
+          "parts": 16,
+          "median_ms": 514.86,
+          "p95_ms": 641.34,
+          "throughput_mib_s": 124.3,
+          "speedup_vs_single": 1.91
+        }
+      },
+      "exp_b_concurrency_and_tail": {
+        "concurrency_sweep": {
+          "1": {
+            "total_mib": 512.0,
+            "elapsed_s": 14.002,
+            "throughput_mib_s": 36.6,
+            "throughput_gbps": 0.29
+          },
+          "4": {
+            "total_mib": 512.0,
+            "elapsed_s": 3.832,
+            "throughput_mib_s": 133.6,
+            "throughput_gbps": 1.07
+          },
+          "8": {
+            "total_mib": 512.0,
+            "elapsed_s": 2.167,
+            "throughput_mib_s": 236.3,
+            "throughput_gbps": 1.89
+          },
+          "16": {
+            "total_mib": 512.0,
+            "elapsed_s": 1.146,
+            "throughput_mib_s": 446.6,
+            "throughput_gbps": 3.57
+          },
+          "32": {
+            "total_mib": 512.0,
+            "elapsed_s": 1.125,
+            "throughput_mib_s": 455.2,
+            "throughput_gbps": 3.64
+          },
+          "64": {
+            "total_mib": 512.0,
+            "elapsed_s": 0.837,
+            "throughput_mib_s": 611.9,
+            "throughput_gbps": 4.89
+          }
+        },
+        "per_request_latency_ms": {
+          "n": 32,
+          "p50": 406.1,
+          "p90": 746.4,
+          "p95": 749.8,
+          "p99": 955.4,
+          "p99_to_p50_ratio": 2.35
+        }
+      },
+      "exp_c_r2_take_and_proj": {
+        "ldv2_1rtt_take1_emb": {
+          "median_ms": 236.48,
+          "min_ms": 177.39,
+          "p95_ms": 422.11,
+          "rx_kib": 268.7
+        },
+        "ldv2_1rtt_take10_emb": {
+          "median_ms": 382.05,
+          "min_ms": 249.32,
+          "p95_ms": 725.28,
+          "rx_kib": 2663.6
+        },
+        "ldv2_1rtt_proj_score": {
+          "median_ms": 270.46,
+          "min_ms": 194.47,
+          "p95_ms": 585.48,
+          "rx_kib": 4720.2
+        },
+        "vortex_cold_take1_emb": {
+          "median_ms": 454.62,
+          "min_ms": 442.15,
+          "p95_ms": 1170.45,
+          "rx_kib": 976.1
+        },
+        "vortex_cold_take10_emb": {
+          "median_ms": 575.36,
+          "min_ms": 517.56,
+          "p95_ms": 1272.03,
+          "rx_kib": 9161.0
+        },
+        "vortex_open_take10_emb": {
+          "median_ms": 184.49,
+          "min_ms": 168.71,
+          "p95_ms": 386.72,
+          "rx_kib": 9087.6
+        },
+        "vortex_cold_proj_score": {
+          "median_ms": 338.29,
+          "min_ms": 254.45,
+          "p95_ms": 411.27,
+          "rx_kib": 413.0
+        },
+        "lance_take1_emb": {
+          "median_ms": 147.56,
+          "min_ms": 131.5,
+          "p95_ms": 971.6,
+          "rx_kib": 1.6
+        },
+        "lance_take10_emb": {
+          "median_ms": 244.41,
+          "min_ms": 215.09,
+          "p95_ms": 640.92,
+          "rx_kib": 15.7
+        },
+        "lance_proj_score": {
+          "median_ms": 229.02,
+          "min_ms": 177.59,
+          "p95_ms": 1254.55,
+          "rx_kib": 1565.2
+        },
+        "parquet_rg0_take10_emb": {
+          "median_ms": 1800.58,
+          "min_ms": 1652.91,
+          "p95_ms": 3655.11,
+          "rx_kib": 51055.6
+        },
+        "parquet_proj_score": {
+          "median_ms": 833.6,
+          "min_ms": 764.0,
+          "p95_ms": 1054.39,
+          "rx_kib": 609.0
+        },
+        "concurrent_16t_take1": {
+          "ldv2_1rtt_16t": {
+            "elapsed_ms": 1057.7,
+            "qps": 30.3
+          },
+          "vortex_open_16t": {
+            "elapsed_ms": 597.9,
+            "qps": 53.5
+          },
+          "lance_open_16t": {
+            "elapsed_ms": 729.5,
+            "qps": 43.9
+          }
+        }
+      }
+    }
+  }
+}

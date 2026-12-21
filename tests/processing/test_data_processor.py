@@ -32,6 +32,8 @@ from litdata.processing.data_processor import (
     _cache_local_path,
     _chunks_dir,
     _download_data_target,
+    _get_cache_data_dir,
+    _get_cache_dir,
     _get_item_filesizes,
     _is_local_write_through,
     _is_path,
@@ -619,7 +621,7 @@ def test_data_processsor(fast_dev_run, delete_cached_files, tmpdir, monkeypatch)
         fast_dev_run=fast_dev_run,
         keep_data_ordered=True,
     )
-    data_processor.run(CustomDataChunkRecipe(chunk_size=2))
+    data_processor.run(CustomDataChunkRecipe(chunk_size=2, output_format="v1"))
 
     fast_dev_run_enabled_chunks = [
         "chunk-0-0.bin",
@@ -728,7 +730,7 @@ def test_data_processsor_distributed(fast_dev_run, delete_cached_files, tmpdir, 
         num_downloaders=1,
         keep_data_ordered=True,
     )
-    data_processor.run(CustomDataChunkRecipe(chunk_size=2))
+    data_processor.run(CustomDataChunkRecipe(chunk_size=2, output_format="v1"))
 
     fast_dev_run_disabled_chunks_0 = [
         "0-index.json",
@@ -758,7 +760,7 @@ def test_data_processsor_distributed(fast_dev_run, delete_cached_files, tmpdir, 
         output_dir=remote_output_dir,
         keep_data_ordered=True,
     )
-    data_processor.run(CustomDataChunkRecipe(chunk_size=2))
+    data_processor.run(CustomDataChunkRecipe(chunk_size=2, output_format="v1"))
 
     fast_dev_run_disabled_chunks_1 = [
         "chunk-2-0.bin",
@@ -802,7 +804,7 @@ def test_data_processsor_nlp(tmpdir, monkeypatch):
     data_processor.run(TextTokenizeRecipe(chunk_size=1024 * 11))
 
     data_processor_more_wokers = DataProcessor(input_dir=str(tmpdir), num_workers=2, num_downloaders=1)
-    data_processor_more_wokers.run(TextTokenizeRecipe(chunk_size=1024 * 11))
+    data_processor_more_wokers.run(TextTokenizeRecipe(chunk_size=1024 * 11, mode="overwrite"))
 
 
 class ImageResizeRecipe(MapRecipe):
@@ -951,7 +953,7 @@ def test_data_processing_optimize(monkeypatch, tmpdir):
 
     monkeypatch.setattr(functions, "_get_input_dir", lambda x: input_dir)
 
-    optimize(optimize_fn, inputs, output_dir=output_dir, chunk_size=2, num_workers=1)
+    optimize(optimize_fn, inputs, output_dir=output_dir, chunk_size=2, num_workers=1, format="v1")
 
     assert sorted(os.listdir(output_dir)) == ["chunk-0-0.bin", "chunk-0-1.bin", "chunk-0-2.bin", "index.json"]
 
@@ -986,6 +988,7 @@ def test_optimize_keep_data_ordered_false_shared_node_queue(monkeypatch, tmpdir)
         num_workers=2,
         keep_data_ordered=False,
         reorder_files=False,
+        format="v1",
     )
 
     cache = Cache(output_dir, chunk_size=1)
@@ -1043,6 +1046,29 @@ def test_is_local_write_through_and_chunks_dir(tmp_path):
     assert _chunks_dir(remote) != remote.path
     assert _chunks_dir(lightning) != lightning.path
     assert os.path.isdir(local.path)
+
+
+@pytest.mark.parametrize(
+    ("get_dir", "env_var", "default_name"),
+    [
+        (_get_cache_dir, "DATA_OPTIMIZER_CACHE_FOLDER", "chunks"),
+        (_get_cache_data_dir, "DATA_OPTIMIZER_DATA_CACHE_FOLDER", "data"),
+    ],
+)
+def test_get_cache_dirs_defaults_and_env(monkeypatch, tmp_path, get_dir, env_var, default_name):
+    # conftest's isolated_cache_dirs sets the env var for every test; drop it to exercise the defaults
+    monkeypatch.delenv(env_var)
+
+    monkeypatch.setattr(data_processor_module, "_IS_IN_STUDIO", False)
+    assert get_dir() == f"{tempfile.gettempdir()}/{default_name}"
+    assert get_dir("/my/name") == os.path.join(f"{tempfile.gettempdir()}/{default_name}", "my/name")
+
+    monkeypatch.setattr(data_processor_module, "_IS_IN_STUDIO", True)
+    assert get_dir() == f"/cache/{default_name}"
+
+    monkeypatch.setenv(env_var, str(tmp_path))
+    assert get_dir() == str(tmp_path)
+    assert get_dir("name") == os.path.join(str(tmp_path), "name")
 
 
 def test_adaptive_download_concurrency_env_and_jobs(monkeypatch):
@@ -1150,6 +1176,7 @@ def test_optimize_local_write_through_skips_cache_copy(tmpdir, monkeypatch):
         keep_data_ordered=False,
         reorder_files=False,
         verbose=False,
+        format="v1",
     )
     assert os.path.isfile(os.path.join(output_dir, "index.json"))
     bins = [name for name in os.listdir(output_dir) if name.endswith(".bin")]
@@ -1195,6 +1222,7 @@ def test_optimize_writer_split_four_workers_two_writers(tmpdir, monkeypatch):
         keep_data_ordered=False,
         reorder_files=False,
         verbose=False,
+        format="v1",
     )
     cache = Cache(output_dir, chunk_size=1)
     assert len(cache) == 16
@@ -1259,6 +1287,7 @@ def test_optimize_unordered_multi_node_env_splits_items(tmpdir, monkeypatch):
         keep_data_ordered=False,
         reorder_files=False,
         verbose=False,
+        format="v1",
     )
     # Rank 0 of 2 writes ``0-index.json`` only; the last node merges ``index.json``.
     node_index = os.path.join(output_dir, "0-index.json")
@@ -1311,7 +1340,7 @@ def test_data_processing_optimize_yield(monkeypatch, tmpdir):
     monkeypatch.setenv("DATA_OPTIMIZER_CACHE_FOLDER", cache_dir)
     monkeypatch.setenv("DATA_OPTIMIZER_DATA_CACHE_FOLDER", data_cache_dir)
 
-    optimize(partial(generate_data, shift=2), [0, 1], output_dir=output_dir, chunk_size=2, num_workers=1)
+    optimize(partial(generate_data, shift=2), [0, 1], output_dir=output_dir, chunk_size=2, num_workers=1, format="v1")
 
     assert sorted(os.listdir(output_dir)) == ["chunk-0-0.bin", "chunk-0-1.bin", "chunk-0-2.bin", "index.json"]
 
@@ -1350,7 +1379,7 @@ def test_data_processing_optimize_class(monkeypatch, tmpdir):
 
     monkeypatch.setattr(functions, "_get_input_dir", lambda x: input_dir)
 
-    optimize(Optimize(), inputs, output_dir=output_dir, chunk_size=2, num_workers=1)
+    optimize(Optimize(), inputs, output_dir=output_dir, chunk_size=2, num_workers=1, format="v1")
 
     assert sorted(os.listdir(output_dir)) == ["chunk-0-0.bin", "chunk-0-1.bin", "chunk-0-2.bin", "index.json"]
 
@@ -1393,7 +1422,7 @@ def test_data_processing_optimize_class_yield(monkeypatch, tmpdir):
 
     monkeypatch.setattr(functions, "_get_input_dir", lambda x: input_dir)
 
-    optimize(OptimizeYield(), inputs, output_dir=output_dir, chunk_size=2, num_workers=1)
+    optimize(OptimizeYield(), inputs, output_dir=output_dir, chunk_size=2, num_workers=1, format="v1")
 
     assert sorted(os.listdir(output_dir)) == ["chunk-0-0.bin", "chunk-0-1.bin", "chunk-0-2.bin", "index.json"]
 
@@ -1682,6 +1711,7 @@ def test_empty_optimize(tmpdir, inputs):
         chunk_bytes="64MB",
         num_workers=1,
         optimize_dns=False,
+        format="v1",
     )
 
     assert os.listdir(tmpdir) == ["index.json"]
@@ -2207,6 +2237,9 @@ def test_data_chunk_recipe_upload_index_with_data_connection_id(tmpdir, monkeypa
 
 
 class _AppendChunkRecipe(DataChunkRecipe):
+    def __init__(self) -> None:
+        super().__init__(output_format="v1")
+
     def prepare_structure(self, input_dir: str | None) -> list:
         return []
 

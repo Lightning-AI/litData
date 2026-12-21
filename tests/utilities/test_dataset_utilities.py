@@ -1,11 +1,9 @@
-import importlib
 import json
 import os
 from unittest import mock
 
 import pytest
 
-import litdata.constants
 import litdata.utilities
 import litdata.utilities.dataset_utilities
 from litdata.constants import _DEFAULT_CACHE_DIR, _DEFAULT_LIGHTNING_CACHE_DIR, _INDEX_FILENAME
@@ -44,7 +42,7 @@ def test_try_create_cache_dir():
 
     # the cache dir creating at /cache requires root privileges, so we need to mock `os.makedirs()`
     with (
-        mock.patch.dict("os.environ", {"LIGHTNING_CLUSTER_ID": "abc", "LIGHTNING_CLOUD_PROJECT_ID": "123"}),
+        mock.patch.dict("os.environ", {"LIGHTNING_CLUSTER_ID": "abc", "LIGHTNING_CLOUD_PROJECT_ID": "123"}, clear=True),
         mock.patch("litdata.streaming.dataset.os.makedirs") as makedirs_mock,
     ):
         cache_dir_1 = _try_create_cache_dir("")
@@ -64,7 +62,7 @@ def test_try_create_cache_dir_with_custom_cache_dir(tmpdir):
         ) in _try_create_cache_dir("any", cache_dir)
 
     with (
-        mock.patch.dict("os.environ", {"LIGHTNING_CLUSTER_ID": "abc", "LIGHTNING_CLOUD_PROJECT_ID": "123"}),
+        mock.patch.dict("os.environ", {"LIGHTNING_CLUSTER_ID": "abc", "LIGHTNING_CLOUD_PROJECT_ID": "123"}, clear=True),
         mock.patch("litdata.streaming.dataset.os.makedirs") as makedirs_mock,
     ):
         cache_dir_1 = _try_create_cache_dir("", cache_dir)
@@ -97,6 +95,50 @@ def test_load_index_file(tmpdir, mosaic_mds_index_data):
     assert len(mosaic_mds_index_data["shards"]) == len(index_data["chunks"])
 
 
+@pytest.mark.parametrize("updated_at", ["../other", "some/other", "..", "/other", "C:other", 123])
+def test_cache_rejects_invalid_index_timestamp(tmp_path, updated_at):
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    (dataset / _INDEX_FILENAME).write_text(json.dumps({"updated_at": updated_at, "chunks": []}))
+    cache = tmp_path / "cache"
+
+    with pytest.raises(ValueError, match="index updated_at"):
+        _try_create_cache_dir(str(dataset), str(cache))
+    assert not cache.exists()
+
+
+def test_cache_rejects_remote_index_timestamp(tmp_path, monkeypatch):
+    class Downloader:
+        def download_file(self, remote, dest):
+            with open(dest, "w") as file:
+                json.dump({"updated_at": "../other", "chunks": []}, file)
+
+    monkeypatch.setattr(litdata.utilities.dataset_utilities, "get_downloader", lambda *args: Downloader())
+    cache = tmp_path / "cache"
+    with pytest.raises(ValueError, match="index updated_at"):
+        _try_create_cache_dir("s3://bucket/dataset", str(cache))
+    assert not cache.exists()
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["../chunk.bin", "part/../chunk.bin", "/chunk.bin", "C:chunk.bin", r"part\..\chunk.bin", "NUL.bin", ""],
+)
+def test_load_index_rejects_invalid_chunk_filenames(tmp_path, filename):
+    (tmp_path / _INDEX_FILENAME).write_text(json.dumps({"chunks": [{"filename": filename}]}))
+
+    with pytest.raises(ValueError, match="chunk filename"):
+        load_index_file(str(tmp_path))
+
+
+def test_load_index_rejects_invalid_mds_chunk_filename(tmp_path, mosaic_mds_index_data):
+    mosaic_mds_index_data["shards"][0]["zip_data"]["basename"] = "../chunk.mds"
+    (tmp_path / _INDEX_FILENAME).write_text(json.dumps(mosaic_mds_index_data))
+
+    with pytest.raises(ValueError, match="chunk filename"):
+        load_index_file(str(tmp_path))
+
+
 def test_adapt_mds_shards_to_chunks(mosaic_mds_index_data):
     adapted_data = adapt_mds_shards_to_chunks(mosaic_mds_index_data)
     assert "chunks" in adapted_data
@@ -108,13 +150,11 @@ def test_get_default_cache_dir():
     with mock.patch.dict(os.environ, {}, clear=True):
         assert get_default_cache_dir() == _DEFAULT_CACHE_DIR
 
-    with mock.patch.dict(os.environ, {"LIGHTNING_CLUSTER_ID": "abc", "LIGHTNING_CLOUD_PROJECT_ID": "123"}):
+    with mock.patch.dict(os.environ, {"LIGHTNING_CLUSTER_ID": "abc", "LIGHTNING_CLOUD_PROJECT_ID": "123"}, clear=True):
         assert get_default_cache_dir() == _DEFAULT_LIGHTNING_CACHE_DIR
 
     with mock.patch.dict(os.environ, {"LITDATA_CACHE_DIR": "/custom/cache/dir"}):
-        importlib.reload(litdata.constants)
-        importlib.reload(litdata.utilities.dataset_utilities)
-        assert litdata.utilities.dataset_utilities.get_default_cache_dir() == "/custom/cache/dir"
+        assert get_default_cache_dir() == "/custom/cache/dir"
 
 
 def test_read_updated_at_falls_back_on_truncated_local_index(tmp_path, monkeypatch):
