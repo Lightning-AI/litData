@@ -546,17 +546,20 @@ class ReplayBuffer:
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Restore buffer contents from a checkpoint dict produced by :meth:`state_dict`."""
         with self._lock:
-            slot_order = (
-                state.get("slot_order") if self._prioritized and state.get("capacity") == self._capacity else None
-            )
-            if slot_order:
-                n = len(slot_order)
+            has_matching_capacity = type(state.get("capacity")) is int and state.get("capacity") == self._capacity
+            raw_slot_order = state.get("slot_order") if self._prioritized and has_matching_capacity else None
+            slot_order: list[int] | None = None
+            if raw_slot_order is not None:
+                if not isinstance(raw_slot_order, (list, tuple)):
+                    raise ValueError("Invalid replay buffer slot_order")
+                n = len(raw_slot_order)
                 if (
                     n > self._capacity
-                    or any(type(s) is not int or not 0 <= s < n for s in slot_order)
-                    or len(set(slot_order)) != n
+                    or any(type(s) is not int or not 0 <= s < n for s in raw_slot_order)
+                    or len(set(raw_slot_order)) != n
                 ):
                     raise ValueError("Invalid replay buffer slot_order")
+                slot_order = list(raw_slot_order)
             raw_kf = state.get("key_field")
             if raw_kf is not None:
                 self._key_field = str(raw_kf)

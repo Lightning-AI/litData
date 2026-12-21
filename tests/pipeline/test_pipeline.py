@@ -1536,6 +1536,19 @@ def test_prioritized_replay_resume_after_consume_and_refill() -> None:
 
     assert refill_and_draw(restored) == refill_and_draw(buffer)
 
+    # Draining to empty in non-LIFO order still preserves slot reuse order on refill.
+    drained = ReplayBuffer(capacity=4, prioritized=True)
+    drained.extend([0, 1, 2])
+    drain_rng = random.Random(4)  # noqa: S311
+    while len(drained) > 0:
+        drained.sample(drain_rng, consume=True)
+    drained_state = drained.state_dict()
+    assert drained_state["items"] == []
+    assert drained_state["slot_order"] == [2, 1, 0]
+    drained_restored = ReplayBuffer(capacity=4, prioritized=True)
+    drained_restored.load_state_dict(drained_state)
+    assert refill_and_draw(drained_restored) == refill_and_draw(drained)
+
 
 def test_prioritized_replay_slot_order_compatibility() -> None:
     import random
@@ -1550,9 +1563,19 @@ def test_prioritized_replay_slot_order_compatibility() -> None:
     restored.load_state_dict(state)
     assert restored.sample(random.Random(1)) == rb.sample(random.Random(1))  # noqa: S311
 
-    with pytest.raises(ValueError, match="slot_order"):
-        restored.load_state_dict({**state, "slot_order": [0, 0]})
-    assert restored.state_dict() == state
+    for bad_slot_order in ([0, 0], {0, 1}, {0: 1, 1: 0}, 123, True, False, 0, ""):
+        with pytest.raises(ValueError, match="slot_order"):
+            restored.load_state_dict({**state, "slot_order": bad_slot_order})
+        assert restored.state_dict() == state
+
+    restored_tuple = ReplayBuffer(capacity=16, prioritized=True)
+    restored_tuple.load_state_dict({**state, "slot_order": (1, 0)})
+    assert restored_tuple.state_dict() == state
+
+    restored_empty_order = ReplayBuffer(capacity=16, prioritized=True)
+    restored_empty_order.load_state_dict({**state, "slot_order": []})
+    assert "slot_order" not in restored_empty_order.state_dict()
+    assert restored_empty_order.state_dict()["items"] == state["items"]
 
     smaller = ReplayBuffer(capacity=1, prioritized=True)
     smaller.load_state_dict(state)
