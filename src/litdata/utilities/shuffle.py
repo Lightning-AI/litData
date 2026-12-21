@@ -262,75 +262,60 @@ def _associate_chunks_and_intervals_to_workers(
     num_workers: int = 1,
     batch_size: int = 1,
 ) -> tuple[list[list[int]], list[Any]]:
-    num_items = sum([(interval[2] - interval[1]) for interval in chunk_intervals])
+    num_items = sum(interval[2] - interval[1] for interval in chunk_intervals)
     max_batches = num_items // batch_size
-    global_num_workers = distributed_env.world_size * num_workers
+    world_size = distributed_env.world_size
+    global_num_workers = world_size * num_workers
 
-    num_items_per_workers: Any = []
+    num_batches_per_rank = int(max_batches // world_size)
+    base_batches = num_batches_per_rank // num_workers
+    rem_batches = num_batches_per_rank % num_workers
 
-    for rank in range(distributed_env.world_size):
-        tmp_arr = [0 for _ in range(num_workers)]
+    hi_items = (base_batches + 1) * batch_size
+    lo_items = base_batches * batch_size
+    per_rank = [hi_items if i < rem_batches else lo_items for i in range(num_workers)]
+    num_items_per_workers: list[int] = per_rank * world_size
 
-        num_batches_per_rank = int(max_batches // distributed_env.world_size)
-        base_batches = num_batches_per_rank // num_workers
-        rem_batches = num_batches_per_rank % num_workers
-        tmp_arr = [base_batches + (1 if i < rem_batches else 0) for i in range(num_workers)]
-
-        if rank == distributed_env.world_size - 1:
-            # Find how batches were associated
-            num_assigned_items = batch_size * (sum(num_items_per_workers) + sum(tmp_arr))
-
-            # Multiply with the batch_size to get the number of items
-            if batch_size > 1:
-                tmp_arr = [x * batch_size for x in tmp_arr]
-                num_items_per_workers = [x * batch_size for x in num_items_per_workers]
-
-            # If there are items left to assign, let's give it the last worker
-            left_items = num_items - num_assigned_items
-            if not drop_last and left_items > 0:
-                tmp_arr[rem_batches % num_workers] += left_items
-
-            num_items_per_workers.extend(tmp_arr)
-        else:
-            num_items_per_workers.extend(tmp_arr)
+    if not drop_last:
+        left_items = num_items - (world_size * num_batches_per_rank * batch_size)
+        if left_items > 0:
+            num_items_per_workers[(world_size - 1) * num_workers + (rem_batches % num_workers)] += left_items
 
     chunks_per_workers: list[list[int]] = [[] for _ in range(global_num_workers)]
     intervals_per_workers: list[list[list[int]]] = [[] for _ in range(global_num_workers)]
 
-    # 4. Assign the chunk & intervals to each rank
+    # 4. Assign the chunk & intervals to each rank in O(C + W)
+    rank = 0
     for chunk_index, chunk_interval in zip(indexes, chunk_intervals):
-        rank = 0
+        if rank == global_num_workers:
+            break
 
-        while True:
-            if rank == len(num_items_per_workers):
-                break
+        chunk_start, chunk_roi_start, chunk_roi_end, chunk_end = chunk_interval
+        items_in_chunk = chunk_roi_end - chunk_roi_start
+        if items_in_chunk == 0:
+            continue
 
+        while rank < global_num_workers:
             items_left_to_assign = num_items_per_workers[rank]
 
             if items_left_to_assign == 0:
                 rank += 1
                 continue
 
-            items_in_chunk = chunk_interval[2] - chunk_interval[1]
-
-            if items_in_chunk == 0:
-                break
-
             if items_in_chunk > items_left_to_assign:
                 chunks_per_workers[rank].append(chunk_index)
-
-                chunk_start, chunk_roi_start, chunk_roi_end, chunk_end = chunk_interval
-
-                intervals_per_workers[rank].append(
-                    [chunk_start, chunk_roi_start, chunk_roi_start + items_left_to_assign, chunk_end]
-                )
-                chunk_interval = Interval(chunk_start, chunk_roi_start + items_left_to_assign, chunk_roi_end, chunk_end)
+                next_roi_start = chunk_roi_start + items_left_to_assign
+                intervals_per_workers[rank].append([chunk_start, chunk_roi_start, next_roi_start, chunk_end])
+                chunk_roi_start = next_roi_start
+                items_in_chunk -= items_left_to_assign
                 num_items_per_workers[rank] = 0
                 rank += 1
             else:
                 chunks_per_workers[rank].append(chunk_index)
-                intervals_per_workers[rank].append(list(chunk_interval))
-                num_items_per_workers[rank] -= items_in_chunk
+                intervals_per_workers[rank].append([chunk_start, chunk_roi_start, chunk_roi_end, chunk_end])
+                num_items_per_workers[rank] = items_left_to_assign - items_in_chunk
+                if items_left_to_assign == items_in_chunk:
+                    rank += 1
                 break
 
     return chunks_per_workers, intervals_per_workers
@@ -463,7 +448,7 @@ def _get_shared_chunks(workers_chunks: list[list[int]]) -> dict[int, list[int]]:
     """Returns a dictionary mapping a chunk index to a list of workers that share that same chunk."""
     shared_chunks = {}
     for worker, chunks in enumerate(workers_chunks):
-        for chunk in chunks:
+        for chunk in set(chunks):
             if chunk not in shared_chunks:
                 shared_chunks[chunk] = [worker]
             else:

@@ -23,25 +23,30 @@ Looking for somewhere to start? Try a [good first issue](https://github.com/Ligh
 
 ## Development setup
 
-We use [uv](https://docs.astral.sh/uv/getting-started/installation/) and `make`, the same as CI.
+We use [uv](https://docs.astral.sh/uv/getting-started/installation/), `make`, and the Rust toolchain ([rustup](https://rustup.rs/), for the bundled `litdata._litdata_rs` extension in `rust/litdata-rs/`), the same as CI.
 
 ```bash
 # 1. clone your fork
 git clone https://github.com/{YOUR_USERNAME}/litdata.git
 cd litdata
 
-# 2. create and activate an environment
-#    any Python version in `python_requires` (see setup.py) works
+# 2. install Rust (stable) if not already available
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+rustup component add rustfmt clippy
+
+# 3. create and activate an environment
+#    any Python version in `requires-python` (see pyproject.toml) works
 uv venv --python 3.12
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 
-# 3. install dependencies and pre-commit hooks
+# 4. install dependencies, build the Rust extension, and install pre-commit hooks
 make setup
+maturin develop --release
 ```
 
 That's it — you're ready to go! 🎉
 
-If `make` is missing: `sudo apt-get install build-essential` on Debian-based systems, `brew install make` on macOS. On [Lightning Studio](https://lightning.ai/studios), skip step 2.
+If `make` is missing: `sudo apt-get install build-essential` on Debian-based systems, `brew install make` on macOS. On [Lightning Studio](https://lightning.ai/studios), skip step 3.
 
 ## Running tests
 
@@ -51,6 +56,15 @@ Tests use [pytest](https://docs.pytest.org/en/stable/) and live in `tests/`, mir
 pytest tests/ -v                                          # everything
 pytest tests/streaming/test_dataset.py -v                 # one file
 pytest tests/streaming/test_dataset.py::test_streaming_dataset  # one test
+```
+
+For Rust changes (`rust/litdata-rs/`), also run the same checks as `.github/workflows/ci-rust.yml` and `.github/workflows/_check-package.yml`:
+
+```bash
+cargo fmt --manifest-path rust/litdata-rs/Cargo.toml --check
+cargo clippy --manifest-path rust/litdata-rs/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path rust/litdata-rs/Cargo.toml --all-targets
+maturin build --release -o dist && twine check dist/*.whl --strict
 ```
 
 Style is enforced by [ruff](https://docs.astral.sh/ruff/) via pre-commit. `make setup` installs the hooks, so they run automatically on every commit. To check everything before pushing:
