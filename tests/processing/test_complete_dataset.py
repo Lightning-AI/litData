@@ -65,7 +65,7 @@ def test_graph_and_list_samples(tmpdir):
     cache.done()
     cache.merge()
 
-    ds = StreamingDataset(str(tmpdir))
+    ds = StreamingDataset(str(tmpdir), allow_pickle=True)
     sample = ds[3]
     assert sample["vals"] == [3.0, 3.5]
     assert sample["graph"].x.shape == (4, 3)

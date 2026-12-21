@@ -1,0 +1,58 @@
+{
+  "vortex_threads_w4": {
+    "samples": 99968,
+    "time_s": 2.1547,
+    "samples_s": 46394.9,
+    "mib_s": 181.2,
+    "ttfb_ms": 16.98
+  },
+  "vortex_threads_w8": {
+    "samples": 99968,
+    "time_s": 2.2655,
+    "samples_s": 44126.9,
+    "mib_s": 172.4,
+    "ttfb_ms": 10.5
+  },
+  "vortex_inline": {
+    "samples": 99968,
+    "time_s": 1.8112,
+    "samples_s": 55193.8,
+    "mib_s": 215.6,
+    "ttfb_ms": 7.88
+  },
+  "lance_threads_w4": {
+    "samples": 99968,
+    "time_s": 2.1871,
+    "samples_s": 45708.4,
+    "mib_s": 178.5,
+    "ttfb_ms": 10.56
+  },
+  "lance_threads_w8": {
+    "samples": 99968,
+    "time_s": 1.9503,
+    "samples_s": 51258.3,
+    "mib_s": 200.2,
+    "ttfb_ms": 9.03
+  },
+  "vlm_vortex_threads_w4": {
+    "samples": 19968,
+    "time_s": 0.5155,
+    "samples_s": 38736.0,
+    "mib_s": 1855.3,
+    "ttfb_ms": 19.05
+  },
+  "vlm_vortex_threads_w8": {
+    "samples": 19968,
+    "time_s": 0.4805,
+    "samples_s": 41555.4,
+    "mib_s": 1990.3,
+    "ttfb_ms": 12.15
+  },
+  "vlm_vortex_inline": {
+    "samples": 19968,
+    "time_s": 0.3897,
+    "samples_s": 51235.2,
+    "mib_s": 2454.0,
+    "ttfb_ms": 7.73
+  }
+}

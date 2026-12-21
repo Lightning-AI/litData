@@ -1,10 +1,10 @@
 # Contributing to LitData
 
-Full reference: `CONTRIBUTING.md`. This is the fast path.
+Full reference: `CONTRIBUTING.md`. Repo contributor summary: root `CLAUDE.md` and `.claude/rules/`.
 
 ## Environment setup
 
-Requires Python ≥ 3.10 and `make`. LitData uses `uv` for installs.
+Requires Python ≥ 3.10, `make`, and the Rust stable toolchain (`rustup`, with `rustfmt` and `clippy` components) to compile `rust/litdata-rs/`. LitData uses `uv` for installs and `maturin` for building the mixed Python/Rust package.
 
 Optional — install the LitData agent skill in another checkout/tooling:
 
@@ -16,16 +16,18 @@ On **Lightning Studio**, the checkout often lives under `/teamspace/studios/this
 
 ```bash
 make setup            # install-dependencies + install-pre-commit (recommended one-shot)
+maturin develop --release  # build and install litdata._litdata_rs into the active venv
 ```
 
 Or manually:
 
 ```bash
-uv pip install -e ".[extras]" -r requirements/test.txt
+uv pip install -e ".[extras]" -r requirements/test.txt "maturin>=1.7,<2.0"
+maturin develop --release
 pre-commit install
 ```
 
-The package is `src/`-layout (`package_dir={"": "src"}`), installed editable. CLI entry point: `litdata.__main__:app`.
+The package uses `src/` layout with a Maturin mixed Python/Rust build (`pyproject.toml`, bundling `litdata._litdata_rs` from `rust/litdata-rs/`). CLI entry point: `litdata.__main__:app`.
 
 ## Design principles (honor when writing code)
 
@@ -48,11 +50,12 @@ LitData is used by researchers, not just engineers:
 ## Before you push — run these locally
 
 ```bash
-pre-commit run --all-files      # lint + format + all hooks (auto-fixes most issues)
-ruff check .                    # add --fix to auto-fix
-ruff format .
-mypy                            # config: files=["src"], disallow_untyped_defs=true
-pytest tests/path/test_x.py::test_name -v --capture=no    # see testing.md
+pre-commit run --all-files                              # lint + format + all hooks
+ruff check .                                            # add --fix to auto-fix
+ruff format --check .
+mypy                                                    # files=["src"], disallow_untyped_defs=true
+python3 .github/scripts/torch_support.py check          # validates .github/torch-support.json & README
+pytest tests/path/test_x.py::test_name -v --capture=no  # see testing.md
 ```
 
 ## Style rules enforced (`pyproject.toml [tool.ruff]`)
@@ -67,17 +70,23 @@ pytest tests/path/test_x.py::test_name -v --capture=no    # see testing.md
 
 **`ci-testing.yml`** — job `pytester` (matrix, `fail-fast: false`):
 
-- OS: `ubuntu-22.04`, `macos-14`, `windows-2022`. Python: `3.10–3.14` (windows excludes 3.13/3.14).
-- Two phases: fast tests parallel (`pytest tests --ignore=tests/processing --ignore=tests/raw -n 2 --dist=loadgroup ...`), then processing/raw sequential. `--dist=loadgroup` is **required** (see testing.md).
-- `--timeout=120` per test; FFmpeg installed for video tests; `UV_TORCH_BACKEND=cpu`.
+- OS: `ubuntu-24.04`, `macos-26`, `windows-2025`. Python: `3.10–3.14` (see `.github/workflows/ci-testing.yml` for OS/torch combinations driven by `.github/torch-support.json`).
+- Installs Rust + `maturin develop --release`, then runs one xdist pass: `pytest tests -n 4 --cov=litdata --durations=25 --timeout=120 --timeout-method=thread --capture=no --verbose` (`-n 2` on macOS).
+- FFmpeg installed for video tests; `UV_TORCH_BACKEND=cpu`.
 - `testing-guardian` job is the required gate — fails the PR if any leg fails.
 
-**`ci-checks.yml`** — reusable Lightning workflows: `check-typing` (mypy), `check-schema`, `check-package` (import test), `check-docs`, `check-md-links`.
+**`ci-rust.yml`** — Rust engine & cross-platform wheel suite (path-triggered on `rust/litdata-rs/**`, v2/streaming/CLI modules, `pyproject.toml`, and requirements):
 
-**pre-commit.ci** runs hooks on the PR and auto-fixes. Hooks: ruff + ruff-format, codespell, mdformat, prettier (json/yml/toml), pyproject-fmt, validate-pyproject, large-file guard (max 350 kb).
+- `rust-checks`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (pure Rust and `--features python`), and `cargo test`.
+- `build-linux-wheels` / `test-linux-wheels` / `test-linux-aarch64-wheels`: manylinux `2_28` wheels across `x86_64` and `aarch64` for CPython `3.10–3.14` and free-threaded `3.14t`, plus full Rust parity & v2 pytest suites (`LITDATA_USE_RUST=1` and `LITDATA_USE_RUST=0`).
+- `build-and-test-native`: native macOS arm64 and Windows x64 wheels and tests.
+
+**`ci-checks.yml`** — runs local `_check-package.yml` (`build-sdist`, `check-wheel` across `ubuntu-24.04`, `macos-26`, `windows-2025` verifying CLI help, lazy no-torch `litdata repo --help`, `.pyi`/`.cpp` wheel assets, sdist rebuild, and required gate `check-package / pkg-guardian`) alongside reusable Lightning workflows (`check-typing` mypy, `check-schema`, `check-docs`, `check-md-links`).
+
+**pre-commit.ci** runs hooks on the PR and auto-fixes: `ruff`, `ruff-format`, `codespell`, `mdformat` (`mdformat-gfm`, `mdformat_frontmatter`, `--number`), `prettier` (`json`/`yml`/`yaml`/`toml`), `pyproject-fmt`, `validate-pyproject`, large-file guard (`--maxkb=350`).
 
 ## Adding examples / docs
 
-- Runnable examples → `examples/` (modality recipes in `examples/modality/`). Keep minimal; use public or synthetic data. Do not name a file `numpy.py` (it shadows the numpy package — use `numpy_array.py`).
-- README is the primary narrative doc; feature sections are `<details>` blocks. `README.md` is exempt from `mdformat`/`trailing-whitespace` hooks — keep its formatting consistent manually.
-- Sphinx docs build from `docs/source` (`make docs`).
+- Runnable examples → `examples/` (modality recipes in `examples/modality/`). Keep minimal; use public or synthetic data. Do not name a file `numpy.py` (it shadows the `numpy` package — use `numpy_array.py`).
+- `README.md` is the primary narrative doc; feature sections are `<details>` blocks. `README.md` is exempt from `mdformat`/`trailing-whitespace` hooks, but must keep `<!-- torch-support -->` compliant (`torch_support.py check`) and preserve `<a id="...">` anchors.
+- Sphinx docs build from `docs/source` (`make docs`), converting `README.md` via `pypandoc`.

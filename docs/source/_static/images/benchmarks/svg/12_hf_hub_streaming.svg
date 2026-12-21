@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 686" width="980" height="686" role="img">
+  <title>HuggingFace Hub Streaming Throughput</title>
+  <rect x="0" y="0" width="980" height="686" rx="12" fill="#16161d" stroke="#2a2a3a" stroke-width="1"/>
+  <text x="32" y="42" fill="#f4f4f5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700">HuggingFace Hub Streaming Throughput</text>
+  <text x="32" y="65" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13">25k rows/split across 8 real Hub datasets · LitData v2 vs Parquet hf:// vs HF streaming (log₁₀)</text>
+  <line x1="32" y1="80" x2="948" y2="80" stroke="#2a2a3a" stroke-width="1"/>
+  <text x="32" y="668" fill="#71717a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Source: benchmarks/results/8xh200/hf_hub_v2.json (8×H200 baremetal)</text>
+  <rect x="824" y="22" width="124" height="24" rx="12" fill="#1d1d27" stroke="#2a2a3a" stroke-width="1"/>
+  <text x="886" y="38" text-anchor="middle" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Higher is better</text>
+  <rect x="32.0" y="90" width="12" height="12" rx="3" fill="#8b5cf6"/>
+  <text x="50.0" y="100" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500">LitData v2 (optimized)</text>
+  <rect x="218.4" y="90" width="12" height="12" rx="3" fill="#38bdf8"/>
+  <text x="236.4" y="100" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500">LitData Parquet (hf://)</text>
+  <rect x="412.0" y="90" width="12" height="12" rx="3" fill="#64748b"/>
+  <text x="430.0" y="100" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500">HF datasets (streaming)</text>
+  <line x1="245.0" y1="116" x2="245.0" y2="618" stroke="#262636" stroke-width="1"/>
+  <text x="245.0" y="636" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">100</text>
+  <line x1="343.0" y1="116" x2="343.0" y2="618" stroke="#262636" stroke-width="1"/>
+  <text x="343.0" y="636" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">1,000</text>
+  <line x1="441.0" y1="116" x2="441.0" y2="618" stroke="#262636" stroke-width="1"/>
+  <text x="441.0" y="636" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">10,000</text>
+  <line x1="539.0" y1="116" x2="539.0" y2="618" stroke="#262636" stroke-width="1"/>
+  <text x="539.0" y="636" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">100,000</text>
+  <line x1="637.0" y1="116" x2="637.0" y2="618" stroke="#262636" stroke-width="1"/>
+  <text x="637.0" y="636" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">1,000,000</text>
+  <line x1="735.0" y1="116" x2="735.0" y2="618" stroke="#262636" stroke-width="1"/>
+  <text x="735.0" y="636" text-anchor="middle" fill="#71717a" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">10,000,000</text>
+  <text x="490.0" y="654" text-anchor="middle" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Throughput (rows / sec, log₁₀ scale)</text>
+  <text x="233" y="154.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">ultrachat_200k (nested)</text>
+  <rect x="245.0" y="126.0" width="263.7" height="12" rx="3.5" fill="#8b5cf6"/>
+  <text x="515.7" y="136.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700">49,035 rows/s (2.85× pq, 3.6× hf)</text>
+  <rect x="245.0" y="142.0" width="219.1" height="12" rx="3.5" fill="#38bdf8"/>
+  <text x="471.1" y="152.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">17,202 rows/s</text>
+  <rect x="245.0" y="158.0" width="208.8" height="12" rx="3.5" fill="#64748b"/>
+  <text x="460.8" y="168.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">13,510 rows/s</text>
+  <line x1="28" y1="181" x2="952" y2="181" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="233" y="216.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">OpenThoughts-114k (nested)</text>
+  <rect x="245.0" y="188.0" width="225.0" height="12" rx="3.5" fill="#8b5cf6"/>
+  <text x="477.0" y="198.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700">19,778 rows/s (1.57× pq, 4.5× hf)</text>
+  <rect x="245.0" y="204.0" width="206.0" height="12" rx="3.5" fill="#38bdf8"/>
+  <text x="458.0" y="214.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">12,636 rows/s</text>
+  <rect x="245.0" y="220.0" width="160.7" height="12" rx="3.5" fill="#64748b"/>
+  <text x="412.7" y="230.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">4,360 rows/s</text>
+  <line x1="28" y1="243" x2="952" y2="243" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="233" y="278.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">TinyStories (text)</text>
+  <rect x="245.0" y="250.0" width="357.1" height="12" rx="3.5" fill="#8b5cf6"/>
+  <text x="609.1" y="260.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700">440,863 rows/s (9.19× pq, 12.5× hf)</text>
+  <rect x="245.0" y="266.0" width="262.7" height="12" rx="3.5" fill="#38bdf8"/>
+  <text x="514.7" y="276.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">47,949 rows/s</text>
+  <rect x="245.0" y="282.0" width="249.6" height="12" rx="3.5" fill="#64748b"/>
+  <text x="501.6" y="292.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">35,193 rows/s</text>
+  <line x1="28" y1="305" x2="952" y2="305" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="233" y="340.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">amazon_polarity (text)</text>
+  <rect x="245.0" y="312.0" width="405.8" height="12" rx="3.5" fill="#8b5cf6"/>
+  <text x="657.8" y="322.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700">1,384,076 rows/s (30.52× pq, 45.5× hf)</text>
+  <rect x="245.0" y="328.0" width="260.4" height="12" rx="3.5" fill="#38bdf8"/>
+  <text x="512.4" y="338.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">45,357 rows/s</text>
+  <rect x="245.0" y="344.0" width="243.4" height="12" rx="3.5" fill="#64748b"/>
+  <text x="495.4" y="354.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">30,452 rows/s</text>
+  <line x1="28" y1="367" x2="952" y2="367" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="233" y="402.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">food101 (image)</text>
+  <rect x="245.0" y="374.0" width="227.7" height="12" rx="3.5" fill="#8b5cf6"/>
+  <text x="479.7" y="384.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700">21,077 rows/s (1.26× pq, 24.7× hf)</text>
+  <rect x="245.0" y="390.0" width="217.8" height="12" rx="3.5" fill="#38bdf8"/>
+  <text x="469.8" y="400.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">16,674 rows/s</text>
+  <rect x="245.0" y="406.0" width="91.2" height="12" rx="3.5" fill="#64748b"/>
+  <text x="343.2" y="416.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">853 rows/s</text>
+  <line x1="28" y1="429" x2="952" y2="429" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="233" y="464.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">tiny-imagenet (image)</text>
+  <rect x="245.0" y="436.0" width="304.9" height="12" rx="3.5" fill="#8b5cf6"/>
+  <text x="556.9" y="446.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700">129,205 rows/s (2.05× pq, 16.0× hf)</text>
+  <rect x="245.0" y="452.0" width="274.3" height="12" rx="3.5" fill="#38bdf8"/>
+  <text x="526.3" y="462.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">62,962 rows/s</text>
+  <rect x="245.0" y="468.0" width="187.0" height="12" rx="3.5" fill="#64748b"/>
+  <text x="439.0" y="478.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">8,086 rows/s</text>
+  <line x1="28" y1="491" x2="952" y2="491" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="233" y="526.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">cifar10 (image)</text>
+  <rect x="245.0" y="498.0" width="317.4" height="12" rx="3.5" fill="#8b5cf6"/>
+  <text x="569.4" y="508.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700">173,238 rows/s (1.93× pq, 19.3× hf)</text>
+  <rect x="245.0" y="514.0" width="289.4" height="12" rx="3.5" fill="#38bdf8"/>
+  <text x="541.4" y="524.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">89,708 rows/s</text>
+  <rect x="245.0" y="530.0" width="191.5" height="12" rx="3.5" fill="#64748b"/>
+  <text x="443.5" y="540.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">8,989 rows/s</text>
+  <line x1="28" y1="553" x2="952" y2="553" stroke="#2a2a3a" stroke-width="0.6" stroke-dasharray="3,4"/>
+  <text x="233" y="588.0" text-anchor="end" fill="#a1a1aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">cifar100 (image)</text>
+  <rect x="245.0" y="560.0" width="309.9" height="12" rx="3.5" fill="#8b5cf6"/>
+  <text x="561.9" y="570.5" fill="#f4f4f5" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700">145,207 rows/s (1.67× pq, 17.2× hf)</text>
+  <rect x="245.0" y="576.0" width="288.0" height="12" rx="3.5" fill="#38bdf8"/>
+  <text x="540.0" y="586.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">86,944 rows/s</text>
+  <rect x="245.0" y="592.0" width="188.9" height="12" rx="3.5" fill="#64748b"/>
+  <text x="440.9" y="602.5" fill="#a1a1aa" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500">8,461 rows/s</text>
+</svg>
