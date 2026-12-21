@@ -151,6 +151,7 @@ _MEMORYVIEW_SAFE_SERIALIZER_NAMES = frozenset(
         "StringSerializer",
         "BooleanSerializer",
         "JsonSerializer",
+        "NumpyScalarSerializer",
         "PickleSerializer",
         "FusedJPEGDecoder",
     }
@@ -2701,7 +2702,8 @@ class PyTreeLoader(BaseItemLoader):
             elif tag == "uniform_numpy":
                 _, dt_idx, shape, ba = col
                 ndt = _NUMPY_DTYPES_MAPPING[dt_idx]
-                materialized.append(np.frombuffer(ba, dtype=ndt).reshape(batch_len, *shape))
+                arr = np.frombuffer(ba, dtype=ndt).reshape(batch_len, *shape)
+                materialized.append([arr[i : i + 1].reshape(()) for i in range(batch_len)] if not shape else arr)
             elif tag == "ragged_numpy":
                 materialized.append(
                     [

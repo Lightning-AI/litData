@@ -40,6 +40,7 @@ from litdata.streaming.serializers import (
     NiftiSerializer,
     NoHeaderNumpySerializer,
     NoHeaderTensorSerializer,
+    NumpyScalarSerializer,
     NumpySerializer,
     PDFSerializer,
     PILSerializer,
@@ -87,6 +88,7 @@ def test_serializers():
         "bytes",
         "no_header_numpy",
         "numpy",
+        "numpy_scalar",
         "no_header_tensor",
         "tensor",
         "json",
@@ -283,6 +285,94 @@ def test_numpy_serializer():
             np.testing.assert_equal(tensor, deserialized_tensor)
 
 
+def test_numpy_serializer_zero_dim_array(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from litdata.streaming import item_loader as il_mod
+    from litdata.streaming.item_loader import _LEAF_UNFLATTEN, PyTreeLoader
+
+    serializer = NumpySerializer()
+    array = np.array(2.5, dtype=np.float32)
+    assert serializer.can_serialize(array)
+
+    data, _ = serializer.serialize(array)
+    restored = serializer.deserialize(data)
+
+    assert isinstance(restored, np.ndarray)
+    assert restored.shape == ()
+    assert restored.dtype == np.float32
+    assert restored.flags.writeable
+    assert restored == array
+
+    assert not serializer.can_serialize(np.array("abc"))
+    assert not serializer.can_serialize(np.array(None, dtype=object))
+    assert not serializer.can_serialize(np.array(1, dtype=">i4"))
+
+    # Rust uniform_numpy batch materialization must keep 0-D arrays as 0-D ndarrays (not scalars).
+    f16_idx = next(idx for idx, dt in _NUMPY_DTYPES_MAPPING.items() if dt == np.dtype(np.float16))
+    raw_ba = bytearray(np.array([1.0, 2.5], dtype=np.float16).tobytes())
+    fake_rs = MagicMock()
+    fake_rs.read_pytree_items.return_value = [("uniform_numpy", f16_idx, (), raw_ba)]
+    monkeypatch.setattr(il_mod, "get_rust_module", lambda: fake_rs)
+
+    loader = PyTreeLoader()
+    loader._config = {}
+    loader._chunks = [{"chunk_size": 2}]
+    loader._data_format = ["numpy"]
+    loader._is_encrypted = False
+    loader._is_mds = False
+    loader._sample_compression = False
+    loader._compression_level = None
+    loader._mmap_allowed_chunks = {0}
+    loader._unflatten = _LEAF_UNFLATTEN
+    loader._serializers_list = [serializer]
+    loader._ensure_rust_chunk_ready = lambda *_args: None
+    batch = loader.load_batch([0, 1], 0, "fake.bin", 0, 16)
+    assert batch is not None
+    assert len(batch) == 2
+    for item, expected in zip(batch, (1.0, 2.5)):
+        assert isinstance(item, np.ndarray)
+        assert item.shape == ()
+        assert item.dtype == np.float16
+        assert item.flags.writeable
+        assert item == np.float16(expected)
+
+
+def test_numpy_scalar_serializer():
+    serializer = NumpyScalarSerializer()
+
+    for dtype in _NUMPY_DTYPES_MAPPING.values():
+        if dtype.name in ["object", "bytes", "str", "void"]:
+            assert not serializer.can_serialize(np.zeros((), dtype=dtype)[()])
+            continue
+        scalar = np.ones((), dtype=dtype)[()]
+        assert serializer.can_serialize(scalar)
+
+        data, name = serializer.serialize(scalar)
+        assert name is None
+        restored = serializer.deserialize(data)
+
+        assert type(restored) is type(scalar)
+        assert restored.dtype == dtype
+        assert restored == scalar
+
+    assert not serializer.can_serialize(np.array([1, 2]))
+    assert not serializer.can_serialize(np.array(1))
+    assert not serializer.can_serialize(1)
+    assert not serializer.can_serialize(np.datetime64("2024-01-01"))
+
+    with pytest.raises(ValueError, match="Truncated numpy_scalar payload"):
+        serializer.deserialize(b"\x00\x01")
+    with pytest.raises(ValueError, match="Unsupported numpy_scalar dtype index"):
+        serializer.deserialize(np.uint32(999).tobytes() + b"\x00" * 4)
+    object_idx = next(idx for idx, dt in _NUMPY_DTYPES_MAPPING.items() if dt.kind == "O")
+    with pytest.raises(ValueError, match="Unsupported numpy_scalar dtype index"):
+        serializer.deserialize(np.uint32(object_idx).tobytes() + b"\x00" * 8)
+    int32_idx = next(idx for idx, dt in _NUMPY_DTYPES_MAPPING.items() if dt == np.dtype(np.int32))
+    with pytest.raises(ValueError, match="payload size mismatch"):
+        serializer.deserialize(np.uint32(int32_idx).tobytes() + b"\x00\x01")
+
+
 @pytest.mark.parametrize(
     "array",
     [
@@ -303,6 +393,7 @@ def test_numpy_serializers_accept_raw_dtypes():
     for dtype in _NUMPY_DTYPES_MAPPING.values():
         if dtype.kind not in "biufc":
             continue
+        assert NumpySerializer().can_serialize(np.ones((), dtype=dtype))
         assert NoHeaderNumpySerializer().can_serialize(np.ones((3,), dtype=dtype))
         assert NumpySerializer().can_serialize(np.ones((3, 2), dtype=dtype))
 
