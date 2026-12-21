@@ -1415,6 +1415,100 @@ def test_merge_replay_buffer_states_preserves_top_priority_and_recency_ties():
     assert [it["id"] for it, _ in merged_uniform["items"]] == ["u1", "u2", "u3"]
 
 
+@pytest.mark.parametrize("capacity", [1, 3, 16])
+def test_uniform_replay_matches_fifo_after_wraparound(capacity: int) -> None:
+    import json
+    import random
+    from collections import deque
+
+    rb = ReplayBuffer(capacity=capacity)
+    expected: deque[int] = deque(maxlen=capacity)
+    draws = random.Random(42)  # noqa: S311
+    reference = random.Random(42)  # noqa: S311
+
+    for i in range(10 * capacity):
+        rb.push(i)
+        expected.append(i)
+        if i % 3 == 0:
+            batch = [100 + i, 200 + i]
+            rb.extend(batch)
+            expected.extend(batch)
+
+        # Wrap several times before switching to destructive sampling.
+        consume = i >= 6 * capacity and i % 4 == 1
+        index = reference.randrange(len(expected))
+        assert rb.sample(draws, consume=consume) == (True, expected[index])
+        if consume:
+            del expected[index]
+        assert rb.state_dict()["items"] == [(x, 1.0) for x in expected]
+
+    restored = ReplayBuffer(capacity=capacity)
+    restored.load_state_dict(json.loads(json.dumps(rb.state_dict())))
+    assert restored.state_dict() == rb.state_dict()
+    while expected:
+        index = reference.randrange(len(expected))
+        assert restored.sample(draws, consume=True) == (True, expected[index])
+        del expected[index]
+    assert restored.sample(draws) == (False, None)
+
+
+def test_uniform_replay_bulk_overwrite_and_resume() -> None:
+    import random
+
+    # Partially filled ring crossing capacity in a single batch smaller than capacity.
+    partial = ReplayBuffer(capacity=5)
+    partial.extend([0, 1])
+    partial.extend([2, 3, 4, 5])
+    assert partial.state_dict()["items"] == [(i, 1.0) for i in range(1, 6)]
+
+    rb = ReplayBuffer(capacity=5)
+    rb.extend(list(range(8)))
+    rb.extend([8, 9, 10])
+    rb.extend([11, 12, 13])  # Cross the end of the backing list.
+    state = rb.state_dict()
+    assert state["items"] == [(i, 1.0) for i in range(9, 14)]
+    restored = ReplayBuffer(capacity=5)
+    restored.load_state_dict(state)
+    first = random.Random(17)  # noqa: S311
+    second = random.Random(17)  # noqa: S311
+    for consume in (False, True, False, True):
+        assert rb.sample(first, consume=consume) == restored.sample(second, consume=consume)
+    assert rb.state_dict() == restored.state_dict()
+
+
+def test_uniform_replay_wrapped_key_refresh_and_priority_order() -> None:
+    import random
+
+    rb = ReplayBuffer(capacity=3, key_field="id")
+    rb.extend([{"id": i} for i in range(5)])
+    rb.push({"id": 3, "new": True})
+    rb.push({"id": 5})
+    visited = []
+
+    def update(item, priority):
+        visited.append(item["id"])
+        return priority + 1
+
+    assert rb.update_priorities(update) == 3
+    assert visited == [4, 3, 5]
+    assert rb.state_dict()["items"] == [({"id": 4}, 2.0), ({"id": 3, "new": True}, 2.0), ({"id": 5}, 2.0)]
+    rb.push({"id": 6})
+
+    # Switch to deque mode via consume=True, then verify key refresh and update_priorities still work.
+    ok, consumed = rb.sample(random.Random(0), consume=True)  # noqa: S311
+    assert ok
+    remaining_ids = [it["id"] for it, _ in rb.state_dict()["items"]]
+    assert consumed["id"] not in remaining_ids
+    refreshed_id = remaining_ids[0]
+    rb.push({"id": refreshed_id, "refreshed": True}, priority=3.0)
+    assert [it["id"] for it, _ in rb.state_dict()["items"]] == [*remaining_ids[1:], refreshed_id]
+    assert rb.update_priorities(lambda _item, p: p + 1.0) == len(remaining_ids)
+
+    rb.clear()
+    rb.push({"id": 4})
+    assert rb.state_dict()["items"] == [({"id": 4}, 1.0)]
+
+
 def test_prioritized_replay_buffer_sumtree_eviction_and_update_priorities():
     """Prioritized ReplayBuffer uses O(log N) SumTree sampling, priority-consistent eviction, and atomic updates."""
     import pickle
