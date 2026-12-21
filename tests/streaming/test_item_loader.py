@@ -1288,3 +1288,72 @@ def test_overlapping_token_windows_bypass_contiguous_block_fast_paths():
     assert loader.load_item_into(slot[0], 1, 0, "unused", 0, 0) is False
     assert loader.load_batch_into(slot, 0, [0, 1], 0, "unused", 0, 0) is False
     assert loader.load_batch([0, 1], 0, "unused", 0, 0) is None
+
+
+def test_tokens_loader_stride_checkpoint_resume_subsample_and_thread_backend(tmp_path):
+    from copy import deepcopy
+
+    from litdata.streaming import StreamingDataLoader
+
+    cache = Cache(str(tmp_path), chunk_size=10, item_loader=TokensLoader(4))
+    for i in range(3):
+        cache[i] = torch.arange(i * 10, (i + 1) * 10, dtype=torch.int32)
+    cache.done()
+    cache.merge()
+
+    # Subsample exercises generate_roi + region_of_interest with non-default stride.
+    full_ds = StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False)
+    sub_ds = StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False, subsample=0.5)
+    assert len(sub_ds) == len(full_ds) // 2
+    assert [w.tolist() for w in sub_ds] == [w.tolist() for w in full_ds][: len(sub_ds)]
+
+    # Threaded backend exercises shallow_clone_for_thread preserving _stride.
+    thread_loader = StreamingDataLoader(
+        StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False),
+        batch_size=2,
+        num_workers=2,
+        backend="thread",
+    )
+    thread_windows = sorted(row for batch in thread_loader for row in batch.tolist())
+    assert thread_windows == sorted(w.tolist() for w in full_ds)
+
+    # Checkpoint continuation matches uninterrupted run and rejects mismatched stride.
+    uninterrupted = [
+        batch.tolist()
+        for batch in StreamingDataLoader(
+            StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False),
+            batch_size=2,
+            num_workers=0,
+        )
+    ]
+    loader = StreamingDataLoader(
+        StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False),
+        batch_size=2,
+        num_workers=0,
+    )
+    prefix = []
+    state = None
+    for idx, batch in enumerate(loader):
+        prefix.append(batch.tolist())
+        if idx == 1:
+            state = loader.state_dict()
+            break
+    assert state is not None
+
+    resumed = StreamingDataLoader(
+        StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False),
+        batch_size=2,
+        num_workers=0,
+    )
+    resumed.load_state_dict(deepcopy(state))
+    assert prefix + [batch.tolist() for batch in resumed] == uninterrupted
+
+    for bad_stride in (None, 3):
+        mismatched = StreamingDataLoader(
+            StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=bad_stride), shuffle=False),
+            batch_size=2,
+            num_workers=0,
+        )
+        mismatched.load_state_dict(deepcopy(state))
+        with pytest.raises(ValueError, match="item_loader"):
+            next(iter(mismatched))
