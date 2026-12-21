@@ -3095,15 +3095,19 @@ class PyTreeLoader(BaseItemLoader):
 
 
 class TokensLoader(BaseItemLoader):
-    def __init__(self, block_size: int | None = None):
+    def __init__(self, block_size: int | None = None, *, stride: int | None = None):
         """The Tokens Loader is an optimizer item loader for NLP.
 
         Args:
             block_size: The context length to use during training.
+            stride: Distance in tokens between window starts within a chunk. Defaults to the block size.
 
         """
         super().__init__()
+        if stride is not None and (not isinstance(stride, int) or isinstance(stride, bool) or stride < 1):
+            raise ValueError("stride must be a positive integer")
         self._block_size = block_size
+        self._stride = block_size if stride is None else stride
         self._mmaps: dict[int, np.memmap] = {}
         self._buffers: dict[int, bytes] = {}
         # keeps track of number of readers for each chunk (can be more than 1 if multiple workers are reading)
@@ -3116,9 +3120,15 @@ class TokensLoader(BaseItemLoader):
 
     def state_dict(self) -> dict:
         assert self._block_size
-        return {
-            "block_size": self._block_size,
-        }
+        state = {"block_size": self._block_size}
+        if self._stride != self._block_size:
+            state["stride"] = self._stride
+        return state
+
+    def _num_blocks(self, num_tokens: int) -> int:
+        assert self._block_size
+        assert self._stride
+        return max(0, 1 + (num_tokens - self._block_size) // self._stride)
 
     def setup(
         self,
@@ -3148,11 +3158,13 @@ class TokensLoader(BaseItemLoader):
 
     def generate_intervals(self) -> list[Interval]:
         assert self._block_size
+        assert self._stride
         dims_fn = getattr(self._chunks, "dims_array", None)
         if callable(dims_fn):
             dims_arr = dims_fn()
             if dims_arr is not None and not np.any(dims_arr < 0):
-                blocks = (dims_arr // self._block_size).astype(np.int64, copy=False)
+                dims_arr = dims_arr.astype(np.int64, copy=False)
+                blocks = np.maximum(0, 1 + (dims_arr - self._block_size) // self._stride)
                 prefix_arr = np.empty(len(blocks) + 1, dtype=np.int64)
                 prefix_arr[0] = 0
                 np.cumsum(blocks, out=prefix_arr[1:])
@@ -3169,7 +3181,7 @@ class TokensLoader(BaseItemLoader):
         end = 0
         for idx, chunk in enumerate(self._chunks):
             dim = chunk["dim"]  # number of tokens in the chunk
-            num_blocks = dim // self._block_size
+            num_blocks = self._num_blocks(dim)
             end += num_blocks
             start_idx, end_idx = begin, end
             if self.region_of_interest is not None:
@@ -3278,14 +3290,9 @@ class TokensLoader(BaseItemLoader):
 
         assert self._dtype
 
-        # offset: how many bytes to skip to get to the item we want to load
-        #       -> if chunk begins at 5, and we want to load the item at index 7,
-        #       -> we need to skip 2 items, and each item has `self._block_size` tokens
-        #       -> and each token takes `self._dtype.itemsize` bytes
-        #
-        # Note: We have already accounted for offsets corresponding to starting bytes in `_load_chunk` function
-        # while creating the memory map.
-        offset = self._dtype.itemsize * (index - begin) * self._block_size
+        # The window index is relative to the start of this chunk.
+        assert self._stride
+        offset = self._dtype.itemsize * (index - begin) * self._stride
 
         # Copy out of the memmap. ``close()`` unmaps the previous chunk on the next sample, and
         # DataLoader may still be pickling the last items — a view into a closed mmap is SIGSEGV.
@@ -3334,6 +3341,9 @@ class TokensLoader(BaseItemLoader):
         """Copy one token block directly from the chunk memmap into preallocated ``dst``."""
         assert self._block_size
         assert self._dtype is not None
+        # The contiguous-block fast path cannot represent non-default strides.
+        if self._stride != self._block_size:
+            return False
         if (
             not isinstance(dst, torch.Tensor)
             or dst.device.type != "cpu"
@@ -3377,6 +3387,9 @@ class TokensLoader(BaseItemLoader):
         """Copy multiple token blocks from one chunk directly into ``dst_slot[start_row:]`` in C/Rust."""
         assert self._block_size
         assert self._dtype is not None
+        # The contiguous-block fast path cannot represent non-default strides.
+        if self._stride != self._block_size:
+            return False
         if (
             not isinstance(dst_slot, torch.Tensor)
             or dst_slot.device.type != "cpu"
@@ -3425,6 +3438,8 @@ class TokensLoader(BaseItemLoader):
         filesize_bytes: int,
     ) -> list[Any] | None:
         """GIL-free Rust batch read for TokensLoader (used when ``pinned_ring_size=0``)."""
+        if self._stride != self._block_size:
+            return None
         rs = get_rust_module()
         if rs is None or not indices or self._block_size is None or self._dtype is None:
             return None
