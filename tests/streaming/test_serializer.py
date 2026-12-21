@@ -20,7 +20,6 @@ from unittest import mock
 
 import numpy as np
 import pytest
-import tifffile
 import torch
 from lightning_utilities.core.imports import RequirementCache
 
@@ -286,7 +285,12 @@ def test_numpy_serializer():
             np.testing.assert_equal(tensor, deserialized_tensor)
 
 
-def test_numpy_serializer_zero_dim_array():
+def test_numpy_serializer_zero_dim_array(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from litdata.streaming import item_loader as il_mod
+    from litdata.streaming.item_loader import _LEAF_UNFLATTEN, PyTreeLoader
+
     serializer = NumpySerializer()
     array = np.array(2.5, dtype=np.float32)
     assert serializer.can_serialize(array)
@@ -297,11 +301,41 @@ def test_numpy_serializer_zero_dim_array():
     assert isinstance(restored, np.ndarray)
     assert restored.shape == ()
     assert restored.dtype == np.float32
+    assert restored.flags.writeable
     assert restored == array
 
     assert not serializer.can_serialize(np.array("abc"))
     assert not serializer.can_serialize(np.array(None, dtype=object))
     assert not serializer.can_serialize(np.array(1, dtype=">i4"))
+
+    # Rust uniform_numpy batch materialization must keep 0-D arrays as 0-D ndarrays (not scalars).
+    f16_idx = next(idx for idx, dt in _NUMPY_DTYPES_MAPPING.items() if dt == np.dtype(np.float16))
+    raw_ba = bytearray(np.array([1.0, 2.5], dtype=np.float16).tobytes())
+    fake_rs = MagicMock()
+    fake_rs.read_pytree_items.return_value = [("uniform_numpy", f16_idx, (), raw_ba)]
+    monkeypatch.setattr(il_mod, "get_rust_module", lambda: fake_rs)
+
+    loader = PyTreeLoader()
+    loader._config = {}
+    loader._chunks = [{"chunk_size": 2}]
+    loader._data_format = ["numpy"]
+    loader._is_encrypted = False
+    loader._is_mds = False
+    loader._sample_compression = False
+    loader._compression_level = None
+    loader._mmap_allowed_chunks = {0}
+    loader._unflatten = _LEAF_UNFLATTEN
+    loader._serializers_list = [serializer]
+    loader._ensure_rust_chunk_ready = lambda *_args: None
+    batch = loader.load_batch([0, 1], 0, "fake.bin", 0, 16)
+    assert batch is not None
+    assert len(batch) == 2
+    for item, expected in zip(batch, (1.0, 2.5)):
+        assert isinstance(item, np.ndarray)
+        assert item.shape == ()
+        assert item.dtype == np.float16
+        assert item.flags.writeable
+        assert item == np.float16(expected)
 
 
 def test_numpy_scalar_serializer():
@@ -326,6 +360,42 @@ def test_numpy_scalar_serializer():
     assert not serializer.can_serialize(np.array(1))
     assert not serializer.can_serialize(1)
     assert not serializer.can_serialize(np.datetime64("2024-01-01"))
+
+    with pytest.raises(ValueError, match="Truncated numpy_scalar payload"):
+        serializer.deserialize(b"\x00\x01")
+    with pytest.raises(ValueError, match="Unsupported numpy_scalar dtype index"):
+        serializer.deserialize(np.uint32(999).tobytes() + b"\x00" * 4)
+    object_idx = next(idx for idx, dt in _NUMPY_DTYPES_MAPPING.items() if dt.kind == "O")
+    with pytest.raises(ValueError, match="Unsupported numpy_scalar dtype index"):
+        serializer.deserialize(np.uint32(object_idx).tobytes() + b"\x00" * 8)
+    int32_idx = next(idx for idx, dt in _NUMPY_DTYPES_MAPPING.items() if dt == np.dtype(np.int32))
+    with pytest.raises(ValueError, match="payload size mismatch"):
+        serializer.deserialize(np.uint32(int32_idx).tobytes() + b"\x00\x01")
+
+
+@pytest.mark.parametrize(
+    "array",
+    [
+        np.array(["a", "bc"], dtype=object),
+        np.array([["a", "b"], ["c", "d"]], dtype=object),
+        np.array(["ab", "c"]),
+        np.array([[b"ab", b"c"]]),
+        np.zeros(2, dtype="V4"),
+    ],
+    ids=["object-1d", "object-2d", "str", "bytes", "void"],
+)
+def test_numpy_serializers_skip_arrays_without_raw_layout(array):
+    assert not NumpySerializer().can_serialize(array)
+    assert not NoHeaderNumpySerializer().can_serialize(array)
+
+
+def test_numpy_serializers_accept_raw_dtypes():
+    for dtype in _NUMPY_DTYPES_MAPPING.values():
+        if dtype.kind not in "biufc":
+            continue
+        assert NumpySerializer().can_serialize(np.ones((), dtype=dtype))
+        assert NoHeaderNumpySerializer().can_serialize(np.ones((3,), dtype=dtype))
+        assert NumpySerializer().can_serialize(np.ones((3, 2), dtype=dtype))
 
 
 def test_assert_bfloat16_tensor_serializer():
@@ -586,9 +656,12 @@ def test_image_array_quality():
     jpeg, _ = JPEGSerializer().serialize(Jpeg(array=array, quality=80))
     assert jpeg[:2] == b"\xff\xd8"
 
-    tiff, name = TIFFSerializer().serialize(Tiff(array=np.zeros((4, 4), dtype=np.uint8)))
-    assert name == "tiff"
-    assert tifffile.imread(io.BytesIO(tiff)).shape == (4, 4)
+    if _TIFFFILE_AVAILABLE:
+        import tifffile
+
+        tiff, name = TIFFSerializer().serialize(Tiff(array=np.zeros((4, 4), dtype=np.uint8)))
+        assert name == "tiff"
+        assert tifffile.imread(io.BytesIO(tiff)).shape == (4, 4)
 
 
 def test_jpeg_tiff_file_types(tmpdir):
@@ -712,6 +785,8 @@ def test_can_serialize_tensor():
 
 @pytest.mark.skipif(not _TIFFFILE_AVAILABLE, reason="Requires: ['tifffile']")
 def test_tiff_serializer():
+    import tifffile
+
     serializer = TIFFSerializer()
 
     # Create a synthetic multispectral image
@@ -740,6 +815,15 @@ def test_tiff_serializer():
 
     # Clean up
     os.remove(file_path)
+
+
+def test_tiff_serializer_missing_dep_error():
+    serializer = TIFFSerializer()
+    with mock.patch.dict(sys.modules, {"tifffile": None}):
+        with pytest.raises(ImportError, match=r"litdata\[vision\]"):
+            serializer.deserialize(b"II*\x00")
+        with pytest.raises(ImportError, match=r"litdata\[vision\]"):
+            serializer.serialize(Tiff(array=np.zeros((2, 2), dtype=np.uint8)))
 
 
 def test_boolean_serializer():

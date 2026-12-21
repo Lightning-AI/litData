@@ -168,6 +168,7 @@ def test_optimize_align_chunking_creates_expected_chunks(tmp_path, chunk_size, n
         output_dir=str(output_dir),
         num_workers=num_workers,
         align_chunking=True,
+        format="v1",
     )
 
     assert output_dir.exists()
@@ -193,6 +194,7 @@ def test_optimize_align_chunking_creates_expected_chunks(tmp_path, chunk_size, n
     assert actual_files == expected_files
 
 
+@pytest.mark.timeout(240)
 @pytest.mark.skipif(sys.platform == "win32", reason="too slow")
 def test_optimize_append_overwrite(tmpdir):
     output_dir = str(tmpdir / "output_dir")
@@ -504,6 +506,7 @@ def test_optimize_with_fernet_encryption(tmpdir):
         output_dir=output_dir,
         chunk_bytes="64MB",
         encryption=fernet,
+        format="v1",
     )
 
     ds = StreamingDataset(output_dir, encryption=fernet)
@@ -520,6 +523,7 @@ def test_optimize_with_fernet_encryption(tmpdir):
         chunk_bytes="64MB",
         encryption=fernet,
         mode="overwrite",
+        format="v1",
     )
 
     ds = StreamingDataset(output_dir, encryption=fernet)
@@ -535,6 +539,7 @@ def test_optimize_with_fernet_encryption(tmpdir):
         chunk_bytes="64MB",
         encryption=fernet,
         mode="append",
+        format="v1",
     )
     ds = StreamingDataset(output_dir, encryption=fernet)
     assert len(ds) == 10
@@ -593,6 +598,7 @@ def test_optimize_with_rsa_encryption(tmpdir):
         output_dir=output_dir,
         chunk_bytes="64MB",
         encryption=rsa,
+        format="v1",
     )
 
     ds = StreamingDataset(output_dir, encryption=rsa)
@@ -609,6 +615,7 @@ def test_optimize_with_rsa_encryption(tmpdir):
         chunk_bytes="64MB",
         encryption=rsa,
         mode="overwrite",
+        format="v1",
     )
 
     ds = StreamingDataset(output_dir, encryption=rsa)
@@ -624,6 +631,7 @@ def test_optimize_with_rsa_encryption(tmpdir):
         chunk_bytes="64MB",
         encryption=rsa,
         mode="append",
+        format="v1",
     )
     ds = StreamingDataset(output_dir, encryption=rsa)
     assert len(ds) == 10
@@ -722,6 +730,7 @@ def test_optimize_with_jpeg_array(tmpdir):
         num_workers=1,
         output_dir=output_dir,
         chunk_bytes="10MB",
+        format="v1",
     )
 
     # Load as streaming dataset

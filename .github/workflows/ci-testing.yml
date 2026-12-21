@@ -85,16 +85,25 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/litdata-rs -> target"
+
       - name: Install package & dependencies
         env:
           # the supported PyTorch this job tests, from .github/torch-support.json
           TORCH_SPEC: ${{ matrix.torch-spec || needs.torch-support.outputs.latest_spec }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           test -n "${TORCH_SPEC}" || { echo "::error::TORCH_SPEC is empty, the torch-support job exported no spec"; exit 1; }
-          uv pip install -U lightning-sdk
-          uv pip install -e ".[extras]" -r requirements/test.txt "torch==${TORCH_SPEC}" -U -q
+          uv pip install -r requirements.txt -r requirements/extras.txt -r requirements/test.txt "torch==${TORCH_SPEC}" "maturin>=1.7,<2.0" -U -q
+          maturin develop --release
           uv pip list
-          python -c "import torch; print('torch', torch.__version__)"
+          python -c "import torch, litdata, litdata._litdata_rs as rs; assert litdata.__version__ == rs.version(); print('torch', torch.__version__, 'litdata', litdata.__version__, 'rust', rs.__file__)"
 
       # torchcodec has no build for the oldest supported torch (it starts at 2.5), and uv installs a
       # newer one that only fails on import; dropping it lets the video tests skip themselves instead
@@ -104,8 +113,12 @@ jobs:
 
       - name: Run tests in parallel
         run: |
+          PYTEST_WORKERS=4
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            PYTEST_WORKERS=2
+          fi
           pytest tests \
-              -n 4 --cov=litdata --durations=0 --timeout=120 --capture=no --verbose
+              -n "${PYTEST_WORKERS}" --cov=litdata --durations=25 --timeout=120 --timeout-method=thread --capture=no --verbose
 
       - name: Statistics
         continue-on-error: true
