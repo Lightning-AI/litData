@@ -297,7 +297,10 @@ def _obstore_credential_provider(s3_client: S3Client) -> Any:
 
     def _provider() -> dict[str, Any]:
         boto_client = s3_client.client
-        frozen = boto_client._get_credentials().get_frozen_credentials()
+        creds = boto_client._get_credentials()
+        if creds is None:
+            raise ValueError("boto3 client returned no credentials")
+        frozen = creds.get_frozen_credentials()
         if frozen.access_key is None or frozen.secret_key is None:
             raise ValueError("boto3 client returned incomplete credentials")
         return {
@@ -311,6 +314,17 @@ def _obstore_credential_provider(s3_client: S3Client) -> Any:
         }
 
     return _provider
+
+
+def _is_unsigned_s3_client(boto_client: Any) -> bool:
+    """Return True when the botocore client is configured for anonymous/unsigned S3 access."""
+    import botocore
+
+    sig = getattr(getattr(getattr(boto_client, "meta", None), "config", None), "signature_version", None)
+    if sig == botocore.UNSIGNED:
+        return True
+    get_creds = getattr(boto_client, "_get_credentials", None)
+    return callable(get_creds) and get_creds() is None
 
 
 def _build_obstore_s3_store(bucket: str, s3_client: S3Client) -> Any:
@@ -343,6 +357,14 @@ def _build_obstore_s3_store(bucket: str, s3_client: S3Client) -> Any:
     client_options = dict(_OBSTORE_CLIENT_OPTIONS)
     if endpoint_url and endpoint_url.startswith("http://"):
         client_options["allow_http"] = True
+
+    if _is_unsigned_s3_client(boto_client):
+        config["skip_signature"] = True
+        return S3Store(
+            bucket,
+            config=cast("S3Config", config) if config else None,
+            client_options=cast("ClientConfig", client_options),
+        )
 
     return S3Store(
         bucket,

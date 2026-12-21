@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections import Counter
 
@@ -184,6 +185,40 @@ def test_loss_adaptive_weight_scheduler_checkpoint_and_merge(tmp_path):
     merged = merge_weight_scheduler_states([sd, sched2.state_dict()])
     assert merged is not None
     assert merged["last_step"] == 3
+
+
+def test_loss_adaptive_weight_scheduler_partial_losses(tmp_path):
+    p_a = _make_dataset(str(tmp_path), "a", 16)
+    p_b = _make_dataset(str(tmp_path), "b", 16, offset=100)
+    p_c = _make_dataset(str(tmp_path), "c", 16, offset=200)
+
+    # Single-source partial loss update must up-weight the observed source with positive excess loss
+    ds1 = CombinedStreamingDataset(
+        {"a": StreamingDataset(p_a), "b": StreamingDataset(p_b), "c": StreamingDataset(p_c)},
+        weights={"a": 0.5, "b": 0.3, "c": 0.2},
+        num_lanes=4,
+    )
+    sched1 = LossAdaptiveWeightScheduler(ds1, eta=1.0, ema_decay=0.0, min_weight=0.0)
+    w1 = sched1.step(losses={"a": 2.0})
+    assert isinstance(w1, dict)
+    raw1 = [0.5 * math.exp(2.0), 0.3, 0.2]
+    total1 = sum(raw1)
+    assert w1 == pytest.approx({"a": raw1[0] / total1, "b": raw1[1] / total1, "c": raw1[2] / total1}, abs=1e-12)
+    assert w1["a"] > 0.5
+
+    # Two-source partial loss update must not treat the unobserved source as having max excess loss
+    ds2 = CombinedStreamingDataset(
+        {"a": StreamingDataset(p_a), "b": StreamingDataset(p_b), "c": StreamingDataset(p_c)},
+        weights={"a": 0.5, "b": 0.3, "c": 0.2},
+        num_lanes=4,
+    )
+    sched2 = LossAdaptiveWeightScheduler(ds2, eta=1.0, ema_decay=0.0, min_weight=0.0)
+    w2 = sched2.step(losses={"a": 2.0, "b": 1.0})
+    assert isinstance(w2, dict)
+    raw2 = [0.5 * math.exp(2.0), 0.3 * math.exp(1.0), 0.2]
+    total2 = sum(raw2)
+    assert w2 == pytest.approx({"a": raw2[0] / total2, "b": raw2[1] / total2, "c": raw2[2] / total2}, abs=1e-12)
+    assert w2["b"] / w2["c"] > 0.3 / 0.2
 
 
 # ---------------------------------------------------------------------------

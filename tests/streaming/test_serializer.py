@@ -20,7 +20,6 @@ from unittest import mock
 
 import numpy as np
 import pytest
-import tifffile
 import torch
 from lightning_utilities.core.imports import RequirementCache
 
@@ -284,6 +283,30 @@ def test_numpy_serializer():
             np.testing.assert_equal(tensor, deserialized_tensor)
 
 
+@pytest.mark.parametrize(
+    "array",
+    [
+        np.array(["a", "bc"], dtype=object),
+        np.array([["a", "b"], ["c", "d"]], dtype=object),
+        np.array(["ab", "c"]),
+        np.array([[b"ab", b"c"]]),
+        np.zeros(2, dtype="V4"),
+    ],
+    ids=["object-1d", "object-2d", "str", "bytes", "void"],
+)
+def test_numpy_serializers_skip_arrays_without_raw_layout(array):
+    assert not NumpySerializer().can_serialize(array)
+    assert not NoHeaderNumpySerializer().can_serialize(array)
+
+
+def test_numpy_serializers_accept_raw_dtypes():
+    for dtype in _NUMPY_DTYPES_MAPPING.values():
+        if dtype.kind not in "biufc":
+            continue
+        assert NoHeaderNumpySerializer().can_serialize(np.ones((3,), dtype=dtype))
+        assert NumpySerializer().can_serialize(np.ones((3, 2), dtype=dtype))
+
+
 def test_assert_bfloat16_tensor_serializer():
     serializer = TensorSerializer()
     tensor = torch.ones((10,), dtype=torch.bfloat16)
@@ -542,9 +565,12 @@ def test_image_array_quality():
     jpeg, _ = JPEGSerializer().serialize(Jpeg(array=array, quality=80))
     assert jpeg[:2] == b"\xff\xd8"
 
-    tiff, name = TIFFSerializer().serialize(Tiff(array=np.zeros((4, 4), dtype=np.uint8)))
-    assert name == "tiff"
-    assert tifffile.imread(io.BytesIO(tiff)).shape == (4, 4)
+    if _TIFFFILE_AVAILABLE:
+        import tifffile
+
+        tiff, name = TIFFSerializer().serialize(Tiff(array=np.zeros((4, 4), dtype=np.uint8)))
+        assert name == "tiff"
+        assert tifffile.imread(io.BytesIO(tiff)).shape == (4, 4)
 
 
 def test_jpeg_tiff_file_types(tmpdir):
@@ -668,6 +694,8 @@ def test_can_serialize_tensor():
 
 @pytest.mark.skipif(not _TIFFFILE_AVAILABLE, reason="Requires: ['tifffile']")
 def test_tiff_serializer():
+    import tifffile
+
     serializer = TIFFSerializer()
 
     # Create a synthetic multispectral image
@@ -696,6 +724,15 @@ def test_tiff_serializer():
 
     # Clean up
     os.remove(file_path)
+
+
+def test_tiff_serializer_missing_dep_error():
+    serializer = TIFFSerializer()
+    with mock.patch.dict(sys.modules, {"tifffile": None}):
+        with pytest.raises(ImportError, match=r"litdata\[vision\]"):
+            serializer.deserialize(b"II*\x00")
+        with pytest.raises(ImportError, match=r"litdata\[vision\]"):
+            serializer.serialize(Tiff(array=np.zeros((2, 2), dtype=np.uint8)))
 
 
 def test_boolean_serializer():

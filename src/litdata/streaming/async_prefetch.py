@@ -139,7 +139,9 @@ def adaptive_pre_download(
     mean_b = total / n if n else 0
     if mean_b <= 0:
         return min(n, max(base, 8))
-    by_ram = max(1, int(_PREFETCH_RAM_BUDGET // mean_b))
+    from litdata.utilities.resources import default_async_prefetch_ram_budget
+
+    by_ram = max(1, int(default_async_prefetch_ram_budget() // mean_b))
     return min(n, _MAX_ADAPTIVE_PRE_DOWNLOAD, max(base, by_ram))
 
 
@@ -340,8 +342,6 @@ def close_thread_event_loop() -> None:
             if executor is not None:
                 with contextlib.suppress(Exception):
                     loop._default_executor = None
-                    for thread in getattr(executor, "_threads", set()):
-                        thread.daemon = True
                     # cancel_futures is 3.9+; litdata already requires newer Python.
                     executor.shutdown(wait=False, cancel_futures=True)
     finally:

@@ -363,6 +363,124 @@ class DynamicMixtureController:
             self._version += 1
             return list(self._weights)
 
+    def sync_distributed(
+        self,
+        source_rewards: Mapping[str | int, float | tuple[float, int | float]] | None = None,
+        *,
+        source_counts: Mapping[str | int, int | float] | None = None,
+        group: Any = None,
+        temperature: float = 1.0,
+        min_weight: float = 0.05,
+        mode: Literal["inverse_reward", "boltzmann", "learning_progress"] = "inverse_reward",
+        ema_alpha: float = 0.3,
+    ) -> list[float]:
+        """Synchronize curriculum weights across ``torch.distributed`` ranks.
+
+        - When ``source_rewards`` is provided, each entry may be either a scalar mean reward
+          (weighted by ``source_counts[key]`` if supplied, else ``1.0``) or a ``(mean, count)``
+          pair. Per-rank ``(mean, count)`` pairs are all-gathered across ``group`` to compute
+          the exact sample-weighted global mean ``sum(mean * count) / sum(count)`` in
+          deterministic source order before calling :meth:`update_from_rewards` identically on
+          every rank.
+        - When ``source_rewards`` is ``None``, broadcasts rank 0's controller state to all ranks.
+        - Acts as a local update (or no-op) when ``torch.distributed`` is unavailable,
+          uninitialized, or single-rank.
+        """
+        try:
+            import torch.distributed as dist
+
+            dist_ready = dist.is_available() and dist.is_initialized()
+        except Exception:
+            dist = None  # type: ignore[assignment]
+            dist_ready = False
+
+        if source_rewards is None:
+            if not dist_ready or dist is None or int(dist.get_world_size(group=group)) <= 1:
+                return self.get_weights()
+            rank = int(dist.get_rank(group=group))
+            src_global = (
+                int(dist.get_global_rank(group, 0)) if group is not None and hasattr(dist, "get_global_rank") else 0
+            )
+            payload: list[dict[str, Any] | None] = [self.state_dict() if rank == 0 else None]
+            dist.broadcast_object_list(payload, src=src_global, group=group)
+            if payload[0] is not None:
+                self.load_state_dict(payload[0])
+            return self.get_weights()
+
+        with self._lock:
+            name_to_idx = {name: i for i, name in enumerate(self._names)}
+            resolved_counts: dict[int, float] = {}
+            if source_counts is not None:
+                for ckey, raw_c in source_counts.items():
+                    c_idx = self._resolve_source_key(ckey, name_to_idx)
+                    c_val = float(raw_c)
+                    if not math.isfinite(c_val) or c_val < 0.0:
+                        raise ValueError(f"Sample count for source {ckey!r} must be finite and >= 0, got {raw_c!r}")
+                    resolved_counts[c_idx] = c_val
+
+            local_stats: dict[int, tuple[float, float]] = {}
+            for key, raw_r in source_rewards.items():
+                idx = self._resolve_source_key(key, name_to_idx)
+                if isinstance(raw_r, (tuple, list)):
+                    if len(raw_r) != 2:
+                        raise ValueError(
+                            f"Tuple reward for source {key!r} must be (mean, count), got length {len(raw_r)}"
+                        )
+                    if idx in resolved_counts:
+                        raise ValueError(
+                            f"Count for source {key!r} passed both in (mean, count) tuple and in source_counts"
+                        )
+                    r = float(raw_r[0])
+                    c = float(raw_r[1])
+                else:
+                    r = float(raw_r)
+                    c = resolved_counts.get(idx, 1.0)
+                if not math.isfinite(r):
+                    raise ValueError(f"Reward for source {key!r} must be finite, got {raw_r!r}")
+                if not math.isfinite(c) or c < 0.0:
+                    raise ValueError(f"Sample count for source {key!r} must be finite and >= 0, got {c!r}")
+                if c > 0.0:
+                    local_stats[idx] = (r, c)
+
+        if not dist_ready or dist is None or int(dist.get_world_size(group=group)) <= 1:
+            if not local_stats:
+                return self.get_weights()
+            local_means: dict[str | int, float] = {idx: m for idx, (m, _) in local_stats.items()}
+            return self.update_from_rewards(
+                local_means,
+                temperature=temperature,
+                min_weight=min_weight,
+                mode=mode,
+                ema_alpha=ema_alpha,
+            )
+
+        world_size = int(dist.get_world_size(group=group))
+        gathered: list[dict[int, tuple[float, float]]] = [{} for _ in range(world_size)]
+        dist.all_gather_object(gathered, local_stats, group=group)
+
+        weighted_sums: dict[int, float] = {}
+        total_counts: dict[int, float] = {}
+        for rank_stats in gathered:
+            for idx_k, (r_mean, r_count) in rank_stats.items():
+                if r_count <= 0.0:
+                    continue
+                idx = int(idx_k)
+                weighted_sums[idx] = weighted_sums.get(idx, 0.0) + float(r_mean) * float(r_count)
+                total_counts[idx] = total_counts.get(idx, 0.0) + float(r_count)
+
+        averaged: dict[str | int, float] = {
+            idx: weighted_sums[idx] / total_counts[idx] for idx in sorted(total_counts) if total_counts[idx] > 0.0
+        }
+        if not averaged:
+            return self.get_weights()
+        return self.update_from_rewards(
+            averaged,
+            temperature=temperature,
+            min_weight=min_weight,
+            mode=mode,
+            ema_alpha=ema_alpha,
+        )
+
     def state_dict(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -419,6 +537,8 @@ class MixtureLaneSource:
         shuffle: bool = True,
         chunk_assignment: ChunkAssignmentPolicy = "interleaved",
         flush_every_k_chunks: int = 8,
+        item_loader: Any | None = None,
+        dataset_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         if isinstance(sources, Mapping):
             names = [str(k) for k in sources]
@@ -471,6 +591,8 @@ class MixtureLaneSource:
         self._name_to_id: dict[str, int] = {n: i for i, n in enumerate(names)}
 
         # Build child lane sources in parallel for large (e.g. 50+) mixtures
+        child_dataset_kwargs = dict(dataset_kwargs or {})
+
         def _make_child(item: tuple[int, str, Any]) -> DatasetLaneSource:
             idx, name, src = item
             return DatasetLaneSource(
@@ -483,6 +605,8 @@ class MixtureLaneSource:
                 shuffle=self.shuffle,
                 chunk_assignment=chunk_assignment,
                 flush_every_k_chunks=0,
+                item_loader=item_loader,
+                dataset_kwargs=child_dataset_kwargs or None,
             )
 
         child_args = [(idx, name, src) for idx, (name, src) in enumerate(zip(names, raw_sources))]
@@ -499,6 +623,7 @@ class MixtureLaneSource:
         self._max_repeats = self._parse_per_source_repeats(max_repeats, names)
 
         # Resolve weights / controller
+        self._explicit_controller: bool = resolved_controller is not None
         if resolved_controller is not None:
             resolved_controller.bind_source_names(names)
             resolved_controller.mark_live_override(True)
@@ -683,9 +808,14 @@ class MixtureLaneSource:
     def token_calibrations(self) -> list[TokenCalibration] | None:
         return self._token_calibrations
 
+    @property
+    def has_explicit_controller(self) -> bool:
+        return self._explicit_controller
+
     def set_controller(self, controller: DynamicMixtureController) -> None:
         controller.bind_source_names(self._source_names)
         self._controller = controller
+        self._explicit_controller = True
         controller.mark_live_override(True)
 
     def set_weights(self, new_weights: Sequence[float] | Mapping[str | int, float]) -> list[float]:
@@ -725,6 +855,7 @@ class MixtureLaneSource:
         clone._exhaustion_policies = list(self._exhaustion_policies)
         clone._max_repeats = list(self._max_repeats)
         clone._controller = self._controller  # Share live controller intentionally!
+        clone._explicit_controller = self._explicit_controller
         clone._tokens_per_sample = list(self._tokens_per_sample)
         clone._token_calibrations = self._token_calibrations
         clone._lane_state_map = {}
