@@ -908,6 +908,23 @@ def test_flat_chunk_uses_arrow_footer(tmp_path):
 
 
 @pytest.mark.skipif(not _PYARROW_AVAILABLE, reason="Requires pyarrow")
+def test_flat_chunk_reads_without_mmap_or_batch_decode(tmp_path, monkeypatch):
+    """Random access to an Arrow-footer chunk with POSIX-fast and batched decoding off."""
+    from litdata import optimize
+
+    monkeypatch.setenv("LITDATA_POSIX_FAST", "0")
+    out = tmp_path / "flat"
+    optimize(
+        fn=_flat_arrow_sample, inputs=list(range(16)), output_dir=str(out), chunk_size=16, num_workers=1, format="v1"
+    )
+    ds = StreamingDataset(str(out), batch_decode=0)
+    assert ds.posix_fast is None
+    assert ds[3] == {"text": "row 3", "label": 1}
+    assert ds[15] == {"text": "row 15", "label": 1}
+    assert ds[0] == {"text": "row 0", "label": 0}
+
+
+@pytest.mark.skipif(not _PYARROW_AVAILABLE, reason="Requires pyarrow")
 def test_flat_chunk_skips_file_zstd(tmp_path):
     """Flat str dicts use Arrow IPC zstd, not LitData whole-file Python inflate."""
     from litdata import optimize
@@ -1245,3 +1262,115 @@ def test_pytree_loader_reuses_arrow_zstd_codec(tmp_path):
     _ = ds[0]
     assert loader._framed_decompressor is first
     assert loader._framed_inflate_buf is not None
+
+
+@pytest.mark.parametrize("stride", [0, -1, True, 1.5])
+def test_tokens_loader_rejects_invalid_stride(stride):
+    with pytest.raises(ValueError, match="stride must be a positive integer"):
+        TokensLoader(4, stride=stride)
+
+
+@pytest.mark.parametrize(("stride", "starts"), [(2, [0, 2, 4, 6]), (4, [0, 4]), (6, [0, 6])])
+def test_tokens_loader_stride(tmp_path, stride, starts):
+    cache = Cache(str(tmp_path), chunk_size=10, item_loader=TokensLoader(4))
+    for i in range(3):
+        cache[i] = torch.arange(i * 10, (i + 1) * 10, dtype=torch.int32)
+    cache.done()
+    cache.merge()
+
+    loader = TokensLoader(4, stride=stride)
+    dataset = StreamingDataset(str(tmp_path), item_loader=loader, shuffle=False)
+    expected = [list(range(offset + start, offset + start + 4)) for offset in (0, 10, 20) for start in starts]
+    assert len(dataset) == len(expected)
+    assert [dataset[i].tolist() for i in range(len(dataset))] == expected
+    assert [window.tolist() for window in dataset] == expected
+    assert (loader.state_dict() == TokensLoader(4).state_dict()) == (stride == 4)
+
+
+def test_overlapping_token_windows_with_vectorized_chunk_lengths():
+    class IndexedChunks(list):
+        def dims_array(self):
+            return np.asarray([chunk["dim"] for chunk in self], dtype=np.int64)
+
+    loader = TokensLoader(4, stride=2)
+    loader.region_of_interest = None
+    loader._chunks = IndexedChunks([{"dim": 10}, {"dim": 3}, {"dim": 8}])
+    assert [interval.chunk_end for interval in loader.generate_intervals()] == [4, 4, 7]
+
+
+def test_overlapping_token_windows_bypass_contiguous_block_fast_paths():
+    loader = TokensLoader(4, stride=2)
+    loader._dtype = torch.int32
+    slot = torch.empty(2, 4, dtype=torch.int32)
+    assert loader.load_item_into(slot[0], 1, 0, "unused", 0, 0) is False
+    assert loader.load_batch_into(slot, 0, [0, 1], 0, "unused", 0, 0) is False
+    assert loader.load_batch([0, 1], 0, "unused", 0, 0) is None
+
+
+def test_tokens_loader_stride_checkpoint_resume_subsample_and_thread_backend(tmp_path):
+    from copy import deepcopy
+
+    from litdata.streaming import StreamingDataLoader
+
+    cache = Cache(str(tmp_path), chunk_size=10, item_loader=TokensLoader(4))
+    for i in range(3):
+        cache[i] = torch.arange(i * 10, (i + 1) * 10, dtype=torch.int32)
+    cache.done()
+    cache.merge()
+
+    # Subsample exercises generate_roi + region_of_interest with non-default stride.
+    full_ds = StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False)
+    sub_ds = StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False, subsample=0.5)
+    assert len(sub_ds) == len(full_ds) // 2
+    assert [w.tolist() for w in sub_ds] == [w.tolist() for w in full_ds][: len(sub_ds)]
+
+    # Threaded backend exercises shallow_clone_for_thread preserving _stride.
+    thread_loader = StreamingDataLoader(
+        StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False),
+        batch_size=2,
+        num_workers=2,
+        backend="thread",
+    )
+    thread_windows = sorted(row for batch in thread_loader for row in batch.tolist())
+    assert thread_windows == sorted(w.tolist() for w in full_ds)
+
+    # Checkpoint continuation matches uninterrupted run and rejects mismatched stride.
+    uninterrupted = [
+        batch.tolist()
+        for batch in StreamingDataLoader(
+            StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False),
+            batch_size=2,
+            num_workers=0,
+        )
+    ]
+    loader = StreamingDataLoader(
+        StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False),
+        batch_size=2,
+        num_workers=0,
+    )
+    prefix = []
+    state = None
+    for idx, batch in enumerate(loader):
+        prefix.append(batch.tolist())
+        if idx == 1:
+            state = loader.state_dict()
+            break
+    assert state is not None
+
+    resumed = StreamingDataLoader(
+        StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=2), shuffle=False),
+        batch_size=2,
+        num_workers=0,
+    )
+    resumed.load_state_dict(deepcopy(state))
+    assert prefix + [batch.tolist() for batch in resumed] == uninterrupted
+
+    for bad_stride in (None, 3):
+        mismatched = StreamingDataLoader(
+            StreamingDataset(str(tmp_path), item_loader=TokensLoader(4, stride=bad_stride), shuffle=False),
+            batch_size=2,
+            num_workers=0,
+        )
+        mismatched.load_state_dict(deepcopy(state))
+        with pytest.raises(ValueError, match="item_loader"):
+            next(iter(mismatched))
