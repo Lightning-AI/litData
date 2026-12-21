@@ -212,17 +212,6 @@ class ReplayBuffer:
         if has_key:
             self._fifo_keys.add(key)
 
-    def _ordered_prioritized_items_locked(self) -> list[tuple[Any, float]]:
-        if self._size == 0 or not self._tree:
-            return []
-        occupied = [
-            (self._seqs[s], self._slots[s], self._priorities[s])
-            for s in range(self._capacity)
-            if self._priorities[s] > 0.0
-        ]
-        occupied.sort(key=lambda t: t[0])
-        return [(it, float(p)) for _, it, p in occupied]
-
     def __getstate__(self) -> dict[str, Any]:
         # Serialize only occupied items (compact for process-worker spawn even at large capacity).
         with self._lock:
@@ -525,9 +514,21 @@ class ReplayBuffer:
     def state_dict(self) -> dict[str, Any]:
         """Return a JSON- and ``torch.load(..., weights_only=True)``-safe checkpoint dict."""
         with self._lock:
+            slot_order: list[int] = []
             if self._prioritized:
-                ordered = self._ordered_prioritized_items_locked()
-                items_out = [(encode_checkpoint_value(it), float(p)) for it, p in ordered]
+                # Keep items in eviction tie-break order, but remember which SumTree
+                # leaf each draw would hit, including after a consume and refill.
+                slot_order = [s for s, p in enumerate(self._priorities) if p > 0.0]
+                slot_order.sort(key=self._seqs.__getitem__)
+                items_out = [(encode_checkpoint_value(self._slots[s]), self._priorities[s]) for s in slot_order]
+                # Untouched free slots already follow the default allocation order.
+                # Only copy the part of the stack that has been rearranged.
+                for i, slot in enumerate(self._free_slots):
+                    if slot != self._capacity - 1 - i:
+                        slot_order.extend(reversed(self._free_slots[i:]))
+                        break
+                while slot_order and slot_order[-1] == len(slot_order) - 1:
+                    slot_order.pop()
             else:
                 items_out = [(encode_checkpoint_value(it), float(p)) for it, p in self._items]
             out: dict[str, Any] = {
@@ -536,6 +537,8 @@ class ReplayBuffer:
                 "total_pushed": self._total_pushed,
                 "items": items_out,
             }
+            if slot_order:
+                out["slot_order"] = slot_order
             if self._key_field is not None:
                 out["key_field"] = self._key_field
             return out
@@ -543,6 +546,17 @@ class ReplayBuffer:
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Restore buffer contents from a checkpoint dict produced by :meth:`state_dict`."""
         with self._lock:
+            slot_order = (
+                state.get("slot_order") if self._prioritized and state.get("capacity") == self._capacity else None
+            )
+            if slot_order:
+                n = len(slot_order)
+                if (
+                    n > self._capacity
+                    or any(type(s) is not int or not 0 <= s < n for s in slot_order)
+                    or len(set(slot_order)) != n
+                ):
+                    raise ValueError("Invalid replay buffer slot_order")
             raw_kf = state.get("key_field")
             if raw_kf is not None:
                 self._key_field = str(raw_kf)
@@ -558,6 +572,11 @@ class ReplayBuffer:
                 self._min_heap = []
                 self._size = 0
                 self._next_seq = 0
+                if slot_order:
+                    self._ensure_prioritized_storage()
+                    # Push pops from the end. Restore the allocation order before
+                    # rebuilding the tree, eviction heap and key index as usual.
+                    self._free_slots[-len(slot_order) :] = reversed(slot_order)
                 for it, pf in raw_items:
                     if not math.isfinite(pf) or pf <= 0.0:
                         pf = 1.0

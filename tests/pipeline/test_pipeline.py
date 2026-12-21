@@ -1496,6 +1496,72 @@ def test_prioritized_replay_buffer_sumtree_eviction_and_update_priorities():
     ]
 
 
+def test_prioritized_replay_pipeline_resume_after_eviction() -> None:
+    import json
+
+    records = [{"id": i} for i in range(100, 164)]
+
+    def make_pipeline(buffer: ReplayBuffer) -> Pipeline:
+        return Pipeline.from_dataset(records, num_lanes=1, shuffle=False).mix_replay(buffer, replay_ratio=0.5, seed=42)
+
+    buffer = ReplayBuffer(capacity=3, prioritized=True)
+    buffer.extend([{"id": i} for i in range(4)])  # The newest item now occupies the first leaf.
+    pipeline = make_pipeline(buffer)
+    it = iter(pipeline)
+    for _ in range(10):
+        next(it)
+    checkpoint = json.loads(json.dumps(pipeline.state_dict()))
+
+    resumed = make_pipeline(ReplayBuffer(capacity=3, prioritized=True))
+    resumed.load_state_dict(checkpoint)
+    assert list(resumed) == list(it)
+
+
+def test_prioritized_replay_resume_after_consume_and_refill() -> None:
+    import random
+
+    buffer = ReplayBuffer(capacity=8, prioritized=True)
+    buffer.extend(list(range(4)))
+    rng = random.Random(1)  # noqa: S311
+    assert buffer.sample(rng, consume=True) == (True, 0)
+    assert buffer.sample(rng, consume=True) == (True, 3)
+
+    restored = ReplayBuffer(capacity=8, prioritized=True)
+    restored.load_state_dict(buffer.state_dict())
+
+    def refill_and_draw(rb: ReplayBuffer) -> list:
+        rb.extend([4, 5], priorities=[2.0, 3.0])
+        draws = random.Random(42)  # noqa: S311
+        return [rb.sample(draws, consume=True) for _ in range(4)]
+
+    assert refill_and_draw(restored) == refill_and_draw(buffer)
+
+
+def test_prioritized_replay_slot_order_compatibility() -> None:
+    import random
+
+    rb = ReplayBuffer(capacity=16, prioritized=True, key_field="id")
+    rb.extend([{"id": 0}, {"id": 1}])
+    assert "slot_order" not in rb.state_dict()
+    rb.push({"id": 0}, priority=2.0)
+    state = rb.state_dict()
+    assert state["slot_order"] == [1, 0]
+    restored = ReplayBuffer(capacity=16, prioritized=True)
+    restored.load_state_dict(state)
+    assert restored.sample(random.Random(1)) == rb.sample(random.Random(1))  # noqa: S311
+
+    with pytest.raises(ValueError, match="slot_order"):
+        restored.load_state_dict({**state, "slot_order": [0, 0]})
+    assert restored.state_dict() == state
+
+    smaller = ReplayBuffer(capacity=1, prioritized=True)
+    smaller.load_state_dict(state)
+    assert smaller.state_dict()["items"] == [({"id": 0}, 2.0)]
+    del state["slot_order"]
+    restored.load_state_dict(state)
+    assert restored.state_dict() == state
+
+
 def test_replay_buffer_key_field_deduplication_and_merge() -> None:
     """Optional key_field updates duplicate keys in place across push, extend, sync, checkpoint, and merge."""
     import pickle
