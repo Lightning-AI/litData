@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ## [unreleased] - YYYY-MM-DD
 
+### Fixed
+
+- Fix `item_loader` to read row counts from the Arrow footer when POSIX-fast reads and `batch_decode` are disabled. ([#955](https://github.com/Lightning-AI/litData/pull/955))
+
 ## [0.2.79] - 2026-12-14
 
 ### Added
