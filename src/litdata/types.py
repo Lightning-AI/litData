@@ -641,11 +641,32 @@ def wrap_for_pytree(
     return _wrap_value(sample, schema, wrap_leaf)
 
 
+def _schema_is_json_serializable(schema: JsonType) -> bool:
+    if schema.kind in _MEDIA_KINDS.values() or schema.kind == "bytes":
+        return False
+    if schema.kind in {"list", "map"}:
+        return True if schema.value is None else _schema_is_json_serializable(schema.value)
+    if schema.kind == "struct" and schema.fields:
+        return all(_schema_is_json_serializable(f) for f in schema.fields.values())
+    return True
+
+
+def _is_json_serializable_leaf(value: Any) -> bool:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return True
+    if type(value).__name__ == "JsonLeaf" and hasattr(value, "value"):
+        return _is_json_serializable_leaf(value.value)
+    if isinstance(value, list):
+        return all(_is_json_serializable_leaf(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _is_json_serializable_leaf(v) for k, v in value.items())
+    return False
+
+
 def _wrap_value(value: Any, schema: JsonType, wrap_leaf: Any) -> Any:
     if schema.kind in {"list", "map", "json"}:
-        # Lists of PIL/tensors stay one pytree leaf (jpeg_array, …). Do not wrap
-        # them as JsonLeaf — orjson cannot dump JpegImageFile.
-        if not is_json_row(value):
+        # Lists of PIL/tensors/bytes stay unwrapped — JSON encoders cannot dump raw bytes or JpegImageFile.
+        if not _schema_is_json_serializable(schema) or not _is_json_serializable_leaf(value):
             return value
         return wrap_leaf(value)
     if schema.kind == "struct":

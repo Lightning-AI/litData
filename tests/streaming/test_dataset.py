@@ -28,7 +28,7 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from litdata import optimize, train_test_split
+from litdata import Graph, optimize, train_test_split
 from litdata.constants import _ZSTD_AVAILABLE
 from litdata.processing import functions
 from litdata.streaming import Cache
@@ -44,6 +44,7 @@ from litdata.streaming.dataset import (
 )
 from litdata.streaming.item_loader import TokensLoader
 from litdata.streaming.reader import BinaryReader
+from litdata.streaming.serializers import PickleSerializer
 from litdata.streaming.shuffle import FullShuffle, NoShuffle
 from litdata.utilities import dataset_utilities as dataset_utilities_module
 from litdata.utilities.dataset_utilities import load_index_file
@@ -56,6 +57,102 @@ def seed_everything(random_seed):
     random.seed(random_seed)
     np.random.seed(random_seed)
     torch.manual_seed(random_seed)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires symlink creation")
+def test_streaming_dataset_rejects_chunk_symlink_outside_dataset(tmp_path):
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    cache = Cache(str(dataset), chunk_size=1)
+    cache[0] = 7
+    cache.done()
+    cache.merge()
+
+    chunk = next(dataset.glob("*.bin"))
+    outside = tmp_path / "chunk.bin"
+    chunk.rename(outside)
+    chunk.symlink_to(outside)
+
+    with pytest.raises(ValueError, match="chunk filename"):
+        StreamingDataset(str(dataset))[0]
+    assert outside.is_file()
+
+
+@pytest.mark.parametrize("batch_decode", [0, "all"])
+@pytest.mark.parametrize(
+    ("data_format", "packed_graph"),
+    [
+        ("pickle", False),
+        ("alias:pickle", False),
+        ("pickle:alias", False),
+        ("graph:pickle", False),
+        ("graph", False),  # Legacy graph without a pack header.
+        ("graph", True),
+    ],
+)
+def test_streaming_dataset_requires_pickle_opt_in(tmp_path, batch_decode, data_format, packed_graph):
+    sample = Graph(x=torch.ones(2, 1)) if packed_graph else complex(1, 2)
+    cache = Cache(str(tmp_path), chunk_size=1)
+    cache[0] = sample
+    cache.done()
+    cache.merge()
+
+    index_path = tmp_path / _INDEX_FILENAME
+    index = json.loads(index_path.read_text())
+    index["config"]["data_format"] = [data_format]
+    index_path.write_text(json.dumps(index))
+
+    with patch("litdata.streaming.serializers.pickle") as pickle_module:
+        with pytest.raises(ValueError, match="allow_pickle=True"):
+            next(iter(StreamingDataset(str(tmp_path), batch_decode=batch_decode)))
+        pickle_module.loads.assert_not_called()
+
+    restored = StreamingDataset(str(tmp_path), batch_decode=batch_decode, allow_pickle=True)[0]
+    if packed_graph:
+        torch.testing.assert_close(restored.x, sample.x)
+    elif data_format == "graph":
+        assert restored.data == sample
+    else:
+        assert restored == sample
+
+
+def test_cache_pickle_opt_in_is_scoped_to_the_reader(tmp_path):
+    sample = complex(1, 2)
+    serializers = {"custom": PickleSerializer()}
+    trusted = Cache(str(tmp_path), chunk_size=1, serializers=serializers, allow_pickle=True)
+    trusted[0] = sample
+    trusted.done()
+    trusted.merge()
+
+    assert trusted[0] == sample
+    with pytest.raises(ValueError, match="allow_pickle=True"):
+        Cache(str(tmp_path), chunk_size=1, serializers=serializers)[0]
+    assert trusted[0] == sample
+
+
+def test_cache_round_trips_numpy_arrays_without_raw_layout(tmp_path):
+    # e.g. ``pd.Series(["a", "b"]).to_numpy()`` is an object array
+    sample = {
+        "words": np.array(["hello", "world"], dtype=object),
+        "grid": np.array([["a", "b"], ["c", "d"]], dtype=object),
+        "text": np.array(["ab", "c"]),
+        "ids": np.arange(3),
+    }
+    cache = Cache(str(tmp_path), chunk_size=1)
+    cache[0] = sample
+    cache.done()
+    cache.merge()
+
+    data_format = json.loads((tmp_path / _INDEX_FILENAME).read_text())["config"]["data_format"]
+    assert data_format == ["pickle", "pickle", "pickle", "no_header_numpy:3"]
+
+    with pytest.raises(ValueError, match="allow_pickle=True"):
+        StreamingDataset(str(tmp_path))[0]
+
+    restored = StreamingDataset(str(tmp_path), allow_pickle=True)[0]
+    for key, value in sample.items():
+        assert restored[key].dtype == value.dtype
+        np.testing.assert_array_equal(restored[key], value)
 
 
 def test_item_shuffle_window_on_dataset(tmpdir, monkeypatch):
@@ -893,6 +990,7 @@ def test_dataset_for_text_tokens_distributed_num_workers_end_to_end(tmpdir, monk
         num_downloaders=1,
         item_loader=TokensLoader(),
         keep_data_ordered=True,
+        format="v1",
     )
 
     assert len([f for f in os.listdir(output_dir) if f.endswith(".bin")]) == 10
@@ -1171,6 +1269,7 @@ def test_dataset_resume_on_future_chunks(shuffle, tmpdir, monkeypatch):
         num_uploaders=1,
         item_loader=TokensLoader(block_size=10),
         keep_data_ordered=True,
+        format="v1",
     )
     assert set(os.listdir(data_dir)) == {
         "chunk-0-0.bin",
@@ -1547,6 +1646,7 @@ def test_subsample_streaming_dataset_with_token_loader(tmpdir, monkeypatch):
         num_downloaders=1,
         item_loader=TokensLoader(),
         keep_data_ordered=True,
+        format="v1",
     )
 
     assert len([f for f in os.listdir(output_dir) if f.endswith(".bin")]) == 10
@@ -1919,3 +2019,37 @@ def test_dataset_transform_inheritance(tmpdir, shuffle):
     # Verify that the transform is applied correctly
     for i, item in enumerate(complete_data):
         assert item == i * 2, f"Expected {i * 2}, got {item}"
+
+
+def test_dataset_slice_applies_transform(tmpdir):
+    """Verify slice access applies callable, list, and subclass transforms (#964)."""
+    data_dir = os.path.join(tmpdir, "data_dir")
+    cache_dir = os.path.join(tmpdir, "cache_dir")
+    os.makedirs(data_dir)
+    os.makedirs(cache_dir)
+
+    cache = Cache(str(data_dir), chunk_size=2)
+    for i in range(6):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    ds_single = StreamingDataset(input_dir=str(data_dir), cache_dir=str(cache_dir), shuffle=False, transform=lambda x: x * 2)
+    assert ds_single[:] == [0, 2, 4, 6, 8, 10]
+    assert ds_single[1:5:2] == [2, 6]
+    assert ds_single[5:5] == []
+
+    ds_list = StreamingDataset(
+        input_dir=str(data_dir),
+        cache_dir=str(cache_dir),
+        shuffle=False,
+        transform=[lambda x: x * 2, lambda x: x + 1],
+    )
+    assert ds_list[:3] == [1, 3, 5]
+
+    class SubclassDataset(StreamingDataset):
+        def transform(self, item):
+            return item + 10
+
+    ds_sub = SubclassDataset(input_dir=str(data_dir), cache_dir=str(cache_dir), shuffle=False)
+    assert ds_sub[2:5] == [12, 13, 14]

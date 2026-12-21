@@ -1,0 +1,268 @@
+{
+  "timestamp_utc": "2026-12-13T00:38:20Z",
+  "env": {
+    "python": "3.14.5",
+    "gil_enabled": false,
+    "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "cpu_count": 192,
+    "torch": "2.14.1+cu130",
+    "cuda": true,
+    "gpu": "NVIDIA H200",
+    "packages": {
+      "litdata": "0.2.78",
+      "numpy": "2.5.4",
+      "pyarrow": "26.0.1",
+      "polars": null,
+      "duckdb": null,
+      "vortex": null,
+      "lance": null,
+      "safetensors": null,
+      "webdataset": "1.0.2",
+      "streaming": null,
+      "grain": null,
+      "datasets": null
+    }
+  },
+  "suites": {
+    "loaders": {
+      "llm_tokens": {
+        "write": {
+          "LDV2": {
+            "time_s": 0.69,
+            "disk_mib": 390.7
+          },
+          "LitData v1": {
+            "time_s": 0.94,
+            "disk_mib": 391.4
+          },
+          "MosaicML MDS": {
+            "error": "No module named 'streaming'"
+          },
+          "WebDataset": {
+            "time_s": 2.11,
+            "disk_mib": 439.9
+          },
+          "Google Grain (AR)": {
+            "error": "No module named 'array_record'"
+          },
+          "HF Datasets": {
+            "error": "No module named 'datasets'"
+          },
+          "Lance (v2)": {
+            "error": "No module named 'lance'"
+          }
+        },
+        "stream": {
+          "w0": {
+            "LDV2 (thread)": {
+              "samples_s": 1253986.4,
+              "mib_s": 4898.4,
+              "time_s": 0.08,
+              "ttfb_ms": 1.4,
+              "peak_rss_mib": 1457.4
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 163792.6,
+              "mib_s": 639.8,
+              "time_s": 0.611,
+              "ttfb_ms": 7.76,
+              "peak_rss_mib": 1077.5
+            },
+            "WebDataset": {
+              "samples_s": 40461.8,
+              "mib_s": 158.1,
+              "time_s": 2.471,
+              "ttfb_ms": 3.17,
+              "peak_rss_mib": 1053.7
+            }
+          },
+          "w4": {
+            "LDV2 (thread)": {
+              "samples_s": 3055450.3,
+              "mib_s": 11935.4,
+              "time_s": 0.033,
+              "ttfb_ms": 2.81,
+              "peak_rss_mib": 1462.3
+            },
+            "LDV2 (process)": {
+              "samples_s": 56157.7,
+              "mib_s": 219.4,
+              "time_s": 1.781,
+              "ttfb_ms": 1243.98,
+              "peak_rss_mib": 1074.0
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 1290798.1,
+              "mib_s": 5042.2,
+              "time_s": 0.077,
+              "ttfb_ms": 6.36,
+              "peak_rss_mib": 1471.4
+            },
+            "LitData v1 (process)": {
+              "samples_s": 123084.8,
+              "mib_s": 480.8,
+              "time_s": 0.812,
+              "ttfb_ms": 210.98,
+              "peak_rss_mib": 1471.4
+            },
+            "WebDataset": {
+              "error": "PicklingError: Can't pickle local object <function run_suite_loaders.<locals>._run_wds_tok.<locals>._dec at 0x2fbcb805a00>"
+            }
+          },
+          "w8": {
+            "LDV2 (thread)": {
+              "samples_s": 2841615.5,
+              "mib_s": 11100.1,
+              "time_s": 0.035,
+              "ttfb_ms": 4.09,
+              "peak_rss_mib": 1877.8
+            },
+            "LDV2 (process)": {
+              "samples_s": 113124.8,
+              "mib_s": 441.9,
+              "time_s": 0.884,
+              "ttfb_ms": 189.56,
+              "peak_rss_mib": 1487.0
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 1908710.8,
+              "mib_s": 7455.9,
+              "time_s": 0.052,
+              "ttfb_ms": 6.56,
+              "peak_rss_mib": 1503.3
+            },
+            "LitData v1 (process)": {
+              "samples_s": 120287.0,
+              "mib_s": 469.9,
+              "time_s": 0.831,
+              "ttfb_ms": 199.92,
+              "peak_rss_mib": 1501.2
+            },
+            "WebDataset": {
+              "error": "PicklingError: Can't pickle local object <function run_suite_loaders.<locals>._run_wds_tok.<locals>._dec at 0x2fbcb803f00>"
+            }
+          }
+        },
+        "checkpoint": {
+          "LDV2": {
+            "save_ms": 0.061,
+            "resume_first_batch_ms": 1.701,
+            "size_bytes": 660
+          },
+          "LitData v1": {
+            "save_ms": 0.07,
+            "resume_first_batch_ms": 4.351,
+            "size_bytes": 2069
+          }
+        }
+      },
+      "vlm_jpeg": {
+        "write": {
+          "LDV2": {
+            "time_s": 2.53,
+            "disk_mib": 827.8
+          },
+          "LitData v1": {
+            "time_s": 1.71,
+            "disk_mib": 827.8
+          },
+          "WebDataset": {
+            "time_s": 1.63,
+            "disk_mib": 879.1
+          }
+        },
+        "stream": {
+          "w0": {
+            "LDV2 (thread)": {
+              "samples_s": 138411.3,
+              "mib_s": 5726.8,
+              "time_s": 0.144,
+              "ttfb_ms": 1.82,
+              "peak_rss_mib": 2787.6
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 82828.3,
+              "mib_s": 3427.0,
+              "time_s": 0.241,
+              "ttfb_ms": 2.67,
+              "peak_rss_mib": 2063.2
+            },
+            "WebDataset": {
+              "samples_s": 12663.2,
+              "mib_s": 523.9,
+              "time_s": 1.579,
+              "ttfb_ms": 4.24,
+              "peak_rss_mib": 1962.2
+            }
+          },
+          "w4": {
+            "LDV2 (thread)": {
+              "samples_s": 453502.4,
+              "mib_s": 18763.7,
+              "time_s": 0.044,
+              "ttfb_ms": 3.23,
+              "peak_rss_mib": 2809.1
+            },
+            "LDV2 (process)": {
+              "samples_s": 34932.7,
+              "mib_s": 1445.3,
+              "time_s": 0.573,
+              "ttfb_ms": 223.53,
+              "peak_rss_mib": 2028.4
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 311321.9,
+              "mib_s": 12881.0,
+              "time_s": 0.064,
+              "ttfb_ms": 4.93,
+              "peak_rss_mib": 2481.9
+            },
+            "LitData v1 (process)": {
+              "samples_s": 51898.5,
+              "mib_s": 2147.3,
+              "time_s": 0.385,
+              "ttfb_ms": 178.87,
+              "peak_rss_mib": 2020.6
+            },
+            "WebDataset": {
+              "error": "PicklingError: Can't pickle local object <function run_suite_loaders.<locals>._run_wds_vlm.<locals>.<lambda> at 0x2fbd66ee280>"
+            }
+          },
+          "w8": {
+            "LDV2 (thread)": {
+              "samples_s": 647161.8,
+              "mib_s": 26776.3,
+              "time_s": 0.031,
+              "ttfb_ms": 3.24,
+              "peak_rss_mib": 2842.4
+            },
+            "LDV2 (process)": {
+              "samples_s": 35544.3,
+              "mib_s": 1470.6,
+              "time_s": 0.563,
+              "ttfb_ms": 236.49,
+              "peak_rss_mib": 2079.5
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 434681.5,
+              "mib_s": 17985.0,
+              "time_s": 0.046,
+              "ttfb_ms": 4.92,
+              "peak_rss_mib": 2811.9
+            },
+            "LitData v1 (process)": {
+              "samples_s": 44178.5,
+              "mib_s": 1827.9,
+              "time_s": 0.453,
+              "ttfb_ms": 183.93,
+              "peak_rss_mib": 2073.8
+            },
+            "WebDataset": {
+              "error": "PicklingError: Can't pickle local object <function run_suite_loaders.<locals>._run_wds_vlm.<locals>.<lambda> at 0x2fbc9b02f40>"
+            }
+          }
+        }
+      }
+    }
+  }
+}

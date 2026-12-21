@@ -176,14 +176,12 @@ _logged_willneed_skip = False
 
 
 def available_ram_bytes(meminfo_text: str | None = None) -> int | None:
-    """``MemAvailable`` in bytes from ``/proc/meminfo``, or ``None`` if unknown."""
+    """``MemAvailable`` in bytes from ``/proc/meminfo`` (cgroup-clamped when live), or ``None``."""
+    if meminfo_text is None:
+        from litdata.utilities.resources import effective_available_ram_bytes
+
+        return effective_available_ram_bytes()
     text = meminfo_text
-    if text is None:
-        try:
-            with open("/proc/meminfo", encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
-            return None
     available = None
     fallback = 0
     for line in text.splitlines():
@@ -314,18 +312,25 @@ def raise_nofile_limit(target: int = 1_048_576) -> int | None:
 
 
 def mean_chunk_bytes(config: Any) -> int:
-    chunks = getattr(config, "_chunks", None) or []
+    chunks = getattr(config, "_chunks", None)
     if not chunks:
         return 64 * 1024 * 1024
-    total = 0
-    n = 0
-    for chunk in chunks:
-        size = chunk.get("chunk_bytes")
-        if size:
-            total += int(size)
-            n += 1
-    if n:
-        return max(1, total // n)
+    arr_fn = getattr(chunks, "chunk_bytes_array", None)
+    if callable(arr_fn):
+        arr = arr_fn()
+        nonzero = arr[arr > 0]
+        if len(nonzero) > 0:
+            return max(1, int(nonzero.sum(dtype="uint64") // len(nonzero)))
+    else:
+        total = 0
+        n = 0
+        for chunk in chunks:
+            size = chunk.get("chunk_bytes")
+            if size:
+                total += int(size)
+                n += 1
+        if n:
+            return max(1, total // n)
     try:
         num_bytes = int(config.num_bytes)
     except (AttributeError, TypeError, ValueError):
