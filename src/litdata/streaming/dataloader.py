@@ -32,7 +32,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from importlib import reload
 from itertools import cycle
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 import torch
@@ -111,6 +111,21 @@ def _dump_cprofile(profiler: cProfile.Profile, stem: str) -> None:
         handle.write("\n--- litdata ---\n")
         stats.sort_stats("tottime").print_stats("litdata", 40)
     print(f"[litdata] cProfile wrote {prof_path} and {txt_path}", flush=True)
+
+
+class _LitDataProcessWorkerInit:
+    """Picklable worker init wrapper that propagates ``LITDATA_DATALOADER_WORKERS`` into
+    forked/spawned worker processes so Rust Tokio/Rayon pools & cloud semaphores auto-scale.
+    """
+
+    def __init__(self, num_workers: int, user_init_fn: Callable[[int], None] | None = None) -> None:
+        self._num_workers = max(1, int(num_workers))
+        self._user_init_fn = user_init_fn
+
+    def __call__(self, worker_id: int) -> None:
+        os.environ["LITDATA_DATALOADER_WORKERS"] = str(self._num_workers)
+        if self._user_init_fn is not None:
+            self._user_init_fn(worker_id)
 
 
 def _equal_items(data_1: Any, data_2: Any) -> bool:
@@ -791,16 +806,18 @@ class _ThreadWorkerError:
 
 
 class _RingBatchItem:
-    __slots__ = ("slot_idx", "batch", "worker_id", "wrapper_meta")
+    __slots__ = ("slot_idx", "generation", "batch", "worker_id", "wrapper_meta")
 
     def __init__(
         self,
         slot_idx: int,
+        generation: int,
         batch: Any,
         worker_id: int,
         wrapper_meta: dict[str, Any] | None = None,
     ) -> None:
         self.slot_idx = slot_idx
+        self.generation = generation
         self.batch = batch
         self.worker_id = worker_id
         self.wrapper_meta = wrapper_meta
@@ -836,6 +853,72 @@ def _normalize_item_to_template(template: Any, item: Any) -> Any:
     if isinstance(template, list) and isinstance(item, list) and len(template) == len(item):
         return [_normalize_item_to_template(t_v, i_v) for t_v, i_v in zip(template, item)]
     return item
+
+
+def _infer_batch_sample_count(batch: Any, default_bs: int) -> int:
+    """Return actual sample count in a collated batch (partial tail, 0-D tensors, nested dicts, custom collate)."""
+    if default_bs <= 0:
+        return 0
+    if isinstance(batch, (torch.Tensor, np.ndarray)):
+        return min(default_bs, int(batch.shape[0])) if batch.ndim > 0 else 1
+
+    def _find_tensor_len(node: Any) -> int | None:
+        if isinstance(node, (torch.Tensor, np.ndarray)):
+            return min(default_bs, int(node.shape[0])) if node.ndim > 0 else None
+        if isinstance(node, dict):
+            for v in node.values():
+                found = _find_tensor_len(v)
+                if found is not None:
+                    return found
+        return None
+
+    def _find_seq_len(node: Any) -> int | None:
+        if isinstance(node, dict):
+            for v in node.values():
+                if isinstance(v, (str, bytes, bytearray, memoryview, torch.Tensor, np.ndarray)):
+                    continue
+                if isinstance(v, dict):
+                    found = _find_seq_len(v)
+                    if found is not None:
+                        return found
+                elif hasattr(v, "__len__"):
+                    return min(default_bs, len(v))
+        return None
+
+    if isinstance(batch, dict):
+        tlen = _find_tensor_len(batch)
+        if tlen is not None:
+            return tlen
+        slen = _find_seq_len(batch)
+        if slen is not None:
+            return slen
+        return default_bs
+    if isinstance(batch, (list, tuple)):
+        if not batch:
+            return 0
+        # Scan all elements for a batched tensor/array first so PyTorch default_collate
+        # outputs like (tuple_of_strings, label_tensor), (dict_of_lists, label_tensor),
+        # or [0d_tensor, label_tensor] report the true batch size instead of len(tuple).
+        for el in batch:
+            if isinstance(el, (torch.Tensor, np.ndarray)) and el.ndim > 0:
+                return min(default_bs, int(el.shape[0]))
+        for el in batch:
+            if isinstance(el, dict):
+                tlen = _find_tensor_len(el)
+                if tlen is not None:
+                    return tlen
+                slen = _find_seq_len(el)
+                if slen is not None:
+                    return slen
+        first = batch[0]
+        if isinstance(first, (list, tuple)):
+            n = len(first)
+            return min(default_bs, n) if n > 0 else default_bs
+        return min(default_bs, len(batch))
+    if hasattr(batch, "__len__") and not isinstance(batch, (str, bytes, bytearray, memoryview)):
+        n = len(batch)
+        return min(default_bs, n) if n > 0 else default_bs
+    return default_bs
 
 
 def _snapshot_dataset_state_preserving_loaded(
@@ -969,15 +1052,25 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
         with self._error_lock:
             self._worker_error = None
 
+        env_jpeg_t = os.environ.get("LITDATA_FUSED_JPEG_THREADS", "").strip()
+        if env_jpeg_t.isdigit() and int(env_jpeg_t) >= 1:
+            jpeg_intra_threads = int(env_jpeg_t)
+        elif self._ring is not None and 0 < self._pinned_ring_size < self._num_workers:
+            jpeg_intra_threads = min(4, max(1, self._num_workers // self._pinned_ring_size))
+        else:
+            jpeg_intra_threads = 1
+
         if self._is_streaming_ds:
             assert isinstance(loader.dataset, StreamingDataset)
             self._shared_reader = loader.dataset.prepare_shared_plan(
                 self._num_workers, self._batch_size, keep_reader=True
             )
             for w in range(self._num_workers):
-                self._epoch_datasets[w] = loader.dataset._make_thread_worker_dataset(
+                wds = loader.dataset._make_thread_worker_dataset(
                     w, self._num_workers, shared_reader=self._shared_reader
                 )
+                wds._ldv2_jpeg_intra_threads = jpeg_intra_threads
+                self._epoch_datasets[w] = wds
         elif isinstance(loader.dataset, CombinedStreamingDataset):
             datasets_list = loader.dataset._datasets
             if len(datasets_list) > 2:
@@ -1049,7 +1142,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
             except queue.Empty:
                 return
             if ring is not None and isinstance(item, _RingBatchItem):
-                ring.release(item.slot_idx, None)
+                ring.release_for_generation(item.slot_idx, item.generation, None)
 
     def _wake_all_gate_waiters(self) -> None:
         for sem in self._gate_sems:
@@ -1104,15 +1197,15 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
             for _ in range(unspent):
                 self._grant_one_permit_locked()
 
-    def _acquire_ring_slot(self) -> tuple[int, Any]:
+    def _acquire_ring_slot(self) -> tuple[int, int, Any]:
         ring = self._ring
         assert ring is not None
         while not self._epoch_cancel_event.is_set() and not self._stop_event.is_set():
             try:
-                return ring.acquire_for_write(timeout=0.05, check_aliases=self._ring_check_aliases)
+                return ring.acquire_for_write_with_generation(timeout=0.05, check_aliases=self._ring_check_aliases)
             except queue.Empty:
                 continue
-        return -1, None
+        return -1, -1, None
 
     def _put_item(self, q: queue.Queue[Any], item: Any, *, must_deliver: bool = False) -> bool:
         while True:
@@ -1128,7 +1221,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                     with contextlib.suppress(queue.Empty):
                         evicted = q.get_nowait()
                         if self._ring is not None and isinstance(evicted, _RingBatchItem):
-                            self._ring.release(evicted.slot_idx, None)
+                            self._ring.release_for_generation(evicted.slot_idx, evicted.generation, None)
 
     def _worker_main(self, worker_id: int) -> None:
         worker_env = _WorkerEnv(world_size=self._num_workers, rank=worker_id)
@@ -1209,6 +1302,16 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
             return
 
         if use_fast_batch:
+            if not self._has_custom_collate and worker_ds._can_direct_tensor():
+                next_tensor = worker_ds._next_batch_tensor
+                while not cancel_ev.is_set() and not stop_ev.is_set():
+                    try:
+                        batch = next_tensor(batch_size, drop_last)
+                    except StopIteration:
+                        break
+                    if not self._put_item(q, batch):
+                        break
+                return
             next_batch = worker_ds._next_batch
             while not cancel_ev.is_set() and not stop_ev.is_set():
                 try:
@@ -1288,6 +1391,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
             permit_transferred = False
             slot_idx = -1
+            slot_gen = -1
             slot_transferred = False
             slot: Any = None
             batch_view: Any = None
@@ -1310,7 +1414,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                         continue
                     break
 
-                slot_idx, slot = self._acquire_ring_slot()
+                slot_idx, slot_gen, slot = self._acquire_ring_slot()
                 if slot_idx < 0:
                     break
 
@@ -1322,7 +1426,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
                     if n_written > 0:
                         batch_view = slice_slot(slot, n_written, batch_size)
-                        ring_item = _RingBatchItem(slot_idx, batch_view, worker_id)
+                        ring_item = _RingBatchItem(slot_idx, slot_gen, batch_view, worker_id)
                         if self._put_item(q, ring_item):
                             slot_transferred = True
                             permit_transferred = True
@@ -1336,7 +1440,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                         self._ring_unsupported = True
                         # Clone already-written rows out of the slot before releasing it, then read remainder.
                         prefix_items = [tree_map(lambda t, i=idx: t[i].clone(), slot) for idx in range(written)]
-                        ring.release(slot_idx, None)
+                        ring.release_for_generation(slot_idx, slot_gen, None)
                         slot_idx = -1
                         rem = batch_size - written
                         tail_items: list[Any] = []
@@ -1382,7 +1486,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
                 if ok:
                     consecutive_copy_failures = 0
-                    ring_item = _RingBatchItem(slot_idx, batch_view, worker_id, wrapper_meta=wrapper_meta)
+                    ring_item = _RingBatchItem(slot_idx, slot_gen, batch_view, worker_id, wrapper_meta=wrapper_meta)
                     if self._put_item(q, ring_item):
                         slot_transferred = True
                         permit_transferred = True
@@ -1392,7 +1496,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                 consecutive_copy_failures += 1
                 if consecutive_copy_failures >= 2:
                     self._ring_unsupported = True
-                ring.release(slot_idx, None)
+                ring.release_for_generation(slot_idx, slot_gen, None)
                 slot_idx = -1
                 if self._put_item(q, batch):
                     permit_transferred = True
@@ -1405,7 +1509,7 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                 batch = None
                 sample_batch = None
                 if slot_idx >= 0 and not slot_transferred:
-                    ring.release(slot_idx, None)
+                    ring.release_for_generation(slot_idx, slot_gen, None)
                 if not permit_transferred:
                     self._release_ring_permit()
 
@@ -1480,7 +1584,9 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
                     def _on_released(_eid: int = item_epoch_id) -> None:
                         self._release_ring_permit(expected_epoch_id=_eid)
 
-                    release_cb = ring.make_release_callback(slot_idx, on_released=_on_released)
+                    release_cb = ring.make_release_callback(
+                        slot_idx, on_released=_on_released, generation=item.generation
+                    )
                     if self._ring_yield_handle:
                         return (slot_idx, batch_out, release_cb)
                     # Direct consumption without StreamingDataLoader.__iter__: keep slot alive until next call.
@@ -1631,6 +1737,7 @@ def _iceoryx2_worker_entry(
     collate_fn: Callable | None,
     worker_init_fn: Callable | None,
     channel_cfg: Any,
+    has_custom_collate: bool = False,
 ) -> None:
     """Subprocess worker entry point for ``StreamingDataLoader(ipc_backend='iceoryx2')``."""
     from torch.utils.data._utils import worker as torch_worker
@@ -1645,7 +1752,28 @@ def _iceoryx2_worker_entry(
     ch = Iceoryx2SPSCChannel.from_config(channel_cfg, role="producer")
     try:
         it = iter(dataset)
-        if auto_collation:
+        use_fast_batch = auto_collation and it is dataset and type(dataset) is StreamingDataset
+        if use_fast_batch:
+            if not has_custom_collate and dataset._can_direct_tensor():
+                next_tensor = dataset._next_batch_tensor
+                while True:
+                    try:
+                        batch = next_tensor(batch_size, drop_last)
+                    except StopIteration:
+                        break
+                    if not ch.send(batch):
+                        return
+            else:
+                next_batch = dataset._next_batch
+                while True:
+                    try:
+                        items = next_batch(batch_size, drop_last)
+                    except StopIteration:
+                        break
+                    batch = collate_fn(items) if collate_fn is not None else items
+                    if not ch.send(batch):
+                        return
+        elif auto_collation:
             while True:
                 items = []
                 for _ in range(batch_size):
@@ -1744,6 +1872,7 @@ class _StreamingIceoryx2DataLoaderIter(_BaseDataLoaderIter):
                         loader.collate_fn,
                         loader.worker_init_fn,
                         cfg,
+                        bool(getattr(loader, "_has_custom_collate", False)),
                     ),
                     daemon=True,
                 )
@@ -1990,7 +2119,7 @@ class StreamingDataLoader(DataLoader):
         shuffle: bool | None = None,
         drop_last: bool | None = None,
         collate_fn: Callable | None = None,
-        backend: Literal["process", "thread", "auto"] = "process",
+        backend: Literal["process", "thread", "auto"] = "auto",
         shm_coalesce: bool | str = "auto",
         shm_coalesce_threshold_bytes: int = DEFAULT_SHM_COALESCE_THRESHOLD_BYTES,
         ipc_backend: Literal["auto", "shm", "iceoryx2", "pickle"] = "auto",
@@ -2207,14 +2336,16 @@ class StreamingDataLoader(DataLoader):
         super_kwargs = dict(kwargs)
         if self._pinned_ring_size > 0 and (resolved_backend != "thread" or num_workers == 0):
             super_kwargs["pin_memory"] = False
+        if resolved_backend == "process" and num_workers > 0:
+            super_kwargs["worker_init_fn"] = _LitDataProcessWorkerInit(num_workers, super_kwargs.get("worker_init_fn"))
 
+        eff_drop_last = bool(drop_last) if drop_last is not None else bool(getattr(dataset, "drop_last", False))
         super().__init__(
             dataset,
             *args,
             batch_size=batch_size,
             num_workers=num_workers,
-            # A weighted stream can end mid-batch even when its component streams are batch-aligned.
-            drop_last=bool(drop_last) and isinstance(dataset, CombinedStreamingDataset),
+            drop_last=eff_drop_last,
             prefetch_factor=self._prefetch_factor,
             collate_fn=collate_fn,
             **super_kwargs,
@@ -2226,6 +2357,13 @@ class StreamingDataLoader(DataLoader):
 
     def _resolve_target_cuda_device(self) -> int | None:
         """Resolve the target CUDA device index on the main thread when entering ``__iter__``."""
+        if (
+            self._prefetch_device is None
+            and self._pinned_ring_size <= 0
+            and not self.pin_memory
+            and not self.pin_memory_device
+        ):
+            return None
         if not torch.cuda.is_available():
             return None
         if self._prefetch_device is not None and self._prefetch_device.type == "cuda":
@@ -2323,10 +2461,12 @@ class StreamingDataLoader(DataLoader):
 
                 use_prefetch = self._prefetch_device is not None
 
-                def _apply_consumer_state(worker_id: int | None, wrapper_meta: dict[str, Any] | None) -> None:
+                def _apply_consumer_state(
+                    worker_id: int | None, wrapper_meta: dict[str, Any] | None, batch_n: int = bs
+                ) -> None:
                     if is_streaming_ds:
                         self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += bs
+                        self._num_samples_yielded_streaming += batch_n
                         return
                     self._latest_worker_idx = (
                         worker_id if worker_id is not None else next(self._worker_idx_iter)  # type: ignore
@@ -2354,7 +2494,7 @@ class StreamingDataLoader(DataLoader):
                         else self._prefetch_device
                     )
                     prefetch_is_cpu = prefetch_device.type == "cpu"
-                    meta_q: deque[tuple[int | None, dict[str, Any] | None, dict[str, Any] | None]] = deque()
+                    meta_q: deque[tuple[int | None, dict[str, Any] | None, dict[str, Any] | None, int]] = deque()
                     ring_aware = threaded_ring_active or consumer_ring_active
 
                     cancel_fn: Callable[[], None] | None = None
@@ -2375,12 +2515,14 @@ class StreamingDataLoader(DataLoader):
                     fed_wrapper_samples: dict[int, list[int]] = deepcopy(self._num_samples_yielded_wrapper)
                     fed_num_cycles: dict[int, list[int]] = deepcopy(self._num_cycles)
 
-                    def _capture_zero_worker_state(wrapper_meta: dict[str, Any] | None) -> dict[str, Any] | None:
+                    def _capture_zero_worker_state(
+                        wrapper_meta: dict[str, Any] | None, batch_n: int = bs
+                    ) -> dict[str, Any] | None:
                         nonlocal fed_samples_streaming
                         if self.num_workers != 0:
                             return None
                         if is_streaming_ds:
-                            fed_samples_streaming += bs
+                            fed_samples_streaming += batch_n
                             return _snapshot_dataset_state_preserving_loaded(
                                 self.dataset,
                                 lambda: self.dataset.state_dict(fed_samples_streaming, self.num_workers, bs),
@@ -2426,7 +2568,8 @@ class StreamingDataLoader(DataLoader):
                                 wid = base_iter._last_worker_id
                                 sample_batch, wrapper_meta = _split_wrapper(raw_batch)
                                 raw_batch = None
-                                meta_q.append((wid, wrapper_meta, None))
+                                batch_n = _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs
+                                meta_q.append((wid, wrapper_meta, None, batch_n))
                                 yield (slot_idx, sample_batch, release_cb)
                                 sample_batch = None
                                 release_cb = None
@@ -2444,8 +2587,9 @@ class StreamingDataLoader(DataLoader):
                                 )
                                 sample_batch, wrapper_meta = _split_wrapper(raw_batch)
                                 raw_batch = None
-                                ds_state = _capture_zero_worker_state(wrapper_meta)
-                                meta_q.append((wid, wrapper_meta, ds_state))
+                                batch_n = _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs
+                                ds_state = _capture_zero_worker_state(wrapper_meta, batch_n)
+                                meta_q.append((wid, wrapper_meta, ds_state, batch_n))
                                 if self._consumer_ring_unsupported or not c_ring.initialized:
                                     if not self._consumer_ring_unsupported and not c_ring.ensure_initialized_from_batch(
                                         sample_batch, bs
@@ -2454,17 +2598,19 @@ class StreamingDataLoader(DataLoader):
                                     yield (-1, sample_batch, lambda _ev=None: None)
                                     sample_batch = None
                                 else:
-                                    s_idx, slot = c_ring.acquire_for_write(check_aliases=prefetch_is_cpu)
+                                    s_idx, s_gen, slot = c_ring.acquire_for_write_with_generation(
+                                        check_aliases=prefetch_is_cpu
+                                    )
                                     try:
                                         view, ok = copy_batch_into_slot(slot, sample_batch)
                                     except BaseException:
                                         slot = None
-                                        c_ring.release(s_idx, None)
+                                        c_ring.release_for_generation(s_idx, s_gen, None)
                                         raise
                                     slot = None
                                     if ok:
                                         consumer_copy_failures = 0
-                                        cb = c_ring.make_release_callback(s_idx)
+                                        cb = c_ring.make_release_callback(s_idx, generation=s_gen)
                                         sample_batch = None
                                         yield (s_idx, view, cb)
                                         view = None
@@ -2473,7 +2619,7 @@ class StreamingDataLoader(DataLoader):
                                         consumer_copy_failures += 1
                                         if consumer_copy_failures >= 2:
                                             self._consumer_ring_unsupported = True
-                                        c_ring.release(s_idx, None)
+                                        c_ring.release_for_generation(s_idx, s_gen, None)
                                         view = None
                                         yield (-1, sample_batch, lambda _ev=None: None)
                                         sample_batch = None
@@ -2488,8 +2634,9 @@ class StreamingDataLoader(DataLoader):
                                 )
                                 sample_batch, wrapper_meta = _split_wrapper(raw_batch)
                                 raw_batch = None
-                                ds_state = _capture_zero_worker_state(wrapper_meta)
-                                meta_q.append((wid, wrapper_meta, ds_state))
+                                batch_n = _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs
+                                ds_state = _capture_zero_worker_state(wrapper_meta, batch_n)
+                                meta_q.append((wid, wrapper_meta, ds_state, batch_n))
                                 yield sample_batch
                                 sample_batch = None
 
@@ -2503,11 +2650,11 @@ class StreamingDataLoader(DataLoader):
                     )
                     prefetch_iter = iter(active_prefetcher)
                     for gpu_batch in prefetch_iter:
-                        wid, wrapper_meta, ds_state = meta_q.popleft()
+                        wid, wrapper_meta, ds_state, batch_n = meta_q.popleft()
                         if trace_on:
                             emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                         t0 = timing.start() if timing.enabled else 0.0
-                        _apply_consumer_state(wid, wrapper_meta)
+                        _apply_consumer_state(wid, wrapper_meta, batch_n)
                         if self.num_workers == 0:
                             self._zero_worker_dataset_state = ds_state
                         if timing.enabled:
@@ -2537,7 +2684,11 @@ class StreamingDataLoader(DataLoader):
                                 if trace_on:
                                     emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                                 t0 = timing.start() if timing.enabled else 0.0
-                                _apply_consumer_state(wid, wrapper_meta)
+                                _apply_consumer_state(
+                                    wid,
+                                    wrapper_meta,
+                                    _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs,
+                                )
                                 if timing.enabled:
                                     timing.record("dataloader_yield_s", t0)
                                 yield sample_batch
@@ -2577,29 +2728,35 @@ class StreamingDataLoader(DataLoader):
                                         ):
                                             self._consumer_ring_unsupported = True
                                     else:
-                                        s_idx, slot = c_ring.acquire_for_write(check_aliases=True)
+                                        s_idx, s_gen, slot = c_ring.acquire_for_write_with_generation(
+                                            check_aliases=True
+                                        )
                                         try:
                                             view, ok = copy_batch_into_slot(slot, sample_batch)
                                         except BaseException:
                                             slot = None
-                                            c_ring.release(s_idx, None)
+                                            c_ring.release_for_generation(s_idx, s_gen, None)
                                             raise
                                         slot = None
                                         if ok:
                                             consumer_copy_failures = 0
                                             out_batch = view
-                                            cur_release = c_ring.make_release_callback(s_idx)
+                                            cur_release = c_ring.make_release_callback(s_idx, generation=s_gen)
                                         else:
                                             consumer_copy_failures += 1
                                             if consumer_copy_failures >= 2:
                                                 self._consumer_ring_unsupported = True
-                                            c_ring.release(s_idx, None)
+                                            c_ring.release_for_generation(s_idx, s_gen, None)
                                         view = None
                                 sample_batch = None
                                 if trace_on:
                                     emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                                 t0 = timing.start() if timing.enabled else 0.0
-                                _apply_consumer_state(wid, wrapper_meta)
+                                _apply_consumer_state(
+                                    wid,
+                                    wrapper_meta,
+                                    _infer_batch_sample_count(out_batch, bs) if is_streaming_ds else bs,
+                                )
                                 if timing.enabled:
                                     timing.record("dataloader_yield_s", t0)
                                 yield out_batch
@@ -2638,14 +2795,14 @@ class StreamingDataLoader(DataLoader):
                     worker_idx_iter = self._worker_idx_iter
                     for batch in base_iter:
                         self._latest_worker_idx = next(worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += bs
+                        self._num_samples_yielded_streaming += _infer_batch_sample_count(batch, bs)
                         yield batch
                 else:
                     for batch in base_iter:
                         emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                         t0 = timing.start()
                         self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += self.batch_size
+                        self._num_samples_yielded_streaming += _infer_batch_sample_count(batch, self.batch_size)
                         timing.record("dataloader_yield_s", t0)
                         yield batch
                         emit_trace("batch", "E", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
@@ -2839,6 +2996,7 @@ class StreamingDataLoader(DataLoader):
 
         """
         self._zero_worker_dataset_state = None
+        self.restore = False
         self.current_epoch = obj["current_epoch"]
 
         world_size = _DistributedEnv.detect().world_size
@@ -2868,22 +3026,35 @@ class StreamingDataLoader(DataLoader):
                         )
 
         elastic = combined_elastic
+        topo_changed_streaming = False
         if isinstance(self.dataset, StreamingDataset):
             ds_state = obj["dataset"]
-            elastic = ds_state.get("resume_mode") == "elastic" or topology_changed(
+            topo_changed_streaming = topology_changed(
                 ds_state,
                 world_size=world_size,
                 num_workers=num_workers,
                 batch_size=batch_size,
             )
-            if elastic:
-                # Local yielded count is for the new grid; the canonical cursor lives on the dataset.
+            already_elastic = ds_state.get("resume_mode") == "elastic"
+            elastic = topo_changed_streaming or already_elastic
+            if topo_changed_streaming:
+                # Topology changed: restripe from the canonical sample_in_epoch on the new grid.
                 self._num_samples_yielded_streaming = 0
                 drop_first = sample_in_epoch_from_state(ds_state)
                 posix = getattr(self.dataset, "posix_fast", None)
                 if posix is None or not posix.window_shuffle:
                     drop_first = _round_down_drop_first(drop_first, world_size, batch_size)
                 self.dataset._elastic_drop_first = drop_first
+            elif already_elastic:
+                # Same-topology resume of an already-elastic run: preserve local worker progress
+                # and keep `_elastic_drop_first` at the base restripe offset (not sample_in_epoch).
+                local_yielded = int(obj["num_samples_yielded"])
+                self._num_samples_yielded_streaming = local_yielded
+                base_drop_first = max(0, sample_in_epoch_from_state(ds_state) - local_yielded * world_size)
+                posix = getattr(self.dataset, "posix_fast", None)
+                if posix is None or not posix.window_shuffle:
+                    base_drop_first = _round_down_drop_first(base_drop_first, world_size, batch_size)
+                self.dataset._elastic_drop_first = base_drop_first
             else:
                 self._num_samples_yielded_streaming = obj["num_samples_yielded"]
         else:
@@ -2893,7 +3064,7 @@ class StreamingDataLoader(DataLoader):
             self._num_cycles = obj["num_cycles"]
 
         # Used to restart on the next DataLoader worker from the previous run.
-        if elastic:
+        if topo_changed_streaming or combined_elastic:
             self._latest_worker_idx = 0
         else:
             self._latest_worker_idx = obj["latest_worker_idx"] + 1
@@ -2967,10 +3138,29 @@ class StreamingDataLoader(DataLoader):
         elif isinstance(self.dataset, StreamingDataset):
             self.dataset.load_state_dict(obj["dataset"])
 
-            # Inform that the dataloader is resuming.
-            if elastic or (
-                self._num_samples_yielded_streaming > 0 and self._num_samples_yielded_streaming < len(self.dataset)
-            ):
+            # Inform that the dataloader is resuming (skip restore at epoch boundary:
+            # sample_in_epoch == 0, >= epoch len, or drop_last tail smaller than one global batch).
+            if elastic:
+                sample_in_epoch_eff = sample_in_epoch_from_state(obj["dataset"])
+                drop_first_eff = int(self.dataset._elastic_drop_first or 0)
+                be = getattr(self.dataset, "_backend", None)
+                total_epoch_samples = (
+                    len(be._delegate)
+                    if be is not None and getattr(be, "format_name", None) == "v2"
+                    else len(self.dataset) * max(1, world_size)
+                )
+                eff_pos = drop_first_eff if topo_changed_streaming else sample_in_epoch_eff
+                remaining_samples = total_epoch_samples - eff_pos
+                has_next_batch = (
+                    remaining_samples >= max(1, world_size * batch_size)
+                    if getattr(self.dataset, "drop_last", False)
+                    else remaining_samples > 0
+                )
+                if 0 < sample_in_epoch_eff < total_epoch_samples and has_next_batch:
+                    self.restore = True
+                else:
+                    self.dataset._elastic_drop_first = None
+            elif self._num_samples_yielded_streaming > 0 and self._num_samples_yielded_streaming < len(self.dataset):
                 self.restore = True
         else:
             raise RuntimeError(
@@ -2981,6 +3171,17 @@ class StreamingDataLoader(DataLoader):
     def _get_iterator(self) -> "_BaseDataLoaderIter":
         """Overridden to ensure the `Cache.done()` method is triggered on iteration done."""
         if self.num_workers == 0:
+            if (
+                isinstance(self.dataset, StreamingDataset)
+                and type(self.dataset).__iter__ is StreamingDataset.__iter__
+                and type(self.dataset).__next__ is StreamingDataset.__next__
+                and self.dataset._backend.format_name == "v2"
+                and not self._has_custom_collate
+                and not self.pin_memory
+                and self.batch_size is not None
+                and self.batch_size > 0
+            ):
+                return cast("_BaseDataLoaderIter", _StreamingSingleProcessDirectIter(self))
             return _SingleProcessDataLoaderIter(self)
         if self._resolved_backend == "thread":
             return _StreamingThreadedDataLoaderIter(self, cuda_device=self._target_cuda_device)
@@ -2988,3 +3189,24 @@ class StreamingDataLoader(DataLoader):
             return _StreamingIceoryx2DataLoaderIter(self)
         self.check_worker_number_rationality()
         return _StreamingMultiProcessingDataLoaderIter(self)
+
+
+class _StreamingSingleProcessDirectIter:
+    """Zero-copy single-process (num_workers=0) direct batch iterator for LitData v2 datasets."""
+
+    def __init__(self, loader: StreamingDataLoader) -> None:
+        self._ds: StreamingDataset = cast("StreamingDataset", loader.dataset)
+        self._batch_size = int(loader.batch_size or 1)
+        self._drop_last = bool(loader.drop_last)
+        self._collate_fn = loader.collate_fn
+        self._ds_iter = iter(self._ds)
+        self._use_direct = self._ds._can_direct_tensor()
+
+    def __iter__(self) -> "_StreamingSingleProcessDirectIter":
+        return self
+
+    def __next__(self) -> Any:
+        if self._use_direct:
+            return self._ds._next_batch_tensor(self._batch_size, self._drop_last)
+        items = self._ds._next_batch(self._batch_size, self._drop_last)
+        return self._collate_fn(items)

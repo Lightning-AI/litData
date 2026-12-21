@@ -28,6 +28,10 @@ from litdata.streaming.elastic import (
     LaneAssignmentPolicy,
     LaneCursor,
     LogicalLanePlan,
+    feistel_permute,
+    feistel_permute_batch,
+    feistel_permute_inverse,
+    feistel_permute_range,
     recommended_num_lanes,
 )
 from litdata.streaming.sampler import ChunkedIndex
@@ -41,8 +45,43 @@ __all__ = [
     "LaneCursor",
     "LogicalLanePlan",
     "TailLaneMultiplexer",
+    "feistel_permute",
+    "feistel_permute_batch",
+    "feistel_permute_inverse",
+    "feistel_permute_range",
     "recommended_num_lanes",
 ]
+
+
+def _is_ldv2_stream_source(source: Any) -> bool:
+    """Return True when ``source`` exposes the native LDV2 chunk-addressed streaming interface."""
+    return (
+        callable(getattr(source, "get_chunk_intervals", None))
+        and callable(getattr(source, "read_chunk_row", None))
+        and callable(getattr(source, "clone_for_worker", None))
+    )
+
+
+def _maybe_stream_ldv2_handle(
+    source: Any,
+    *,
+    shuffle: bool,
+    seed: int,
+    item_loader: Any | None,
+    dataset_kwargs: Mapping[str, Any] | None,
+) -> Any:
+    """Convert LDV2 ``Branch`` / ``Snapshot`` / ``Tag`` / ``DatasetView`` handles into an ``Ldv2StreamingDataset``."""
+    try:
+        from litdata.ldv2.branch import Branch
+        from litdata.ldv2.snapshot import DatasetView, Snapshot, Tag
+    except Exception:
+        return source
+    if isinstance(source, (Branch, Snapshot, Tag, DatasetView)):
+        kwargs = dict(dataset_kwargs or {})
+        if item_loader is not None:
+            kwargs.setdefault("item_loader", item_loader)
+        return source.stream(shuffle=shuffle, seed=seed, **kwargs)
+    return source
 
 
 def _resolve_source_plan(
@@ -57,22 +96,23 @@ def _resolve_source_plan(
     item_loader: Any | None = None,
     dataset_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[LogicalLanePlan, Callable[[int, int, list[int] | None, bool], Any], Any]:
-    """Turn a path, ``StreamingDataset``, sequence, or iterable into a ``LogicalLanePlan`` + reader."""
+    """Turn a path, ``StreamingDataset``, ``Ldv2StreamingDataset``, sequence, or iterable into a plan + reader."""
     if isinstance(source, (str, os.PathLike)):
         kwargs = dict(dataset_kwargs or {})
         if item_loader is not None:
             kwargs["item_loader"] = item_loader
         source = StreamingDataset(input_dir=os.fspath(source), shuffle=shuffle, seed=seed, **kwargs)
+    else:
+        source = _maybe_stream_ldv2_handle(
+            source,
+            shuffle=shuffle,
+            seed=seed,
+            item_loader=item_loader,
+            dataset_kwargs=dataset_kwargs,
+        )
 
     if isinstance(source, StreamingDataset):
-        if source.cache is None:
-            source.worker_env = _WorkerEnv.detect()
-            source.cache = source._create_cache(worker_env=source.worker_env)
-            source.shuffler = source._create_shuffler(source.cache)
-        source.on_demand_bytes = False
-        if getattr(source.cache, "_reader", None) is not None:
-            source.cache._reader.on_demand_bytes = False
-        intervals = source.cache.get_chunk_intervals()
+        intervals = source.chunk_intervals()
         plan = LogicalLanePlan(
             intervals,
             num_lanes=num_lanes,
@@ -98,6 +138,28 @@ def _resolve_source_plan(
             ]
 
         return plan, _read_streaming, source
+
+    if _is_ldv2_stream_source(source):
+        intervals = source.get_chunk_intervals()
+        plan = LogicalLanePlan(
+            intervals,
+            num_lanes=num_lanes,
+            seed=seed,
+            epoch=epoch,
+            shuffle=shuffle,
+            chunk_assignment=chunk_assignment,
+        )
+
+        def _read_ldv2(
+            chunk_index: int,
+            item_index: int,
+            _chunk_indexes: list[int] | None = None,
+            _is_last_index: bool = False,
+            _ds: Any = source,
+        ) -> Any:
+            return _ds.read_chunk_row(chunk_index, item_index, is_global=True)
+
+        return plan, _read_ldv2, source
 
     if not (hasattr(source, "__len__") and hasattr(source, "__getitem__")):
         source = list(source)
@@ -234,11 +296,13 @@ class DatasetLaneSource:
     def close(self) -> None:
         if isinstance(self.dataset, StreamingDataset) and hasattr(self.dataset, "_close_reader"):
             self.dataset._close_reader()
+        elif callable(getattr(self.dataset, "close_readers", None)):
+            self.dataset.close_readers()
 
     def acquire_lane_shared_locks(self, lane_id: int, all_node_lanes: Sequence[int]) -> None:
         """Eagerly acquire shared locks for chunks shared across lanes on this node."""
         self._node_lanes_for_locks = tuple(int(lid) for lid in all_node_lanes)
-        if not isinstance(self.dataset, StreamingDataset):
+        if not isinstance(self.dataset, StreamingDataset) or not self.dataset._supports_lane_shared_locks():
             return
         cursor = self._ensure_lane(lane_id)
         if cursor.exhausted:
@@ -314,6 +378,21 @@ class DatasetLaneSource:
                 ]
 
             clone._reader = _read_clone
+        elif _is_ldv2_stream_source(self.dataset):
+            # Thread-private LDV2 clone shares immutable chunk metadata & store with independent LRU caches.
+            w_ds = self.dataset.clone_for_worker()
+            clone.dataset = w_ds
+
+            def _read_ldv2_clone(
+                chunk_index: int,
+                item_index: int,
+                _chunk_indexes: list[int] | None = None,
+                _is_last_index: bool = False,
+                _ds: Any = w_ds,
+            ) -> Any:
+                return _ds.read_chunk_row(chunk_index, item_index, is_global=True)
+
+            clone._reader = _read_ldv2_clone
         else:
             clone.dataset = self.dataset
             clone._reader = self._reader
@@ -401,7 +480,7 @@ class DatasetLaneSource:
                     first_read
                     and self._node_lanes_for_locks is not None
                     and isinstance(self.dataset, StreamingDataset)
-                    and (self.dataset.cache is None or not self.dataset.cache._reader._held_shared)
+                    and self.dataset._needs_lane_shared_locks()
                 ):
                     # Re-arm shared locks if a repeat policy advanced the epoch mid-run.
                     self.acquire_lane_shared_locks(lane_id, self._node_lanes_for_locks)
@@ -468,10 +547,17 @@ class TailLaneMultiplexer:
     entirely when owning a single lane.
     """
 
-    def __init__(self, owned_lanes: Sequence[int], *, rr_pos: int = 0) -> None:
+    def __init__(
+        self,
+        owned_lanes: Sequence[int],
+        *,
+        rr_pos: int = 0,
+        should_advance: Callable[[Any], bool] | None = None,
+    ) -> None:
         self.owned_lanes: tuple[int, ...] = tuple(owned_lanes)
         self._n = len(self.owned_lanes)
         self._rr_pos: int = int(rr_pos) % self._n if self._n > 0 else 0
+        self._should_advance = should_advance
         self._buffers: dict[int, deque[Any]] = {lid: deque() for lid in self.owned_lanes}
         self._done: dict[int, bool] = dict.fromkeys(self.owned_lanes, False)
 
@@ -508,7 +594,10 @@ class TailLaneMultiplexer:
             buf = self._buffers[lid]
             if buf:
                 item = buf.popleft()
-                self._rr_pos = (idx + 1) % self._n
+                if self._should_advance is None or self._should_advance(item):
+                    self._rr_pos = (idx + 1) % self._n
+                else:
+                    self._rr_pos = idx
                 return True, lid, item
             if not self._done[lid]:
                 # Must wait for this lane before advancing so round-robin stays exact!

@@ -9,6 +9,7 @@ import pytest
 
 from litdata import StreamingDataset, build_keys_index, dataset_update, optimize
 from litdata.constants import _INDEX_FILENAME, _KEYS_DIRNAME
+from litdata.streaming.cache import Cache
 from litdata.utilities.keys_index import (
     KeyIndex,
     enrich_keys_with_chunks,
@@ -39,6 +40,34 @@ def _fn(i: int) -> dict:
 
 def _key_fn(sample: dict) -> str:
     return sample["id"]
+
+
+@pytest.mark.parametrize("enriched", [False, True])
+def test_key_lookup_respects_subset_rows(tmp_path, enriched):
+    path = str(tmp_path)
+    cache = Cache(path, chunk_size=3)
+    for i in range(9):
+        cache[i] = _fn(i)
+    cache.done()
+    cache.merge()
+    write_keys_store(path, [f"item-{i}" for i in range(9)], indices=list(range(9)), num_shards=1)
+    if enriched:
+        with open(tmp_path / _INDEX_FILENAME, encoding="utf-8") as index:
+            chunk_index = json.load(index)
+        enrich_keys_with_chunks(path, chunk_index)
+
+    dataset = StreamingDataset(path, shuffle=False)
+    assert dataset["item-6"] == _fn(6)
+    view = dataset.subset([7, 1, 6, 7])
+    for position, row in enumerate([7, 1, 6, 7]):
+        assert view[f"item-{row}"] == view[position] == _fn(row)
+    # Same source chunk as retained rows 6 and 7, but outside the selected intervals.
+    with pytest.raises(KeyError):
+        view["item-8"]
+    nested = view.subset([1])
+    assert nested["item-1"] == _fn(1)
+    with pytest.raises(KeyError):
+        nested["item-7"]
 
 
 def _int_fn(i: int) -> dict:
@@ -199,6 +228,7 @@ def test_optimize_writes_keys_store(tmpdir):
         num_workers=2,
         reorder_files=False,
         key_fn=_key_fn,
+        format="v1",
     )
 
     keys_file = shard_path(out, 0)

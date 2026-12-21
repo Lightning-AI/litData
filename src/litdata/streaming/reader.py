@@ -1874,19 +1874,44 @@ class BinaryReader:
         return ok
 
     def read_fast_local_batch_into(self, slot: Any, start_row: int, item_indices: list[int], chunk_index: int) -> bool:
-        """Batch direct-into-slot copy for contiguous chunk slices (e.g. TokensLoader)."""
+        """Batch direct-into-slot copy for contiguous chunk slices (TokensLoader & PyTreeLoader)."""
         cfg = self._config
         assert cfg is not None
         load_batch_into = getattr(self._item_loader, "load_batch_into", None)
         if load_batch_into is None:
             return False
         chunk_filepath, begin, filesize_bytes = cfg.get_chunk_meta(chunk_index)
+        if self._pytree_loader:
+            if self._encryption is not None:
+                return False
+            return bool(
+                load_batch_into(
+                    slot, start_row, item_indices, chunk_index, chunk_filepath, begin, filesize_bytes, self._encryption
+                )
+            )
         ok = bool(load_batch_into(slot, start_row, item_indices, chunk_index, chunk_filepath, begin, filesize_bytes))
         if ok and chunk_index != self._last_chunk_index:
             if self._last_chunk_index is not None:
                 self._item_loader.close(self._last_chunk_index)
             self._last_chunk_index = chunk_index
         return ok
+
+    def read_fast_local_batch(self, item_indices: list[int], chunk_index: int) -> list[Any] | None:
+        """Batch local read returning decoded items (GIL-free Rust path when available)."""
+        cfg = self._config
+        assert cfg is not None
+        load_batch = getattr(self._item_loader, "load_batch", None)
+        if load_batch is None or self._encryption is not None:
+            return None
+        chunk_filepath, begin, filesize_bytes = cfg.get_chunk_meta(chunk_index)
+        if self._pytree_loader:
+            return load_batch(item_indices, chunk_index, chunk_filepath, begin, filesize_bytes, self._encryption)
+        items = load_batch(item_indices, chunk_index, chunk_filepath, begin, filesize_bytes)
+        if items is not None and chunk_index != self._last_chunk_index:
+            if self._last_chunk_index is not None:
+                self._item_loader.close(self._last_chunk_index)
+            self._last_chunk_index = chunk_index
+        return items
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()

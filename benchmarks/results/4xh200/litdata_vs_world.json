@@ -1,0 +1,1840 @@
+{
+  "timestamp_utc": "2026-12-13T00:36:31Z",
+  "env": {
+    "python": "3.13.13",
+    "gil_enabled": true,
+    "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "cpu_count": 96,
+    "torch": "2.15.0+cu132",
+    "cuda": true,
+    "gpu": "NVIDIA H200",
+    "packages": {
+      "litdata": "0.2.78",
+      "numpy": "2.1.3",
+      "pyarrow": "26.0.1",
+      "polars": "2.2.0",
+      "duckdb": "2.0.1",
+      "vortex": "0.97.0",
+      "lance": "15.0.0",
+      "safetensors": "0.8.0",
+      "webdataset": "1.0.2",
+      "streaming": "0.13.0",
+      "grain": "0.2.19",
+      "datasets": "5.0.1"
+    }
+  },
+  "suites": {
+    "storage": {
+      "n_rows": 500000,
+      "chunk_size": 10000,
+      "raw_mib": 154.5,
+      "write": {
+        "LDV2 (NONE)": {
+          "mib_s": 2261.3,
+          "time_ms": 68.3,
+          "disk_mib": 154.77,
+          "ratio": 1.0
+        },
+        "LDV2 (BP+LZ4)": {
+          "mib_s": 2967.3,
+          "time_ms": 52.1,
+          "disk_mib": 148.42,
+          "ratio": 1.04
+        },
+        "LDV2 (BP+ZSTD)": {
+          "mib_s": 2030.1,
+          "time_ms": 76.1,
+          "disk_mib": 137.73,
+          "ratio": 1.12
+        },
+        "LDV2 (AES-256-GCM)": {
+          "mib_s": 2930.0,
+          "time_ms": 52.7,
+          "disk_mib": 155.22,
+          "ratio": 1.0
+        },
+        "Vortex (default)": {
+          "mib_s": 1126.6,
+          "time_ms": 137.1,
+          "disk_mib": 130.07,
+          "ratio": 1.19
+        },
+        "Vortex (compact)": {
+          "mib_s": 726.4,
+          "time_ms": 212.7,
+          "disk_mib": 122.51,
+          "ratio": 1.26
+        },
+        "Lance (v2)": {
+          "mib_s": 1004.8,
+          "time_ms": 153.8,
+          "disk_mib": 148.53,
+          "ratio": 1.04
+        },
+        "Parquet (Snappy)": {
+          "mib_s": 94.1,
+          "time_ms": 1642.0,
+          "disk_mib": 191.26,
+          "ratio": 0.81
+        },
+        "Parquet (Zstd)": {
+          "mib_s": 82.9,
+          "time_ms": 1864.6,
+          "disk_mib": 176.78,
+          "ratio": 0.87
+        },
+        "Arrow IPC (mmap)": {
+          "mib_s": 2954.7,
+          "time_ms": 52.3,
+          "disk_mib": 154.54,
+          "ratio": 1.0
+        },
+        "HF Datasets": {
+          "mib_s": 155.5,
+          "time_ms": 993.2,
+          "disk_mib": 154.95,
+          "ratio": 1.0
+        },
+        "LitData v1": {
+          "mib_s": 2.3,
+          "time_ms": 68517.7,
+          "disk_mib": 1020.44,
+          "ratio": 0.15
+        }
+      },
+      "full_scan_hot": {
+        "LDV2 (NONE)": {
+          "mib_s": 8757.7,
+          "rows_s": 28342835.0,
+          "time_ms": 17.64,
+          "ttfb_ms": 1.95
+        },
+        "LDV2 (BP+LZ4)": {
+          "mib_s": 6677.0,
+          "rows_s": 21608940.0,
+          "time_ms": 23.14,
+          "ttfb_ms": 3.05
+        },
+        "LDV2 (BP+ZSTD)": {
+          "mib_s": 4902.9,
+          "rows_s": 15867493.0,
+          "time_ms": 31.51,
+          "ttfb_ms": 3.01
+        },
+        "LDV2 (AES-256-GCM)": {
+          "mib_s": 6250.7,
+          "rows_s": 20229539.0,
+          "time_ms": 24.72,
+          "ttfb_ms": 2.62
+        },
+        "Vortex (default, mmap)": {
+          "mib_s": 1389.0,
+          "rows_s": 4495407.0,
+          "time_ms": 111.22,
+          "ttfb_ms": 7.19
+        },
+        "Vortex (default, io)": {
+          "mib_s": 2304.2,
+          "rows_s": 7457123.0,
+          "time_ms": 67.05,
+          "ttfb_ms": 10.18
+        },
+        "Vortex (compact, mmap)": {
+          "mib_s": 666.7,
+          "rows_s": 2157780.0,
+          "time_ms": 231.72,
+          "ttfb_ms": 12.76
+        },
+        "Lance (v2)": {
+          "mib_s": 1782.2,
+          "rows_s": 5767876.0,
+          "time_ms": 86.69,
+          "ttfb_ms": 74.32
+        },
+        "Parquet (Snappy)": {
+          "mib_s": 1570.9,
+          "rows_s": 5084101.0,
+          "time_ms": 98.35,
+          "ttfb_ms": 33.18
+        },
+        "Parquet (Zstd)": {
+          "mib_s": 2926.7,
+          "rows_s": 9471681.0,
+          "time_ms": 52.79,
+          "ttfb_ms": 31.89
+        },
+        "Arrow IPC (mmap)": {
+          "mib_s": 53983.6,
+          "rows_s": 174709537.0,
+          "time_ms": 2.86,
+          "ttfb_ms": 0.17
+        },
+        "Polars (Parquet)": {
+          "mib_s": 7572.3,
+          "rows_s": 24506670.0,
+          "time_ms": 20.4,
+          "ttfb_ms": 17.64
+        },
+        "DuckDB (Parquet)": {
+          "mib_s": 967.3,
+          "rows_s": 3130601.0,
+          "time_ms": 159.71,
+          "ttfb_ms": 30.84
+        },
+        "HF Datasets (Arrow)": {
+          "mib_s": 1607.8,
+          "rows_s": 5203448.0,
+          "time_ms": 96.09,
+          "ttfb_ms": 8.76
+        },
+        "LitData v1": {
+          "error": "Exception: The reader index isn't defined."
+        }
+      },
+      "full_scan_cold": {
+        "LDV2 (NONE)": {
+          "mib_s": 5975.6,
+          "rows_s": 19339037.0,
+          "time_ms": 25.85,
+          "os_read_mib": 0.0
+        },
+        "LDV2 (BP+LZ4)": {
+          "mib_s": 5328.5,
+          "rows_s": 17245011.0,
+          "time_ms": 28.99,
+          "os_read_mib": 0.0
+        },
+        "LDV2 (BP+ZSTD)": {
+          "mib_s": 4098.1,
+          "rows_s": 13262880.0,
+          "time_ms": 37.7,
+          "os_read_mib": 0.0
+        },
+        "LDV2 (AES-256-GCM)": {
+          "mib_s": 5085.8,
+          "rows_s": 16459460.0,
+          "time_ms": 30.38,
+          "os_read_mib": 0.0
+        },
+        "Vortex (default, mmap)": {
+          "mib_s": 1387.0,
+          "rows_s": 4488697.0,
+          "time_ms": 111.39,
+          "os_read_mib": 0.0
+        },
+        "Vortex (default, io)": {
+          "mib_s": 2203.9,
+          "rows_s": 7132634.0,
+          "time_ms": 70.1,
+          "os_read_mib": 0.0
+        },
+        "Vortex (compact, mmap)": {
+          "mib_s": 639.5,
+          "rows_s": 2069582.0,
+          "time_ms": 241.59,
+          "os_read_mib": 0.0
+        },
+        "Lance (v2)": {
+          "mib_s": 1540.3,
+          "rows_s": 4985077.0,
+          "time_ms": 100.3,
+          "os_read_mib": 0.0
+        },
+        "Parquet (Snappy)": {
+          "mib_s": 1177.8,
+          "rows_s": 3811878.0,
+          "time_ms": 131.17,
+          "os_read_mib": 0.0
+        },
+        "Parquet (Zstd)": {
+          "mib_s": 1218.1,
+          "rows_s": 3942332.0,
+          "time_ms": 126.83,
+          "os_read_mib": 0.0
+        },
+        "Arrow IPC (mmap)": {
+          "mib_s": 51422.2,
+          "rows_s": 166420032.0,
+          "time_ms": 3.0,
+          "os_read_mib": 0.0
+        },
+        "Polars (Parquet)": {
+          "mib_s": 7586.2,
+          "rows_s": 24551437.0,
+          "time_ms": 20.37,
+          "os_read_mib": 0.0
+        },
+        "DuckDB (Parquet)": {
+          "mib_s": 740.6,
+          "rows_s": 2396798.0,
+          "time_ms": 208.61,
+          "os_read_mib": 0.0
+        },
+        "HF Datasets (Arrow)": {
+          "mib_s": 1027.4,
+          "rows_s": 3324990.0,
+          "time_ms": 150.38,
+          "os_read_mib": 0.0
+        },
+        "LitData v1": {
+          "error": "Exception: The reader index isn't defined."
+        }
+      },
+      "proj_1col_hot": {
+        "LDV2 (NONE)": {
+          "rows_s": 86549963.0,
+          "time_ms": 5.78
+        },
+        "LDV2 (BP+LZ4)": {
+          "rows_s": 86710505.0,
+          "time_ms": 5.77
+        },
+        "LDV2 (BP+ZSTD)": {
+          "rows_s": 88333230.0,
+          "time_ms": 5.66
+        },
+        "LDV2 (AES-256-GCM)": {
+          "rows_s": 86223026.0,
+          "time_ms": 5.8
+        },
+        "Vortex (default, mmap)": {
+          "rows_s": 632558281.0,
+          "time_ms": 0.79
+        },
+        "Vortex (default, io)": {
+          "rows_s": 566346983.0,
+          "time_ms": 0.88
+        },
+        "Vortex (compact, mmap)": {
+          "rows_s": 634532261.0,
+          "time_ms": 0.79
+        },
+        "Lance (v2)": {
+          "rows_s": 242528544.0,
+          "time_ms": 2.06
+        },
+        "Parquet (Snappy)": {
+          "rows_s": 99931547.0,
+          "time_ms": 5.0
+        },
+        "Parquet (Zstd)": {
+          "rows_s": 103943038.0,
+          "time_ms": 4.81
+        },
+        "Arrow IPC (mmap)": {
+          "rows_s": 498553696.0,
+          "time_ms": 1.0
+        },
+        "Polars (Parquet)": {
+          "rows_s": 281123459.0,
+          "time_ms": 1.78
+        },
+        "DuckDB (Parquet)": {
+          "rows_s": 83106964.0,
+          "time_ms": 6.02
+        },
+        "HF Datasets (Arrow)": {
+          "rows_s": 39784787.0,
+          "time_ms": 12.57
+        },
+        "LitData v1": {
+          "error": "Exception: The reader index isn't defined."
+        }
+      },
+      "proj_1col_cold": {
+        "LDV2 (NONE)": {
+          "rows_s": 38435993.0,
+          "time_ms": 13.01,
+          "os_read_mib": 0.0
+        },
+        "LDV2 (BP+LZ4)": {
+          "rows_s": 38597601.0,
+          "time_ms": 12.95,
+          "os_read_mib": 0.0
+        },
+        "LDV2 (BP+ZSTD)": {
+          "rows_s": 39682908.0,
+          "time_ms": 12.6,
+          "os_read_mib": 0.0
+        },
+        "LDV2 (AES-256-GCM)": {
+          "rows_s": 44512998.0,
+          "time_ms": 11.23,
+          "os_read_mib": 0.0
+        },
+        "Vortex (default, mmap)": {
+          "rows_s": 369733880.0,
+          "time_ms": 1.35,
+          "os_read_mib": 0.0
+        },
+        "Vortex (default, io)": {
+          "rows_s": 329597239.0,
+          "time_ms": 1.52,
+          "os_read_mib": 0.0
+        },
+        "Vortex (compact, mmap)": {
+          "rows_s": 376001763.0,
+          "time_ms": 1.33,
+          "os_read_mib": 0.0
+        },
+        "Lance (v2)": {
+          "rows_s": 154603616.0,
+          "time_ms": 3.23,
+          "os_read_mib": 0.0
+        },
+        "Parquet (Snappy)": {
+          "rows_s": 93976660.0,
+          "time_ms": 5.32,
+          "os_read_mib": 0.0
+        },
+        "Parquet (Zstd)": {
+          "rows_s": 82897816.0,
+          "time_ms": 6.03,
+          "os_read_mib": 0.0
+        },
+        "Arrow IPC (mmap)": {
+          "rows_s": 370020358.0,
+          "time_ms": 1.35,
+          "os_read_mib": 0.0
+        },
+        "Polars (Parquet)": {
+          "rows_s": 220029748.0,
+          "time_ms": 2.27,
+          "os_read_mib": 0.0
+        },
+        "DuckDB (Parquet)": {
+          "rows_s": 59676532.0,
+          "time_ms": 8.38,
+          "os_read_mib": 0.0
+        },
+        "HF Datasets (Arrow)": {
+          "rows_s": 36800781.0,
+          "time_ms": 13.59,
+          "os_read_mib": 0.0
+        },
+        "LitData v1": {
+          "error": "Exception: The reader index isn't defined."
+        }
+      },
+      "proj_2col_hot": {
+        "LDV2 (NONE)": {
+          "rows_s": 79683053.0,
+          "time_ms": 6.27
+        },
+        "LDV2 (BP+LZ4)": {
+          "rows_s": 71775977.0,
+          "time_ms": 6.97
+        },
+        "LDV2 (BP+ZSTD)": {
+          "rows_s": 75954263.0,
+          "time_ms": 6.58
+        },
+        "LDV2 (AES-256-GCM)": {
+          "rows_s": 75269057.0,
+          "time_ms": 6.64
+        },
+        "Vortex (default, mmap)": {
+          "rows_s": 237134729.0,
+          "time_ms": 2.11
+        },
+        "Vortex (default, io)": {
+          "rows_s": 258807879.0,
+          "time_ms": 1.93
+        },
+        "Vortex (compact, mmap)": {
+          "rows_s": 143551398.0,
+          "time_ms": 3.48
+        },
+        "Lance (v2)": {
+          "rows_s": 152344088.0,
+          "time_ms": 3.28
+        },
+        "Parquet (Snappy)": {
+          "rows_s": 78412701.0,
+          "time_ms": 6.38
+        },
+        "Parquet (Zstd)": {
+          "rows_s": 75792946.0,
+          "time_ms": 6.6
+        },
+        "Arrow IPC (mmap)": {
+          "rows_s": 466299161.0,
+          "time_ms": 1.07
+        },
+        "Polars (Parquet)": {
+          "rows_s": 230871063.0,
+          "time_ms": 2.17
+        },
+        "DuckDB (Parquet)": {
+          "rows_s": 57873385.0,
+          "time_ms": 8.64
+        },
+        "HF Datasets (Arrow)": {
+          "rows_s": 36209418.0,
+          "time_ms": 13.81
+        }
+      },
+      "proj_2col_cold": {
+        "LDV2 (NONE)": {
+          "rows_s": 36829531.0,
+          "time_ms": 13.58,
+          "os_read_mib": 0.0
+        },
+        "LDV2 (BP+LZ4)": {
+          "rows_s": 36119289.0,
+          "time_ms": 13.84,
+          "os_read_mib": 0.0
+        },
+        "LDV2 (BP+ZSTD)": {
+          "rows_s": 36414665.0,
+          "time_ms": 13.73,
+          "os_read_mib": 0.0
+        },
+        "LDV2 (AES-256-GCM)": {
+          "rows_s": 39983811.0,
+          "time_ms": 12.51,
+          "os_read_mib": 0.0
+        },
+        "Vortex (default, mmap)": {
+          "rows_s": 193035883.0,
+          "time_ms": 2.59,
+          "os_read_mib": 0.0
+        },
+        "Vortex (default, io)": {
+          "rows_s": 181306042.0,
+          "time_ms": 2.76,
+          "os_read_mib": 0.0
+        },
+        "Vortex (compact, mmap)": {
+          "rows_s": 119560762.0,
+          "time_ms": 4.18,
+          "os_read_mib": 0.0
+        },
+        "Lance (v2)": {
+          "rows_s": 119524522.0,
+          "time_ms": 4.18,
+          "os_read_mib": 0.0
+        },
+        "Parquet (Snappy)": {
+          "rows_s": 61992767.0,
+          "time_ms": 8.07,
+          "os_read_mib": 0.0
+        },
+        "Parquet (Zstd)": {
+          "rows_s": 54629787.0,
+          "time_ms": 9.15,
+          "os_read_mib": 0.0
+        },
+        "Arrow IPC (mmap)": {
+          "rows_s": 307333909.0,
+          "time_ms": 1.63,
+          "os_read_mib": 0.0
+        },
+        "Polars (Parquet)": {
+          "rows_s": 163385878.0,
+          "time_ms": 3.06,
+          "os_read_mib": 0.0
+        },
+        "DuckDB (Parquet)": {
+          "rows_s": 47366005.0,
+          "time_ms": 10.56,
+          "os_read_mib": 0.0
+        },
+        "HF Datasets (Arrow)": {
+          "rows_s": 29850761.0,
+          "time_ms": 16.75,
+          "os_read_mib": 0.0
+        }
+      },
+      "take_hot": {
+        "1": {
+          "LDV2 (NONE)": {
+            "time_ms": 0.515
+          },
+          "LDV2 (BP+LZ4)": {
+            "time_ms": 0.419
+          },
+          "Vortex (default)": {
+            "time_ms": 0.574
+          },
+          "Vortex (compact)": {
+            "time_ms": 1.038
+          },
+          "Lance (v2)": {
+            "time_ms": 0.809
+          },
+          "Parquet (Snappy)": {
+            "time_ms": 10.056
+          },
+          "Arrow IPC (mmap)": {
+            "time_ms": 0.32
+          },
+          "HF Datasets (Arrow)": {
+            "time_ms": 19.56
+          },
+          "LitData v1": {
+            "error": "Exception: The reader index isn't defined."
+          }
+        },
+        "16": {
+          "LDV2 (NONE)": {
+            "time_ms": 4.496
+          },
+          "LDV2 (BP+LZ4)": {
+            "time_ms": 4.196
+          },
+          "Vortex (default)": {
+            "time_ms": 4.911
+          },
+          "Vortex (compact)": {
+            "time_ms": 11.394
+          },
+          "Lance (v2)": {
+            "time_ms": 1.626
+          },
+          "Parquet (Snappy)": {
+            "time_ms": 84.501
+          },
+          "Arrow IPC (mmap)": {
+            "time_ms": 1.793
+          },
+          "HF Datasets (Arrow)": {
+            "time_ms": 18.491
+          },
+          "LitData v1": {
+            "error": "Exception: The reader index isn't defined."
+          }
+        },
+        "256": {
+          "LDV2 (NONE)": {
+            "time_ms": 14.61
+          },
+          "LDV2 (BP+LZ4)": {
+            "time_ms": 16.066
+          },
+          "Vortex (default)": {
+            "time_ms": 19.872
+          },
+          "Vortex (compact)": {
+            "time_ms": 126.959
+          },
+          "Lance (v2)": {
+            "time_ms": 9.7
+          },
+          "Parquet (Snappy)": {
+            "time_ms": 275.813
+          },
+          "Arrow IPC (mmap)": {
+            "time_ms": 8.81
+          },
+          "HF Datasets (Arrow)": {
+            "time_ms": 20.064
+          },
+          "LitData v1": {
+            "error": "Exception: The reader index isn't defined."
+          }
+        },
+        "5000": {
+          "LDV2 (NONE)": {
+            "time_ms": 63.675
+          },
+          "LDV2 (BP+LZ4)": {
+            "time_ms": 68.454
+          },
+          "Vortex (default)": {
+            "time_ms": 28.363
+          },
+          "Vortex (compact)": {
+            "time_ms": 172.013
+          },
+          "Lance (v2)": {
+            "time_ms": 30.741
+          },
+          "Parquet (Snappy)": {
+            "time_ms": 279.835
+          },
+          "Arrow IPC (mmap)": {
+            "time_ms": 22.455
+          },
+          "HF Datasets (Arrow)": {
+            "time_ms": 20.435
+          },
+          "LitData v1": {
+            "error": "Exception: The reader index isn't defined."
+          }
+        }
+      },
+      "take_cold": {
+        "1": {
+          "LDV2 (NONE)": {
+            "time_ms": 6.482,
+            "os_read_mib": 0.0
+          },
+          "LDV2 (BP+LZ4)": {
+            "time_ms": 6.333,
+            "os_read_mib": 0.0
+          },
+          "Vortex (default)": {
+            "time_ms": 2.587,
+            "os_read_mib": 0.0
+          },
+          "Vortex (compact)": {
+            "time_ms": 3.179,
+            "os_read_mib": 0.0
+          },
+          "Lance (v2)": {
+            "time_ms": 2.297,
+            "os_read_mib": 0.0
+          },
+          "Parquet (Snappy)": {
+            "time_ms": 11.719,
+            "os_read_mib": 0.0
+          },
+          "Arrow IPC (mmap)": {
+            "time_ms": 0.789,
+            "os_read_mib": 0.0
+          },
+          "HF Datasets (Arrow)": {
+            "time_ms": 96.444,
+            "os_read_mib": 0.0
+          },
+          "LitData v1": {
+            "error": "Exception: The reader index isn't defined."
+          }
+        },
+        "16": {
+          "LDV2 (NONE)": {
+            "time_ms": 10.813,
+            "os_read_mib": 0.0
+          },
+          "LDV2 (BP+LZ4)": {
+            "time_ms": 11.036,
+            "os_read_mib": 0.0
+          },
+          "Vortex (default)": {
+            "time_ms": 7.962,
+            "os_read_mib": 0.0
+          },
+          "Vortex (compact)": {
+            "time_ms": 14.536,
+            "os_read_mib": 0.0
+          },
+          "Lance (v2)": {
+            "time_ms": 3.413,
+            "os_read_mib": 0.0
+          },
+          "Parquet (Snappy)": {
+            "time_ms": 136.453,
+            "os_read_mib": 0.0
+          },
+          "Arrow IPC (mmap)": {
+            "time_ms": 2.637,
+            "os_read_mib": 0.0
+          },
+          "HF Datasets (Arrow)": {
+            "time_ms": 91.312,
+            "os_read_mib": 0.0
+          },
+          "LitData v1": {
+            "error": "Exception: The reader index isn't defined."
+          }
+        },
+        "256": {
+          "LDV2 (NONE)": {
+            "time_ms": 21.32,
+            "os_read_mib": 0.0
+          },
+          "LDV2 (BP+LZ4)": {
+            "time_ms": 21.074,
+            "os_read_mib": 0.0
+          },
+          "Vortex (default)": {
+            "time_ms": 26.832,
+            "os_read_mib": 0.0
+          },
+          "Vortex (compact)": {
+            "time_ms": 129.308,
+            "os_read_mib": 0.0
+          },
+          "Lance (v2)": {
+            "time_ms": 12.015,
+            "os_read_mib": 0.0
+          },
+          "Parquet (Snappy)": {
+            "time_ms": 290.321,
+            "os_read_mib": 0.0
+          },
+          "Arrow IPC (mmap)": {
+            "time_ms": 10.477,
+            "os_read_mib": 0.0
+          },
+          "HF Datasets (Arrow)": {
+            "time_ms": 96.378,
+            "os_read_mib": 0.0
+          },
+          "LitData v1": {
+            "error": "Exception: The reader index isn't defined."
+          }
+        },
+        "5000": {
+          "LDV2 (NONE)": {
+            "time_ms": 71.001,
+            "os_read_mib": 0.0
+          },
+          "LDV2 (BP+LZ4)": {
+            "time_ms": 73.936,
+            "os_read_mib": 0.0
+          },
+          "Vortex (default)": {
+            "time_ms": 37.017,
+            "os_read_mib": 0.0
+          },
+          "Vortex (compact)": {
+            "time_ms": 178.039,
+            "os_read_mib": 0.0
+          },
+          "Lance (v2)": {
+            "time_ms": 34.263,
+            "os_read_mib": 0.0
+          },
+          "Parquet (Snappy)": {
+            "time_ms": 300.92,
+            "os_read_mib": 0.0
+          },
+          "Arrow IPC (mmap)": {
+            "time_ms": 28.302,
+            "os_read_mib": 0.0
+          },
+          "HF Datasets (Arrow)": {
+            "time_ms": 97.988,
+            "os_read_mib": 0.0
+          },
+          "LitData v1": {
+            "error": "Exception: The reader index isn't defined."
+          }
+        }
+      },
+      "filter_5pct": {
+        "LDV2 (Roaring LDSV)": {
+          "error": "AttributeError: 'Snapshot' object has no attribute 'view'"
+        },
+        "LDV2 (live ZoneMap+filter)": {
+          "error": "AttributeError: 'Snapshot' object has no attribute 'filter'"
+        },
+        "Vortex (default, pushdown)": {
+          "error": "RuntimeError: Comparison requires equal dtypes ignoring nullability, got i32? and i64"
+        },
+        "Lance (scanner filter)": {
+          "time_ms": 4.74,
+          "rows_s": 5272608.0
+        },
+        "Parquet (Snappy filter)": {
+          "time_ms": 3.5,
+          "rows_s": 7139275.0
+        },
+        "Polars (scan_parquet)": {
+          "time_ms": 2.26,
+          "rows_s": 11048259.0
+        },
+        "DuckDB (Parquet)": {
+          "time_ms": 6.89,
+          "rows_s": 3629084.0
+        }
+      },
+      "filter_25pct": {
+        "LDV2 (Roaring LDSV)": {
+          "error": "AttributeError: 'Snapshot' object has no attribute 'view'"
+        },
+        "LDV2 (live ZoneMap+filter)": {
+          "error": "AttributeError: 'Snapshot' object has no attribute 'filter'"
+        },
+        "Vortex (default, pushdown)": {
+          "error": "RuntimeError: Comparison requires equal dtypes ignoring nullability, got i32? and i64"
+        },
+        "Lance (scanner filter)": {
+          "time_ms": 7.9,
+          "rows_s": 15862665.0
+        },
+        "Parquet (Snappy filter)": {
+          "time_ms": 6.97,
+          "rows_s": 17971576.0
+        },
+        "Polars (scan_parquet)": {
+          "time_ms": 2.9,
+          "rows_s": 43160733.0
+        },
+        "DuckDB (Parquet)": {
+          "time_ms": 8.12,
+          "rows_s": 15419113.0
+        }
+      },
+      "enrich_add_col": {
+        "LDV2 (.col.ld2 sidecar)": {
+          "time_ms": 42.47,
+          "delta_mib": 1.94,
+          "joined_scan_ms": 8.21
+        },
+        "Lance (add_columns)": {
+          "time_ms": 12.53,
+          "delta_mib": 1.86,
+          "joined_scan_ms": 4.49
+        },
+        "Parquet (full rewrite)": {
+          "time_ms": 1555.01,
+          "delta_mib": 194.01,
+          "joined_scan_ms": 6.29
+        }
+      }
+    },
+    "dlpack": {
+      "cuda": true,
+      "workloads": {
+        "f32_emb_256": {
+          "mib": 125.0,
+          "cpu_hot": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 7.92,
+              "time_ms": 15.41
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 67.68,
+              "time_ms": 1.8
+            },
+            "Safetensors (single)": {
+              "gib_s": 270.18,
+              "time_ms": 0.45
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 240.84,
+              "time_ms": 0.51
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.59,
+              "time_ms": 207.26
+            },
+            "Vortex (mmap)": {
+              "gib_s": 1.83,
+              "time_ms": 66.72
+            },
+            "Lance (v2)": {
+              "gib_s": 1.52,
+              "time_ms": 80.1
+            }
+          },
+          "cpu_cold": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 6.81,
+              "time_ms": 17.92
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 58.99,
+              "time_ms": 2.07
+            },
+            "Safetensors (single)": {
+              "gib_s": 153.13,
+              "time_ms": 0.8
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 111.14,
+              "time_ms": 1.1
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.56,
+              "time_ms": 219.83
+            },
+            "Vortex (mmap)": {
+              "gib_s": 1.74,
+              "time_ms": 70.3
+            },
+            "Lance (v2)": {
+              "gib_s": 1.52,
+              "time_ms": 80.36
+            }
+          },
+          "gpu_h2d_hot": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 5.54,
+              "time_ms": 22.04
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 1.96,
+              "time_ms": 62.43
+            },
+            "Safetensors (single)": {
+              "gib_s": 2.1,
+              "time_ms": 58.19
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 2.09,
+              "time_ms": 58.33
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.56,
+              "time_ms": 216.78
+            },
+            "Vortex (mmap)": {
+              "gib_s": 1.51,
+              "time_ms": 80.94
+            },
+            "Lance (v2)": {
+              "gib_s": 1.3,
+              "time_ms": 93.96
+            }
+          }
+        },
+        "u16_tok_2048": {
+          "mib": 250.0,
+          "cpu_hot": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 10.49,
+              "time_ms": 23.28
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 175.55,
+              "time_ms": 1.39
+            },
+            "Safetensors (single)": {
+              "gib_s": 611.19,
+              "time_ms": 0.4
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 399.7,
+              "time_ms": 0.61
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.27,
+              "time_ms": 900.5
+            },
+            "Vortex (mmap)": {
+              "gib_s": 42.83,
+              "time_ms": 5.7
+            },
+            "Lance (v2)": {
+              "gib_s": 1.6,
+              "time_ms": 152.35
+            }
+          },
+          "cpu_cold": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 9.8,
+              "time_ms": 24.91
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 131.5,
+              "time_ms": 1.86
+            },
+            "Safetensors (single)": {
+              "gib_s": 340.59,
+              "time_ms": 0.72
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 228.54,
+              "time_ms": 1.07
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.26,
+              "time_ms": 938.76
+            },
+            "Vortex (mmap)": {
+              "gib_s": 38.29,
+              "time_ms": 6.38
+            },
+            "Lance (v2)": {
+              "gib_s": 1.61,
+              "time_ms": 151.92
+            }
+          },
+          "gpu_h2d_hot": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 6.36,
+              "time_ms": 38.4
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 2.09,
+              "time_ms": 117.01
+            },
+            "Safetensors (single)": {
+              "gib_s": 2.11,
+              "time_ms": 115.6
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 2.14,
+              "time_ms": 114.22
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.26,
+              "time_ms": 929.07
+            },
+            "Vortex (mmap)": {
+              "gib_s": 1.97,
+              "time_ms": 123.68
+            },
+            "Lance (v2)": {
+              "gib_s": 1.45,
+              "time_ms": 168.3
+            }
+          }
+        },
+        "bf16_emb_256": {
+          "mib": 62.5,
+          "cpu_hot": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 4.58,
+              "time_ms": 13.31
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 44.09,
+              "time_ms": 1.38
+            },
+            "Safetensors (single)": {
+              "gib_s": 157.93,
+              "time_ms": 0.39
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 123.97,
+              "time_ms": 0.49
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.3,
+              "time_ms": 202.78
+            },
+            "Vortex (mmap)": {
+              "gib_s": 1.66,
+              "time_ms": 36.67
+            },
+            "Lance (v2)": {
+              "gib_s": 1.53,
+              "time_ms": 39.96
+            }
+          },
+          "cpu_cold": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 4.26,
+              "time_ms": 14.34
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 32.57,
+              "time_ms": 1.87
+            },
+            "Safetensors (single)": {
+              "gib_s": 77.1,
+              "time_ms": 0.79
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 67.43,
+              "time_ms": 0.91
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.29,
+              "time_ms": 212.79
+            },
+            "Vortex (mmap)": {
+              "gib_s": 1.59,
+              "time_ms": 38.32
+            },
+            "Lance (v2)": {
+              "gib_s": 1.46,
+              "time_ms": 41.8
+            }
+          },
+          "gpu_h2d_hot": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 2.94,
+              "time_ms": 20.76
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 1.93,
+              "time_ms": 31.7
+            },
+            "Safetensors (single)": {
+              "gib_s": 2.04,
+              "time_ms": 29.93
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 2.02,
+              "time_ms": 30.15
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.3,
+              "time_ms": 206.74
+            },
+            "Vortex (mmap)": {
+              "gib_s": 1.39,
+              "time_ms": 43.96
+            },
+            "Lance (v2)": {
+              "gib_s": 1.3,
+              "time_ms": 46.86
+            }
+          }
+        },
+        "fp8_e4m3_256": {
+          "mib": 31.25,
+          "cpu_hot": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 5.13,
+              "time_ms": 5.95
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 29.33,
+              "time_ms": 1.04
+            },
+            "Safetensors (single)": {
+              "gib_s": 55.19,
+              "time_ms": 0.55
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 41.33,
+              "time_ms": 0.74
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.16,
+              "time_ms": 191.57
+            },
+            "Vortex (mmap)": {
+              "gib_s": 32.92,
+              "time_ms": 0.93
+            },
+            "Lance (v2)": {
+              "gib_s": 1.77,
+              "time_ms": 17.22
+            }
+          },
+          "cpu_cold": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 4.25,
+              "time_ms": 7.19
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 20.75,
+              "time_ms": 1.47
+            },
+            "Safetensors (single)": {
+              "gib_s": 43.37,
+              "time_ms": 0.7
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 35.55,
+              "time_ms": 0.86
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.15,
+              "time_ms": 201.38
+            },
+            "Vortex (mmap)": {
+              "gib_s": 20.15,
+              "time_ms": 1.51
+            },
+            "Lance (v2)": {
+              "gib_s": 1.68,
+              "time_ms": 18.21
+            }
+          },
+          "gpu_h2d_hot": {
+            "LDV2 Rust mmap (direct)": {
+              "error": "AttributeError: 'Ldv2StreamingDataset' object has no attribute '_get_reader'"
+            },
+            "LDV2 NumPy/PEP3118": {
+              "gib_s": 3.71,
+              "time_ms": 8.21
+            },
+            "Safetensors (sharded)": {
+              "gib_s": 1.75,
+              "time_ms": 17.42
+            },
+            "Safetensors (single)": {
+              "gib_s": 1.99,
+              "time_ms": 15.35
+            },
+            "Arrow IPC (mmap)": {
+              "gib_s": 1.91,
+              "time_ms": 15.95
+            },
+            "Parquet (Snappy)": {
+              "gib_s": 0.16,
+              "time_ms": 194.89
+            },
+            "Vortex (mmap)": {
+              "gib_s": 1.92,
+              "time_ms": 15.87
+            },
+            "Lance (v2)": {
+              "gib_s": 2.04,
+              "time_ms": 14.93
+            }
+          }
+        }
+      }
+    },
+    "loaders": {
+      "llm_tokens": {
+        "write": {
+          "LDV2": {
+            "time_s": 0.71,
+            "disk_mib": 390.7
+          },
+          "LitData v1": {
+            "time_s": 1.3,
+            "disk_mib": 391.4
+          },
+          "MosaicML MDS": {
+            "time_s": 1.53,
+            "disk_mib": 391.0
+          },
+          "WebDataset": {
+            "time_s": 3.43,
+            "disk_mib": 439.9
+          },
+          "Google Grain (AR)": {
+            "time_s": 1.58,
+            "disk_mib": 403.1
+          },
+          "HF Datasets": {
+            "time_s": 1.04,
+            "disk_mib": 390.6
+          },
+          "Lance (v2)": {
+            "time_s": 0.4,
+            "disk_mib": 390.6
+          }
+        },
+        "stream": {
+          "w0": {
+            "LDV2 (thread)": {
+              "samples_s": 1243526.6,
+              "mib_s": 4857.5,
+              "time_s": 0.08,
+              "ttfb_ms": 1.58,
+              "peak_rss_mib": 2345.9
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 137494.4,
+              "mib_s": 537.1,
+              "time_s": 0.727,
+              "ttfb_ms": 7.47,
+              "peak_rss_mib": 1981.3
+            },
+            "MosaicML MDS": {
+              "samples_s": 3797.2,
+              "mib_s": 14.8,
+              "time_s": 26.335,
+              "ttfb_ms": 27.5,
+              "peak_rss_mib": 1957.7
+            },
+            "WebDataset": {
+              "samples_s": 29364.2,
+              "mib_s": 114.7,
+              "time_s": 3.406,
+              "ttfb_ms": 3.98,
+              "peak_rss_mib": 1574.3
+            },
+            "Google Grain (AR)": {
+              "samples_s": 45513.6,
+              "mib_s": 177.8,
+              "time_s": 2.197,
+              "ttfb_ms": 39.16,
+              "peak_rss_mib": 1618.6
+            },
+            "HF Datasets": {
+              "samples_s": 59136.9,
+              "mib_s": 231.0,
+              "time_s": 1.691,
+              "ttfb_ms": 3.34,
+              "peak_rss_mib": 2010.6
+            },
+            "Lance (native Rust)": {
+              "samples_s": 265996.2,
+              "mib_s": 1039.0,
+              "time_s": 0.376,
+              "ttfb_ms": 327.51,
+              "peak_rss_mib": 2093.2
+            }
+          },
+          "w4": {
+            "LDV2 (thread)": {
+              "samples_s": 1123446.1,
+              "mib_s": 4388.5,
+              "time_s": 0.089,
+              "ttfb_ms": 3.02,
+              "peak_rss_mib": 2104.8
+            },
+            "LDV2 (process)": {
+              "samples_s": 108614.6,
+              "mib_s": 424.3,
+              "time_s": 0.921,
+              "ttfb_ms": 327.45,
+              "peak_rss_mib": 1713.9
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 182329.6,
+              "mib_s": 712.2,
+              "time_s": 0.548,
+              "ttfb_ms": 11.46,
+              "peak_rss_mib": 2105.5
+            },
+            "LitData v1 (process)": {
+              "samples_s": 108178.4,
+              "mib_s": 422.6,
+              "time_s": 0.924,
+              "ttfb_ms": 257.58,
+              "peak_rss_mib": 2105.6
+            },
+            "MosaicML MDS": {
+              "samples_s": 21441.1,
+              "mib_s": 83.8,
+              "time_s": 4.664,
+              "ttfb_ms": 225.7,
+              "peak_rss_mib": 2105.6
+            },
+            "WebDataset": {
+              "samples_s": 80339.2,
+              "mib_s": 313.8,
+              "time_s": 1.245,
+              "ttfb_ms": 96.08,
+              "peak_rss_mib": 2105.7
+            },
+            "Google Grain (AR)": {
+              "samples_s": 46030.6,
+              "mib_s": 179.8,
+              "time_s": 2.172,
+              "ttfb_ms": 7.17,
+              "peak_rss_mib": 2111.1
+            },
+            "HF Datasets": {
+              "samples_s": 107774.1,
+              "mib_s": 421.0,
+              "time_s": 0.928,
+              "ttfb_ms": 93.6,
+              "peak_rss_mib": 2128.4
+            }
+          },
+          "w8": {
+            "LDV2 (thread)": {
+              "samples_s": 877876.0,
+              "mib_s": 3429.2,
+              "time_s": 0.114,
+              "ttfb_ms": 4.82,
+              "peak_rss_mib": 2525.7
+            },
+            "LDV2 (process)": {
+              "samples_s": 102621.2,
+              "mib_s": 400.9,
+              "time_s": 0.974,
+              "ttfb_ms": 345.29,
+              "peak_rss_mib": 2135.1
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 166890.5,
+              "mib_s": 651.9,
+              "time_s": 0.599,
+              "ttfb_ms": 17.15,
+              "peak_rss_mib": 2138.4
+            },
+            "LitData v1 (process)": {
+              "samples_s": 104959.7,
+              "mib_s": 410.0,
+              "time_s": 0.953,
+              "ttfb_ms": 349.41,
+              "peak_rss_mib": 2136.4
+            },
+            "MosaicML MDS": {
+              "samples_s": 40745.0,
+              "mib_s": 159.2,
+              "time_s": 2.454,
+              "ttfb_ms": 476.22,
+              "peak_rss_mib": 2136.4
+            },
+            "WebDataset": {
+              "samples_s": 109242.7,
+              "mib_s": 426.7,
+              "time_s": 0.915,
+              "ttfb_ms": 151.02,
+              "peak_rss_mib": 2136.4
+            },
+            "Google Grain (AR)": {
+              "samples_s": 47739.6,
+              "mib_s": 186.5,
+              "time_s": 2.095,
+              "ttfb_ms": 13.52,
+              "peak_rss_mib": 2139.2
+            },
+            "HF Datasets": {
+              "samples_s": 111892.1,
+              "mib_s": 437.1,
+              "time_s": 0.894,
+              "ttfb_ms": 157.22,
+              "peak_rss_mib": 2156.5
+            }
+          }
+        },
+        "checkpoint": {
+          "LDV2": {
+            "save_ms": 0.089,
+            "resume_first_batch_ms": 1.986,
+            "size_bytes": 660
+          },
+          "LitData v1": {
+            "save_ms": 0.065,
+            "resume_first_batch_ms": 5.367,
+            "size_bytes": 2069
+          },
+          "MosaicML MDS": {
+            "save_ms": 0.169,
+            "resume_first_batch_ms": 77.347,
+            "size_bytes": 112
+          },
+          "Google Grain": {
+            "save_ms": 0.018,
+            "resume_first_batch_ms": 125.334,
+            "size_bytes": 18
+          }
+        }
+      },
+      "vlm_jpeg": {
+        "write": {
+          "LDV2": {
+            "time_s": 4.06,
+            "disk_mib": 827.8
+          },
+          "LitData v1": {
+            "time_s": 3.01,
+            "disk_mib": 827.8
+          },
+          "MosaicML MDS": {
+            "time_s": 1.24,
+            "disk_mib": 827.7
+          },
+          "WebDataset": {
+            "time_s": 2.25,
+            "disk_mib": 879.1
+          },
+          "Google Grain (AR)": {
+            "time_s": 1.62,
+            "disk_mib": 831.2
+          },
+          "HF Datasets": {
+            "time_s": 3.31,
+            "disk_mib": 827.7
+          },
+          "Lance (v2)": {
+            "time_s": 1.3,
+            "disk_mib": 3.2
+          }
+        },
+        "stream": {
+          "w0": {
+            "LDV2 (thread)": {
+              "samples_s": 142525.5,
+              "mib_s": 5897.0,
+              "time_s": 0.14,
+              "ttfb_ms": 1.56,
+              "peak_rss_mib": 5493.8
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 76982.7,
+              "mib_s": 3185.2,
+              "time_s": 0.26,
+              "ttfb_ms": 2.53,
+              "peak_rss_mib": 4768.5
+            },
+            "MosaicML MDS": {
+              "samples_s": 3518.7,
+              "mib_s": 145.6,
+              "time_s": 5.684,
+              "ttfb_ms": 14.09,
+              "peak_rss_mib": 4666.4
+            },
+            "WebDataset": {
+              "samples_s": 8796.0,
+              "mib_s": 363.9,
+              "time_s": 2.274,
+              "ttfb_ms": 4.59,
+              "peak_rss_mib": 4666.4
+            },
+            "Google Grain (AR)": {
+              "samples_s": 36162.5,
+              "mib_s": 1496.2,
+              "time_s": 0.553,
+              "ttfb_ms": 14.49,
+              "peak_rss_mib": 4687.2
+            },
+            "HF Datasets": {
+              "samples_s": 79561.2,
+              "mib_s": 3291.8,
+              "time_s": 0.251,
+              "ttfb_ms": 0.96,
+              "peak_rss_mib": 4009.8
+            },
+            "Lance (native Rust)": {
+              "samples_s": 147755.8,
+              "mib_s": 6113.4,
+              "time_s": 0.135,
+              "ttfb_ms": 9.28,
+              "peak_rss_mib": 3333.3
+            }
+          },
+          "w4": {
+            "LDV2 (thread)": {
+              "samples_s": 109086.9,
+              "mib_s": 4513.5,
+              "time_s": 0.183,
+              "ttfb_ms": 6.38,
+              "peak_rss_mib": 4164.0
+            },
+            "LDV2 (process)": {
+              "samples_s": 25044.8,
+              "mib_s": 1036.2,
+              "time_s": 0.799,
+              "ttfb_ms": 400.08,
+              "peak_rss_mib": 3378.9
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 74854.9,
+              "mib_s": 3097.1,
+              "time_s": 0.267,
+              "ttfb_ms": 11.98,
+              "peak_rss_mib": 3834.8
+            },
+            "LitData v1 (process)": {
+              "samples_s": 32668.9,
+              "mib_s": 1351.7,
+              "time_s": 0.612,
+              "ttfb_ms": 357.27,
+              "peak_rss_mib": 3383.5
+            },
+            "MosaicML MDS": {
+              "samples_s": 11313.4,
+              "mib_s": 468.1,
+              "time_s": 1.768,
+              "ttfb_ms": 427.14,
+              "peak_rss_mib": 3341.1
+            },
+            "WebDataset": {
+              "samples_s": 17860.9,
+              "mib_s": 739.0,
+              "time_s": 1.12,
+              "ttfb_ms": 148.95,
+              "peak_rss_mib": 3341.1
+            },
+            "Google Grain (AR)": {
+              "samples_s": 47324.8,
+              "mib_s": 1958.1,
+              "time_s": 0.423,
+              "ttfb_ms": 3.76,
+              "peak_rss_mib": 3342.6
+            },
+            "HF Datasets": {
+              "samples_s": 17786.0,
+              "mib_s": 735.9,
+              "time_s": 1.124,
+              "ttfb_ms": 151.81,
+              "peak_rss_mib": 3377.8
+            }
+          },
+          "w8": {
+            "LDV2 (thread)": {
+              "samples_s": 90849.2,
+              "mib_s": 3758.9,
+              "time_s": 0.22,
+              "ttfb_ms": 18.72,
+              "peak_rss_mib": 4171.8
+            },
+            "LDV2 (process)": {
+              "samples_s": 21626.7,
+              "mib_s": 894.8,
+              "time_s": 0.925,
+              "ttfb_ms": 567.06,
+              "peak_rss_mib": 3432.2
+            },
+            "LitData v1 (thread)": {
+              "samples_s": 69099.1,
+              "mib_s": 2859.0,
+              "time_s": 0.289,
+              "ttfb_ms": 11.06,
+              "peak_rss_mib": 4149.8
+            },
+            "LitData v1 (process)": {
+              "samples_s": 25413.7,
+              "mib_s": 1051.5,
+              "time_s": 0.787,
+              "ttfb_ms": 505.93,
+              "peak_rss_mib": 3435.9
+            },
+            "MosaicML MDS": {
+              "samples_s": 10188.9,
+              "mib_s": 421.6,
+              "time_s": 1.963,
+              "ttfb_ms": 855.71,
+              "peak_rss_mib": 3351.1
+            },
+            "WebDataset": {
+              "samples_s": 14097.5,
+              "mib_s": 583.3,
+              "time_s": 1.419,
+              "ttfb_ms": 311.69,
+              "peak_rss_mib": 3351.2
+            },
+            "Google Grain (AR)": {
+              "samples_s": 43132.4,
+              "mib_s": 1784.6,
+              "time_s": 0.464,
+              "ttfb_ms": 8.8,
+              "peak_rss_mib": 3351.1
+            },
+            "HF Datasets": {
+              "samples_s": 15221.0,
+              "mib_s": 629.8,
+              "time_s": 1.314,
+              "ttfb_ms": 330.64,
+              "peak_rss_mib": 3384.2
+            }
+          }
+        }
+      }
+    },
+    "cloud": {
+      "n_rows": 200000,
+      "chunk_size": 10000,
+      "raw_mib": 61.8,
+      "endpoint": "https://<r2-account>.r2.cloudflarestorage.com",
+      "full_scan_cold": {
+        "LDV2 (NodeCache cold)": {
+          "mib_s": 30.7,
+          "time_ms": 2010.0,
+          "rx_mib": 62.503
+        },
+        "Lance (v2 R2)": {
+          "mib_s": 25.3,
+          "time_ms": 2442.6,
+          "rx_mib": 60.074
+        },
+        "Vortex (R2)": {
+          "mib_s": 31.7,
+          "time_ms": 1949.3,
+          "rx_mib": 52.531
+        },
+        "Parquet (PyArrow R2)": {
+          "mib_s": 21.7,
+          "time_ms": 2847.8,
+          "rx_mib": 77.192
+        },
+        "Polars (Parquet R2)": {
+          "mib_s": 76.5,
+          "time_ms": 807.8,
+          "rx_mib": 77.385
+        }
+      },
+      "full_scan_warm": {
+        "LDV2 (NodeCache warm)": {
+          "mib_s": 153.4,
+          "time_ms": 402.8,
+          "rx_mib": 0.006
+        }
+      },
+      "proj_2col_cold": {
+        "LDV2 (NodeCache cold)": {
+          "rows_s": 125502.0,
+          "time_ms": 1593.6,
+          "rx_mib": 4.046
+        },
+        "Lance (v2 R2)": {
+          "rows_s": 249752.0,
+          "time_ms": 800.8,
+          "rx_mib": 1.229
+        },
+        "Vortex (R2)": {
+          "rows_s": 288018.0,
+          "time_ms": 694.4,
+          "rx_mib": 0.961
+        },
+        "Parquet (PyArrow R2)": {
+          "rows_s": 148725.0,
+          "time_ms": 1344.8,
+          "rx_mib": 2.397
+        },
+        "Polars (Parquet R2)": {
+          "rows_s": 702871.0,
+          "time_ms": 284.5,
+          "rx_mib": 2.809
+        }
+      },
+      "take_1_cold": {
+        "LDV2 (cold open+take)": {
+          "time_ms": 650.7,
+          "rx_mib": 0.4
+        },
+        "LDV2 (1-RTT span take)": {
+          "time_ms": 823.4,
+          "rx_mib": 0.351
+        },
+        "Lance (v2 R2)": {
+          "time_ms": 576.1,
+          "rx_mib": 0.087
+        },
+        "Vortex (R2)": {
+          "time_ms": 669.2,
+          "rx_mib": 0.974
+        },
+        "Parquet (PyArrow R2)": {
+          "time_ms": 515.2,
+          "rx_mib": 3.195
+        }
+      },
+      "take_10_cold": {
+        "LDV2 (cold open+take)": {
+          "time_ms": 1097.6,
+          "rx_mib": 3.08
+        },
+        "LDV2 (1-RTT span take)": {
+          "time_ms": 637.8,
+          "rx_mib": 3.016
+        },
+        "Lance (v2 R2)": {
+          "time_ms": 1060.8,
+          "rx_mib": 0.259
+        },
+        "Vortex (R2)": {
+          "time_ms": 932.2,
+          "rx_mib": 8.088
+        },
+        "Parquet (PyArrow R2)": {
+          "time_ms": 1409.9,
+          "rx_mib": 12.549
+        }
+      }
+    }
+  }
+}

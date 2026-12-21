@@ -1,0 +1,118 @@
+{
+  "zephon_version": "0.3.0",
+  "llm_tokens": {
+    "parquet_default": {
+      "samples": 99968,
+      "time_s": 64.6106,
+      "samples_s": 1547.2,
+      "mib_s": 6.0,
+      "ttfb_ms": 303.91
+    },
+    "parquet_thread_w4": {
+      "error": "ValueError: Unknown runner 'thread'"
+    },
+    "parquet_thread_w8": {
+      "error": "ValueError: Unknown runner 'thread'"
+    },
+    "parquet_process_w4": {
+      "samples": 99968,
+      "time_s": 55.4521,
+      "samples_s": 1802.8,
+      "mib_s": 7.0,
+      "ttfb_ms": 1588.04
+    },
+    "vortex_default": {
+      "samples": 99968,
+      "time_s": 2.1358,
+      "samples_s": 46807.0,
+      "mib_s": 182.8,
+      "ttfb_ms": 14.01
+    },
+    "vortex_thread_w4": {
+      "error": "ValueError: Unknown runner 'thread'"
+    },
+    "vortex_thread_w8": {
+      "error": "ValueError: Unknown runner 'thread'"
+    },
+    "vortex_process_w4": {
+      "samples": 99968,
+      "time_s": 3.493,
+      "samples_s": 28619.2,
+      "mib_s": 111.8,
+      "ttfb_ms": 1363.94
+    },
+    "lance_default": {
+      "samples": 99968,
+      "time_s": 1.5729,
+      "samples_s": 63555.9,
+      "mib_s": 248.3,
+      "ttfb_ms": 12.5
+    },
+    "lance_thread_w4": {
+      "error": "ValueError: Unknown runner 'thread'"
+    },
+    "litdata_v1_default": {
+      "samples": 24960,
+      "time_s": 0.568,
+      "samples_s": 43940.9,
+      "mib_s": 171.6,
+      "ttfb_ms": 27.24
+    },
+    "litdata_v1_thread_w4": {
+      "error": "ValueError: Unknown runner 'thread'"
+    }
+  },
+  "vlm_jpeg": {
+    "parquet_default": {
+      "samples": 19968,
+      "time_s": 5.1452,
+      "samples_s": 3880.9,
+      "mib_s": 185.9,
+      "ttfb_ms": 146.37
+    },
+    "parquet_thread_w4": {
+      "error": "ValueError: Unknown runner 'thread'"
+    },
+    "parquet_thread_w8": {
+      "error": "ValueError: Unknown runner 'thread'"
+    },
+    "vortex_default": {
+      "samples": 19968,
+      "time_s": 0.5304,
+      "samples_s": 37644.8,
+      "mib_s": 1803.0,
+      "ttfb_ms": 18.36
+    },
+    "vortex_thread_w4": {
+      "error": "ValueError: Unknown runner 'thread'"
+    },
+    "vortex_thread_w8": {
+      "error": "ValueError: Unknown runner 'thread'"
+    },
+    "vortex_process_w4": {
+      "samples": 19968,
+      "time_s": 2.746,
+      "samples_s": 7271.7,
+      "mib_s": 348.3,
+      "ttfb_ms": 1374.82
+    },
+    "litdata_v1_default": {
+      "error": "ValueError: At least one dataset must contain samples"
+    },
+    "litdata_v1_thread_w4": {
+      "error": "ValueError: At least one dataset must contain samples"
+    }
+  },
+  "checkpointing": {
+    "parquet": {
+      "save_ms": 2.065,
+      "resume_ms": 4029.453,
+      "state_bytes": 181192
+    },
+    "vortex": {
+      "save_ms": 1.989,
+      "resume_ms": 299.615,
+      "state_bytes": 181192
+    }
+  }
+}

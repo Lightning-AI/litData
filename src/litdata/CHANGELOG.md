@@ -12,6 +12,22 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 - Honor `StreamingDataLoader(drop_last=True)` when a weighted combined stream ends partway through a batch. ([#199](https://github.com/Lightning-AI/litData/issues/199))
 
+## [0.2.79] - 2026-12-14
+
+### Added
+
+- Native Rust storage and acceleration engine (`_litdata_rs`, built with PyO3/maturin for Python 3.10–3.14 and free-threaded Python 3.14t) providing GIL-free chunk reading, writing, decompression, and JPEG decoding. ([#993](https://github.com/Lightning-AI/litData/pull/993))
+- LDV2 columnar storage engine (`litdata.ldv2`) with immutable MVCC `DatasetRepo` / `Branch` / `Snapshot` / `Tag` handles, zero-copy DLPack v0.8/v1.0 export (`Ldv2OwnedBuffer`, `Ldv2DlpackView`), copy-on-write CRUD (`update`, `delete`, `upsert`, `compact`, full atomic `branch.transaction()` with schema widening, `allow_new_columns=True`, rewrite/callable support, and `ColumnExpr` inside `on=` patches, sparse overlays, Roaring deletion vectors), idempotent `open_or_create_dataset()` / empty-repo `DatasetRepo.create()` / `create_branch(..., exist_ok=True)` / `create_tag(..., exist_ok=True, force=True)` / `create_view(..., exist_ok=True)` (including empty 0-row repo view registration), auto-refreshing Roaring `DatasetView` (`branch.view(..., columns=...)`, `DatasetView.select(...)`, `branch.refresh_views()`), and cgroup/topology AutoTuner. ([#994](https://github.com/Lightning-AI/litData/pull/994), [#995](https://github.com/Lightning-AI/litData/pull/995), [#996](https://github.com/Lightning-AI/litData/pull/996), [#997](https://github.com/Lightning-AI/litData/pull/997), [#999](https://github.com/Lightning-AI/litData/pull/999), [#1002](https://github.com/Lightning-AI/litData/pull/1002), [#1003](https://github.com/Lightning-AI/litData/pull/1003), [#1004](https://github.com/Lightning-AI/litData/pull/1004), [#1008](https://github.com/Lightning-AI/litData/pull/1008))
+- Streaming GPU & vision accelerations: mmap `ShardCatalog` / `CacheSharedState`, preallocated pinned batch ring, async CUDA H2D prefetch, and fused libjpeg-turbo decoder. ([#991](https://github.com/Lightning-AI/litData/pull/991), [#992](https://github.com/Lightning-AI/litData/pull/992))
+- GRPO/RL `Pipeline` upgrades: group-unit `MixReplayOp`, `Pipeline.batch_groups()` / `BatchGroupsOp`, contiguous multi-lane `group_repeat(G)`, weighted `DynamicMixtureController.sync_distributed()`, `dataset_kwargs`/`item_loader` forwarding, `align_lanes=True` + DDP lane-skew warnings in `Pipeline.explain()`, `dynamic_mixture()` controller-replacement warning, O(log N) SumTree prioritized `ReplayBuffer` with priority-consistent eviction, optional `key_field` deduplication, and `update_priorities()`, and JSON / PyTorch 2.6+ `torch.load(..., weights_only=True)`-safe `Pipeline.state_dict()` and standalone `ReplayBuffer.state_dict()` with priority- and key-preserving `merge_replay_buffer_states()`. ([#1003](https://github.com/Lightning-AI/litData/pull/1003), [#1004](https://github.com/Lightning-AI/litData/pull/1004), [#1005](https://github.com/Lightning-AI/litData/pull/1005), [#1007](https://github.com/Lightning-AI/litData/pull/1007), [#1008](https://github.com/Lightning-AI/litData/pull/1008), [#1009](https://github.com/Lightning-AI/litData/pull/1009))
+- PEP 561 `py.typed` marker for downstream type checkers. ([#1001](https://github.com/Lightning-AI/litData/pull/1001))
+
+### Changed
+
+- Move `torchvision` and `tifffile` out of unconditional base dependencies into optional extras (`litdata[vision]` and `litdata[extras]`) to avoid unwanted `torch` upgrades or ABI mismatches in pre-baked CUDA/RL containers. ([#1005](https://github.com/Lightning-AI/litData/pull/1005))
+- Loosen `lightning-sdk` pin in `[extras]` (`>=2026.2.6`) and support both legacy `lightning_sdk.lightning_cloud` and v2 (`lightning-sdk >= 2026.12`) `lightning_sdk._api` / `Job.run` APIs in `litdata.streaming.resolver`. ([#1008](https://github.com/Lightning-AI/litData/pull/1008))
+- Reorganize repository documentation into `docs/guides/`. ([#998](https://github.com/Lightning-AI/litData/pull/998))
+
 ## [0.2.78] - 2026-12-09
 
 ### Added

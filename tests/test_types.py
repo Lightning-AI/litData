@@ -129,7 +129,9 @@ def test_optimize_writes_fused_types(tmp_path):
     from litdata.streaming.dataset import StreamingDataset
 
     out = tmp_path / "opt"
-    optimize(fn=_fused_types_sample, inputs=list(range(8)), output_dir=str(out), chunk_size=8, num_workers=1)
+    optimize(
+        fn=_fused_types_sample, inputs=list(range(8)), output_dir=str(out), chunk_size=8, num_workers=1, format="v1"
+    )
     types = json.loads((out / "index.json").read_text())["config"]["types"]
     assert types["id"] == "str"
     assert types["n"] == "int"

@@ -176,14 +176,12 @@ _logged_willneed_skip = False
 
 
 def available_ram_bytes(meminfo_text: str | None = None) -> int | None:
-    """``MemAvailable`` in bytes from ``/proc/meminfo``, or ``None`` if unknown."""
+    """``MemAvailable`` in bytes from ``/proc/meminfo`` (cgroup-clamped when live), or ``None``."""
+    if meminfo_text is None:
+        from litdata.utilities.resources import effective_available_ram_bytes
+
+        return effective_available_ram_bytes()
     text = meminfo_text
-    if text is None:
-        try:
-            with open("/proc/meminfo", encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
-            return None
     available = None
     fallback = 0
     for line in text.splitlines():
