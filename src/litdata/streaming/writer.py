@@ -363,9 +363,20 @@ class BinaryWriter:
             return self._serialize_fixed_leaves(items)
         else:
             flattened = tree_leaves(items)
+            self._check_num_leaves(flattened)
             self._serialize_with_data_format(flattened, sizes, data, self._data_format)
 
         return self._item_loader.encode_data(data, sizes, flattened)
+
+    def _check_num_leaves(self, flattened: list[Any]) -> None:
+        """Every sample is stored with the format of the first one, so extra or missing values would be lost."""
+        assert self._data_format is not None
+        if len(flattened) != len(self._data_format):
+            raise ValueError(
+                f"Every sample needs the same structure as the first one. The first sample has "
+                f"{len(self._data_format)} values with the data format {self._data_format}, but this one has "
+                f"{len(flattened)}. To store a variable number of values, use a NumPy array or a tensor, not a list."
+            )
 
     def _cache_fixed_item_layout(self) -> None:
         """If every leaf has a constant byte size, cache the size header for every later sample."""
@@ -380,6 +391,7 @@ class BinaryWriter:
 
     def _serialize_fixed_leaves(self, items: Any) -> tuple[bytes, int | None]:
         flattened = tree_leaves(items)
+        self._check_num_leaves(flattened)
         header = self._fixed_header
         serializers = self._format_serializers
         sizes = self._format_fixed_sizes
@@ -426,8 +438,18 @@ class BinaryWriter:
             fixed_sizes = [getattr(serializer, "size", None) for serializer in serializers]
             self._format_fixed_sizes = fixed_sizes
             self._cache_fixed_item_layout()
-        for element, serializer, fixed in zip(item, serializers, fixed_sizes):
-            serialized_item, _ = serializer.serialize(element)
+        for element, serializer, fixed, expected in zip(item, serializers, fixed_sizes, data_format):
+            serialized_item, name = serializer.serialize(element)
+            # These formats store the raw bytes only, so the dtype and the single dimension have to match.
+            if (
+                expected.startswith("no_header_")
+                and len(serialized_item) > 0
+                and (name != expected or not serializer.can_serialize(element))
+            ):
+                raise ValueError(
+                    f"Every sample needs the same data types as the first one, which has a 1D array or tensor stored "
+                    f"as `{expected}`. Found the shape {tuple(element.shape)} and the dtype {element.dtype} instead."
+                )
             data.append(serialized_item)
             sizes.append(fixed if fixed is not None else len(serialized_item))
 

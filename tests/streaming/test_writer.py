@@ -388,3 +388,38 @@ def test_writer_filled_false_during_optimize_append(tmpdir, monkeypatch):
     writer[0] = 1
     assert writer.done()
     assert os.path.isfile(os.path.join(tmpdir, "0.index.json"))
+
+
+@pytest.mark.parametrize("samples", [([1], [1, 2, 3]), (["a", "b"], ["a"])])
+def test_writer_raises_for_a_different_number_of_values(tmpdir, samples):
+    writer = BinaryWriter(tmpdir, chunk_size=10)
+    writer[0] = samples[0]
+    with pytest.raises(ValueError, match="same structure as the first one"):
+        writer[1] = samples[1]
+
+
+@pytest.mark.parametrize(
+    "samples",
+    [
+        (np.arange(3, dtype=np.int32), np.arange(3, dtype=np.int64)),
+        (np.arange(4), np.arange(4).reshape(2, 2)),
+        (torch.arange(3), torch.arange(3.0)),
+    ],
+)
+def test_writer_raises_for_a_different_dtype_or_ndim(tmpdir, samples):
+    writer = BinaryWriter(tmpdir, chunk_size=10)
+    writer[0] = samples[0]
+    with pytest.raises(ValueError, match="same data types as the first one"):
+        writer[1] = samples[1]
+
+
+def test_writer_allows_empty_arrays_of_another_dtype(tmpdir):
+    writer = BinaryWriter(tmpdir, chunk_size=10)
+    writer[0] = np.array([1, 2])
+    writer[1] = np.array([])  # float64
+    writer.done()
+    writer.merge()
+
+    dataset = StreamingDataset(str(tmpdir))
+    np.testing.assert_array_equal(dataset[0], [1, 2])
+    assert dataset[1].size == 0
