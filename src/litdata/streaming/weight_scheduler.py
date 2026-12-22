@@ -632,11 +632,24 @@ class LossAdaptiveWeightScheduler(WeightScheduler):
         elif isinstance(reference_losses, Mapping):
             if names is None:
                 raise ValueError("Named reference_losses requires a target with named sources.")
-            self._reference_losses = [float(reference_losses.get(name, 0.0)) for name in names]
+            unknown = [k for k in reference_losses if k not in names]
+            if unknown:
+                raise KeyError(f"Unknown source name(s) {unknown!r}; valid source names: {names}")
+            self._reference_losses = []
+            for name in names:
+                val = float(reference_losses.get(name, 0.0))
+                if not math.isfinite(val):
+                    raise ValueError(f"reference_losses for {name!r} must be finite, got {reference_losses[name]!r}")
+                self._reference_losses.append(val)
         else:
             if len(reference_losses) != n:
                 raise ValueError(f"Expected {n} reference_losses, got {len(reference_losses)}.")
-            self._reference_losses = [float(x) for x in reference_losses]
+            self._reference_losses = []
+            for i, x in enumerate(reference_losses):
+               val = float(x)
+               if not math.isfinite(val):
+                   raise ValueError(f"reference_losses at index {i} must be finite, got {x!r}")
+               self._reference_losses.append(val)
 
         super().__init__(target, last_step=last_step, attach=attach)
 
@@ -675,14 +688,18 @@ class LossAdaptiveWeightScheduler(WeightScheduler):
     ) -> dict[str, float] | list[float]:
         """Update mixture weights from per-source losses (or keep weights if ``losses is None``)."""
         if step is None:
-            self.last_step += 1
+            next_step = self.last_step + 1
         else:
-            self.last_step = int(step)
+            next_step = int(step)
+            if next_step < 0:
+               raise ValueError(f"step must be >= 0, got {step}") 
 
         if losses is None:
+            self.last_step = next_step
             return self.get_last_weights()
 
         parsed = self._parse_losses(losses)
+        self.last_step = next_step
         if not parsed:
             return self.get_last_weights()
 
@@ -693,9 +710,11 @@ class LossAdaptiveWeightScheduler(WeightScheduler):
             self._loss_ema[i] = ema
             excess[i] = max(0.0, ema - self._reference_losses[i])
 
-        # Exponentiated gradient update (numerically stable via max subtraction)
-        max_ex = max(excess)
-        updated = [w * math.exp(self.eta * (excess[i] - max_ex)) for i, w in enumerate(self._last_weights)]
+        # Exponentiated gradient update (numerically stable via max subtraction over active sources)
+        max_ex = max(excess[i] for i, w in enumerate(self._last_weights) if w > 0.0)
+        updated = [
+            w * math.exp(self.eta * (excess[i] - max_ex)) if w > 0.0 else 0.0 for i, w in enumerate(self._last_weights)
+        ]
         normed = _normalize_weights(updated)
         floor_total = self.min_weight * self._num_sources
         floored = [self.min_weight + (1.0 - floor_total) * w for w in normed]
