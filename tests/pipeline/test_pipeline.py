@@ -1375,6 +1375,30 @@ def test_pipeline_state_dict_json_and_torch_weights_only_roundtrip(tmp_path):
     assert emop2_lane["multis"][0].record.component_weights == {0: 0.25, 1: 0.75}
 
 
+@pytest.mark.parametrize(
+    ("prioritized", "replacement_priority", "expected_oldest"),
+    [
+        (False, 1.0, {"id": "a", "updated": True}),
+        (True, 1.0, {"id": "a", "updated": True}),
+        (True, 0.5, {"id": "b"}),  # A rejected replacement must not refresh the original.
+    ],
+)
+def test_merge_replay_buffer_states_refreshes_replaced_keys_before_eviction(
+    prioritized: bool, replacement_priority: float, expected_oldest: dict
+) -> None:
+    from litdata.pipeline import merge_replay_buffer_states
+
+    left = ReplayBuffer(capacity=2, prioritized=prioritized, key_field="id")
+    right = ReplayBuffer(capacity=2, prioritized=prioritized, key_field="id")
+    left.extend([{"id": "a"}, {"id": "b"}])
+    right.push({"id": "a", "updated": True}, priority=replacement_priority)
+    right.push({"id": "c"})
+
+    merged = merge_replay_buffer_states([left.state_dict(), right.state_dict()])
+    assert merged is not None
+    assert merged["items"] == [(expected_oldest, 1.0), ({"id": "c"}, 1.0)]
+
+
 def test_merge_replay_buffer_states_preserves_top_priority_and_recency_ties():
     """Prioritized multi-rank replay merge retains top-priority items (with recency tie-breaking) up to capacity."""
     from litdata.pipeline import merge_replay_buffer_states
@@ -1741,6 +1765,7 @@ def test_replay_buffer_key_field_deduplication_and_merge() -> None:
     rb_r0.push({"prompt_id": "p2", "rank": 0}, priority=1.0)
     rb_r1 = ReplayBuffer(capacity=3, prioritized=True, key_field="prompt_id")
     rb_r1.push({"prompt_id": "p1", "rank": 1}, priority=9.0)
+    rb_r1.push({"prompt_id": "p2", "rank": 1}, priority=0.5)
     rb_r1.push({"prompt_id": "p3", "rank": 1}, priority=5.0)
     merged = merge_replay_buffer_states([rb_r0.state_dict(), rb_r1.state_dict()])
     assert merged["key_field"] == "prompt_id"
