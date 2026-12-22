@@ -36,7 +36,9 @@ def merge_replay_buffer_states(states: Sequence[Mapping[str, Any] | None]) -> di
     """Merge per-rank :class:`ReplayBuffer` checkpoints deterministically.
 
     - Identical synced buffers across ranks keep a single exact copy (preserving intra-buffer duplicates).
-    - Disjoint or partially-overlapping rank-local buffers are combined via multiset union capped to ``capacity``.
+    - Without ``key_field``, rank-local buffers are combined via multiset union capped to ``capacity``.
+    - With ``key_field``, keep the last occurrence of each key in checkpoint order (the last occurrence
+      at the highest priority for prioritized buffers). Its position determines recency for eviction.
     """
     valid = [s for s in states if isinstance(s, Mapping) and s]
     if not valid:
@@ -74,31 +76,24 @@ def merge_replay_buffer_states(states: Sequence[Mapping[str, Any] | None]) -> di
 
     merged_items: list[tuple[Any, float]] = []
     if key_field is not None:
-        key_to_idx: dict[Any, int] = {}
+        items_by_key: dict[Any, tuple[Any, float]] = {}
         for s in non_empty:
             for entry in s.get("items", []):
                 if not (isinstance(entry, (tuple, list)) and len(entry) == 2):
                     continue
                 item, prio = entry[0], float(entry[1])
-                has_k = False
-                k_val: Any = None
-                if isinstance(item, Mapping) and key_field in item:
-                    cand = item[key_field]
-                    try:
-                        hash(cand)
-                        has_k = True
-                        k_val = cand
-                    except TypeError:
-                        has_k = False
-                if has_k and k_val in key_to_idx:
-                    prev_idx = key_to_idx[k_val]
-                    prev_prio = merged_items[prev_idx][1]
-                    if not prioritized or prio >= prev_prio:
-                        merged_items[prev_idx] = (deepcopy(item), prio)
-                else:
-                    if has_k:
-                        key_to_idx[k_val] = len(merged_items)
-                    merged_items.append((deepcopy(item), prio))
+                # Items without a usable key must remain distinct and retain their relative order.
+                key = item[key_field] if isinstance(item, Mapping) and key_field in item else object()
+                try:
+                    hash(key)
+                except TypeError:
+                    key = object()
+                previous = items_by_key.get(key)
+                if previous is None or not prioritized or prio >= previous[1]:
+                    # Reinsert so a replacement takes its new position before trimming to capacity.
+                    items_by_key.pop(key, None)
+                    items_by_key[key] = (deepcopy(item), prio)
+        merged_items = list(items_by_key.values())
     else:
         merged_counts: dict[bytes, int] = {}
         for s in non_empty:
