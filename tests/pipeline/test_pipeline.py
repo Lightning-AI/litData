@@ -1375,6 +1375,52 @@ def test_pipeline_state_dict_json_and_torch_weights_only_roundtrip(tmp_path):
     assert emop2_lane["multis"][0].record.component_weights == {0: 0.25, 1: 0.75}
 
 
+@pytest.mark.parametrize("prioritized", [False, True])
+def test_merge_replay_refreshes_duplicate_key_before_eviction(prioritized: bool) -> None:
+    from litdata.pipeline import merge_replay_buffer_states
+
+    first = ReplayBuffer(capacity=2, prioritized=prioritized, key_field="id")
+    second = ReplayBuffer(capacity=2, prioritized=prioritized, key_field="id")
+    first.extend([{"id": "a"}, {"id": "b"}])
+    second.extend([{"id": "a", "new": True}, {"id": "c"}])
+
+    merged = merge_replay_buffer_states([first.state_dict(), second.state_dict()])
+    assert merged is not None
+    assert merged["items"] == [({"id": "a", "new": True}, 1.0), ({"id": "c"}, 1.0)]
+
+
+def test_merge_replay_lower_priority_duplicate_keeps_original_position() -> None:
+    from litdata.pipeline import merge_replay_buffer_states
+
+    first = ReplayBuffer(capacity=2, prioritized=True, key_field="id")
+    second = ReplayBuffer(capacity=2, prioritized=True, key_field="id")
+    first.extend([{"id": "a"}, {"id": "b"}], priorities=[2.0, 2.0])
+    second.push({"id": "a", "new": True}, priority=1.0)
+
+    merged = merge_replay_buffer_states([first.state_dict(), second.state_dict()])
+    assert merged is not None
+    assert merged["items"] == [({"id": "a"}, 2.0), ({"id": "b"}, 2.0)]
+
+
+def test_merge_replay_preserves_items_without_a_hashable_key() -> None:
+    from litdata.pipeline import merge_replay_buffer_states
+
+    first = ReplayBuffer(capacity=5, key_field="id")
+    second = ReplayBuffer(capacity=5, key_field="id")
+    first.extend([{"id": None}, {"id": [1]}, {"value": 1}])
+    second.extend([{"id": [1]}, {"value": 2}, {"id": None, "new": True}])
+
+    merged = merge_replay_buffer_states([first.state_dict(), second.state_dict()])
+    assert merged is not None
+    assert [item for item, _ in merged["items"]] == [
+        {"id": [1]},
+        {"value": 1},
+        {"id": [1]},
+        {"value": 2},
+        {"id": None, "new": True},
+    ]
+
+
 def test_merge_replay_buffer_states_preserves_top_priority_and_recency_ties():
     """Prioritized multi-rank replay merge retains top-priority items (with recency tie-breaking) up to capacity."""
     from litdata.pipeline import merge_replay_buffer_states
