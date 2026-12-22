@@ -228,6 +228,8 @@ class StreamingDataset(IterableDataset):
         self.random_state = None
         self.shuffler: Shuffle | None = None
         self._state_dict: dict[str, Any] | None = None
+        # Samples this worker yielded before the checkpoint, when the caller knows it exactly.
+        self._worker_samples_yielded: int | None = None
         self._elastic_item_lists: list[list[int]] | None = None
         self._elastic_drop_first: int | None = None
         self.num_workers: int = 1
@@ -877,6 +879,8 @@ class StreamingDataset(IterableDataset):
 
         # replay sampling from each worker / chunks using the batch size
         indexes = _replay_sampling(num_samples_yielded, batch_size, num_workers)
+        if self._worker_samples_yielded is not None:
+            indexes[self.worker_env.rank] = self._worker_samples_yielded
         chunks_index, indexes = _replay_chunks_sampling(
             workers_intervals={i: workers_intervals[j] for i, j in enumerate(range(worker_start, worker_end))},
             indexes=indexes,
@@ -1744,10 +1748,12 @@ class StreamingDataset(IterableDataset):
         return payload
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        self._worker_samples_yielded = None
         self._backend.load_state_dict(state_dict)
 
     def reset_state_dict(self) -> None:
         self._state_dict = None
+        self._worker_samples_yielded = None
         self._elastic_item_lists = None
         self._elastic_drop_first = None
         self._stashed_into_item = None
