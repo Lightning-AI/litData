@@ -24,7 +24,7 @@ import sys
 import threading
 import warnings
 import weakref
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from typing import Any, Literal, TypeAlias
@@ -174,6 +174,11 @@ def _run_stateless_op_parallel(
     return out
 
 
+def _record_key(record: PipelineRecord) -> tuple[int, int, int]:
+    """Identify the source item a record was read from."""
+    return int(record.source_id), int(record.chunk_id), int(record.item_id)
+
+
 class _LaneExecutor:
     """Self-contained per-lane pull executor with exact post-output state snapshots.
 
@@ -181,7 +186,9 @@ class _LaneExecutor:
         - Micro-windowed stateless prefix execution with ``ReorderBuffer`` when any
           stateless op has ``parallelism > 1``.
         - Strict committed-cursor tracking so prefetched/lookahead records past the
-          last yielded output are never lost or duplicated across checkpoints.
+          last yielded output are never lost or duplicated across checkpoints. Records that an
+          ``ordered=False`` stage released ahead of the cursor are listed in the checkpoint and
+          skipped when the source reaches them again.
         - Per-output ready queue so multi-output events (``group_repeat``, packing
           flushes) can checkpoint cleanly mid-expansion without losing remaining items.
     """
@@ -212,6 +219,9 @@ class _LaneExecutor:
         self._lookahead: deque[PipelineRecord | FlushSentinel | LaneEndSentinel | CursorAdvance] = deque()
         self._ready_payloads: deque[Any] = deque()
         self._committed_source_cursor: dict[str, Any] = source.lane_state(self.lane_id)
+        # Records consumed past the committed cursor, and those of them the source has yet to reach after a restore.
+        self._consumed_ahead: list[tuple[int, int, int]] = []
+        self._to_skip: Counter[tuple[int, int, int]] = Counter()
         self._outputs_yielded: int = 0
         self._source_ended: bool = False
         self._exhausted: bool = False
@@ -229,6 +239,7 @@ class _LaneExecutor:
         return {
             "lane_id": self.lane_id,
             "source": self._committed_source_cursor,
+            "consumed_ahead": [list(key) for key in self._consumed_ahead],
             "ops": [op.lane_state(self.lane_id) for op in self.ops],
             "ready_payloads": (
                 [encode_checkpoint_value(p) for p in self._ready_payloads] if self._ready_payloads else []
@@ -243,6 +254,8 @@ class _LaneExecutor:
         if isinstance(src_st, Mapping):
             self.source.restore_lane_state(self.lane_id, src_st)
             self._committed_source_cursor = deepcopy(dict(src_st))
+        self._consumed_ahead = [(int(s), int(c), int(i)) for s, c, i in state.get("consumed_ahead", [])]
+        self._to_skip = Counter(self._consumed_ahead)
         saved_ops = state.get("ops", [])
         for op, op_st in zip(self.ops, saved_ops):
             if isinstance(op_st, Mapping):
@@ -274,12 +287,17 @@ class _LaneExecutor:
         records: list[PipelineRecord] = []
         trailing_sentinel: FlushSentinel | LaneEndSentinel | None = None
         last_pulled_cursor: dict[str, Any] | None = None
+        skipped = False
 
         for _ in range(window_size):
             ev = self.source.next_event_for_lane(self.lane_id)
             if isinstance(ev, PipelineRecord):
-                records.append(ev)
                 last_pulled_cursor = ev.source_cursor_after
+                if self._to_skip and self._to_skip[_record_key(ev)] > 0:
+                    self._to_skip[_record_key(ev)] -= 1
+                    skipped = True
+                else:
+                    records.append(ev)
             else:
                 trailing_sentinel = ev
                 break
@@ -308,10 +326,11 @@ class _LaneExecutor:
                     nxt.extend(op.process(rec))
                 current = nxt
 
-        if reordered_unordered and current:
+        if (reordered_unordered or skipped) and current:
             # An unordered parallel stage can emit a later record before an earlier one; only advance
             # the committed source cursor once the entire unordered micro-window has drained so
-            # checkpointing mid-window never skips unyielded earlier records.
+            # checkpointing mid-window never skips unyielded earlier records. Until then,
+            # _commit_cursor() tracks the records that were already consumed.
             current = [
                 PipelineRecord(
                     payload=r.payload,
@@ -329,17 +348,25 @@ class _LaneExecutor:
 
         if current:
             self._lookahead.extend(current)
-        elif records and last_pulled_cursor is not None and trailing_sentinel is None:
-            # Every record in this window was filtered out; still advance committed source cursor!
+        elif last_pulled_cursor is not None and trailing_sentinel is None:
+            # Every record in this window was filtered out or skipped; still advance committed source cursor!
             self._lookahead.append(CursorAdvance(lane_id=self.lane_id, source_cursor_after=last_pulled_cursor))
 
         if trailing_sentinel is not None:
             self._lookahead.append(trailing_sentinel)
 
-    def _feed_suffix(self, ev: PipelineRecord | FlushSentinel | LaneEndSentinel | CursorAdvance) -> list[Any]:
-        """Push one event through the stateful operator suffix and return final payloads."""
+    def _commit_cursor(self, ev: PipelineRecord | FlushSentinel | LaneEndSentinel | CursorAdvance) -> None:
+        """Advance the committed source cursor, or note that ``ev`` was consumed ahead of it."""
         if ev.source_cursor_after is not None:
             self._committed_source_cursor = ev.source_cursor_after
+            if self._consumed_ahead:
+                self._consumed_ahead = list(self._to_skip.elements())
+        elif isinstance(ev, PipelineRecord):
+            self._consumed_ahead.append(_record_key(ev))
+
+    def _feed_suffix(self, ev: PipelineRecord | FlushSentinel | LaneEndSentinel | CursorAdvance) -> list[Any]:
+        """Push one event through the stateful operator suffix and return final payloads."""
+        self._commit_cursor(ev)
 
         if isinstance(ev, CursorAdvance):
             return []
@@ -398,8 +425,7 @@ class _LaneExecutor:
         exploiting vectorized ``PackOp.process_batch`` when present.
         """
         for rec in records:
-            if rec.source_cursor_after is not None:
-                self._committed_source_cursor = rec.source_cursor_after
+            self._commit_cursor(rec)
         suffix_ops = self.ops[self._first_stateful :]
         current: list[PipelineRecord] = records
         for op in suffix_ops:

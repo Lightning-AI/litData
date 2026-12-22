@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -543,6 +544,54 @@ def test_runner_parity_inline_vs_thread_vs_process_and_threaded_checkpoint():
     rest = [_serialize_batch(b) for b in t_pipe_b]
 
     assert first_7 + rest == inline_out, "Threaded checkpoint/resume must lose ZERO prefetched batches!"
+
+
+@pytest.mark.parametrize("stateful_op", [None, "shuffle", "batch"])
+@pytest.mark.parametrize("runner", ["inline", "thread"])
+def test_unordered_map_resume_yields_every_record_once(runner, stateful_op):
+    """Checkpoints taken inside an ``ordered=False`` window must not replay its consumed records."""
+
+    def _pipeline() -> Pipeline:
+        pipe = Pipeline.from_mixture(
+            {"a": list(range(100)), "b": list(range(100, 160))},
+            weights=[0.7, 0.3],
+            num_lanes=2,
+            shuffle=False,
+            exhaustion_policy="redistribute",
+            num_workers=2,
+            runner=runner,
+        )
+        pipe = pipe.map(lambda x: x, parallelism=4, ordered=False).filter(lambda x: x % 10 != 0)
+        if stateful_op == "shuffle":
+            pipe = pipe.shuffle(buffer_size=8)
+        elif stateful_op == "batch":
+            pipe = pipe.batch(3)
+        return pipe
+
+    seen: Counter[int] = Counter()
+    state = None
+    done = False
+    for resumes in range(60):
+        pipe = _pipeline()
+        if state is not None:
+            pipe.load_state_dict(state)
+        it = iter(pipe)
+        for _ in range(5):
+            out = next(it, None)
+            if out is None:
+                done = True
+                break
+            seen.update(np.atleast_1d(out).tolist())
+        # Steering the mixture changes the order in which the rest of the window is drawn again.
+        pipe.set_weights([0.3, 0.7] if resumes % 2 else [0.7, 0.3])
+        it.close()
+        state = json.loads(json.dumps(pipe.state_dict()))
+        if done:
+            break
+
+    assert done
+    assert resumes > 5
+    assert seen == Counter(i for i in range(160) if i % 10 != 0)
 
 
 def test_shuffle_op_checkpoint_determinism():
