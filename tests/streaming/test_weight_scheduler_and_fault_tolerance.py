@@ -221,6 +221,96 @@ def test_loss_adaptive_weight_scheduler_partial_losses(tmp_path):
     assert w2["b"] / w2["c"] > 0.3 / 0.2
 
 
+def test_loss_adaptive_weight_scheduler_zero_weight_high_excess_loss(tmp_path):
+    p_a = _make_dataset(str(tmp_path), "a", 16)
+    p_b = _make_dataset(str(tmp_path), "b", 16, offset=100)
+    p_c = _make_dataset(str(tmp_path), "c", 16, offset=200)
+
+    # Zero-weight domain with extreme excess loss must not underflow active sources to zero or overflow exp()
+    ds = CombinedStreamingDataset(
+        {"a": StreamingDataset(p_a), "b": StreamingDataset(p_b), "c": StreamingDataset(p_c)},
+        weights={"a": 0.5, "b": 0.5, "c": 0.0},
+        num_lanes=4,
+    )
+    sched = LossAdaptiveWeightScheduler(ds, eta=1.0, ema_decay=0.0, min_weight=0.0)
+    w = sched.step(losses={"a": 1.0, "b": 2.0, "c": 800.0})
+    assert isinstance(w, dict)
+    raw_a = 0.5 * math.exp(-1.0)
+    raw_b = 0.5 * math.exp(0.0)
+    total = raw_a + raw_b
+    assert w == pytest.approx({"a": raw_a / total, "b": raw_b / total, "c": 0.0}, abs=1e-12)
+
+    # With min_weight > 0, zero-weight source receives the floor without crashing on step 1
+    ds_floor = CombinedStreamingDataset(
+        {"a": StreamingDataset(p_a), "b": StreamingDataset(p_b), "c": StreamingDataset(p_c)},
+        weights={"a": 0.5, "b": 0.5, "c": 0.0},
+        num_lanes=4,
+    )
+    sched_floor = LossAdaptiveWeightScheduler(ds_floor, eta=1.0, ema_decay=0.0, min_weight=0.01)
+    w_floor = sched_floor.step(losses={"a": 1.0, "b": 1.0, "c": 800.0})
+    assert isinstance(w_floor, dict)
+    assert w_floor == pytest.approx({"a": 0.495, "b": 0.495, "c": 0.01}, abs=1e-12)
+
+    # Partial update observing only the zero-weight source keeps active weights intact
+    ds_partial = CombinedStreamingDataset(
+        {"a": StreamingDataset(p_a), "b": StreamingDataset(p_b), "c": StreamingDataset(p_c)},
+        weights={"a": 0.7, "b": 0.3, "c": 0.0},
+        num_lanes=4,
+    )
+    sched_partial = LossAdaptiveWeightScheduler(ds_partial, eta=1.0, ema_decay=0.0, min_weight=0.0)
+    w_partial = sched_partial.step(losses={"c": 800.0})
+    assert w_partial == pytest.approx({"a": 0.7, "b": 0.3, "c": 0.0}, abs=1e-12)
+
+
+def test_loss_adaptive_weight_scheduler_reference_losses_validation(tmp_path):
+    p_a = _make_dataset(str(tmp_path), "a", 16)
+    p_b = _make_dataset(str(tmp_path), "b", 16, offset=100)
+    ds = CombinedStreamingDataset(
+        {"a": StreamingDataset(p_a), "b": StreamingDataset(p_b)},
+        weights={"a": 0.5, "b": 0.5},
+        num_lanes=4,
+    )
+
+    with pytest.raises(KeyError, match="Unknown source"):
+        LossAdaptiveWeightScheduler(ds, reference_losses={"typo": 1.0}, attach=False)
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            LossAdaptiveWeightScheduler(ds, reference_losses={"a": bad_val}, attach=False)
+        with pytest.raises(ValueError, match="finite"):
+            LossAdaptiveWeightScheduler(ds, reference_losses=[1.0, bad_val], attach=False)
+
+    # Partial named reference_losses remains supported and defaults omitted sources to 0.0
+    sched = LossAdaptiveWeightScheduler(ds, reference_losses={"a": 1.5}, eta=1.0, ema_decay=0.0, min_weight=0.0)
+    w = sched.step(losses={"a": 1.5, "b": 1.5})
+    assert isinstance(w, dict)
+    assert w["b"] > w["a"]
+
+
+def test_loss_adaptive_weight_scheduler_step_validation_and_atomicity(tmp_path):
+    p_a = _make_dataset(str(tmp_path), "a", 16)
+    p_b = _make_dataset(str(tmp_path), "b", 16, offset=100)
+    ds = CombinedStreamingDataset(
+        {"a": StreamingDataset(p_a), "b": StreamingDataset(p_b)},
+        weights={"a": 0.5, "b": 0.5},
+        num_lanes=4,
+    )
+    sched = LossAdaptiveWeightScheduler(ds, eta=1.0, ema_decay=0.0, min_weight=0.0)
+    assert sched.last_step == 0
+
+    with pytest.raises(ValueError, match="step must be >= 0"):
+        sched.step(losses={"a": 1.0}, step=-1)
+    assert sched.last_step == 0
+
+    with pytest.raises(KeyError, match="Unknown source"):
+        sched.step(losses={"unknown": 1.0})
+    assert sched.last_step == 0
+
+    with pytest.raises(ValueError, match="finite"):
+        sched.step(losses={"a": float("nan")})
+    assert sched.last_step == 0
+
+
 # ---------------------------------------------------------------------------
 # 2. Fault-tolerant checkpoint/resume across ALL 3 orderings & all backends
 # ---------------------------------------------------------------------------
