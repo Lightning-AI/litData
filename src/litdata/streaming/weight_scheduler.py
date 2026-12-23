@@ -101,6 +101,10 @@ def _extract_initial_weights(target: Any) -> list[float]:
     return _normalize_weights(raw)
 
 
+def _copy_weight_spec(spec: WeightSpec) -> WeightSpec:
+    return dict(spec) if isinstance(spec, Mapping) else list(spec)
+
+
 def _resolve_weight_spec(
     spec: WeightSpec,
     *,
@@ -264,6 +268,11 @@ class WeightScheduler:
         self._apply_weights(weights, force=False)
         return self.get_last_weights()
 
+    def _restore_base_weights(self, weights: Sequence[float]) -> None:
+        # Schedule parameters derived from the initial mixture must be resolved
+        # against the checkpoint's base weights, not the target's live weights.
+        self.base_weights = _normalize_weights(weights)
+
     def _extra_state_dict(self) -> dict[str, Any]:
         return {}
 
@@ -287,7 +296,12 @@ class WeightScheduler:
         return out
 
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
-        """Restore scheduler state and immediately synchronize target mixture weights."""
+        """Restore scheduler state and immediately synchronize target mixture weights.
+
+        Recreate the scheduler with the same schedule parameters used before
+        checkpointing. Saved base weights are used to resolve any implicit or
+        partial schedule weights rather than the target's current live weights.
+        """
         if not state_dict:
             return
         fmt = state_dict.get("format")
@@ -297,7 +311,7 @@ class WeightScheduler:
             loaded_base = [float(x) for x in state_dict["base_weights"]]
             if len(loaded_base) != self._num_sources:
                 raise ValueError(f"Checkpoint has {len(loaded_base)} base weights, expected {self._num_sources}.")
-            self.base_weights = _normalize_weights(loaded_base)
+            self._restore_base_weights(loaded_base)
         self.last_step = int(state_dict.get("last_step", self.last_step))
         self._state_version = int(state_dict.get("version", self._state_version))
         if isinstance(state_dict.get("extra"), Mapping):
@@ -362,14 +376,18 @@ class MultiStepWeightScheduler(WeightScheduler):
         unwrapped = _unwrap_target(target)
         base = _extract_initial_weights(unwrapped)
         names = _extract_source_names(unwrapped)
-        num_sources = len(base)
-
         items = list(milestones.items()) if isinstance(milestones, Mapping) else list(milestones)
         if not items:
             raise ValueError("milestones must be non-empty")
 
+        self._milestone_specs = [(step, _copy_weight_spec(spec)) for step, spec in items]
+        self._resolve_milestones(base, names)
+        super().__init__(target, last_step=last_step, attach=attach)
+
+    def _resolve_milestones(self, base: list[float], names: tuple[str, ...] | None) -> None:
+        num_sources = len(base)
         parsed: dict[int, list[float]] = {}
-        for step_key, w_spec in items:
+        for step_key, w_spec in self._milestone_specs:
             pos = int(step_key)
             if pos < 0:
                 raise ValueError(f"Milestone step must be >= 0, got {pos}")
@@ -386,7 +404,10 @@ class MultiStepWeightScheduler(WeightScheduler):
         sorted_steps = sorted(parsed)
         self._milestone_steps: list[int] = sorted_steps
         self._milestone_weights: list[list[float]] = [parsed[s] for s in sorted_steps]
-        super().__init__(target, last_step=last_step, attach=attach)
+
+    def _restore_base_weights(self, weights: Sequence[float]) -> None:
+        super()._restore_base_weights(weights)
+        self._resolve_milestones(self.base_weights, self._source_names)
 
     def get_weights(self) -> list[float]:
         step = self.last_step
@@ -432,16 +453,27 @@ class LinearWeightScheduler(WeightScheduler):
         unwrapped = _unwrap_target(target)
         base = _extract_initial_weights(unwrapped)
         names = _extract_source_names(unwrapped)
+        self._start_weight_spec = _copy_weight_spec(start_weights) if start_weights is not None else None
+        self._end_weight_spec = _copy_weight_spec(end_weights)
+        self._resolve_endpoints(base, names)
+        self.total_iters = int(total_iters)
+        super().__init__(target, last_step=last_step, attach=attach)
+
+    def _resolve_endpoints(self, base: list[float], names: tuple[str, ...] | None) -> None:
         self._start_weights = (
-            _resolve_weight_spec(start_weights, num_sources=len(base), source_names=names, fallback_weights=base)
-            if start_weights is not None
+            _resolve_weight_spec(
+                self._start_weight_spec, num_sources=len(base), source_names=names, fallback_weights=base
+            )
+            if self._start_weight_spec is not None
             else list(base)
         )
         self._end_weights = _resolve_weight_spec(
-            end_weights, num_sources=len(base), source_names=names, fallback_weights=base
+            self._end_weight_spec, num_sources=len(base), source_names=names, fallback_weights=base
         )
-        self.total_iters = int(total_iters)
-        super().__init__(target, last_step=last_step, attach=attach)
+
+    def _restore_base_weights(self, weights: Sequence[float]) -> None:
+        super()._restore_base_weights(weights)
+        self._resolve_endpoints(self.base_weights, self._source_names)
 
     def get_weights(self) -> list[float]:
         frac = min(1.0, max(0.0, self.last_step / float(self.total_iters)))
@@ -466,16 +498,27 @@ class CosineAnnealingWeightScheduler(WeightScheduler):
         unwrapped = _unwrap_target(target)
         base = _extract_initial_weights(unwrapped)
         names = _extract_source_names(unwrapped)
+        self._start_weight_spec = _copy_weight_spec(start_weights) if start_weights is not None else None
+        self._end_weight_spec = _copy_weight_spec(end_weights)
+        self._resolve_endpoints(base, names)
+        self.T_max = int(T_max)
+        super().__init__(target, last_step=last_step, attach=attach)
+
+    def _resolve_endpoints(self, base: list[float], names: tuple[str, ...] | None) -> None:
         self._start_weights = (
-            _resolve_weight_spec(start_weights, num_sources=len(base), source_names=names, fallback_weights=base)
-            if start_weights is not None
+            _resolve_weight_spec(
+                self._start_weight_spec, num_sources=len(base), source_names=names, fallback_weights=base
+            )
+            if self._start_weight_spec is not None
             else list(base)
         )
         self._end_weights = _resolve_weight_spec(
-            end_weights, num_sources=len(base), source_names=names, fallback_weights=base
+            self._end_weight_spec, num_sources=len(base), source_names=names, fallback_weights=base
         )
-        self.T_max = int(T_max)
-        super().__init__(target, last_step=last_step, attach=attach)
+
+    def _restore_base_weights(self, weights: Sequence[float]) -> None:
+        super()._restore_base_weights(weights)
+        self._resolve_endpoints(self.base_weights, self._source_names)
 
     def get_weights(self) -> list[float]:
         frac = min(1.0, max(0.0, self.last_step / float(self.T_max)))
@@ -511,18 +554,29 @@ class CooldownWeightScheduler(WeightScheduler):
         unwrapped = _unwrap_target(target)
         base = _extract_initial_weights(unwrapped)
         names = _extract_source_names(unwrapped)
-        self._start_weights = (
-            _resolve_weight_spec(start_weights, num_sources=len(base), source_names=names, fallback_weights=base)
-            if start_weights is not None
-            else list(base)
-        )
-        self._cooldown_weights = _resolve_weight_spec(
-            cooldown_weights, num_sources=len(base), source_names=names, fallback_weights=base
-        )
+        self._start_weight_spec = _copy_weight_spec(start_weights) if start_weights is not None else None
+        self._end_weight_spec = _copy_weight_spec(cooldown_weights)
+        self._resolve_endpoints(base, names)
         self.start_step = int(start_step)
         self.end_step = int(end_step)
         self.interpolation: InterpolationMode = interpolation
         super().__init__(target, last_step=last_step, attach=attach)
+
+    def _resolve_endpoints(self, base: list[float], names: tuple[str, ...] | None) -> None:
+        self._start_weights = (
+            _resolve_weight_spec(
+                self._start_weight_spec, num_sources=len(base), source_names=names, fallback_weights=base
+            )
+            if self._start_weight_spec is not None
+            else list(base)
+        )
+        self._cooldown_weights = _resolve_weight_spec(
+            self._end_weight_spec, num_sources=len(base), source_names=names, fallback_weights=base
+        )
+
+    def _restore_base_weights(self, weights: Sequence[float]) -> None:
+        super()._restore_base_weights(weights)
+        self._resolve_endpoints(self.base_weights, self._source_names)
 
     def get_weights(self) -> list[float]:
         if self.last_step < self.start_step:
@@ -586,7 +640,7 @@ class SequentialWeightScheduler(WeightScheduler):
                 # Restore child fields without prematurely overwriting target weights
                 sched.last_step = int(child_st.get("last_step", sched.last_step))
                 if "base_weights" in child_st:
-                    sched.base_weights = _normalize_weights(child_st["base_weights"])
+                    sched._restore_base_weights(child_st["base_weights"])
                 if "last_weights" in child_st:
                     sched._last_weights = _normalize_weights(child_st["last_weights"])
                 if isinstance(child_st.get("extra"), Mapping):
