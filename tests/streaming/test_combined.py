@@ -1,6 +1,8 @@
+import json
 import os
 import sys
 from copy import deepcopy
+from itertools import islice
 from unittest.mock import ANY, MagicMock
 
 import numpy as np
@@ -13,6 +15,7 @@ from litdata.streaming.cache import Cache
 from litdata.streaming.combined import CombinedStreamingDataset
 from litdata.streaming.dataloader import StreamingDataLoader
 from litdata.streaming.dataset import Dir, StreamingDataset
+from litdata.utilities.env import _DistributedEnv
 
 
 class TestCombinedStreamingDataset(CombinedStreamingDataset):
@@ -784,3 +787,243 @@ def test_combined_dataset_reset_state_dict_after_checkpoint_resume(tmpdir):
     assert loader.restore
     resumed_epoch_2_tail = [batch.tolist() for batch in loader]
     assert resumed_epoch_2_tail == ref_epoch_2[3:]
+
+
+def _make_repeating_loader(tmp_path, policies, num_workers, max_repeats=None, batch_size=4, small_size=20):
+    """Mix a small dataset with a 200-sample one."""
+    datasets = []
+    for name, count, offset in (("small", small_size, 0), ("large", 200, 1000)):
+        input_dir = tmp_path / name
+        if not input_dir.exists():
+            cache = Cache(input_dir=str(input_dir), chunk_size=5)
+            for i in range(count):
+                cache[i] = i + offset
+            cache.done()
+            cache.merge()
+        datasets.append(StreamingDataset(input_dir=str(input_dir), shuffle=True))
+    dataset = CombinedStreamingDataset(
+        datasets=datasets,
+        weights=[0.5, 0.5],
+        iterate_over_all=False,
+        exhaustion_policy=policies,
+        max_repeats=max_repeats,
+    )
+    return StreamingDataLoader(dataset, num_workers=num_workers, batch_size=batch_size, backend="thread")
+
+
+@pytest.mark.parametrize(("epoch", "stops"), [(1, (16, 28)), (2, (16,))])
+@pytest.mark.parametrize("policy", ["repeat", "reshuffle_on_repeat"])
+@pytest.mark.parametrize("num_workers", [0, 1])
+def test_combined_resume_after_a_dataset_repeated(tmp_path, num_workers, policy, epoch, stops):
+    """Resuming continues the pass a repeating dataset was in, also when the resumed run is resumed again."""
+
+    def make_loader():
+        return _make_repeating_loader(tmp_path, [policy, "stop"], num_workers)
+
+    ref_loader = make_loader()
+    loader = make_loader()
+    for _ in range(epoch - 1):
+        list(ref_loader)
+        list(loader)
+    expected = [batch.tolist() for batch in ref_loader]
+
+    batches = []
+    for stop in stops:
+        for batch in loader:
+            batches.append(batch.tolist())
+            if len(batches) == stop:
+                state = deepcopy(loader.state_dict())
+                break
+        assert state["num_samples_yielded"][0][0] > 20
+        loader = make_loader()
+        loader.load_state_dict(state)
+    batches.extend(batch.tolist() for batch in loader)
+
+    assert batches == expected
+
+
+@pytest.mark.parametrize("max_repeats", [1, None])
+def test_combined_resume_at_the_end_of_a_pass(tmp_path, max_repeats):
+    """A dataset stopped exactly at the end of a pass repeats on the next draw, unless it reached `max_repeats`."""
+
+    def make_dataset():
+        return _make_repeating_loader(tmp_path, ["reshuffle_on_repeat", "stop"], 0, [max_repeats, None]).dataset
+
+    expected = list(make_dataset())
+    small = [i for i, value in enumerate(expected) if value < 1000]
+    for end in (small[19], small[39]):
+        dataset = make_dataset()
+        iterator = iter(dataset)
+        values = [next(iterator) for _ in range(end + 1)]
+        state = deepcopy(dataset.state_dict(num_workers=0, batch_size=4))
+
+        resumed = make_dataset()
+        resumed.load_state_dict(state)
+        assert values + list(resumed) == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="too slow in CI")
+@pytest.mark.parametrize(("batch_size", "stop"), [(4, 24), (64, 1)])
+def test_combined_resume_repeats_with_several_workers(tmp_path, batch_size, stop):
+    """Each worker continues its own pass.
+
+    With 64 samples per batch, worker 0 reads the whole small dataset more than once before worker 1, which gets
+    none of it, yields its first batch.
+    """
+
+    def make_loader():
+        return _make_repeating_loader(tmp_path, "reshuffle_on_repeat", 2, batch_size=batch_size)
+
+    # Both datasets repeat, so the loader never ends.
+    expected = [batch.tolist() for batch in islice(make_loader(), stop + 20)]
+    loader = make_loader()
+    batches = [batch.tolist() for batch in islice(loader, stop)]
+
+    resumed = make_loader()
+    resumed.load_state_dict(loader.state_dict())
+    batches.extend(batch.tolist() for batch in islice(resumed, 20))
+
+    assert batches == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="too slow in CI")
+@pytest.mark.parametrize("stop", [1, 2])
+def test_combined_reload_state_into_a_used_loader(tmp_path, stop):
+    """A used loader keeps the mixer state, which has only totals: a worker without a batch yet starts from zero."""
+
+    def make_loader():
+        return _make_repeating_loader(tmp_path, "reshuffle_on_repeat", 3)
+
+    expected = [batch.tolist() for batch in islice(make_loader(), stop + 20)]
+    loader = make_loader()
+    batches = [batch.tolist() for batch in islice(loader, stop)]
+    loader.load_state_dict(deepcopy(loader.state_dict()))
+    batches.extend(batch.tolist() for batch in islice(loader, 20))
+
+    assert batches == expected
+
+
+@pytest.mark.parametrize("num_workers", [0, 1, 2])
+def test_combined_resume_repeating_dataset_from_json_state(tmp_path, num_workers):
+    """JSON turns the worker ranks into strings, a repeating dataset still continues where it was."""
+    loader = _make_repeating_loader(tmp_path, ["repeat", "stop"], num_workers)
+    before = [value for batch in islice(loader, 3) for value in batch.tolist() if value < 1000]
+    resumed = _make_repeating_loader(tmp_path, ["repeat", "stop"], num_workers)
+    resumed.load_state_dict(json.loads(json.dumps(loader.state_dict())))
+    after = [value for batch in islice(resumed, 2) for value in batch.tolist() if value < 1000]
+
+    assert before
+    assert after
+    assert not set(before) & set(after)
+
+
+def test_combined_resume_repeating_dataset_without_mixer_state(tmp_path):
+    """Without the counts of the mix, a repeating dataset continues from its own state."""
+    dataset = _make_repeating_loader(tmp_path, ["repeat", "stop"], 0).dataset
+    before = [value for value in islice(dataset, 12) if value < 1000]
+    resumed = _make_repeating_loader(tmp_path, ["repeat", "stop"], 0).dataset
+    resumed.load_state_dict(dataset.state_dict(num_workers=0, batch_size=4, include_mixer_state=False))
+    after = [value for value in islice(resumed, 8) if value < 1000]
+
+    assert before
+    assert after
+    assert not set(before) & set(after)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_combined_resume_repeats_on_several_nodes(tmp_path, rank):
+    """With two nodes, a rank reads a different number of samples in the first epoch than in later passes."""
+
+    def make_dataset():
+        dataset = _make_repeating_loader(tmp_path, "reshuffle_on_repeat", 0, batch_size=3).dataset
+        for child in dataset._datasets:
+            child.distributed_env = _DistributedEnv(world_size=2, global_rank=rank, num_nodes=2)
+        return dataset
+
+    expected = list(islice(make_dataset(), 100))
+    dataset = make_dataset()
+    values = list(islice(dataset, 60))
+    resumed = make_dataset()
+    resumed.load_state_dict(deepcopy(dataset.state_dict(num_workers=0, batch_size=3)))
+
+    assert values + list(islice(resumed, 40)) == expected
+
+
+@pytest.mark.parametrize("num_workers", [0, 1, 2])
+def test_combined_state_after_a_json_resume(tmp_path, num_workers):
+    """The state saved after a JSON resume counts each worker once."""
+    policies = ["repeat", "stop"]
+    loader = _make_repeating_loader(tmp_path, policies, num_workers)
+    list(islice(loader, 4))
+    states = []
+    for load in (deepcopy, lambda state: json.loads(json.dumps(state))):
+        resumed = _make_repeating_loader(tmp_path, policies, num_workers)
+        resumed.load_state_dict(load(loader.state_dict()))
+        list(islice(resumed, 4))
+        states.append(resumed.state_dict())
+
+    assert states[1] == states[0]
+
+
+def test_combined_resume_again_after_a_failed_open(tmp_path, monkeypatch):
+    """A dataset that fails to open keeps its state, so the next try still resumes."""
+
+    def make_dataset():
+        return _make_repeating_loader(tmp_path, ["repeat", "stop"], 0).dataset
+
+    expected = list(islice(make_dataset(), 40))
+    dataset = make_dataset()
+    values = list(islice(dataset, 20))
+    resumed = make_dataset()
+    resumed.load_state_dict(deepcopy(dataset.state_dict(num_workers=0, batch_size=4)))
+    with monkeypatch.context() as patch:
+        patch.setattr(StreamingDataset, "_create_cache", MagicMock(side_effect=ConnectionError))
+        with pytest.raises(ConnectionError):
+            iter(resumed)
+
+    assert values + list(islice(resumed, 20)) == expected
+
+
+def test_combined_resume_repeats_with_ranks_and_workers(tmp_path, monkeypatch):
+    """The last worker of the last rank resumes at the end of a pass, past the total of its rank."""
+
+    def make_loader():
+        loader = _make_repeating_loader(tmp_path, "repeat", 2, batch_size=2, small_size=7)
+        for child in loader.dataset._datasets:
+            child.set_drop_last(False)
+        return loader
+
+    make_loader()
+    monkeypatch.setattr(_DistributedEnv, "detect", lambda: _DistributedEnv(world_size=2, global_rank=1, num_nodes=1))
+    expected = [batch.tolist() for batch in islice(make_loader(), 32)]
+    for stop in range(1, 13):
+        loader = make_loader()
+        batches = [batch.tolist() for batch in islice(loader, stop)]
+        resumed = make_loader()
+        resumed.load_state_dict(loader.state_dict())
+        batches.extend(batch.tolist() for batch in islice(resumed, 20))
+        assert batches == expected[: stop + 20], stop
+
+
+def test_combined_resume_does_not_split_the_count_of_ldv2(tmp_path):
+    """LDV2 has no number of samples per worker, so its count is passed on as it is."""
+
+    def make_dataset():
+        return _make_repeating_loader(tmp_path, ["repeat", "stop"], 0).dataset
+
+    dataset = make_dataset()
+    list(islice(dataset, 60))
+    resumed = make_dataset()
+    resumed.load_state_dict(deepcopy(dataset.state_dict(num_workers=0, batch_size=4)))
+    small = resumed._datasets[0]
+    small_state = small._state_dict
+    assert small_state["num_samples_yielded"] > 20
+    iterator = iter(resumed)
+
+    small.load_state_dict(small_state)
+    assert iterator._resume_repeating_dataset(0) is not None
+
+    small.load_state_dict(small_state)
+    small._backend = MagicMock(format_name="v2")
+    assert iterator._resume_repeating_dataset(0) is None
+    assert small._state_dict == small_state

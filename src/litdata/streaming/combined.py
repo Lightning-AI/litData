@@ -32,11 +32,12 @@ from typing import Any, Literal
 import numpy as np
 
 from litdata.debugger import CAT_EPOCH, emit_trace
-from litdata.streaming.dataset import StreamingDataset
+from litdata.streaming.dataset import StreamingDataset, _replay_sampling
 from litdata.streaming.elastic import (
     ElasticLaneScheduler,
     LaneAssignmentPolicy,
     LogicalLanePlan,
+    topology_changed,
 )
 from litdata.streaming.sampler import ChunkedIndex
 from litdata.streaming.shm_coalesce import _open_shm, _unlink_name
@@ -1651,6 +1652,9 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
         num_samples_yielded = None
         if self._num_samples_yielded is not None and worker_env.rank in self._num_samples_yielded:
             num_samples_yielded = self._num_samples_yielded.get(worker_env.rank, 0)
+        elif self._num_samples_yielded and worker_env.world_size > 1:
+            # The checkpoint was taken before this worker's first batch.
+            num_samples_yielded = [0 for _ in self._datasets]
 
         with self._weights_lock:
             cur_weights = list(self._live_state["weights"])
@@ -2107,6 +2111,20 @@ class _CombinedDatasetIterator(Iterator):
             parent._xproc_weights.version if parent is not None and parent._xproc_weights is not None else 0
         )
 
+        # Restored before opening the datasets: a repeating one resumes from its count.
+        self._knows_worker_counts: bool = num_samples_yielded is not None
+        if mixer_state is not None:
+            if mixer_state.get("num_samples_yielded") is not None and num_samples_yielded is None:
+                raw_nsy = [int(x) for x in mixer_state["num_samples_yielded"][: len(datasets)]]
+                raw_nsy.extend([0] * (len(datasets) - len(raw_nsy)))
+                self._num_samples_yielded = raw_nsy
+                # The mixer state may hold the total over all workers.
+                self._knows_worker_counts = num_workers == 1
+            if mixer_state.get("repeat_counts") is not None:
+                raw_rc = [int(x) for x in mixer_state["repeat_counts"][: len(datasets)]]
+                raw_rc.extend([0] * (len(datasets) - len(raw_rc)))
+                self._repeat_counts = raw_rc
+
         # Eagerly open only active (weight > 0) or checkpoint-restored datasets; weight==0 datasets open lazily!
         for idx in range(len(datasets)):
             w = self._weights[idx]
@@ -2135,14 +2153,6 @@ class _CombinedDatasetIterator(Iterator):
                 self._step = int(mixer_state["step"])
             if mixer_state.get("tokens_yielded") is not None:
                 self._tokens_yielded = float(mixer_state["tokens_yielded"])
-            if mixer_state.get("num_samples_yielded") is not None and num_samples_yielded is None:
-                raw_nsy = [int(x) for x in mixer_state["num_samples_yielded"][: len(datasets)]]
-                raw_nsy.extend([0] * (len(datasets) - len(raw_nsy)))
-                self._num_samples_yielded = raw_nsy
-            if mixer_state.get("repeat_counts") is not None:
-                raw_rc = [int(x) for x in mixer_state["repeat_counts"][: len(datasets)]]
-                raw_rc.extend([0] * (len(datasets) - len(raw_rc)))
-                self._repeat_counts = raw_rc
             if mixer_state.get("cur_dataset_index") is not None:
                 restored_cur = int(mixer_state["cur_dataset_index"])
                 if -1 <= restored_cur < len(datasets):
@@ -2213,8 +2223,73 @@ class _CombinedDatasetIterator(Iterator):
             self._lane_iters[idx] = lane_iter
             self._dataset_iters[idx] = lane_iter
             return lane_iter
-        it = iter(dataset)
+        saved_state = getattr(dataset, "_state_dict", None)
+        try:
+            it = self._resume_repeating_dataset(idx)
+        except BaseException:
+            # Keep the checkpoint, so that iterating again resumes instead of starting over.
+            dataset._state_dict = saved_state
+            raise
+        if it is None:
+            it = iter(dataset)
         self._dataset_iters[idx] = it
+        return it
+
+    def _resume_repeating_dataset(self, idx: int) -> Iterator[Any] | None:
+        """Reopen a repeating dataset in the pass its checkpoint stopped in, or ``None`` if there is nothing to map.
+
+        The checkpoint counts samples over all passes, while a ``StreamingDataset`` only resumes within one.
+        """
+        dataset = self._datasets[idx]
+        policy = self._exhaustion_policies[idx]
+        if policy not in ("repeat", "reshuffle_on_repeat") or not isinstance(dataset, StreamingDataset):
+            return None
+        state = dataset._state_dict
+        if (
+            not state
+            or not self._knows_worker_counts
+            or state.get("resume_mode") == "elastic"
+            # LDV2 does not tell how many samples a worker reads per pass, so the count cannot be split.
+            or dataset._backend.format_name == "v2"
+            or topology_changed(
+                state,
+                world_size=dataset.distributed_env.world_size,
+                num_workers=self._num_workers,
+                batch_size=dataset.batch_size,
+            )
+        ):
+            return None
+
+        def open_pass(epoch: int) -> int:
+            # Only an open dataset knows how many samples this worker reads.
+            dataset.set_epoch(epoch)
+            StreamingDataset.__iter__(dataset)  # a subclass may define `__iter__` as a generator, which opens nothing
+            return dataset.stop_length
+
+        dataset.reset_state_dict()
+        stride = _REPEAT_EPOCH_STRIDE if policy == "reshuffle_on_repeat" else 0
+        first_length = later_length = open_pass(self._base_epoch or dataset.current_epoch)
+        if stride and dataset.distributed_env.num_nodes > 1:
+            # `FullShuffle` splits the samples differently between the nodes after epoch 1.
+            later_length = open_pass(self._base_epoch + stride)
+
+        repeats, position, epoch = 0, self._num_samples_yielded[idx], state["current_epoch"]
+        if position > first_length and later_length:
+            # A pass that was read to its end is still the current one, so `max_repeats` applies on the next draw.
+            repeats, position = divmod(position - first_length - 1, later_length)
+            repeats, position = repeats + 1, position + 1
+            epoch = self._base_epoch + repeats * stride
+        self._repeat_counts[idx] = repeats
+
+        # The dataset derives each worker's position from a total over all workers, capped at its length:
+        # pass the total that puts this worker at `position` and read the few samples lost to the cap.
+        full_batches, remainder = divmod(position, dataset.batch_size)
+        total = (full_batches * self._num_workers + self._worker_rank) * dataset.batch_size + remainder
+        total = min(total, len(dataset))
+        dataset.load_state_dict({**state, "current_epoch": epoch, "num_samples_yielded": total})
+        it = iter(dataset)
+        for _ in range(position - _replay_sampling(total, dataset.batch_size, self._num_workers)[self._worker_rank]):
+            next(it)
         return it
 
     def _release_inactive_handles(self, new_weights: Sequence[float | None]) -> None:
