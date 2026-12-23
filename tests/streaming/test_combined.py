@@ -1003,3 +1003,27 @@ def test_combined_resume_repeats_with_ranks_and_workers(tmp_path, monkeypatch):
         resumed.load_state_dict(loader.state_dict())
         batches.extend(batch.tolist() for batch in islice(resumed, 20))
         assert batches == expected[: stop + 20], stop
+
+
+def test_combined_resume_does_not_split_the_count_of_ldv2(tmp_path):
+    """LDV2 has no number of samples per worker, so its count is passed on as it is."""
+
+    def make_dataset():
+        return _make_repeating_loader(tmp_path, ["repeat", "stop"], 0).dataset
+
+    dataset = make_dataset()
+    list(islice(dataset, 60))
+    resumed = make_dataset()
+    resumed.load_state_dict(deepcopy(dataset.state_dict(num_workers=0, batch_size=4)))
+    small = resumed._datasets[0]
+    small_state = small._state_dict
+    assert small_state["num_samples_yielded"] > 20
+    iterator = iter(resumed)
+
+    small.load_state_dict(small_state)
+    assert iterator._resume_repeating_dataset(0) is not None
+
+    small.load_state_dict(small_state)
+    small._backend = MagicMock(format_name="v2")
+    assert iterator._resume_repeating_dataset(0) is None
+    assert small._state_dict == small_state

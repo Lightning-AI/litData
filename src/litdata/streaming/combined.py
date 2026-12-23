@@ -2249,6 +2249,8 @@ class _CombinedDatasetIterator(Iterator):
             not state
             or not self._knows_worker_counts
             or state.get("resume_mode") == "elastic"
+            # LDV2 does not tell how many samples a worker reads per pass, so the count cannot be split.
+            or dataset._backend.format_name == "v2"
             or topology_changed(
                 state,
                 world_size=dataset.distributed_env.world_size,
@@ -2259,10 +2261,10 @@ class _CombinedDatasetIterator(Iterator):
             return None
 
         def open_pass(epoch: int) -> int:
-            # Only an open dataset knows how many samples this worker reads (LDV2 has no per-worker length).
+            # Only an open dataset knows how many samples this worker reads.
             dataset.set_epoch(epoch)
             StreamingDataset.__iter__(dataset)  # a subclass may define `__iter__` as a generator, which opens nothing
-            return getattr(dataset, "stop_length", len(dataset))
+            return dataset.stop_length
 
         dataset.reset_state_dict()
         stride = _REPEAT_EPOCH_STRIDE if policy == "reshuffle_on_repeat" else 0
