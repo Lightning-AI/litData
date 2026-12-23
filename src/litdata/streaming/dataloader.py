@@ -3058,6 +3058,9 @@ class StreamingDataLoader(DataLoader):
             else:
                 self._num_samples_yielded_streaming = obj["num_samples_yielded"]
         else:
+            if isinstance(self.dataset, CombinedStreamingDataset) and not combined_elastic:
+                # A JSON round trip turns the worker ranks into strings.
+                obj = {**obj, "num_samples_yielded": {int(k): v for k, v in obj["num_samples_yielded"].items()}}
             self._num_samples_yielded_wrapper = {} if combined_elastic else obj["num_samples_yielded"]
 
         if isinstance(self.dataset, ParallelStreamingDataset):
