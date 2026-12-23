@@ -1,6 +1,7 @@
 import itertools
 
 import numpy as np
+import pytest
 
 from litdata.streaming.item_loader import Interval
 from litdata.utilities.env import _DistributedEnv
@@ -519,8 +520,8 @@ def test_associate_whole_chunks_large_tail_goes_to_next_worker():
 
 def test_associate_within_nodes_keeps_chunks_on_the_node():
     env = _DistributedEnv(4, 0, 2)
-    intervals = [Interval(0, 0, 10, 10) for _ in range(8)]
     per_node = [[0, 1, 2, 3], [4, 5, 6, 7]]
+    intervals = [{i: [0, 0, 10, 10] for i in chunk_indexes} for chunk_indexes in per_node]
     workers_chunks, _ = _associate_within_nodes(env, per_node, intervals, drop_last=True, num_workers=1, batch_size=1)
     assert set(workers_chunks[0] + workers_chunks[1]) == {0, 1, 2, 3}
     assert set(workers_chunks[2] + workers_chunks[3]) == {4, 5, 6, 7}
@@ -600,6 +601,47 @@ def test_full_shuffle_keeps_node_shard_when_it_fits():
     assert set(e1[0] + e1[1]) == set(e2[0] + e2[1])
     assert set(e1[2] + e1[3]) == set(e2[2] + e2[3])
     assert set(e2[0] + e2[1]).isdisjoint(set(e2[2] + e2[3]))
+
+
+@pytest.mark.parametrize("drop_last", [True, False])
+@pytest.mark.parametrize("num_workers", [1, 2])
+@pytest.mark.parametrize(("world_size", "num_nodes"), [(3, 3), (4, 2), (6, 3)])
+def test_full_shuffle_kept_node_shard_is_even_and_disjoint(world_size, num_nodes, num_workers, drop_last):
+    """Chunks split across nodes must not be read twice, and every rank needs the same number of batches."""
+    from litdata.streaming.shuffle import FullShuffle
+
+    # 160 items don't divide evenly, so some chunks are split across nodes and some items are left over.
+    batch_size = 3
+    num_items = 160
+    shuffler = FullShuffle(_FakeShuffleCache(), seed=42, drop_last=drop_last)  # type: ignore[arg-type]
+    env = _DistributedEnv(world_size, 0, num_nodes)
+    batches_per_rank = num_items // batch_size // world_size
+
+    dropped = []
+    for epoch in range(1, 5):
+        workers_chunks, workers_intervals = shuffler.get_chunks_and_intervals_per_workers(
+            env, num_workers, batch_size, epoch
+        )
+        assert shuffler.node_shard_fits
+        items = [
+            [(chunk, i) for chunk, interval in zip(chunks, intervals) for i in range(interval[1], interval[2])]
+            for chunks, intervals in zip(workers_chunks, workers_intervals)
+        ]
+        items_per_rank = [
+            sum(len(worker_items) for worker_items in items[rank * num_workers : (rank + 1) * num_workers])
+            for rank in range(world_size)
+        ]
+        expected = [batches_per_rank * batch_size] * world_size
+        if not drop_last:
+            expected[-1] += num_items - sum(expected)
+        assert items_per_rank == expected
+
+        seen = {item for worker_items in items for item in worker_items}
+        assert len(seen) == sum(items_per_rank)
+        dropped.append({(chunk, i) for chunk in range(16) for i in range(10)} - seen)
+
+    if drop_last:
+        assert not set.intersection(*dropped)
 
 
 def test_full_shuffle_reschedules_globally_when_shard_does_not_fit():

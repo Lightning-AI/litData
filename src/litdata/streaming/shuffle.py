@@ -25,6 +25,7 @@ from litdata.utilities.shuffle import (
     _associate_whole_chunks_to_workers,
     _associate_within_nodes,
     _block_shuffle,
+    _chunk_intervals_per_node,
     _permute_node_chunk_indexes,
     _unique_chunk_indexes_per_node,
     _window_shuffle,
@@ -166,11 +167,12 @@ class FullShuffle(Shuffle):
         num_workers: int,
         batch_size: int,
         seed_shift: int,
+        drop_last: bool,
     ) -> tuple[Any, Any]:
         shuffled_indexes = np.random.RandomState([self.seed, seed_shift]).permutation(len(chunk_intervals)).tolist()
         shuffled_chunk_intervals = [chunk_intervals[i] for i in shuffled_indexes]
         return _associate_chunks_and_intervals_to_workers(
-            distributed_env, shuffled_indexes, shuffled_chunk_intervals, self.drop_last, num_workers, batch_size
+            distributed_env, shuffled_indexes, shuffled_chunk_intervals, drop_last, num_workers, batch_size
         )
 
     def _chunk_byte_sizes(self) -> list[int]:
@@ -201,24 +203,27 @@ class FullShuffle(Shuffle):
 
         if distributed_env.num_nodes == 1:
             self.node_shard_fits = node_shard_fits_in_cache(sum(sizes), max_cache_size)
-            return self._global_assign(distributed_env, chunk_intervals, num_workers, batch_size, current_epoch)
+            return self._global_assign(
+                distributed_env, chunk_intervals, num_workers, batch_size, current_epoch, self.drop_last
+            )
 
+        # Shard with ``drop_last=False`` so later epochs don't always drop the same items.
         workers_chunks, workers_intervals = self._global_assign(
-            distributed_env, chunk_intervals, num_workers, batch_size, seed_shift=1
+            distributed_env, chunk_intervals, num_workers, batch_size, seed_shift=1, drop_last=False
         )
         unique_per_node = _unique_chunk_indexes_per_node(workers_chunks, distributed_env, num_workers)
         node_bytes = [sum(sizes[int(i)] for i in ids) for ids in unique_per_node]
         self.node_shard_fits = node_shard_fits_in_cache(max(node_bytes, default=0), max_cache_size)
 
-        if current_epoch == 1:
-            return workers_chunks, workers_intervals
+        if current_epoch == 1 or not self.node_shard_fits:
+            return self._global_assign(
+                distributed_env, chunk_intervals, num_workers, batch_size, current_epoch, self.drop_last
+            )
 
-        if not self.node_shard_fits:
-            return self._global_assign(distributed_env, chunk_intervals, num_workers, batch_size, current_epoch)
-
+        intervals_per_node = _chunk_intervals_per_node(workers_chunks, workers_intervals, distributed_env, num_workers)
         permuted = _permute_node_chunk_indexes(unique_per_node, self.seed, current_epoch)
         return _associate_within_nodes(
-            distributed_env, permuted, chunk_intervals, self.drop_last, num_workers, batch_size
+            distributed_env, permuted, intervals_per_node, self.drop_last, num_workers, batch_size
         )
 
     def __call__(self, array: np.ndarray, num_chunks: int, current_epoch: int, chunk_index: int) -> list[int]:

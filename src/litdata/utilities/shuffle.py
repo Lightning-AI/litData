@@ -181,6 +181,23 @@ def _unique_chunk_indexes_per_node(
     return [list(dict.fromkeys(chunk_indexes)) for chunk_indexes in grouped]
 
 
+def _chunk_intervals_per_node(
+    chunks_per_workers: list[list[int]],
+    intervals_per_workers: list[Any],
+    distributed_env: _DistributedEnv,
+    num_workers: int,
+) -> list[dict[int, list[int]]]:
+    """Map each node's chunks to the span its workers read. A chunk split across nodes has one span per node."""
+    workers_per_node = distributed_env.world_size // distributed_env.num_nodes * num_workers
+    spans: list[dict[int, list[int]]] = [{} for _ in range(distributed_env.num_nodes)]
+    for worker, (chunks, intervals) in enumerate(zip(chunks_per_workers, intervals_per_workers)):
+        node_spans = spans[worker // workers_per_node]
+        for chunk_index, interval in zip(chunks, intervals):
+            # A chunk is handed out front to back, so a node's slices of it are contiguous.
+            node_spans.setdefault(chunk_index, list(interval))[2] = interval[2]
+    return spans
+
+
 def _permute_node_chunk_indexes(
     chunk_indexes_per_nodes: list[list[int]],
     seed: int,
@@ -199,12 +216,17 @@ def _permute_node_chunk_indexes(
 def _associate_within_nodes(
     distributed_env: _DistributedEnv,
     chunk_indexes_per_nodes: list[list[int]],
-    chunk_intervals: list[Interval],
+    intervals_per_nodes: list[dict[int, list[int]]],
     drop_last: bool,
     num_workers: int,
     batch_size: int,
 ) -> tuple[list[list[int]], list[Any]]:
-    """Associate each node's chunk ids only among that node's ranks (no cross-node move)."""
+    """Associate each node's chunk ids only among that node's ranks (no cross-node move).
+
+    Every rank gets the same number of batches, whichever node it is on.
+    """
+    num_items = sum(interval[2] - interval[1] for spans in intervals_per_nodes for interval in spans.values())
+    num_batches_per_rank = num_items // batch_size // distributed_env.world_size
     num_nodes = max(1, distributed_env.num_nodes)
     ranks_per_node = distributed_env.world_size // num_nodes
     global_n = distributed_env.world_size * num_workers
@@ -212,9 +234,9 @@ def _associate_within_nodes(
     workers_intervals: list[Any] = [[] for _ in range(global_n)]
     local_env = _DistributedEnv(ranks_per_node, 0, 1)
     for node_idx, node_chunk_ids in enumerate(chunk_indexes_per_nodes):
-        node_intervals = [chunk_intervals[int(i)] for i in node_chunk_ids]
+        node_intervals: Any = [intervals_per_nodes[node_idx][i] for i in node_chunk_ids]
         local_chunks, local_intervals = _associate_chunks_and_intervals_to_workers(
-            local_env, node_chunk_ids, node_intervals, drop_last, num_workers, batch_size
+            local_env, node_chunk_ids, node_intervals, drop_last, num_workers, batch_size, num_batches_per_rank
         )
         base = node_idx * ranks_per_node * num_workers
         for local_w, (chunks, intervals) in enumerate(zip(local_chunks, local_intervals)):
@@ -261,13 +283,14 @@ def _associate_chunks_and_intervals_to_workers(
     drop_last: bool = False,
     num_workers: int = 1,
     batch_size: int = 1,
+    num_batches_per_rank: int | None = None,
 ) -> tuple[list[list[int]], list[Any]]:
     num_items = sum(interval[2] - interval[1] for interval in chunk_intervals)
-    max_batches = num_items // batch_size
     world_size = distributed_env.world_size
     global_num_workers = world_size * num_workers
 
-    num_batches_per_rank = int(max_batches // world_size)
+    if num_batches_per_rank is None:
+        num_batches_per_rank = num_items // batch_size // world_size
     base_batches = num_batches_per_rank // num_workers
     rem_batches = num_batches_per_rank % num_workers
 
