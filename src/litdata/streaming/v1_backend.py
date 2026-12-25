@@ -342,6 +342,8 @@ class V1DatasetBackend(DatasetBackend):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         if state_dict:
             self._ds._state_dict = state_dict
+            # The workers restore the epoch on their own copies, but the next checkpoint is written from this one.
+            self._ds.current_epoch = state_dict.get("current_epoch", self._ds.current_epoch)
 
     def reset(self) -> None:
         ds = self._ds

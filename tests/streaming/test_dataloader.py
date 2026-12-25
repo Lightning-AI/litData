@@ -466,6 +466,40 @@ def test_resume_dataloader_after_some_workers_are_done(tmpdir):
         assert x == expected_sequence[2]
 
 
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("backend", ["process", "thread"])
+def test_resume_dataloader_twice_in_a_later_epoch(tmp_path, backend):
+    cache = Cache(input_dir=str(tmp_path), chunk_size=5)
+    for i in range(40):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    def make_dataloader():
+        dataset = StreamingDataset(str(tmp_path), shuffle=True)
+        return StreamingDataLoader(dataset, batch_size=4, num_workers=2, backend=backend)
+
+    dataloader = make_dataloader()
+    for _ in dataloader:
+        pass
+    expected = []
+    for batch in dataloader:
+        expected.append(batch.tolist())
+        if len(expected) == 2:
+            state = dataloader.state_dict()
+
+    batches = expected[:2]
+    for stop in (5, len(expected)):
+        dataloader = make_dataloader()
+        dataloader.load_state_dict(state)
+        for batch in dataloader:
+            batches.append(batch.tolist())
+            if len(batches) == stop:
+                break
+        state = dataloader.state_dict()
+    assert batches == expected
+
+
 def simple_transform(samples):
     x, y = samples
     return x + y
