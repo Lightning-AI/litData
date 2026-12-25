@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 - Pair each subsampled chunk with its corresponding region of interest in `train_test_split`. ([#949](https://github.com/Lightning-AI/litData/pull/949))
 - Fix `item_loader` to read row counts from the Arrow footer when POSIX-fast reads and `batch_decode` are disabled. ([#955](https://github.com/Lightning-AI/litData/pull/955))
 - Honor `StreamingDataLoader(drop_last=True)` when a weighted combined stream ends partway through a batch. ([#199](https://github.com/Lightning-AI/litData/issues/199))
+- Save the restored epoch in checkpoints of a resumed `StreamingDataLoader`, so that a second restart in the same epoch keeps the sample order. ([#1041](https://github.com/Lightning-AI/litData/issues/1041))
 
 ## [0.2.79] - 2026-12-14
 
