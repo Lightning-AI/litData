@@ -784,3 +784,47 @@ def test_combined_dataset_reset_state_dict_after_checkpoint_resume(tmpdir):
     assert loader.restore
     resumed_epoch_2_tail = [batch.tolist() for batch in loader]
     assert resumed_epoch_2_tail == ref_epoch_2[3:]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="too slow in CI")
+@pytest.mark.parametrize("backend", ["process", "thread"])
+@pytest.mark.parametrize("weights", [None, [0.5, 0.5]])
+def test_combined_resume_restores_the_position_of_each_worker(tmp_path, weights, backend):
+    """Resuming with several workers neither skips nor repeats samples.
+
+    Each worker draws its own mix, so after two batches worker 0 has read one sample of each dataset and so has
+    worker 1. The total per dataset (2) looks the same as one full batch read by worker 0 alone.
+    """
+    for name, count, offset in (("a", 11, 0), ("b", 7, 100)):
+        cache = Cache(input_dir=str(tmp_path / name), chunk_size=3)
+        for i in range(count):
+            cache[i] = i + offset
+        cache.done()
+        cache.merge()
+
+    def make_loader():
+        dataset = CombinedStreamingDataset(
+            datasets=[StreamingDataset(input_dir=str(tmp_path / name)) for name in ("a", "b")],
+            weights=weights,
+            iterate_over_all=weights is None,
+        )
+        return StreamingDataLoader(dataset, num_workers=2, batch_size=2, backend=backend)
+
+    expected = [batch.tolist() for batch in make_loader()]
+
+    loader = make_loader()
+    batches = []
+    for batch in loader:
+        batches.append(batch.tolist())
+        if len(batches) == 2:
+            state = loader.state_dict()
+            break
+    assert state["num_samples_yielded"] == {0: [1, 1], 1: [1, 1]}
+
+    resumed_loader = make_loader()
+    resumed_loader.load_state_dict(state)
+    batches.extend(batch.tolist() for batch in resumed_loader)
+
+    assert batches == expected
+    if weights is None:
+        assert sorted(sum(batches, [])) == [*range(11), *range(100, 107)]

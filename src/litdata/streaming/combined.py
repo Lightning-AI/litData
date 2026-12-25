@@ -2092,6 +2092,7 @@ class _CombinedDatasetIterator(Iterator):
             self._num_samples_yielded: list[int] = padded_yielded
         else:
             self._num_samples_yielded = [0 for _ in range(len(datasets))]
+        self._restored_worker_counts: bool = num_samples_yielded is not None
         if parent is not None:
             with parent._weights_lock:
                 snap_weights = list(parent._live_state["weights"]) if weights is None else list(deepcopy(weights))
@@ -2213,6 +2214,10 @@ class _CombinedDatasetIterator(Iterator):
             self._lane_iters[idx] = lane_iter
             self._dataset_iters[idx] = lane_iter
             return lane_iter
+        if self._restored_worker_counts and isinstance(dataset, StreamingDataset):
+            # The dataset's own state only has the sum over all workers. Mixing draws a different number of
+            # samples per worker from each dataset, so that sum can't be split back: pass this worker's count.
+            dataset._worker_samples_yielded = self._num_samples_yielded[idx]
         it = iter(dataset)
         self._dataset_iters[idx] = it
         return it

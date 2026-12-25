@@ -269,7 +269,9 @@ class V2DatasetBackend(DatasetBackend):
                     state["resume_mode"] = "elastic"
             else:
                 local_yielded = int(state.get("num_samples_yielded", 0))
-                if local_yielded > 0:
+                if ds._worker_samples_yielded is not None:
+                    skip_samples = ds._worker_samples_yielded
+                elif local_yielded > 0:
                     indexes = _replay_sampling(local_yielded, int(state.get("batch_size", ds.batch_size)), num_workers)
                     skip_samples = int(indexes.get(worker_id, 0))
         elif ds._elastic_drop_first is not None and ds._elastic_drop_first > 0:
