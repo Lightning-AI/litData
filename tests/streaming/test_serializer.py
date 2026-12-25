@@ -253,9 +253,6 @@ def test_tensor_serializer():
     shapes = [(10,), (10, 10), (10, 10, 10), (10, 10, 10, 5), (10, 10, 10, 5, 4)]
     for dtype in _TORCH_DTYPES_MAPPING.values():
         for shape in shapes:
-            # Not serializable for some reasons
-            if dtype in [torch.bfloat16]:
-                continue
             tensor = torch.ones(shape, dtype=dtype)
 
             data, _ = serializer_tensor.serialize(tensor)
@@ -398,11 +395,38 @@ def test_numpy_serializers_accept_raw_dtypes():
         assert NumpySerializer().can_serialize(np.ones((3, 2), dtype=dtype))
 
 
-def test_assert_bfloat16_tensor_serializer():
-    serializer = TensorSerializer()
-    tensor = torch.ones((10,), dtype=torch.bfloat16)
-    with pytest.raises(TypeError, match="Got unsupported ScalarType BFloat16"):
-        serializer.serialize(tensor)
+@pytest.mark.parametrize("requires_grad", [False, True])
+@pytest.mark.parametrize("shape", [(), (0,), (5,), (2, 0), (2, 3)])
+def test_bfloat16_tensor_dataset(tmp_path, shape, requires_grad):
+    from litdata import StreamingDataLoader, StreamingDataset
+    from litdata.streaming.cache import Cache
+
+    items = [torch.randn(shape).to(torch.bfloat16).requires_grad_(requires_grad) for _ in range(4)]
+    cache = Cache(str(tmp_path), chunk_size=2)
+    for i, item in enumerate(items):
+        cache[i] = item
+    cache.done()
+    cache.merge()
+
+    dataset = StreamingDataset(str(tmp_path))
+    (batch,) = StreamingDataLoader(StreamingDataset(str(tmp_path)), batch_size=4)
+    for i, item in enumerate(items):
+        for restored in (dataset[i], batch[i]):
+            assert restored.dtype == torch.bfloat16
+            assert restored.shape == shape
+            assert torch.equal(restored, item)
+
+
+@pytest.mark.parametrize("serializer", [TensorSerializer(), NoHeaderTensorSerializer()])
+def test_bfloat16_tensor_keeps_its_bits(serializer):
+    values = [float("nan"), float("inf"), -float("inf"), -0.0, 1e-40, 3e38, 1.5]
+    tensor = torch.tensor(values, dtype=torch.bfloat16)
+    data, name = serializer.serialize(tensor)
+    if name:
+        serializer.setup(name)
+    restored = serializer.deserialize(data)
+    assert restored.dtype == torch.bfloat16
+    assert torch.equal(restored.view(torch.int16), tensor.view(torch.int16))
 
 
 def test_assert_no_header_tensor_serializer():
