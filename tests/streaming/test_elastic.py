@@ -650,3 +650,70 @@ def test_drop_last_keeps_ranks_equal_length(tmpdir, monkeypatch):
     assert len(a) == len(b)
     assert len(a) == len(set(a))
     assert set(a).isdisjoint(set(b))
+
+
+def _elastic_loader(data_dir, num_workers, batch_size=4, state=None, **kwargs):
+    dataset = StreamingDataset(data_dir, shuffle=True, seed=42)
+    loader = StreamingDataLoader(dataset, num_workers=num_workers, batch_size=batch_size, **kwargs)
+    if state is not None:
+        loader.load_state_dict(state)
+    return loader
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Not tested on windows")
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("backend", ["process", "thread"])
+# The second case saves after 2 samples, which rounds down to a dropped prefix of 0.
+@pytest.mark.parametrize(("batch_size", "num_batches"), [(4, 6), (1, 2)])
+def test_restart_after_elastic_resume_continues_the_order(tmpdir, monkeypatch, backend, batch_size, num_batches):
+    monkeypatch.setenv("LITDATA_POSIX_FAST", "0")
+    data_dir = _write_int_dataset(os.path.join(tmpdir, "data"), num_items=96, chunk_size=8)
+    loader = _elastic_loader(data_dir, num_workers=2, batch_size=batch_size, backend=backend)
+    _all_ids_from_loader(loader, max_batches=num_batches)
+    resized = loader.state_dict()
+
+    expected = _all_ids_from_loader(_elastic_loader(data_dir, num_workers=4, state=resized, backend=backend))
+    ids = []
+    state = resized
+    for max_batches in (5, 3, None):
+        loader = _elastic_loader(data_dir, num_workers=4, state=state, backend=backend)
+        ids += _all_ids_from_loader(loader, max_batches=max_batches)
+        state = loader.state_dict()
+    assert ids == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Not tested on windows")
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_checkpoint_after_elastic_epoch_starts_the_next_epoch(tmpdir, monkeypatch, num_workers):
+    monkeypatch.setenv("LITDATA_POSIX_FAST", "0")
+    # 50 samples leave a tail that drop_last does not deliver.
+    data_dir = _write_int_dataset(os.path.join(tmpdir, "data"), num_items=50, chunk_size=8)
+    loader = _elastic_loader(data_dir, num_workers=3, drop_last=True)
+    _all_ids_from_loader(loader, max_batches=3)
+
+    loader = _elastic_loader(data_dir, num_workers=num_workers, state=loader.state_dict(), drop_last=True)
+    assert _all_ids_from_loader(loader)
+    state = loader.state_dict()
+    next_epoch = _all_ids_from_loader(loader)
+
+    restarted = _elastic_loader(data_dir, num_workers=num_workers, state=state, drop_last=True)
+    assert _all_ids_from_loader(restarted) == next_epoch
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Not tested on windows")
+def test_plain_state_replaces_elastic_state(tmpdir, monkeypatch):
+    monkeypatch.setenv("LITDATA_POSIX_FAST", "0")
+    data_dir = _write_int_dataset(os.path.join(tmpdir, "data"), num_items=96, chunk_size=8)
+    states = {}
+    for num_workers in (0, 2):
+        loader = _elastic_loader(data_dir, num_workers=num_workers)
+        _all_ids_from_loader(loader, max_batches=6)
+        states[num_workers] = loader.state_dict()
+    expected = _all_ids_from_loader(_elastic_loader(data_dir, num_workers=2, state=states[2]))
+
+    loader = _elastic_loader(data_dir, num_workers=2, state=states[0])
+    loader.load_state_dict(states[2])
+    ids = _all_ids_from_loader(loader, max_batches=3)
+    ids += _all_ids_from_loader(_elastic_loader(data_dir, num_workers=2, state=loader.state_dict()))
+    assert ids == expected
