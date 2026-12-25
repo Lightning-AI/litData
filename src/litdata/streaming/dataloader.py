@@ -28,7 +28,7 @@ import time
 import traceback
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from importlib import reload
 from itertools import cycle
@@ -1289,6 +1289,8 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 
         worker_iter = iter(worker_ds)
         use_fast_batch = auto_collation and worker_iter is worker_ds and type(worker_ds) is StreamingDataset
+        if not use_fast_batch:
+            worker_iter = _stop_at_first_end(worker_iter)
 
         ring = self._ring
         if ring is not None and auto_collation:
@@ -1703,6 +1705,15 @@ class _StreamingThreadedDataLoaderIter(_BaseDataLoaderIter):
 _NATIVE_BYTEORDERS = ("=", "|", "<" if sys.byteorder == "little" else ">")
 
 
+def _stop_at_first_end(iterator: Iterator) -> Iterator:
+    """Yield from ``iterator`` and stay exhausted once it ends.
+
+    A worker that gets fewer than ``batch_size`` samples sends them and then asks for the next batch. A combined dataset
+    must not be asked again: it stops with the first dataset that runs out, and the others may still have samples.
+    """
+    yield from iterator
+
+
 def _fast_litdata_collate(items: list[Any]) -> Any:
     """Fast path for homogeneous numeric ``np.ndarray`` batches in threaded/in-process mode.
 
@@ -1753,6 +1764,8 @@ def _iceoryx2_worker_entry(
     try:
         it = iter(dataset)
         use_fast_batch = auto_collation and it is dataset and type(dataset) is StreamingDataset
+        if not use_fast_batch:
+            it = _stop_at_first_end(it)
         if use_fast_batch:
             if not has_custom_collate and dataset._can_direct_tensor():
                 next_tensor = dataset._next_batch_tensor

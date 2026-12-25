@@ -28,7 +28,7 @@ import pytest
 import torch
 
 from litdata.constants import _ZSTD_AVAILABLE
-from litdata.streaming import Cache, StreamingDataLoader, StreamingDataset
+from litdata.streaming import Cache, CombinedStreamingDataset, StreamingDataLoader, StreamingDataset
 from litdata.streaming.config import ChunksConfig
 from litdata.streaming.dataloader import _GCFreezeGuard
 from litdata.streaming.item_loader import Interval, PyTreeLoader, TokensLoader
@@ -515,6 +515,23 @@ def test_threaded_backend_matches_process_order_and_samples(tmp_path, shuffle, d
     assert thread_batches == proc_batches
     if not drop_last:
         assert sorted(x for b in thread_batches for x in b) == list(range(103))
+
+
+@pytest.mark.parametrize("pinned_ring_size", [0, 2])
+def test_threaded_backend_stops_a_weighted_mix_where_process_workers_do(tmp_path, pinned_ring_size):
+    """A worker whose mix ends in the middle of a batch sends the short batch and stops there."""
+    dirs = [_write_int_dataset(str(tmp_path / f"mix-{n}"), num_items=n, chunk_size=10) for n in (60, 20)]
+
+    def read(**kwargs: Any) -> list[list[int]]:
+        dataset = CombinedStreamingDataset(
+            [StreamingDataset(d) for d in dirs], weights=[0.5, 0.5], iterate_over_all=False
+        )
+        return [b.tolist() for b in StreamingDataLoader(dataset, batch_size=8, num_workers=3, **kwargs)]
+
+    batches = read(backend="thread", pinned_ring_size=pinned_ring_size)
+
+    assert batches == read(backend="process")
+    assert sum(len(b) < 8 for b in batches) <= 3
 
 
 def test_threaded_backend_mid_epoch_state_dict_resume(tmp_path):

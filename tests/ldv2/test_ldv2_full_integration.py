@@ -370,6 +370,20 @@ def test_combined_streaming_dataset_elastic_lanes_and_weight_scheduler(tmp_path:
         ds2_r._backend.close()
 
 
+def test_combined_streaming_dataset_weighted_stop_with_thread_workers(tmp_path: Path) -> None:
+    dirs = [tmp_path / "ldv2_w1", tmp_path / "ldv2_w2"]
+    _make_text_repo(dirs[0], "alpha", n=200, chunk_size=10)
+    _make_text_repo(dirs[1], "beta", n=40, chunk_size=10)
+
+    def read(backend: str) -> list[list[str]]:
+        dataset = CombinedStreamingDataset(
+            [StreamingDataset(str(d), columns=["text"]) for d in dirs], weights=[0.5, 0.5], iterate_over_all=False
+        )
+        return [b["text"] for b in StreamingDataLoader(dataset, batch_size=16, num_workers=2, backend=backend)]
+
+    assert read("thread") == read("process")
+
+
 def test_parallel_streaming_dataset_ldv2(tmp_path: Path) -> None:
     d1 = tmp_path / "ldv2_p1"
     d2 = tmp_path / "ldv2_p2"
