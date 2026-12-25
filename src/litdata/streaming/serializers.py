@@ -471,6 +471,17 @@ def _coerce_torch_tensor(item: Any) -> torch.Tensor:
     return torch.as_tensor(item)
 
 
+def _tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
+    """Return the tensor's data as a NumPy array on the CPU.
+
+    NumPy has no bfloat16, so those tensors are returned as the int16 values with the same bytes.
+
+    """
+    if tensor.dtype == torch.bfloat16:
+        tensor = tensor.view(torch.int16)
+    return tensor.numpy(force=True)
+
+
 class TensorSerializer(Serializer):
     """An optimized TensorSerializer that is compatible with deepcopy/pickle."""
 
@@ -487,7 +498,7 @@ class TensorSerializer(Serializer):
 
         dtype_indice = self._dtype_to_indices[item.dtype]
 
-        numpy_item = item.numpy(force=True)
+        numpy_item = _tensor_to_numpy(item)
         rs = _get_rust_module()
         if rs is not None and hasattr(rs, "pack_tensor_header"):
             raw_view = np.ascontiguousarray(numpy_item).view(np.uint8).reshape(-1)
@@ -556,7 +567,7 @@ class NoHeaderTensorSerializer(Serializer):
     def serialize(self, item: torch.Tensor) -> tuple[bytes, str | None]:
         item = _coerce_torch_tensor(item)
         dtype_indice = self._dtype_to_indices[item.dtype]
-        return item.numpy().tobytes(order="C"), f"no_header_tensor:{dtype_indice}"
+        return _tensor_to_numpy(item).tobytes(order="C"), f"no_header_tensor:{dtype_indice}"
 
     def deserialize(self, data: bytes) -> torch.Tensor:
         assert self._dtype
