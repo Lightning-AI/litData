@@ -31,6 +31,7 @@ Covers:
 from __future__ import annotations
 
 import io
+import itertools
 import sys
 import zlib
 from collections import Counter
@@ -299,6 +300,31 @@ def test_streaming_dataloader_ldv2_elastic_and_same_topology_resume(tmp_path: Pa
         assert len(first_ids + rest_elastic) == 128
     finally:
         ds_elastic._backend.close()
+
+
+def test_streaming_dataloader_ldv2_restart_after_resize_near_the_epoch_start(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "ldv2_dl_restart"
+    _make_text_repo(repo_dir, "dl", n=96, chunk_size=8)
+
+    def run(state: dict[str, Any] | None, batch_size: int, num_batches: int | None) -> tuple[list[int], dict[str, Any]]:
+        ds = StreamingDataset(str(repo_dir), shuffle=True, seed=42, columns=["id"])
+        dl = StreamingDataLoader(ds, batch_size=batch_size, num_workers=2, backend="thread")
+        if state is not None:
+            dl.load_state_dict(state)
+        it = iter(dl)
+        try:
+            ids = [int(x) for b in itertools.islice(it, num_batches) for x in b["id"].tolist()]
+            return ids, dl.state_dict()
+        finally:
+            it.close()
+            ds._backend.close()
+
+    # 2 samples are less than one new batch, so the dropped prefix rounds down to 0.
+    _, resized = run(None, batch_size=1, num_batches=2)
+    expected, _ = run(resized, batch_size=4, num_batches=None)
+    first, state = run(resized, batch_size=4, num_batches=5)
+    rest, _ = run(state, batch_size=4, num_batches=None)
+    assert first + rest == expected
 
 
 # ---------------------------------------------------------------------------

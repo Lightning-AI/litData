@@ -440,9 +440,8 @@ class V2DatasetBackend(DatasetBackend):
     def extra_state_dict(self, num_samples_yielded: int) -> tuple[int, dict[str, Any]]:
         ds = self._ds
         base = self._delegate.state_dict()
-        is_elastic = (ds._elastic_drop_first is not None and ds._elastic_drop_first > 0) or (ds._state_dict or {}).get(
-            "resume_mode"
-        ) == "elastic"
+        # A dropped prefix of 0 is elastic too: the remaining samples were restriped over the new workers.
+        is_elastic = ds._elastic_drop_first is not None or (ds._state_dict or {}).get("resume_mode") == "elastic"
         # Under elastic resume, `StreamingDataset.state_dict` computes
         # `sample_in_epoch = _elastic_drop_first + effective_yielded * world_size`. Never fall back to
         # stale `_delegate._rows_yielded` when the caller explicitly passed `num_samples_yielded=0`.

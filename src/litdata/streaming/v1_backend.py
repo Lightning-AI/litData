@@ -335,7 +335,8 @@ class V1DatasetBackend(DatasetBackend):
             "subsampled_files": ds.subsampled_files,
             "region_of_interest": ds.region_of_interest,
         }
-        if ds._elastic_item_lists is not None or (ds._state_dict or {}).get("resume_mode") == "elastic":
+        # The workers build the elastic plan. The main process only knows the prefix that the loader dropped for it.
+        if ds._elastic_drop_first is not None or (ds._state_dict or {}).get("resume_mode") == "elastic":
             fields["resume_mode"] = "elastic"
         return num_samples_yielded, fields
 

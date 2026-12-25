@@ -2412,6 +2412,7 @@ class StreamingDataLoader(DataLoader):
             self.dataset.reset_state_dict()
             self.current_epoch += 1
 
+        resumed_elastic = isinstance(self.dataset, StreamingDataset) and self.dataset._elastic_drop_first is not None
         self._zero_worker_dataset_state = None
         target_cuda_dev = self._resolve_target_cuda_device()
         self._target_cuda_device = target_cuda_dev
@@ -2852,6 +2853,10 @@ class StreamingDataLoader(DataLoader):
             emit_trace("dataloader", "E", CAT_EPOCH, epoch=self.current_epoch)
             self._zero_worker_dataset_state = None
             self.restore = False
+            if resumed_elastic:
+                # These counts start at the restripe. Clear them, so that a checkpoint saved now starts the next epoch.
+                self._num_samples_yielded_streaming = 0
+                self.dataset.reset_state_dict()
         finally:
             if isinstance(base_iter, _StreamingThreadedDataLoaderIter) and prefetch_iter is not None:
                 base_iter._signal_cancel(expected_epoch_id=thread_epoch_id)
@@ -3057,6 +3062,7 @@ class StreamingDataLoader(DataLoader):
                 self.dataset._elastic_drop_first = base_drop_first
             else:
                 self._num_samples_yielded_streaming = obj["num_samples_yielded"]
+                self.dataset._elastic_drop_first = None
         else:
             self._num_samples_yielded_wrapper = {} if combined_elastic else obj["num_samples_yielded"]
 
