@@ -26,6 +26,7 @@ from litdata.streaming.compression import _ZSTD_AVAILABLE
 from litdata.streaming.reader import BinaryReader
 from litdata.streaming.sampler import ChunkedIndex
 from litdata.streaming.writer import BinaryWriter
+from litdata.types import Tensor
 from litdata.utilities.format import _FORMAT_TO_RATIO
 
 
@@ -411,6 +412,13 @@ def test_writer_raises_for_a_different_dtype_or_ndim(tmpdir, samples):
     writer[0] = samples[0]
     with pytest.raises(ValueError, match="same data types as the first one"):
         writer[1] = samples[1]
+
+
+def test_writer_raises_for_a_different_dtype_without_an_array(tmpdir):
+    writer = BinaryWriter(tmpdir, chunk_size=10)
+    writer[0] = Tensor(bytes=b"\x00" * 16, dtype=torch.int64)
+    with pytest.raises(ValueError, match="same data types as the first one"):
+        writer[1] = Tensor(bytes=b"\x00" * 8, dtype=torch.float32)
 
 
 def test_writer_allows_empty_arrays_of_another_dtype(tmpdir):

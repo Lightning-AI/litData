@@ -446,9 +446,16 @@ class BinaryWriter:
                 and len(serialized_item) > 0
                 and (name != expected or not serializer.can_serialize(element))
             ):
+                # A `Tensor` sample made from `path=` or `bytes=` has no shape.
+                shape = getattr(element, "shape", None)
+                found = (
+                    f"the dtype {element.dtype}"
+                    if shape is None
+                    else f"the shape {tuple(shape)} and the dtype {element.dtype}"
+                )
                 raise ValueError(
                     f"Every sample needs the same data types as the first one, which has a 1D array or tensor stored "
-                    f"as `{expected}`. Found the shape {tuple(element.shape)} and the dtype {element.dtype} instead."
+                    f"as `{expected}`. Found {found} instead."
                 )
             data.append(serialized_item)
             sizes.append(fixed if fixed is not None else len(serialized_item))
