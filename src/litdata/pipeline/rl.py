@@ -185,12 +185,13 @@ class ReplayBuffer:
             tree[i] = tree[i << 1] + tree[(i << 1) | 1]
             i >>= 1
 
+    def _rebuild_min_heap(self) -> None:
+        self._min_heap = [(p, self._seqs[s], s) for s, p in enumerate(self._priorities) if p > 0.0]
+        heapq.heapify(self._min_heap)
+
     def _compact_min_heap_if_needed(self) -> None:
         if len(self._min_heap) > max(64, 4 * self._capacity):
-            self._min_heap = [
-                (self._priorities[s], self._seqs[s], s) for s in range(self._capacity) if self._priorities[s] > 0.0
-            ]
-            heapq.heapify(self._min_heap)
+            self._rebuild_min_heap()
 
     def _peek_min_slot(self) -> tuple[float, int, int] | None:
         heap = self._min_heap
@@ -358,7 +359,8 @@ class ReplayBuffer:
         """Update priorities in place for entries where ``fn(item, current_priority)`` returns a new priority.
 
         Returns the number of updated entries. Validates all returned priorities before applying
-        so an invalid priority never leaves the buffer partially updated.
+        so an invalid priority never leaves the buffer partially updated. For prioritized replay,
+        a full refresh rebuilds the sampling tree and eviction heap in linear time.
         """
         with self._lock:
             if self._prioritized:
@@ -376,6 +378,19 @@ class ReplayBuffer:
                     if not math.isfinite(new_p) or new_p <= 0.0:
                         raise ValueError(f"priority must be finite and positive, got {new_p_raw!r}")
                     pending.append((slot, new_p))
+
+                # Rebuilding visits the entire tree, including empty slots. Compare against
+                # capacity rather than the number of live items in a partially filled buffer.
+                if len(pending) * 2 >= self._capacity:
+                    tree = self._tree
+                    for slot, new_p in pending:
+                        self._priorities[slot] = new_p
+                        tree[self._tree_size + slot] = new_p
+                    for i in range(self._tree_size - 1, 0, -1):
+                        tree[i] = tree[2 * i] + tree[2 * i + 1]
+                    self._rebuild_min_heap()
+                    return len(pending)
+
                 for slot, new_p in pending:
                     self._priorities[slot] = new_p
                     self._tree_set(slot, new_p)
