@@ -1509,6 +1509,46 @@ def test_uniform_replay_wrapped_key_refresh_and_priority_order() -> None:
     assert rb.state_dict()["items"] == [({"id": 4}, 1.0)]
 
 
+def test_dense_priority_refresh_after_consume() -> None:
+    """A refresh must leave empty slots alone and preserve the draw order across a restart."""
+    import random
+
+    buffer = ReplayBuffer(capacity=7, prioritized=True)
+    buffer.extend(range(7))
+    buffer.sample(random.Random(9), consume=True)  # noqa: S311
+    before = buffer.state_dict()
+    with pytest.raises(ValueError, match="priority"):
+        buffer.update_priorities(lambda item, p: -1.0 if item == 6 else p + 1)
+    assert buffer.state_dict() == before
+
+    reference = ReplayBuffer(capacity=7, prioritized=True)
+    reference.load_state_dict(before)
+    assert buffer.update_priorities(lambda item, p: p + item if item else None) == 5
+    for key in range(1, 7):
+        reference.update_priorities(lambda item, p, key=key: p + item if item == key else None)
+
+    assert buffer.state_dict() == reference.state_dict()
+    restored = ReplayBuffer(capacity=7, prioritized=True)
+    restored.load_state_dict(buffer.state_dict())
+
+    def refill_and_drain(rb):
+        rb.extend([7, 8, 9], priorities=[2.0, 1.0, 3.0])
+        rng = random.Random(42)  # noqa: S311
+        return [rb.sample(rng, consume=True) for _ in range(7)]
+
+    assert refill_and_drain(buffer) == refill_and_drain(reference) == refill_and_drain(restored)
+
+
+def test_bulk_priority_refresh_preserves_recency_on_ties() -> None:
+    """Updating a key makes it newer without moving its slot. Rebuilding must keep that order."""
+    buffer = ReplayBuffer(capacity=4, prioritized=True, key_field="id")
+    buffer.extend([{"id": key} for key in "abcd"], priorities=[1.0, 1.0, 2.0, 2.0])
+    buffer.push({"id": "a"})
+    assert buffer.update_priorities(lambda item, p: 2.0 if p == 1.0 else None) == 2
+    buffer.push({"id": "e"}, priority=2.0)
+    assert [item["id"] for item, _ in buffer.state_dict()["items"]] == ["c", "d", "a", "e"]
+
+
 def test_prioritized_replay_buffer_sumtree_eviction_and_update_priorities():
     """Prioritized ReplayBuffer uses O(log N) SumTree sampling, priority-consistent eviction, and atomic updates."""
     import pickle
