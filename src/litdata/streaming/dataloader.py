@@ -2417,6 +2417,23 @@ class StreamingDataLoader(DataLoader):
         self._target_cuda_device = target_cuda_dev
 
         self.dataset.set_epoch(self.current_epoch)
+        resumed_epoch_size = None
+        if self.restore and isinstance(self.dataset, StreamingDataset) and self.dataset._elastic_drop_first is None:
+            # For a same-topology resume, len(dataset) counts this rank's samples after drop_last.
+            # A new iterator after an early break replays the checkpoint, so count from that position again.
+            resumed_epoch_size = len(self.dataset)
+            if self.dataset._state_dict:
+                self._num_samples_yielded_streaming = self.dataset._state_dict["num_samples_yielded"]
+
+        worker_idx_iter = self._worker_idx_iter
+
+        def _record_streaming_batch(batch_n: int) -> None:
+            self._latest_worker_idx = next(worker_idx_iter)  # type: ignore
+            self._num_samples_yielded_streaming += batch_n
+            # Length-aware consumers can stop at the final yield without requesting StopIteration.
+            if self._num_samples_yielded_streaming == resumed_epoch_size:
+                self.restore = False
+
         emit_trace("dataloader", "B", CAT_EPOCH, epoch=self.current_epoch)
         batch_idx = 0
         if self._profile_cprofile and self.num_workers == 0:
@@ -2465,8 +2482,7 @@ class StreamingDataLoader(DataLoader):
                     worker_id: int | None, wrapper_meta: dict[str, Any] | None, batch_n: int = bs
                 ) -> None:
                     if is_streaming_ds:
-                        self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += batch_n
+                        _record_streaming_batch(batch_n)
                         return
                     self._latest_worker_idx = (
                         worker_id if worker_id is not None else next(self._worker_idx_iter)  # type: ignore
@@ -2792,17 +2808,14 @@ class StreamingDataLoader(DataLoader):
                     thread_epoch_id = base_iter._epoch_id
                 if not timing.enabled and not os.environ.get("LITDATA_TRACE"):
                     bs = self.batch_size
-                    worker_idx_iter = self._worker_idx_iter
                     for batch in base_iter:
-                        self._latest_worker_idx = next(worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += _infer_batch_sample_count(batch, bs)
+                        _record_streaming_batch(_infer_batch_sample_count(batch, bs))
                         yield batch
                 else:
                     for batch in base_iter:
                         emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                         t0 = timing.start()
-                        self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += _infer_batch_sample_count(batch, self.batch_size)
+                        _record_streaming_batch(_infer_batch_sample_count(batch, self.batch_size))
                         timing.record("dataloader_yield_s", t0)
                         yield batch
                         emit_trace("batch", "E", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
@@ -2842,13 +2855,7 @@ class StreamingDataLoader(DataLoader):
                     emit_trace("batch", "E", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                     batch_idx += 1
 
-            # NOTE: `restore` is intentionally *not* cleared in a `finally` block here. Breaking out of
-            # this generator early (or letting it get garbage-collected, which throws `GeneratorExit` at
-            # the last `yield`) must leave `restore` untouched: callers that explicitly resumed from a
-            # checkpoint (`load_state_dict`) rely on `restore` staying `True` across such early exits so
-            # that the *next* `__iter__` call keeps skipping `reset_state_dict()` and replays from the
-            # loaded state (see `_StreamingMultiProcessingDataLoaderIter._try_put_index`). `restore` is
-            # only toggled back to `False` here, once the loop above completes a full epoch normally.
+            # Keep this out of finally: a genuine early break must allow replay from the loaded checkpoint.
             emit_trace("dataloader", "E", CAT_EPOCH, epoch=self.current_epoch)
             self._zero_worker_dataset_state = None
             self.restore = False
@@ -3074,10 +3081,6 @@ class StreamingDataLoader(DataLoader):
         self._worker_idx_iter = iter(self._worker_idx)
         for _ in range(self._latest_worker_idx):
             next(self._worker_idx_iter)
-
-        # Inform we are resuming and disable resetting the StreamingDataLoader state.
-        # This is toggle back to False when the `__iter__` method of the StreamingDataLoader completes.
-        # self.restore = True
 
         if isinstance(self.dataset, CombinedStreamingDataset):
             self.dataset._set_use_streaming_dataloader(True)

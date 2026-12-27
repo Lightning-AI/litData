@@ -1,5 +1,6 @@
 import os
 import sys
+from contextlib import closing
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ from litdata.streaming import (
     StreamingDataset,
 )
 from litdata.streaming import dataloader as streaming_dataloader_module
+from tests.streaming.test_item_loader import _write_int_dataset
 
 
 class TestStatefulDataset:
@@ -444,6 +446,58 @@ def test_resume_dataloader_with_new_dataset(tmpdir):
     dataloader.load_state_dict(dataloader_state)
     for _ in dataloader:
         assert dataloader.current_epoch == 2, "Current epoch should be 2"
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    ("num_workers", "drop_last", "prefetch_device"),
+    [(0, False, None), (2, True, None), (2, False, "cpu")],
+)
+def test_resume_dataloader_stops_at_last_batch(tmp_path, num_workers, drop_last, prefetch_device):
+    data_dir = _write_int_dataset(tmp_path, num_items=19, chunk_size=8)
+
+    def make_loader():
+        return StreamingDataLoader(
+            StreamingDataset(data_dir),
+            batch_size=4,
+            num_workers=num_workers,
+            backend="thread" if num_workers else "process",
+            drop_last=drop_last,
+            prefetch_device=prefetch_device,
+        )
+
+    loader = make_loader()
+    expected = []
+    for batch in loader:
+        expected.append(batch.tolist())
+        if len(expected) == 2:
+            state = loader.state_dict()
+
+    resumed = make_loader()
+    resumed.load_state_dict(state)
+    # A length-aware trainer consumes the last batch without requesting StopIteration.
+    with closing(iter(resumed)) as it:
+        assert [next(it).tolist() for _ in expected[2:]] == expected[2:]
+        assert not resumed.restore
+        assert resumed.state_dict()["num_samples_yielded"] == sum(map(len, expected))
+
+    assert [batch.tolist() for batch in resumed] == expected
+    assert resumed.current_epoch == 2
+
+
+def test_resumed_dataloader_replays_after_an_early_break(tmp_path):
+    data_dir = _write_int_dataset(tmp_path, num_items=12, chunk_size=8)
+    loader = StreamingDataLoader(StreamingDataset(data_dir), batch_size=4)
+    with closing(iter(loader)) as it:
+        next(it)
+        state = loader.state_dict()
+    loader.load_state_dict(state)
+    for _ in range(2):
+        with closing(iter(loader)) as it:
+            assert next(it).tolist() == [4, 5, 6, 7]
+        assert loader.restore
+    assert torch.cat(list(loader)).tolist() == list(range(4, 12))
+    assert not loader.restore
 
 
 def test_resume_dataloader_after_some_workers_are_done(tmpdir):
