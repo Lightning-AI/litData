@@ -201,8 +201,10 @@ class DatasetBackend(ABC):
         """Return per-rank sample count for the given worker and batch topology."""
 
     @abstractmethod
-    def get_num_batches(self, num_workers: int, batch_size: int) -> int:
-        """Return exact per-rank batch count yielded by workers on this rank."""
+    def get_num_batches(
+        self, num_workers: int, batch_size: int, *, worker_offsets: dict[int, int] | None = None
+    ) -> int:
+        """Count batches on this rank, optionally skipping each worker's replayed prefix."""
 
     @abstractmethod
     def prepare_shared_plan(

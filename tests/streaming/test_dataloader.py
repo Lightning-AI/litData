@@ -500,6 +500,71 @@ def test_resumed_dataloader_replays_after_an_early_break(tmp_path):
     assert not loader.restore
 
 
+@pytest.mark.parametrize("prefetch_device", [None, "cpu"])
+@pytest.mark.parametrize("custom_collate", [False, True])
+def test_resume_dataloader_replays_partial_worker_batches(tmp_path, monkeypatch, prefetch_device, custom_collate):
+    # Two whole chunks give each worker a full batch and a singleton. The first singleton is not the end.
+    monkeypatch.setenv("LITDATA_POSIX_FAST", "1")
+    data_dir = _write_int_dataset(tmp_path, num_items=6, chunk_size=3)
+
+    def point(i):
+        return {"xy": [i, -i]}
+
+    def flatten(points):
+        return torch.cat([torch.tensor(p["xy"]) for p in points])
+
+    def values(batch):
+        return (batch[::2] if custom_collate else batch["xy"][0]).tolist()
+
+    def make_loader():
+        return StreamingDataLoader(
+            StreamingDataset(data_dir, shuffle=True, transform=point),
+            batch_size=2,
+            num_workers=2,
+            backend="thread",
+            prefetch_device=prefetch_device,
+            collate_fn=flatten if custom_collate else None,
+        )
+
+    loader = make_loader()
+    with closing(iter(loader)) as it:
+        next(it)
+        next(it)
+        state = loader.state_dict()
+        expected = [values(batch) for batch in it]
+    assert [len(batch) for batch in expected] == [1, 1]
+    following = [values(batch) for batch in loader]
+
+    resumed = make_loader()
+    resumed.load_state_dict(state)
+    for _ in range(2):
+        with closing(iter(resumed)) as it:
+            assert values(next(it)) == expected[0]
+            assert resumed.restore
+    with closing(iter(resumed)) as it:
+        assert values(next(it)) == expected[0]
+        if not custom_collate:
+            assert resumed.state_dict()["num_samples_yielded"] == 5
+        assert values(next(it)) == expected[1]
+        assert not resumed.restore
+        if not custom_collate:
+            assert resumed.state_dict()["num_samples_yielded"] == 6
+    assert [values(batch) for batch in resumed] == following
+    assert resumed.current_epoch == 2
+
+
+def test_custom_collate_keeps_variable_length_samples(tmp_path):
+    data_dir = _write_int_dataset(tmp_path, num_items=4)
+
+    def collate(items):
+        return {"tokens": [torch.tensor([value] * (i + 1)) for i, value in enumerate(items)]}
+
+    loader = StreamingDataLoader(StreamingDataset(data_dir), batch_size=2, collate_fn=collate)
+    with closing(iter(loader)) as it:
+        assert [len(row) for row in next(it)["tokens"]] == [1, 2]
+        assert loader.state_dict()["num_samples_yielded"] == 2
+
+
 def test_resume_dataloader_after_some_workers_are_done(tmpdir):
     # see https://github.com/Lightning-AI/litData/issues/563
     dset_path = tmpdir.join("dataset")

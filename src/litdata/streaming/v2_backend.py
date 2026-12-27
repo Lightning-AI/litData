@@ -118,7 +118,9 @@ class V2DatasetBackend(DatasetBackend):
             total_rank_items += sum(end - start for _, start, end in slices)
         return total_rank_items
 
-    def get_num_batches(self, num_workers: int, batch_size: int) -> int:
+    def get_num_batches(
+        self, num_workers: int, batch_size: int, *, worker_offsets: dict[int, int] | None = None
+    ) -> int:
         ds = self._ds
         plan = self._shared_plan or self._delegate.build_shared_plan(
             serializers=getattr(ds, "serializers", None),
@@ -146,6 +148,8 @@ class V2DatasetBackend(DatasetBackend):
                 drop_last=ds.drop_last,
             )
             w_items = sum(end - start for _, start, end in slices)
+            if worker_offsets is not None:
+                w_items = max(0, w_items - worker_offsets[w])
             num_batches += (w_items // bs) if ds.drop_last else -(-w_items // bs)
         return num_batches
 
