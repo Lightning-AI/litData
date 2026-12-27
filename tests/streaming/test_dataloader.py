@@ -1,5 +1,6 @@
 import os
 import sys
+from contextlib import closing
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ from litdata.streaming import (
     StreamingDataset,
 )
 from litdata.streaming import dataloader as streaming_dataloader_module
+from tests.streaming.test_item_loader import _write_int_dataset
 
 
 class TestStatefulDataset:
@@ -444,6 +446,123 @@ def test_resume_dataloader_with_new_dataset(tmpdir):
     dataloader.load_state_dict(dataloader_state)
     for _ in dataloader:
         assert dataloader.current_epoch == 2, "Current epoch should be 2"
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    ("num_workers", "drop_last", "prefetch_device"),
+    [(0, False, None), (2, True, None), (2, False, "cpu")],
+)
+def test_resume_dataloader_stops_at_last_batch(tmp_path, num_workers, drop_last, prefetch_device):
+    data_dir = _write_int_dataset(tmp_path, num_items=19, chunk_size=8)
+
+    def make_loader():
+        return StreamingDataLoader(
+            StreamingDataset(data_dir),
+            batch_size=4,
+            num_workers=num_workers,
+            backend="thread" if num_workers else "process",
+            drop_last=drop_last,
+            prefetch_device=prefetch_device,
+        )
+
+    loader = make_loader()
+    expected = []
+    for batch in loader:
+        expected.append(batch.tolist())
+        if len(expected) == 2:
+            state = loader.state_dict()
+
+    resumed = make_loader()
+    resumed.load_state_dict(state)
+    # A length-aware trainer consumes the last batch without requesting StopIteration.
+    with closing(iter(resumed)) as it:
+        assert [next(it).tolist() for _ in expected[2:]] == expected[2:]
+        assert not resumed.restore
+        assert resumed.state_dict()["num_samples_yielded"] == sum(map(len, expected))
+
+    assert [batch.tolist() for batch in resumed] == expected
+    assert resumed.current_epoch == 2
+
+
+def test_resumed_dataloader_replays_after_an_early_break(tmp_path):
+    data_dir = _write_int_dataset(tmp_path, num_items=12, chunk_size=8)
+    loader = StreamingDataLoader(StreamingDataset(data_dir), batch_size=4)
+    with closing(iter(loader)) as it:
+        next(it)
+        state = loader.state_dict()
+    loader.load_state_dict(state)
+    for _ in range(2):
+        with closing(iter(loader)) as it:
+            assert next(it).tolist() == [4, 5, 6, 7]
+        assert loader.restore
+    assert torch.cat(list(loader)).tolist() == list(range(4, 12))
+    assert not loader.restore
+
+
+@pytest.mark.parametrize("prefetch_device", [None, "cpu"])
+@pytest.mark.parametrize("custom_collate", [False, True])
+def test_resume_dataloader_replays_partial_worker_batches(tmp_path, monkeypatch, prefetch_device, custom_collate):
+    # Two whole chunks give each worker a full batch and a singleton. The first singleton is not the end.
+    monkeypatch.setenv("LITDATA_POSIX_FAST", "1")
+    data_dir = _write_int_dataset(tmp_path, num_items=6, chunk_size=3)
+
+    def point(i):
+        return {"xy": [i, -i]}
+
+    def flatten(points):
+        return torch.cat([torch.tensor(p["xy"]) for p in points])
+
+    def values(batch):
+        return (batch[::2] if custom_collate else batch["xy"][0]).tolist()
+
+    def make_loader():
+        return StreamingDataLoader(
+            StreamingDataset(data_dir, shuffle=True, transform=point),
+            batch_size=2,
+            num_workers=2,
+            backend="thread",
+            prefetch_device=prefetch_device,
+            collate_fn=flatten if custom_collate else None,
+        )
+
+    loader = make_loader()
+    with closing(iter(loader)) as it:
+        next(it)
+        next(it)
+        state = loader.state_dict()
+        expected = [values(batch) for batch in it]
+    assert [len(batch) for batch in expected] == [1, 1]
+    following = [values(batch) for batch in loader]
+
+    resumed = make_loader()
+    resumed.load_state_dict(state)
+    for _ in range(2):
+        with closing(iter(resumed)) as it:
+            assert values(next(it)) == expected[0]
+            assert resumed.restore
+    with closing(iter(resumed)) as it:
+        assert values(next(it)) == expected[0]
+        if not custom_collate:
+            assert resumed.state_dict()["num_samples_yielded"] == 5
+        assert values(next(it)) == expected[1]
+        assert not resumed.restore
+        if not custom_collate:
+            assert resumed.state_dict()["num_samples_yielded"] == 6
+    assert [values(batch) for batch in resumed] == following
+    assert resumed.current_epoch == 2
+
+
+def test_custom_collate_keeps_variable_length_samples(tmp_path):
+    data_dir = _write_int_dataset(tmp_path, num_items=4)
+
+    def collate(items):
+        return {"tokens": [torch.tensor([value] * (i + 1)) for i, value in enumerate(items)]}
+
+    loader = StreamingDataLoader(StreamingDataset(data_dir), batch_size=2, collate_fn=collate)
+    with closing(iter(loader)) as it:
+        assert [len(row) for row in next(it)["tokens"]] == [1, 2]
+        assert loader.state_dict()["num_samples_yielded"] == 2
 
 
 def test_resume_dataloader_after_some_workers_are_done(tmpdir):

@@ -30,6 +30,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable
 from copy import deepcopy
+from functools import partial
 from importlib import reload
 from itertools import cycle
 from typing import Any, Literal, cast
@@ -53,7 +54,7 @@ from litdata.debugger import CAT_BATCH, CAT_EPOCH, emit_trace
 from litdata.streaming import Cache
 from litdata.streaming.collate import litdata_collate
 from litdata.streaming.combined import _COMBINED_ELASTIC_FORMAT, CombinedStreamingDataset
-from litdata.streaming.dataset import StreamingDataset, set_thread_worker_env
+from litdata.streaming.dataset import StreamingDataset, _replay_sampling, set_thread_worker_env
 from litdata.streaming.elastic import _round_down_drop_first, sample_in_epoch_from_state, topology_changed
 from litdata.streaming.parallel import ParallelStreamingDataset
 from litdata.streaming.pinned_ring import PinnedBatchRing, copy_batch_into_slot, copy_items_into_slot, slice_slot
@@ -855,7 +856,7 @@ def _normalize_item_to_template(template: Any, item: Any) -> Any:
     return item
 
 
-def _infer_batch_sample_count(batch: Any, default_bs: int) -> int:
+def _infer_batch_sample_count(batch: Any, default_bs: int, *, custom_collate: bool = False) -> int:
     """Return actual sample count in a collated batch (partial tail, 0-D tensors, nested dicts, custom collate)."""
     if default_bs <= 0:
         return 0
@@ -865,8 +866,10 @@ def _infer_batch_sample_count(batch: Any, default_bs: int) -> int:
     def _find_tensor_len(node: Any) -> int | None:
         if isinstance(node, (torch.Tensor, np.ndarray)):
             return min(default_bs, int(node.shape[0])) if node.ndim > 0 else None
-        if isinstance(node, dict):
-            for v in node.values():
+        # Default collation transposes nested sequences. A custom collator may instead return
+        # a list of variable-length tensors, one per sample.
+        if isinstance(node, dict) or (not custom_collate and isinstance(node, (list, tuple))):
+            for v in node.values() if isinstance(node, dict) else node:
                 found = _find_tensor_len(v)
                 if found is not None:
                     return found
@@ -2325,7 +2328,7 @@ class StreamingDataLoader(DataLoader):
         self._restored_elastic_state: dict[str, Any] | None = None
         self._num_cycles: dict[int, list[int]] = {}
         self.rng_state: Any | None = None
-        self._worker_idx: Any | None = None  # Lazily initialized in __iter__
+        self._resume_worker_idx = 0
         self._worker_idx_iter: Any | None = None
         self._latest_worker_idx = 0
         self.restore = False
@@ -2382,6 +2385,12 @@ class StreamingDataLoader(DataLoader):
             return int(torch.cuda.current_device())
         return None
 
+    def _reset_worker_cycle(self, start: int) -> None:
+        self._latest_worker_idx = start
+        self._worker_idx_iter = cycle(range(self.num_workers or 1))
+        for _ in range(start):
+            next(self._worker_idx_iter)
+
     def __iter__(self) -> Any:
         if (
             isinstance(self.dataset, ParallelStreamingDataset)
@@ -2401,9 +2410,7 @@ class StreamingDataLoader(DataLoader):
                 self.current_epoch += 1
             self.restore = False
         elif not self.restore:
-            self._latest_worker_idx = 0
-            self._worker_idx = cycle(list(range(self.num_workers if self.num_workers > 0 else 1)))
-            self._worker_idx_iter = iter(self._worker_idx)
+            self._reset_worker_cycle(0)
             self._num_samples_yielded_wrapper = {}
             self._elastic_worker_states = {}
             self._restored_elastic_state = None
@@ -2417,6 +2424,35 @@ class StreamingDataLoader(DataLoader):
         self._target_cuda_device = target_cuda_dev
 
         self.dataset.set_epoch(self.current_epoch)
+        remaining_batches = None
+        if self.restore and isinstance(self.dataset, StreamingDataset) and self.dataset._elastic_drop_first is None:
+            assert self.batch_size
+            # An early break replays the same checkpoint. Restart both the count and the worker order.
+            self._reset_worker_cycle(self._resume_worker_idx)
+            if self.dataset._state_dict:
+                self._num_samples_yielded_streaming = self.dataset._state_dict["num_samples_yielded"]
+            # Workers can have different partial tails. Count the batches left in each worker's actual
+            # replay plan, independently of the shape returned by collate_fn.
+            offsets = _replay_sampling(self._num_samples_yielded_streaming, self.batch_size, self.num_workers or 1)
+            remaining_batches = self.dataset._backend.get_num_batches(
+                self.num_workers, self.batch_size, worker_offsets=offsets
+            )
+
+        infer_batch_size = _infer_batch_sample_count
+        if self._has_custom_collate:
+            infer_batch_size = partial(_infer_batch_sample_count, custom_collate=True)
+        worker_idx_iter = self._worker_idx_iter
+
+        def _record_streaming_batch(batch_n: int) -> None:
+            nonlocal remaining_batches
+            self._latest_worker_idx = next(worker_idx_iter)  # type: ignore
+            self._num_samples_yielded_streaming += batch_n
+            # Length-aware consumers can stop at the final yield without requesting StopIteration.
+            if remaining_batches is not None:
+                remaining_batches -= 1
+                if remaining_batches == 0:
+                    self.restore = False
+
         emit_trace("dataloader", "B", CAT_EPOCH, epoch=self.current_epoch)
         batch_idx = 0
         if self._profile_cprofile and self.num_workers == 0:
@@ -2465,8 +2501,7 @@ class StreamingDataLoader(DataLoader):
                     worker_id: int | None, wrapper_meta: dict[str, Any] | None, batch_n: int = bs
                 ) -> None:
                     if is_streaming_ds:
-                        self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += batch_n
+                        _record_streaming_batch(batch_n)
                         return
                     self._latest_worker_idx = (
                         worker_id if worker_id is not None else next(self._worker_idx_iter)  # type: ignore
@@ -2568,7 +2603,7 @@ class StreamingDataLoader(DataLoader):
                                 wid = base_iter._last_worker_id
                                 sample_batch, wrapper_meta = _split_wrapper(raw_batch)
                                 raw_batch = None
-                                batch_n = _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs
+                                batch_n = infer_batch_size(sample_batch, bs) if is_streaming_ds else bs
                                 meta_q.append((wid, wrapper_meta, None, batch_n))
                                 yield (slot_idx, sample_batch, release_cb)
                                 sample_batch = None
@@ -2587,7 +2622,7 @@ class StreamingDataLoader(DataLoader):
                                 )
                                 sample_batch, wrapper_meta = _split_wrapper(raw_batch)
                                 raw_batch = None
-                                batch_n = _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs
+                                batch_n = infer_batch_size(sample_batch, bs) if is_streaming_ds else bs
                                 ds_state = _capture_zero_worker_state(wrapper_meta, batch_n)
                                 meta_q.append((wid, wrapper_meta, ds_state, batch_n))
                                 if self._consumer_ring_unsupported or not c_ring.initialized:
@@ -2634,7 +2669,7 @@ class StreamingDataLoader(DataLoader):
                                 )
                                 sample_batch, wrapper_meta = _split_wrapper(raw_batch)
                                 raw_batch = None
-                                batch_n = _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs
+                                batch_n = infer_batch_size(sample_batch, bs) if is_streaming_ds else bs
                                 ds_state = _capture_zero_worker_state(wrapper_meta, batch_n)
                                 meta_q.append((wid, wrapper_meta, ds_state, batch_n))
                                 yield sample_batch
@@ -2687,7 +2722,7 @@ class StreamingDataLoader(DataLoader):
                                 _apply_consumer_state(
                                     wid,
                                     wrapper_meta,
-                                    _infer_batch_sample_count(sample_batch, bs) if is_streaming_ds else bs,
+                                    infer_batch_size(sample_batch, bs) if is_streaming_ds else bs,
                                 )
                                 if timing.enabled:
                                     timing.record("dataloader_yield_s", t0)
@@ -2755,7 +2790,7 @@ class StreamingDataLoader(DataLoader):
                                 _apply_consumer_state(
                                     wid,
                                     wrapper_meta,
-                                    _infer_batch_sample_count(out_batch, bs) if is_streaming_ds else bs,
+                                    infer_batch_size(out_batch, bs) if is_streaming_ds else bs,
                                 )
                                 if timing.enabled:
                                     timing.record("dataloader_yield_s", t0)
@@ -2792,17 +2827,14 @@ class StreamingDataLoader(DataLoader):
                     thread_epoch_id = base_iter._epoch_id
                 if not timing.enabled and not os.environ.get("LITDATA_TRACE"):
                     bs = self.batch_size
-                    worker_idx_iter = self._worker_idx_iter
                     for batch in base_iter:
-                        self._latest_worker_idx = next(worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += _infer_batch_sample_count(batch, bs)
+                        _record_streaming_batch(infer_batch_size(batch, bs))
                         yield batch
                 else:
                     for batch in base_iter:
                         emit_trace("batch", "B", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                         t0 = timing.start()
-                        self._latest_worker_idx = next(self._worker_idx_iter)  # type: ignore
-                        self._num_samples_yielded_streaming += _infer_batch_sample_count(batch, self.batch_size)
+                        _record_streaming_batch(infer_batch_size(batch, self.batch_size))
                         timing.record("dataloader_yield_s", t0)
                         yield batch
                         emit_trace("batch", "E", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
@@ -2842,13 +2874,7 @@ class StreamingDataLoader(DataLoader):
                     emit_trace("batch", "E", CAT_BATCH, batch=batch_idx, epoch=self.current_epoch)
                     batch_idx += 1
 
-            # NOTE: `restore` is intentionally *not* cleared in a `finally` block here. Breaking out of
-            # this generator early (or letting it get garbage-collected, which throws `GeneratorExit` at
-            # the last `yield`) must leave `restore` untouched: callers that explicitly resumed from a
-            # checkpoint (`load_state_dict`) rely on `restore` staying `True` across such early exits so
-            # that the *next* `__iter__` call keeps skipping `reset_state_dict()` and replays from the
-            # loaded state (see `_StreamingMultiProcessingDataLoaderIter._try_put_index`). `restore` is
-            # only toggled back to `False` here, once the loop above completes a full epoch normally.
+            # Keep this out of finally: a genuine early break must allow replay from the loaded checkpoint.
             emit_trace("dataloader", "E", CAT_EPOCH, epoch=self.current_epoch)
             self._zero_worker_dataset_state = None
             self.restore = False
@@ -2903,6 +2929,14 @@ class StreamingDataLoader(DataLoader):
     def state_dict(self) -> dict[str, Any]:
         if isinstance(self.dataset, StreamingDataset):
             assert self.batch_size
+            if (
+                self.restore
+                and self._zero_worker_dataset_state is None
+                and self.dataset._state_dict
+                and self.dataset._state_dict["num_samples_yielded"] != self._num_samples_yielded_streaming
+            ):
+                # Saving moves the replay position. The next replay must start on the matching worker.
+                self._resume_worker_idx = self._latest_worker_idx + 1
             ds_state = (
                 deepcopy(self._zero_worker_dataset_state)
                 if self._zero_worker_dataset_state is not None
@@ -3064,20 +3098,8 @@ class StreamingDataLoader(DataLoader):
             self._num_cycles = obj["num_cycles"]
 
         # Used to restart on the next DataLoader worker from the previous run.
-        if topo_changed_streaming or combined_elastic:
-            self._latest_worker_idx = 0
-        else:
-            self._latest_worker_idx = obj["latest_worker_idx"] + 1
-        # Initialize _worker_idx if not already set (e.g., when loading state before first iteration)
-        if self._worker_idx is None:
-            self._worker_idx = cycle(list(range(self.num_workers if self.num_workers > 0 else 1)))
-        self._worker_idx_iter = iter(self._worker_idx)
-        for _ in range(self._latest_worker_idx):
-            next(self._worker_idx_iter)
-
-        # Inform we are resuming and disable resetting the StreamingDataLoader state.
-        # This is toggle back to False when the `__iter__` method of the StreamingDataLoader completes.
-        # self.restore = True
+        self._resume_worker_idx = 0 if topo_changed_streaming or combined_elastic else obj["latest_worker_idx"] + 1
+        self._reset_worker_cycle(self._resume_worker_idx)
 
         if isinstance(self.dataset, CombinedStreamingDataset):
             self.dataset._set_use_streaming_dataloader(True)

@@ -215,7 +215,9 @@ class V1DatasetBackend(DatasetBackend):
             ds.shuffler = ds._create_shuffler(cache)
         return ds.shuffler.get_len(ds.distributed_env, ds.num_workers, ds.batch_size, ds.current_epoch)
 
-    def get_num_batches(self, num_workers: int, batch_size: int) -> int:
+    def get_num_batches(
+        self, num_workers: int, batch_size: int, *, worker_offsets: dict[int, int] | None = None
+    ) -> int:
         ds = self._ds
         ds.get_len(num_workers, batch_size)
         assert ds.shuffler is not None
@@ -225,10 +227,11 @@ class V1DatasetBackend(DatasetBackend):
         worker_start = ds.distributed_env.global_rank * ds.num_workers
         worker_end = worker_start + ds.num_workers
         num_batches = 0
-        for intervals in workers_intervals[worker_start:worker_end]:
-            # With `drop_last`, the shuffler has already trimmed each worker to whole batches.
+        for worker_id, intervals in enumerate(workers_intervals[worker_start:worker_end]):
             num_items = sum(interval[2] - interval[1] for interval in intervals)
-            num_batches += -(-num_items // batch_size)
+            if worker_offsets is not None:
+                num_items = max(0, num_items - worker_offsets[worker_id])
+            num_batches += num_items // batch_size if ds.drop_last else -(-num_items // batch_size)
         return num_batches
 
     def prepare_shared_plan(
