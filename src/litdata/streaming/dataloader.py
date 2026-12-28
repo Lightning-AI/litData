@@ -67,6 +67,7 @@ from litdata.streaming.shm_coalesce import (
     register_receiver_worker_pids,
 )
 from litdata.streaming.timing import StreamingTimingStats
+from litdata.streaming.v2_backend import V2DatasetBackend
 from litdata.utilities._pytree import tree_flatten, tree_map
 from litdata.utilities.base import (
     __ELASTIC_ITER_KEY__,
@@ -3066,6 +3067,13 @@ class StreamingDataLoader(DataLoader):
         # Used to restart on the next DataLoader worker from the previous run.
         if topo_changed_streaming or combined_elastic:
             self._latest_worker_idx = 0
+        elif (
+            isinstance(self.dataset, StreamingDataset)
+            and not elastic
+            and isinstance(self.dataset._backend, V2DatasetBackend)
+        ):
+            # `latest_worker_idx` counts batches as if every worker had the same number of them.
+            self._latest_worker_idx = self.dataset._backend.replay_sampling(obj["dataset"], num_workers)[1] + 1
         else:
             self._latest_worker_idx = obj["latest_worker_idx"] + 1
         # Initialize _worker_idx if not already set (e.g., when loading state before first iteration)

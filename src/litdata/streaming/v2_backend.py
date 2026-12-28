@@ -149,6 +149,39 @@ class V2DatasetBackend(DatasetBackend):
             num_batches += (w_items // bs) if ds.drop_last else -(-w_items // bs)
         return num_batches
 
+    def replay_sampling(self, state: dict[str, Any], num_workers: int) -> tuple[dict[int, int], int]:
+        """Return the number of samples each worker of this rank yielded and the worker that yielded the last batch.
+
+        Workers can get whole chunks, so some of them can run out of batches before the others.
+        """
+        from litdata.ldv2.repo import _ldv2_compute_worker_slices
+        from litdata.streaming.dataset import _replay_uneven_sampling
+
+        ds = self._ds
+        plan = self._shared_plan or self._delegate.build_shared_plan(
+            serializers=getattr(ds, "serializers", None),
+            item_loader=getattr(ds, "item_loader", None),
+            transform=getattr(ds, "transform", None),
+        )
+        epoch = int(state.get("current_epoch", state.get("epoch", ds.current_epoch)))
+        batch_size = max(1, int(state.get("batch_size", ds.batch_size)))
+        chunk_lengths = [int(c[2]) for c in plan.chunks]
+        worker_lengths = []
+        for w in range(num_workers):
+            slices = _ldv2_compute_worker_slices(
+                chunk_lengths,
+                shuffle=plan.shuffle,
+                epoch_seed=plan.seed + epoch * 0x9E37_79B9,
+                world_size=max(1, int(ds.distributed_env.world_size)),
+                global_rank=max(0, int(ds.distributed_env.global_rank)),
+                num_workers=num_workers,
+                worker_id=w,
+                drop_last=ds.drop_last,
+            )
+            length = sum(end - start for _, start, end in slices)
+            worker_lengths.append(length - length % batch_size if ds.drop_last else length)
+        return _replay_uneven_sampling(int(state.get("num_samples_yielded", 0)), batch_size, worker_lengths)
+
     def prepare_shared_plan(
         self,
         num_workers: int,
@@ -211,7 +244,6 @@ class V2DatasetBackend(DatasetBackend):
             self._shared_plan = plan
 
         from litdata.ldv2.repo import Ldv2FastWorkerIter, build_ldv2_canonical_visits
-        from litdata.streaming.dataset import _replay_sampling
 
         forced_env = getattr(ds, "_forced_worker_env", None) or get_thread_worker_env()
         if forced_env is not None:
@@ -268,10 +300,7 @@ class V2DatasetBackend(DatasetBackend):
                 if not same_topology:
                     state["resume_mode"] = "elastic"
             else:
-                local_yielded = int(state.get("num_samples_yielded", 0))
-                if local_yielded > 0:
-                    indexes = _replay_sampling(local_yielded, int(state.get("batch_size", ds.batch_size)), num_workers)
-                    skip_samples = int(indexes.get(worker_id, 0))
+                skip_samples = self.replay_sampling(state, num_workers)[0][worker_id]
         elif ds._elastic_drop_first is not None and ds._elastic_drop_first > 0:
             elastic_visits, drop_first = build_ldv2_canonical_visits(
                 plan,
