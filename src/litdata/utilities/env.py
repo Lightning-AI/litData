@@ -63,10 +63,9 @@ class _DistributedEnv:
     def detect(cls) -> "_DistributedEnv":
         """Tries to automatically detect the distributed environment parameters.
 
-        .. note::
-            This detection may not work in processes spawned from the distributed processes (e.g. DataLoader workers)
-            as the distributed framework won't be initialized there.
-            It will default to 1 distributed process in this case.
+        Before process group initialization, ``torchrun`` provides ``WORLD_SIZE`` and ``RANK``.
+        An explicit ``GLOBAL_RANK`` overrides both the process group rank and the launcher rank.
+        Workers without a process group or distributed environment variables default to a single process.
 
         """
         if _is_in_map_or_optimize():
@@ -88,6 +87,8 @@ class _DistributedEnv:
         else:
             world_size = None
             global_rank = 0
+            if "WORLD_SIZE" in os.environ and "GLOBAL_RANK" not in os.environ:
+                global_rank = int(os.environ.get("RANK", 0))
             num_nodes = 1
 
         if world_size is None or world_size == -1:
