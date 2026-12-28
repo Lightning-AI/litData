@@ -1929,6 +1929,43 @@ def _replay_sampling(num_samples_yielded: int, batch_size: int, num_workers: int
     return indexes
 
 
+def _replay_uneven_sampling(
+    num_samples_yielded: int, batch_size: int, worker_lengths: list[int]
+) -> tuple[dict[int, int], int]:
+    """Replay the sampling from the dataloader when workers can hold different numbers of samples.
+
+    The dataloader takes a batch from each worker in turn and skips the workers that have none left.
+
+    Returns:
+        The number of samples yielded by each worker and the worker that yielded the last batch (-1 if there is none).
+    """
+    indexes = dict.fromkeys(range(len(worker_lengths)), 0)
+    active = [worker_idx for worker_idx, length in enumerate(worker_lengths) if length > 0]
+    last_worker_idx = -1
+
+    while num_samples_yielded > 0 and active:
+        # Jump over the rounds in which every active worker yields a full batch.
+        num_rounds = min(
+            num_samples_yielded // (batch_size * len(active)),
+            min((worker_lengths[worker_idx] - indexes[worker_idx]) // batch_size for worker_idx in active),
+        )
+        if num_rounds > 0:
+            for worker_idx in active:
+                indexes[worker_idx] += num_rounds * batch_size
+            num_samples_yielded -= num_rounds * batch_size * len(active)
+            last_worker_idx = active[-1]
+
+        for worker_idx in active:
+            size = min(batch_size, worker_lengths[worker_idx] - indexes[worker_idx], num_samples_yielded)
+            if size > 0:
+                indexes[worker_idx] += size
+                num_samples_yielded -= size
+                last_worker_idx = worker_idx
+        active = [worker_idx for worker_idx in active if indexes[worker_idx] < worker_lengths[worker_idx]]
+
+    return indexes, last_worker_idx
+
+
 def _replay_chunks_sampling(
     workers_intervals: dict[int, list[Any]], indexes: dict[int, int]
 ) -> tuple[dict[int, int], dict[int, int]]:

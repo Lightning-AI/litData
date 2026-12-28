@@ -31,6 +31,7 @@ Covers:
 from __future__ import annotations
 
 import io
+import itertools
 import sys
 import zlib
 from collections import Counter
@@ -299,6 +300,38 @@ def test_streaming_dataloader_ldv2_elastic_and_same_topology_resume(tmp_path: Pa
         assert len(first_ids + rest_elastic) == 128
     finally:
         ds_elastic._backend.close()
+
+
+@pytest.mark.parametrize("backend", ["thread", "process"])
+@pytest.mark.parametrize(
+    ("num_samples", "chunk_size", "stops"),
+    [
+        (120, 25, (19, 1)),  # workers get whole chunks: 50, 45 and 25 samples
+        (23, 30, (4, 1)),  # workers share one chunk: 8, 8 and 7 samples, so their last batches are smaller
+    ],
+)
+def test_streaming_dataloader_ldv2_resume_with_uneven_workers(
+    tmp_path: Path, num_samples: int, chunk_size: int, stops: tuple[int, ...], backend: str
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _make_text_repo(repo_dir, "dl", n=num_samples, chunk_size=chunk_size)
+
+    ids: list[int] = []
+    state = None
+    # Stop and resume twice in the same epoch, then read the rest of it.
+    for num_batches in (*stops, None):
+        dataset = StreamingDataset(str(repo_dir), columns=["id"])
+        loader = StreamingDataLoader(dataset, batch_size=5, num_workers=3, backend=backend)
+        if state is not None:
+            loader.load_state_dict(state)
+        iterator = iter(loader)
+        for batch in itertools.islice(iterator, num_batches):
+            ids += batch["id"].tolist()
+        state = loader.state_dict()
+        iterator.close()
+        dataset._backend.close()
+
+    assert sorted(ids) == list(range(num_samples))
 
 
 # ---------------------------------------------------------------------------

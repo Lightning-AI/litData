@@ -41,6 +41,7 @@ from litdata.streaming.dataset import (
     StreamingDataset,
     _replay_chunks_sampling,
     _replay_sampling,
+    _replay_uneven_sampling,
 )
 from litdata.streaming.item_loader import TokensLoader
 from litdata.streaming.reader import BinaryReader
@@ -1598,6 +1599,20 @@ def test_replay_sampling():
     assert _replay_sampling(27, 4, 2) == {0: 15, 1: 12}  # {0: 4 + 4 + 4 + 3, 1: 4 + 4 + 4}
     assert _replay_sampling(27, 8, 3) == {0: 11, 1: 8, 2: 8}  # {0: 8 + 3, 1: 8, 2: 8}
     assert _replay_sampling(27, 4, 3) == {0: 11, 1: 8, 2: 8}  # {0: 4 + 4 + 3, 1: 4 + 4, 2: 4 + 4}
+
+
+def test_replay_uneven_sampling():
+    # Workers with the same number of samples are replayed like in `_replay_sampling`.
+    assert _replay_uneven_sampling(27, 8, [40, 40]) == ({0: 16, 1: 11}, 1)
+    # Worker 2 has no batch left after its first 25 samples, so the last batches come from workers 0 and 1.
+    assert _replay_uneven_sampling(75, 5, [50, 45, 25]) == ({0: 25, 1: 25, 2: 25}, 2)
+    assert _replay_uneven_sampling(90, 5, [50, 45, 25]) == ({0: 35, 1: 30, 2: 25}, 0)
+    assert _replay_uneven_sampling(115, 5, [50, 45, 25]) == ({0: 45, 1: 45, 2: 25}, 1)
+    # The last batch of a worker can be smaller than the batch size.
+    assert _replay_uneven_sampling(21, 5, [8, 8, 7]) == ({0: 8, 1: 8, 2: 5}, 1)
+    assert _replay_uneven_sampling(23, 5, [8, 8, 7]) == ({0: 8, 1: 8, 2: 7}, 2)
+    assert _replay_uneven_sampling(5, 5, [0, 8]) == ({0: 0, 1: 5}, 1)
+    assert _replay_uneven_sampling(0, 5, [8, 8]) == ({0: 0, 1: 0}, -1)
 
 
 def test_replay_chunks_sampling():
