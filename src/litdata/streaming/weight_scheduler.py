@@ -271,6 +271,8 @@ class WeightScheduler:
     def _restore_base_weights(self, weights: Sequence[float]) -> None:
         # Schedule parameters derived from the initial mixture must be resolved
         # against the checkpoint's base weights, not the target's live weights.
+        if len(weights) != self._num_sources:
+            raise ValueError(f"Checkpoint has {len(weights)} base weights, expected {self._num_sources}.")
         self.base_weights = _normalize_weights(weights)
 
     def _extra_state_dict(self) -> dict[str, Any]:
@@ -309,8 +311,6 @@ class WeightScheduler:
             raise ValueError(f"Unsupported WeightScheduler checkpoint format: {fmt!r}")
         if "base_weights" in state_dict:
             loaded_base = [float(x) for x in state_dict["base_weights"]]
-            if len(loaded_base) != self._num_sources:
-                raise ValueError(f"Checkpoint has {len(loaded_base)} base weights, expected {self._num_sources}.")
             self._restore_base_weights(loaded_base)
         self.last_step = int(state_dict.get("last_step", self.last_step))
         self._state_version = int(state_dict.get("version", self._state_version))

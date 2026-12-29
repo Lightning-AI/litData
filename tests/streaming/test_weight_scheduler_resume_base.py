@@ -24,6 +24,7 @@ from litdata.streaming.dataset import StreamingDataset
 from litdata.streaming.weight_scheduler import (
     CooldownWeightScheduler,
     CosineAnnealingWeightScheduler,
+    LambdaWeightScheduler,
     LinearWeightScheduler,
     MultiStepWeightScheduler,
     SequentialWeightScheduler,
@@ -111,3 +112,22 @@ def test_scheduler_resume_uses_original_base(tmp_path, kind, restore_order, part
                 loader.close()
         ds1.close()
         ds2.close()
+
+
+@pytest.mark.parametrize("bad_base", [[1.0], [1.0, 2.0, 3.0]])
+def test_sequential_rejects_wrong_child_base_length(bad_base):
+    class Target:
+        target_token_weights = (0.2, 0.8)
+
+        def set_weights(self, weights):
+            self.target_token_weights = weights
+
+    target = Target()
+    child = LambdaWeightScheduler(target, lambda _: [0.2, 0.8], attach=False)
+    scheduler = SequentialWeightScheduler(target, [child], [], attach=False)
+    state = scheduler.state_dict()
+    state["extra"]["children"][0]["base_weights"] = bad_base
+
+    with pytest.raises(ValueError, match="base weights, expected 2"):
+        scheduler.load_state_dict(state)
+    assert child.base_weights == [0.2, 0.8]
