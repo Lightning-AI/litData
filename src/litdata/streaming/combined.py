@@ -2224,11 +2224,13 @@ class _CombinedDatasetIterator(Iterator):
             self._dataset_iters[idx] = lane_iter
             return lane_iter
         saved_state = getattr(dataset, "_state_dict", None)
+        saved_epoch = getattr(dataset, "current_epoch", None)
         try:
             it = self._resume_repeating_dataset(idx)
         except BaseException:
-            # Keep the checkpoint, so that iterating again resumes instead of starting over.
+            # Keep the checkpoint and the epoch, so that iterating again resumes instead of starting over.
             dataset._state_dict = saved_state
+            dataset.current_epoch = saved_epoch
             raise
         if it is None:
             it = iter(dataset)

@@ -984,6 +984,38 @@ def test_combined_resume_again_after_a_failed_open(tmp_path, monkeypatch):
     assert values + list(islice(resumed, 20)) == expected
 
 
+@pytest.mark.parametrize("failing_open", [1, 2, 3])
+def test_combined_resume_on_several_nodes_after_a_failed_open(tmp_path, monkeypatch, failing_open):
+    """The next try starts from the same epoch, whichever open of the resume failed."""
+
+    def make_dataset():
+        dataset = _make_repeating_loader(tmp_path, "reshuffle_on_repeat", 0, batch_size=3).dataset
+        for child in dataset._datasets:
+            child.distributed_env = _DistributedEnv(world_size=2, global_rank=0, num_nodes=2)
+        return dataset
+
+    expected = list(islice(make_dataset(), 100))
+    dataset = make_dataset()
+    values = list(islice(dataset, 60))
+    resumed = make_dataset()
+    resumed.load_state_dict(deepcopy(dataset.state_dict(num_workers=0, batch_size=3)))
+    create_cache = StreamingDataset._create_cache
+    opens = []
+
+    def fail_once(self, *args, **kwargs):
+        opens.append(self)
+        if len(opens) == failing_open:
+            raise ConnectionError
+        return create_cache(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StreamingDataset, "_create_cache", fail_once)
+        with pytest.raises(ConnectionError):
+            iter(resumed)
+
+    assert values + list(islice(resumed, 40)) == expected
+
+
 def test_combined_resume_repeats_with_ranks_and_workers(tmp_path, monkeypatch):
     """The last worker of the last rank resumes at the end of a pass, past the total of its rank."""
 
