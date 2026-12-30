@@ -453,6 +453,27 @@ def test_merge_datasets(tmpdir):
     assert ds[:] == list(range(20))
 
 
+def test_merge_datasets_rejects_different_dict_key_order(tmp_path, monkeypatch):
+    # Without an Arrow footer, v1 readers rely on data_spec to assign field names.
+    monkeypatch.setattr("litdata.streaming.item_loader._PYARROW_AVAILABLE", False)
+    input_dirs = []
+    for i, record in enumerate([{"id": 1, "label": 10}, {"label": 20, "id": 2}]):
+        folder = tmp_path / f"input_{i}"
+        folder.mkdir()
+        input_dirs.append(str(folder))
+        cache = Cache(input_dir=str(folder), chunk_bytes="64MB")
+        cache[0] = record
+        cache.done()
+        cache.merge()
+
+    output_dir = tmp_path / "merged"
+    with pytest.raises(ValueError, match="data_spec"):
+        merge_datasets(input_dirs=input_dirs, output_dir=str(output_dir))
+
+    assert not list(output_dir.glob("*.bin"))
+    assert not (output_dir / "index.json").exists()
+
+
 @pytest.mark.timeout(10)
 def test_merge_compressed_datasets(tmpdir):
     folder_1 = os.path.join(tmpdir, "folder_1")

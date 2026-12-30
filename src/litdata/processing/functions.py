@@ -927,6 +927,9 @@ def merge_datasets(
         if input_dirs_file_content[0]["config"]["compression"] != input_dir_file_content["config"]["compression"]:  # type: ignore
             raise ValueError("Your are trying to merge datasets with different compression configuration.")
 
+        if input_dirs_file_content[0]["config"].get("data_spec") != input_dir_file_content["config"].get("data_spec"):  # type: ignore
+            raise ValueError("Cannot merge datasets with different data_spec values.")
+
     chunks = []
     copy_infos: list[CopyInfo] = []
     counter = 0
