@@ -12,6 +12,8 @@
 # limitations under the License.
 
 import copy
+from bisect import bisect_left
+from itertools import accumulate
 from typing import Any
 
 import numpy as np
@@ -111,6 +113,37 @@ def _trim_worker_to_item_count(
     return out_chunks, out_intervals
 
 
+def _balanced_stripe_ends(sizes: list[int], world_size: int, num_workers: int, batch_size: int) -> list[int]:
+    """Find equal-capacity contiguous stripes when midpoint assignment starves a worker."""
+    offsets = list(accumulate(sizes, initial=0))
+
+    def ends_for(batches: int, limit: int) -> list[int]:
+        # The earliest feasible cut leaves the most items for the remaining stripes.
+        ends: list[int] = []
+        start = 0
+        for _ in range(limit):
+            end = bisect_left(offsets, offsets[start] + batches * batch_size, lo=start + 1)
+            if end == len(offsets):
+                break
+            ends.append(end)
+            start = end
+        return ends
+
+    # If there are too few whole chunks, leave the same number of workers idle on each rank.
+    ends = ends_for(1, world_size * num_workers)
+    active = len(ends) // world_size * world_size
+    if not active:
+        return []
+    low, high = 1, offsets[-1] // (active * batch_size)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(ends_for(mid, active)) == active:
+            low = mid
+        else:
+            high = mid - 1
+    return ends_for(low, active)
+
+
 def _associate_whole_chunks_to_workers(
     distributed_env: _DistributedEnv,
     indexes: Any,
@@ -144,6 +177,19 @@ def _associate_whole_chunks_to_workers(
 
     if drop_last:
         lengths = [sum(iv[2] - iv[1] for iv in ivs) for ivs in intervals_per_workers]
+        if distributed_env.world_size > 1 and min(lengths) < batch_size:
+            ends = _balanced_stripe_ends(sizes, distributed_env.world_size, num_workers, batch_size)
+            active_per_rank = len(ends) // distributed_env.world_size
+            chunks_per_workers = [[] for _ in range(global_n)]
+            intervals_per_workers = [[] for _ in range(global_n)]
+            start = 0
+            for stripe, end in enumerate(ends):
+                rank, local_worker = divmod(stripe, active_per_rank)
+                worker = rank * num_workers + local_worker
+                chunks_per_workers[worker] = indexes[start:end]
+                intervals_per_workers[worker] = [list(iv) for iv in chunk_intervals[start:end]]
+                start = end
+            lengths = [sum(iv[2] - iv[1] for iv in ivs) for ivs in intervals_per_workers]
         positive = [length for length in lengths if length > 0]
         if positive:
             cap = min(positive)
