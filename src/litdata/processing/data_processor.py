@@ -2086,6 +2086,7 @@ class DataProcessor:
         if verbose:
             print(msg)
 
+        self._previous_start_method = multiprocessing.get_start_method(allow_none=True)
         multiprocessing.set_start_method(start_method, force=True)
 
         # Detect time templates on the unresolved path strings (before `_resolve_dir` expands them).
@@ -2163,6 +2164,12 @@ class DataProcessor:
 
     def run(self, data_recipe: DataRecipe) -> None:
         """Triggers the data recipe processing over your dataset."""
+        try:
+            self._run(data_recipe)
+        finally:
+            multiprocessing.set_start_method(self._previous_start_method, force=True)
+
+    def _run(self, data_recipe: DataRecipe) -> None:
         if not isinstance(data_recipe, DataRecipe):
             raise ValueError("The provided value should be a data recipe.")
         self._active_output_format = getattr(data_recipe, "output_format", "v1")

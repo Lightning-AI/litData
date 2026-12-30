@@ -8,6 +8,7 @@ import random
 import shutil
 import sys
 import time
+from contextlib import nullcontext
 from multiprocessing import Queue
 from pathlib import Path
 from unittest import mock
@@ -976,3 +977,25 @@ def test_verbose_optimize(tmpdir, verbose):
         mock_print.assert_called()
     else:
         mock_print.assert_not_called()
+
+
+@pytest.mark.parametrize("previous", [None, "spawn"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_map_restores_multiprocessing_start_method(tmpdir, previous, fails):
+    multiprocessing.set_start_method(previous, force=True)
+
+    fn = _raise_on_item if fails else _write_item
+    context = pytest.raises(RuntimeError) if fails else nullcontext()
+    with context:
+        map(fn=fn, inputs=[0, 1], output_dir=str(tmpdir), num_workers=1, start_method="spawn")
+
+    assert multiprocessing.get_start_method(allow_none=True) == previous
+
+
+def _write_item(item, output_dir):
+    with open(os.path.join(output_dir, f"{item}.txt"), "w") as f:
+        f.write(str(item))
+
+
+def _raise_on_item(item, output_dir):
+    raise ValueError("boom")
