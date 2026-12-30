@@ -961,8 +961,8 @@ class CombinedStreamingDataset(_BaseStreamingDatasetWrapper):
     :class:`~litdata.streaming.weight_scheduler.WeightScheduler` with automatic checkpoint
     persistence, live dynamic weight updates across both thread and process workers
     (:meth:`set_weights`), per-dataset exhaustion policies
-    (``"stop" | "repeat" | "reshuffle_on_repeat" | "redistribute"``), lazy activation of
-    zero-weight sources, parallel multi-dataset startup, O(1) RNG checkpoint restoration,
+    (``"stop" | "repeat" | "reshuffle_on_repeat" | "redistribute"``), lazy source activation
+    on fresh epochs, parallel multi-dataset startup, O(1) RNG checkpoint restoration,
     and elastic multi-rank/multi-worker checkpoint merging & resume.
     """
 
@@ -2078,7 +2078,6 @@ class _CombinedDatasetIterator(Iterator):
         self._repeat_counts: list[int] = [0 for _ in datasets]
         self._exhausted: list[bool] = [False for _ in datasets]
 
-        # Open underlying iterators lazily when initial weight == 0 (critical for 50+ dataset mixtures!)
         self._saved_ds_states: dict[str, Any] = (
             dict(elastic_state.get("datasets", {})) if isinstance(elastic_state, Mapping) else {}
         )
@@ -2107,12 +2106,12 @@ class _CombinedDatasetIterator(Iterator):
             parent._xproc_weights.version if parent is not None and parent._xproc_weights is not None else 0
         )
 
-        # Eagerly open only active (weight > 0) or checkpoint-restored datasets; weight==0 datasets open lazily!
-        for idx in range(len(datasets)):
-            w = self._weights[idx]
-            has_saved = str(idx) in self._saved_ds_states
-            if (w is not None and w > 0.0) or has_saved:
-                self._ensure_dataset_iter(idx)
+        # On a fresh epoch _get_sample opens each source on its first draw.
+        # On resume we need the restored lane schedulers for the exhaustion checks below.
+        if mixer_state is not None or num_samples_yielded is not None or self._saved_ds_states:
+            for idx, weight in enumerate(self._weights):
+                if (weight is not None and weight > 0.0) or str(idx) in self._saved_ds_states:
+                    self._ensure_dataset_iter(idx)
 
         self._rng: random.Random | CounterPRNG = (
             CounterPRNG(seed) if rng_mode == "counter" else random.Random(seed)  # noqa: S311
@@ -2563,7 +2562,7 @@ class _CombinedDatasetIterator(Iterator):
             elif str(idx) in self._saved_ds_states:
                 out[str(idx)] = deepcopy(self._saved_ds_states[str(idx)])
             elif self._num_lanes is not None:
-                # Lazy zero-weight dataset never activated on this worker: emit a valid empty
+                # Dataset never activated on this worker: emit a valid empty
                 # elastic-lanes state dict without opening caches or mmaps on disk.
                 out[str(idx)] = {
                     "format": "litdata.elastic_lanes.v1",

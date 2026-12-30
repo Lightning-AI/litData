@@ -500,6 +500,37 @@ def test_pipeline_mix_weight_scheduler_and_elastic_subchunk_resume(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("num_lanes", [None, 4])
+def test_resume_before_all_sources_have_been_sampled(tmp_path, num_lanes):
+    paths = [_make_dataset(str(tmp_path), f"ds_{i}", count=32) for i in range(4)]
+
+    def make_mixture():
+        return CombinedStreamingDataset(
+            [StreamingDataset(path, shuffle=True, seed=44) for path in paths],
+            weights=[0.25] * 4,
+            seed=42,
+            iterate_over_all=False,
+            num_lanes=num_lanes,
+            rng_mode="counter",
+        )
+
+    def draw(it):
+        sample = next(it)
+        return sample["src"], sample["id"]
+
+    mixture = make_mixture()
+    it = iter(mixture)
+    draw(it)
+    state = mixture.elastic_state_dict() if num_lanes else mixture.state_dict(num_workers=1, batch_size=1)
+    expected = [draw(it) for _ in range(24)]
+    assert len({source for source, _ in expected}) == len(paths)
+
+    resumed = make_mixture()
+    resumed.load_state_dict(state)
+    restored = iter(resumed)
+    assert [draw(restored) for _ in range(24)] == expected
+
+
 def test_50_dataset_mixture_lazy_zero_weight_and_fault_tolerance(tmp_path):
     num_ds = 50
     datasets: dict[str, StreamingDataset] = {}
