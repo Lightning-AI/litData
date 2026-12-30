@@ -2359,6 +2359,15 @@ class DataProcessor:
                     error = self.error_queue.get_nowait()
                     self._exit_on_error(error)
                 except Empty:
+                    # A worker killed without a Python exception (e.g. by the OOM killer, SIGKILL) cannot
+                    # report through the error queue; its exit code is the only signal that data is missing.
+                    crashed = {i: w.exitcode for i, w in enumerate(self.workers) if w.exitcode not in (0, None)}
+                    if crashed:
+                        self._exit_on_error(
+                            "worker process(es) exited abnormally "
+                            + ", ".join(f"worker {i} (exit code {code})" for i, code in crashed.items())
+                            + "; the output would be incomplete"
+                        )
                     if self.verbose:
                         print("All workers are done. Exiting!")
                     break
