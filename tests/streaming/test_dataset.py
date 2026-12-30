@@ -2097,3 +2097,17 @@ def test_dataset_slice_applies_transform(tmpdir):
 
     ds_sub = SubclassDataset(input_dir=str(data_dir), cache_dir=str(cache_dir), shuffle=False)
     assert ds_sub[2:5] == [12, 13, 14]
+
+
+def test_dataset_negative_index(tmpdir):
+    cache = Cache(str(tmpdir), chunk_size=2)
+    for i in range(5):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    dataset = StreamingDataset(str(tmpdir))
+
+    assert [dataset[i] for i in range(-5, 0)] == [0, 1, 2, 3, 4]
+    with pytest.raises(ValueError, match="The provided index -6"):
+        dataset[-6]

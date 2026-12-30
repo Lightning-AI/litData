@@ -811,12 +811,14 @@ class ChunksConfig:
 
         ends_opt = self._zero_based_roi_ends
         zero_based = self.zero_based_roi
-        if index >= 0 and ends_opt is not None and zero_based is not None:
-            chunk_index = bisect.bisect_right(ends_opt, index)
+        # Negative indices count from the end, as in a list.
+        position = index + ends_opt[-1] if index < 0 and ends_opt else index
+        if position >= 0 and ends_opt is not None and zero_based is not None:
+            chunk_index = bisect.bisect_right(ends_opt, position)
             if chunk_index < len(zero_based):
                 internal = zero_based[chunk_index]
-                if internal[0] <= index < internal[1]:
-                    real_index_to_read_from = self._intervals[chunk_index][1] + (index - internal[0])
+                if internal[0] <= position < internal[1]:
+                    real_index_to_read_from = self._intervals[chunk_index][1] + (position - internal[0])
                     return real_index_to_read_from, chunk_index
 
         raise ValueError(
