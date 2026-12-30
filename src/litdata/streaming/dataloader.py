@@ -3162,6 +3162,10 @@ class StreamingDataLoader(DataLoader):
                     self.dataset._elastic_drop_first = None
             elif self._num_samples_yielded_streaming > 0 and self._num_samples_yielded_streaming < len(self.dataset):
                 self.restore = True
+                active = self.dataset._replay_worker_count(num_workers)
+                if active < num_workers:
+                    # The saved cursor cycles over all workers, including idle stripes.
+                    self._latest_worker_idx = (self._num_samples_yielded_streaming // batch_size) % active
         else:
             raise RuntimeError(
                 "The provided dataset should be a `StreamingDataset`, a `CombinedStreamingDataset` or a "

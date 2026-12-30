@@ -1,6 +1,7 @@
 import itertools
 
 import numpy as np
+import pytest
 
 from litdata.streaming.item_loader import Interval
 from litdata.utilities.env import _DistributedEnv
@@ -499,6 +500,34 @@ def test_associate_whole_chunks_never_shares():
     assert sorted(seen) == indexes
     lengths = [sum(iv[2] - iv[1] for iv in ivs) for ivs in workers_intervals]
     assert lengths == [100, 100, 100, 100]
+
+
+@pytest.mark.parametrize(
+    ("sizes", "num_workers", "expected"),
+    [
+        ([4, 4, 4, 12], 1, 4),
+        ([4, 4, 4, 4, 4, 28], 1, 4),
+        ([4, 4, 4, 12], 2, 4),
+        ([1, 3, 1, 3, 4, 12], 1, 4),
+        ([4, 4, 4], 1, 0),
+    ],
+)
+def test_whole_chunks_drop_last_uneven_stripes(sizes, num_workers, expected):
+    intervals = [Interval(0, 1, size + 1, size + 2) for size in sizes]
+    chunks, assigned = _associate_whole_chunks_to_workers(
+        _DistributedEnv(4, 0, 1), range(len(sizes)), intervals, drop_last=True, num_workers=num_workers, batch_size=2
+    )
+    flat = [i for stripe in chunks for i in stripe]
+    assert flat == sorted(set(flat))
+    assert len(assigned) == len(chunks) == 4 * num_workers
+    lengths = []
+    for stripe, regions in zip(chunks, assigned):
+        assert len(stripe) == len(regions)
+        for i, region in zip(stripe, regions):
+            assert region[1] == 1
+            assert region[2] <= sizes[i] + 1
+        lengths.append(sum(iv[2] - iv[1] for iv in regions))
+    assert [sum(lengths[i : i + num_workers]) for i in range(0, len(lengths), num_workers)] == [expected] * 4
 
 
 def test_associate_whole_chunks_large_tail_goes_to_next_worker():

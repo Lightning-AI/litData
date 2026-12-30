@@ -860,6 +860,21 @@ class StreamingDataset(IterableDataset):
             and not is_tracing(CAT_READ)
         )
 
+    def _replay_worker_count(self, num_workers: int, workers_intervals: list[Any] | None = None) -> int:
+        # Balanced window stripes put the same number of full batches on a prefix of
+        # workers on each rank. Idle workers never participated in round-robin sampling.
+        if not (
+            isinstance(self.shuffler, WindowShuffle) and self.shuffler.drop_last and self.distributed_env.world_size > 1
+        ):
+            return num_workers
+        if workers_intervals is None:
+            # The parent already computed this plan in get_len() during restore.
+            _, workers_intervals = self.shuffler.get_chunks_and_intervals_per_workers(
+                self.distributed_env, num_workers, self.batch_size, self.current_epoch
+            )
+        start = self.distributed_env.global_rank * num_workers
+        return sum(bool(ivs) for ivs in workers_intervals[start : start + num_workers]) or num_workers
+
     def _resume(self, workers_chunks: list[list[int]], workers_intervals: list[Any]) -> None:
         assert self._state_dict
         assert self.worker_env
@@ -876,7 +891,9 @@ class StreamingDataset(IterableDataset):
         worker_end = worker_start + num_workers
 
         # replay sampling from each worker / chunks using the batch size
-        indexes = _replay_sampling(num_samples_yielded, batch_size, num_workers)
+        active = self._replay_worker_count(num_workers, workers_intervals)
+        indexes = _replay_sampling(num_samples_yielded, batch_size, active)
+        indexes.update(dict.fromkeys(range(active, num_workers), 0))
         chunks_index, indexes = _replay_chunks_sampling(
             workers_intervals={i: workers_intervals[j] for i, j in enumerate(range(worker_start, worker_end))},
             indexes=indexes,

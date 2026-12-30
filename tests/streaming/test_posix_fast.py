@@ -5,6 +5,7 @@ import pytest
 
 from litdata.constants import _ZSTD_AVAILABLE
 from litdata.streaming import Cache
+from litdata.streaming.dataloader import StreamingDataLoader
 from litdata.streaming.dataset import StreamingDataset
 from litdata.streaming.item_loader import PyTreeLoader
 from litdata.streaming.posix_fast import (
@@ -221,6 +222,32 @@ def test_posix_safe_keep_drops_to_one_when_crowded(monkeypatch):
     monkeypatch.delenv("LITDATA_POSIX_WILLNEED", raising=False)
     keep = posix_safe_keep(keep=4, chunk_bytes=64 * 1024 * 1024, num_readers=208, ram_bytes=40 * 1024**3)
     assert keep == 1
+
+
+@pytest.mark.parametrize(("num_workers", "cut"), [(2, 7), (3, 3), (3, 4)])
+def test_window_shuffle_resume_with_idle_workers(tmpdir, monkeypatch, num_workers, cut):
+    monkeypatch.setenv("LITDATA_POSIX_FAST", "1")
+    # One or two whole chunks per rank, leaving the last worker idle.
+    path = _write_int_dataset(tmpdir, num_items=32, chunk_size=16 if num_workers == 2 else 8)
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("GLOBAL_RANK", "0")
+    monkeypatch.setenv("NNODES", "1")
+
+    def loader():
+        dataset = StreamingDataset(path, shuffle=True, drop_last=True, seed=42)
+        return StreamingDataLoader(dataset, batch_size=2, num_workers=num_workers, backend="thread")
+
+    original = loader()
+    it = iter(original)
+    for _ in range(cut):
+        next(it)
+    state = original.state_dict()
+    expected = [batch.tolist() for batch in it]
+    assert len(expected) == 8 - cut
+    resumed = loader()
+    resumed.load_state_dict(state)
+    assert [batch.tolist() for batch in resumed] == expected
 
 
 def test_window_shuffle_does_not_share_chunks(tmpdir, monkeypatch):
