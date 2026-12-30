@@ -23,6 +23,25 @@ class TestCombinedStreamingDataset(CombinedStreamingDataset):
         pass
 
 
+def test_open_positive_weight_sources_only_on_first_draw():
+    opened = []
+
+    class Source:
+        def __init__(self, index):
+            self.index = index
+
+        def __iter__(self):
+            opened.append(self.index)
+            return iter([self.index] * 32)
+
+    sources = [Source(i) for i in range(64)]
+    dataset = TestCombinedStreamingDataset(sources, seed=42, weights=[1 / 64] * 64, iterate_over_all=False)
+    it = iter(dataset)
+    assert opened == []
+    draws = [next(it) for _ in range(32)]
+    assert opened == list(dict.fromkeys(draws))
+
+
 def test_combined_dataset_num_samples_yield():
     dataset = TestCombinedStreamingDataset(
         [range(10), range(0, -10, -1)], 42, weights=(0.5, 0.5), iterate_over_all=False
