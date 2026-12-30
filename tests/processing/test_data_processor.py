@@ -3,6 +3,7 @@ import multiprocessing as mp
 import os
 import pickle
 import random
+import signal
 import sys
 import tempfile
 from contextlib import suppress
@@ -1650,6 +1651,26 @@ def test_map_error_when_not_empty(monkeypatch):
             [0, 1],
             output_dir=Dir(path=None, url="s3://bucket"),
             error_when_not_empty=True,
+        )
+
+
+def _optimize_fn_killed_worker(index):
+    if index == 7:
+        os.kill(os.getpid(), signal.SIGKILL)  # what the out-of-memory killer does: no Python exception
+    return {"index": index}
+
+
+@pytest.mark.skipif(condition=sys.platform == "win32", reason="Not supported on windows")
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_optimize_raises_when_a_worker_is_killed(num_workers, tmpdir):
+    """A worker killed by a signal cannot report through the error queue; the run must not exit 0 with partial data."""
+    with pytest.raises(RuntimeError, match="exited abnormally"):
+        optimize(
+            fn=_optimize_fn_killed_worker,
+            inputs=list(range(20)),
+            output_dir=str(tmpdir),
+            chunk_size=2,
+            num_workers=num_workers,
         )
 
 
