@@ -159,7 +159,7 @@ class MapOp(Operator):
 
     def process(self, record: PipelineRecord) -> Iterable[PipelineRecord]:
         if self.batch_input:
-            out = self.fn([record.payload])
+            out = self.apply_batch_payloads([record.payload])
             return (record.replace_payload(out[0]),)
         return (record.replace_payload(self.fn(record.payload)),)
 
@@ -371,6 +371,8 @@ class TokenizeOp(Operator):
     def apply_batch_payloads(self, payloads: Sequence[Any]) -> list[Any]:
         texts = [self._extract_text(p) for p in payloads]
         encoded = _encode_batch_with_tokenizer(self.tokenizer, texts)
+        if len(encoded) != len(payloads):
+            raise ValueError(f"tokenize(...) must preserve batch length ({len(payloads)}), got {len(encoded)}")
         return [self._finalize_ids(ids, p) for ids, p in zip(encoded, payloads)]
 
     def process(self, record: PipelineRecord) -> Iterable[PipelineRecord]:
