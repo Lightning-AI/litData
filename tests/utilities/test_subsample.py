@@ -74,3 +74,57 @@ def test_subsample_filenames_and_roi_exact():
     assert len(right_roi) == 2
     assert target == sum([roi[1] - roi[0] for roi in roi_list])
     assert (total_chunk_roi_length - target) == np.sum(right_roi)
+
+
+def test_subsample_filenames_and_roi_validation_and_boundaries():
+    my_chunks = [{"filename": "1.txt"}, {"filename": "2.txt"}]
+    my_rois = [(0, 50), (0, 50)]
+
+    # item_count == 0 returns empty selection and intact remainder (including empty inputs)
+    assert subsample_filenames_and_roi(my_chunks, my_rois, 0) == ([], [], my_chunks, my_rois)
+    assert subsample_filenames_and_roi([], [], 0) == ([], [], [], [])
+
+    # item_count == total consumes all chunks cleanly
+    files, rois, left_chunks, left_rois = subsample_filenames_and_roi(my_chunks, my_rois, 100)
+    assert files == ["1.txt", "2.txt"]
+    assert rois == [(0, 50), (0, 50)]
+    assert left_chunks == []
+    assert left_rois == []
+
+    # item_count exceeding total available items must raise ValueError (not corrupt ROIs)
+    with pytest.raises(ValueError, match="exceeds available items"):
+        subsample_filenames_and_roi(my_chunks, my_rois, 1000)
+
+    # Empty roi_list with positive item_count must raise clear ValueError
+    with pytest.raises(ValueError, match="exceeds available items"):
+        subsample_filenames_and_roi([], [], 5)
+
+    # Negative item_count must raise ValueError
+    with pytest.raises(ValueError, match="non-negative"):
+        subsample_filenames_and_roi(my_chunks, my_rois, -5)
+
+    # Mismatched lengths must raise ValueError
+    with pytest.raises(ValueError, match="same length"):
+        subsample_filenames_and_roi(my_chunks, [(0, 50)], 10)
+
+    # Invalid ROI bounds (negative start or start > end) must raise ValueError
+    with pytest.raises(ValueError, match="Invalid ROI bounds"):
+        subsample_filenames_and_roi([{"filename": "1.txt"}], [(10, 5)], 2)
+    with pytest.raises(ValueError, match="Invalid ROI bounds"):
+        subsample_filenames_and_roi([{"filename": "1.txt"}], [(-1, 5)], 2)
+
+    # Non-integer / bool item_count must raise TypeError
+    with pytest.raises(TypeError, match="integer"):
+        subsample_filenames_and_roi(my_chunks, my_rois, True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="integer"):
+        subsample_filenames_and_roi(my_chunks, my_rois, 1.5)  # type: ignore[arg-type]
+
+    # Boundary split with leading zero-length ROI returns plain Python ints and valid bounds
+    zero_chunks = [{"filename": "0.txt"}, {"filename": "1.txt"}, {"filename": "2.txt"}]
+    zero_rois = [(0, 0), (0, 10), (0, 10)]
+    files, rois, left_chunks, left_rois = subsample_filenames_and_roi(zero_chunks, zero_rois, 4)
+    assert files == ["0.txt", "1.txt"]
+    assert rois == [(0, 0), (0, 4)]
+    assert left_chunks == zero_chunks[1:]
+    assert left_rois == [(4, 10), (0, 10)]
+    assert all(type(v) is int for pair in rois + left_rois for v in pair)
