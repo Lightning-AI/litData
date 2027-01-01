@@ -144,6 +144,8 @@ class CacheBatchSampler:
         self.indices = list(range(self._dataset_size))
         replica_size = self._dataset_size // self._num_replicas
         worker_size = self._dataset_size // (self._num_replicas * self._num_workers)
+        replica_indices: list[int] = []
+        worker_indices: list[list[int]] = [[] for _ in range(self._num_workers)]
         for rank in range(self._num_replicas):
             if rank != self._global_rank:
                 continue
@@ -170,12 +172,16 @@ class CacheBatchSampler:
 
     def __iter_from_chunks_non_distributed__(self) -> Iterator[list[int | ChunkedIndex]]:
         chunk_intervals = self._cache.get_chunk_intervals()
+        if not chunk_intervals:
+            return
         shuffled_indexes = np.random.permutation(range(len(chunk_intervals)))
         shuffled_chunk_intervals = np.asarray(chunk_intervals)[shuffled_indexes]
         yield from self.__iter_from_shuffled_chunks(shuffled_indexes.tolist(), shuffled_chunk_intervals)
 
     def __iter_from_chunks_distributed__(self) -> Iterator[list[int | ChunkedIndex]]:
         chunk_intervals = self._cache.get_chunk_intervals()
+        if not chunk_intervals:
+            return
         shuffled_indexes = np.random.permutation(range(len(chunk_intervals)))
         shuffled_chunk_intervals = np.asarray(chunk_intervals)[shuffled_indexes]
 
@@ -232,11 +238,8 @@ class CacheBatchSampler:
                 batches.append(worker_indices.pop(0))
             counter += 1
 
-        while True:
-            if len(batches[-1]) == 0:
-                batches.pop(-1)
-            else:
-                break
+        while batches and len(batches[-1]) == 0:
+            batches.pop()
 
         yield from batches
 
