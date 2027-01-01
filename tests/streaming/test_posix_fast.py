@@ -297,3 +297,39 @@ def test_compressed_chunks_do_not_use_posix_mmap(tmpdir):
     assert [dataset[i] for i in range(20)] == list(range(20))
     assert dataset.posix_fast is None
     assert dataset.cache._reader._posix_fast is False
+
+
+def test_detect_root_mount_parallel_fs():
+    mounts = "/dev/sda2 /boot ext4 rw 0 0\n10.0.0.1:/export / nfs4 rw 0 0\n"
+    profile = detect_posix_fast("/data/litdata", mounts_text=mounts)
+    assert profile is not None
+    assert profile.kind == "nfs"
+    boot_profile = detect_posix_fast("/boot/grub", mounts_text=mounts)
+    assert boot_profile is not None
+    assert boot_profile.kind == "posix"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks required")
+def test_detect_symlink_target_parallel_fs(tmp_path):
+    shared_root = tmp_path / "shared_vol"
+    target = shared_root / "dataset"
+    target.mkdir(parents=True)
+    link = tmp_path / "data_link"
+    link.symlink_to(target)
+
+    mounts = f"/dev/sda1 / ext4 rw 0 0\nvast-1 {shared_root} nfs4 rw 0 0\n"
+    profile = detect_posix_fast(str(link), mounts_text=mounts)
+    assert profile is not None
+    assert profile.kind == "vast"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks required")
+def test_detect_symlink_target_marker_without_mounts(tmp_path):
+    target = tmp_path / "vastdata" / "ds"
+    target.mkdir(parents=True)
+    link = tmp_path / "plain_link"
+    link.symlink_to(target)
+
+    profile = detect_posix_fast(str(link), mounts_text="/dev/sda1 / ext4 rw 0 0\n")
+    assert profile is not None
+    assert profile.kind == "vast"

@@ -89,12 +89,13 @@ def parse_proc_mounts(text: str) -> list[tuple[str, str, str]]:
 
 
 def _path_match_forms(path: str) -> list[str]:
-    """Unix and Windows spellings so injected ``/proc/mounts`` text matches in CI."""
+    """Unix, Windows, and symlink-resolved spellings so mounts match real targets."""
     unix = path.replace("\\", "/")
     forms = [unix]
-    abs_p = os.path.abspath(path).replace("\\", "/")
-    if abs_p not in forms:
-        forms.append(abs_p)
+    for candidate in (os.path.abspath(path), os.path.realpath(path)):
+        norm = candidate.replace("\\", "/")
+        if norm not in forms:
+            forms.append(norm)
     for form in list(forms):
         if len(form) >= 2 and form[1] == ":":
             rest = form[2:] if form[2:].startswith("/") else "/" + form[2:]
@@ -103,13 +104,21 @@ def _path_match_forms(path: str) -> list[str]:
     return forms
 
 
+def _mount_matches_form(form: str, mp: str) -> bool:
+    if mp == "/":
+        return form.startswith("/")
+    return form == mp or form.startswith(mp + "/")
+
+
 def _mount_for_path(path: str, mounts: list[tuple[str, str, str]]) -> tuple[str, str, str] | None:
     forms = _path_match_forms(path)
     best: tuple[str, str, str] | None = None
+    best_len = -1
     for mountpoint, fstype, source in mounts:
         mp = mountpoint.replace("\\", "/").rstrip("/") or "/"
-        if any(form == mp or form.startswith(mp + "/") for form in forms) and (best is None or len(mp) > len(best[0])):
+        if len(mp) > best_len and any(_mount_matches_form(form, mp) for form in forms):
             best = (mountpoint, fstype, source)
+            best_len = len(mp)
     return best
 
 
@@ -150,7 +159,8 @@ def detect_posix_fast(
         return PosixFastProfile(kind="forced")
 
     kind = "posix"
-    if _path_looks_vast(path):
+    forms = _path_match_forms(path)
+    if _path_looks_vast(path) or any(_path_looks_vast(form) for form in forms):
         kind = "vast"
     else:
         if mounts_text is None:
