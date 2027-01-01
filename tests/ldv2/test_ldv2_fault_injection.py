@@ -296,3 +296,160 @@ def test_fresh_lease_fast_path_detects_eviction_and_shared_scheduler_renews(tmp_
     assert tok not in _LEASE_SCHEDULER._active
     for p in (hb_p, born_p):
         store.delete(p)
+
+
+def test_leases_never_resurrect_evicted_lease_when_put_omits_cas_token() -> None:
+    """CAS-capable stores whose put() omits e_tag/version must never fall back to unconditional put()."""
+    import hashlib
+
+    from litdata.ldv2.exceptions import WriterLeaseExpiredError
+    from litdata.ldv2.leases import WriterLease
+
+    class _PutWithoutEtagStore:
+        def __init__(self) -> None:
+            self.data: dict[str, bytes] = {}
+            self.calls: list[tuple[str, str]] = []
+
+        @staticmethod
+        def _etag(payload: bytes) -> str:
+            return hashlib.sha256(payload).hexdigest()
+
+        def put(self, path: str, data: bytes, overwrite: bool = False) -> str:
+            self.calls.append(("put", path))
+            self.data[path] = bytes(data)
+            return "{}"
+
+        def put_if_not_exists(self, path: str, data: bytes, overwrite: bool = False) -> str:
+            self.calls.append(("put_if_not_exists", path))
+            if path in self.data:
+                raise FileExistsError(path)
+            self.data[path] = bytes(data)
+            return "{}"
+
+        def put_if_match(
+            self,
+            path: str,
+            data: bytes,
+            expected_etag: str | None = None,
+            expected_version: str | None = None,
+            overwrite: bool = False,
+        ) -> str:
+            self.calls.append(("put_if_match", path))
+            if path not in self.data:
+                raise FileNotFoundError(path)
+            cur_etag = self._etag(self.data[path])
+            if expected_etag != cur_etag:
+                raise RuntimeError("Ldv2CasConflictError: etag mismatch")
+            self.data[path] = bytes(data)
+            return json.dumps({"e_tag": self._etag(self.data[path]), "version": None})
+
+        def get(self, path: str) -> tuple[bytes, str]:
+            if path not in self.data:
+                raise FileNotFoundError(path)
+            payload = self.data[path]
+            return payload, json.dumps({"e_tag": self._etag(payload), "version": None})
+
+        def head(self, path: str) -> str:
+            if path not in self.data:
+                raise FileNotFoundError(path)
+            return json.dumps({"e_tag": self._etag(self.data[path]), "version": None})
+
+        def list_prefix(self, prefix: str) -> str:
+            return json.dumps([k for k in self.data if k.startswith(prefix)])
+
+        def delete(self, path: str) -> None:
+            self.data.pop(path, None)
+
+    # 1. Evicted ReaderLease must fail closed without resurrecting the file.
+    st_r = _PutWithoutEtagStore()
+    st_r.put("snapshots/s1.ldm", b"snap", True)
+    rl = ReaderLease(st_r, "s1", job_id="job-evict", background_heartbeat=False).acquire()
+    st_r.delete(rl.path)
+    with pytest.raises(WriterLeaseExpiredError, match="ReaderLease"):
+        rl.assert_valid_before_mutation()
+    assert rl.path not in st_r.data
+    assert [c for c in st_r.calls if c[1] == rl.path] == [("put", rl.path)]
+
+    # 2. Live ReaderLease recovers CAS precondition via get() and renews via put_if_match().
+    st_r_live = _PutWithoutEtagStore()
+    st_r_live.put("snapshots/s1.ldm", b"snap", True)
+    with ReaderLease(st_r_live, "s1", job_id="job-live", background_heartbeat=False) as rl_live:
+        rl_live.assert_valid_before_mutation()
+        assert ("put_if_match", rl_live.path) in st_r_live.calls
+        assert rl_live.path in st_r_live.data
+
+    # 3. Evicted WriterLease heartbeat must fail closed without resurrecting .hb.
+    st_w = _PutWithoutEtagStore()
+    wl = WriterLease(st_w, tx_id="tx-evict", background_heartbeat=False).acquire()
+    st_w.delete(wl.hb_path)
+    with pytest.raises(WriterLeaseExpiredError, match="WriterLease heartbeat"):
+        wl.assert_and_renew_before_commit([])
+    assert wl.hb_path not in st_w.data
+    assert ("put", wl.hb_path) not in st_w.calls
+
+    # 4. Live WriterLease recovers CAS precondition via get() and renews .hb via put_if_match().
+    st_w_live = _PutWithoutEtagStore()
+    with WriterLease(st_w_live, tx_id="tx-live", background_heartbeat=False) as wl_live:
+        wl_live.assert_and_renew_before_commit([])
+        assert ("put_if_match", wl_live.hb_path) in st_w_live.calls
+        assert wl_live.hb_path in st_w_live.data
+
+
+def test_leases_cas_conflict_recovery_requires_non_null_precondition() -> None:
+    """CasConflict self-healing must fail closed when refreshed get() metadata omits e_tag/version."""
+    from litdata.ldv2.exceptions import WriterLeaseExpiredError
+    from litdata.ldv2.leases import WriterLease
+
+    class Ldv2CasConflictError(RuntimeError):
+        pass
+
+    class _ConflictNoMetaStore:
+        def __init__(self) -> None:
+            self.data: dict[str, bytes] = {}
+            self.put_if_match_calls: list[tuple[str, str | None, str | None]] = []
+
+        def put(self, path: str, data: bytes, overwrite: bool = False) -> str:
+            self.data[path] = bytes(data)
+            return json.dumps({"e_tag": "etag-0", "version": None})
+
+        def put_if_not_exists(self, path: str, data: bytes, overwrite: bool = False) -> str:
+            self.data[path] = bytes(data)
+            return json.dumps({"e_tag": "etag-0", "version": None})
+
+        def put_if_match(
+            self,
+            path: str,
+            data: bytes,
+            expected_etag: str | None = None,
+            expected_version: str | None = None,
+            overwrite: bool = False,
+        ) -> str:
+            self.put_if_match_calls.append((path, expected_etag, expected_version))
+            raise Ldv2CasConflictError("stale etag")
+
+        def get(self, path: str) -> tuple[bytes, str]:
+            return self.data[path], "{}"  # omits e_tag and version
+
+        def head(self, path: str) -> str:
+            if path not in self.data:
+                raise FileNotFoundError(path)
+            return "{}"
+
+        def list_prefix(self, prefix: str) -> str:
+            return json.dumps([k for k in self.data if k.startswith(prefix)])
+
+        def delete(self, path: str) -> None:
+            self.data.pop(path, None)
+
+    st_r = _ConflictNoMetaStore()
+    st_r.put("snapshots/s1.ldm", b"snap", True)
+    rl = ReaderLease(st_r, "s1", job_id="job-conflict", background_heartbeat=False).acquire()
+    with pytest.raises(WriterLeaseExpiredError, match="ReaderLease"):
+        rl.assert_valid_before_mutation()
+    assert all(etag is not None or ver is not None for _, etag, ver in st_r.put_if_match_calls)
+
+    st_w = _ConflictNoMetaStore()
+    wl = WriterLease(st_w, tx_id="tx-conflict", background_heartbeat=False).acquire()
+    with pytest.raises(WriterLeaseExpiredError, match="WriterLease heartbeat"):
+        wl.assert_and_renew_before_commit([])
+    assert all(etag is not None or ver is not None for _, etag, ver in st_w.put_if_match_calls)
