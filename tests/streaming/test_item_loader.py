@@ -1374,3 +1374,111 @@ def test_tokens_loader_stride_checkpoint_resume_subsample_and_thread_backend(tmp
         mismatched.load_state_dict(deepcopy(state))
         with pytest.raises(ValueError, match="item_loader"):
             next(iter(mismatched))
+
+
+def test_tokens_loader_rust_batch_fast_paths_recover_evicted_chunk(tmp_path):
+    import json
+    from pathlib import Path
+
+    from litdata.streaming.item_loader import get_rust_module
+    from litdata.streaming.serializers import _get_serializers
+
+    cache = Cache(str(tmp_path), chunk_bytes=1024, item_loader=TokensLoader(4))
+    cache[0] = torch.arange(16, dtype=torch.int64).numpy()
+    cache.done()
+    cache.merge()
+
+    index_data = json.loads((tmp_path / "index.json").read_text())
+    chunk_fp = str(tmp_path / "chunk-0-0.bin")
+    raw_bytes = Path(chunk_fp).read_bytes()
+    size = len(raw_bytes)
+    has_rust = get_rust_module() is not None
+
+    methods = ("load_item_from_chunk", "load_batch_into", "load_item_into")
+    if has_rust:
+        methods = (*methods, "load_batch")
+
+    for method in methods:
+        loader = TokensLoader(4)
+        loader.setup(index_data["config"], index_data["chunks"], _get_serializers(None), {})
+
+        redownloads: list[str] = []
+
+        def fake_wait(_chunk_index: int, path: str, _filesize: int, _log: list[str] = redownloads) -> None:
+            _log.append(path)
+            Path(path).write_bytes(raw_bytes)
+
+        loader._wait_until_chunk_ready = fake_wait  # type: ignore[method-assign]
+
+        # Mark chunk_filepath as cached (without an open memmap), then simulate external file eviction.
+        Path(chunk_fp).unlink(missing_ok=True)
+        loader._chunk_filepaths[chunk_fp] = True
+
+        if method == "load_item_from_chunk":
+            assert loader.load_item_from_chunk(0, 0, chunk_fp, 0, size).tolist() == [0, 1, 2, 3]
+        elif method == "load_batch":
+            got_batch = loader.load_batch([0, 1], 0, chunk_fp, 0, size)
+            assert got_batch is not None
+            assert [x.tolist() for x in got_batch] == [[0, 1, 2, 3], [4, 5, 6, 7]]
+        elif method == "load_batch_into":
+            out = torch.empty((2, 4), dtype=torch.int64)
+            assert loader.load_batch_into(out, 0, [0, 1], 0, chunk_fp, 0, size) is True
+            assert out.tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+        else:
+            out_one = torch.empty((4,), dtype=torch.int64)
+            assert loader.load_item_into(out_one, 0, 0, chunk_fp, 0, size) is True
+            assert out_one.tolist() == [0, 1, 2, 3]
+
+        assert len(redownloads) == 1
+        loader.delete(0, chunk_fp)
+
+
+def test_tokens_loader_eviction_invalidates_stale_memmap_and_rust_cache(tmp_path):
+    import json
+    from pathlib import Path
+
+    from litdata.streaming.item_loader import get_rust_module
+    from litdata.streaming.serializers import _get_serializers
+
+    if get_rust_module() is None:
+        pytest.skip("Rust extension is required to exercise the Rust batch cache eviction path")
+
+    # Create a replacement chunk payload in a separate directory first.
+    alt_dir = tmp_path / "alt"
+    alt_cache = Cache(str(alt_dir), chunk_bytes=1024, item_loader=TokensLoader(4))
+    alt_cache[0] = torch.arange(100, 116, dtype=torch.int64).numpy()
+    alt_cache.done()
+    alt_cache.merge()
+    replacement_bytes = (alt_dir / "chunk-0-0.bin").read_bytes()
+    size = len(replacement_bytes)
+
+    ds_dir = tmp_path / "ds"
+    cache = Cache(str(ds_dir), chunk_bytes=1024, item_loader=TokensLoader(4))
+    cache[0] = torch.arange(16, dtype=torch.int64).numpy()
+    cache.done()
+    cache.merge()
+
+    index_data = json.loads((ds_dir / "index.json").read_text())
+    chunk_fp = str(ds_dir / "chunk-0-0.bin")
+
+    loader = TokensLoader(4)
+    loader.setup(index_data["config"], index_data["chunks"], _get_serializers(None), {})
+
+    # Open memmap + Rust reader on the initial chunk.
+    assert loader.load_item_from_chunk(0, 0, chunk_fp, 0, size).tolist() == [0, 1, 2, 3]
+    out_batch = torch.empty((2, 4), dtype=torch.int64)
+    assert loader.load_batch_into(out_batch, 0, [0, 1], 0, chunk_fp, 0, size) is True
+    assert out_batch.tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+
+    def fake_wait(_chunk_index: int, path: str, _filesize: int) -> None:
+        Path(path).write_bytes(replacement_bytes)
+
+    loader._wait_until_chunk_ready = fake_wait  # type: ignore[method-assign]
+
+    # Externally remove chunk; next read must drop stale mmap + Rust handle and load replacement bytes.
+    Path(chunk_fp).unlink()
+
+    out_after = torch.empty((2, 4), dtype=torch.int64)
+    assert loader.load_batch_into(out_after, 0, [0, 1], 0, chunk_fp, 0, size) is True
+    assert out_after.tolist() == [[100, 101, 102, 103], [104, 105, 106, 107]]
+    assert loader.load_item_from_chunk(0, 0, chunk_fp, 0, size).tolist() == [100, 101, 102, 103]

@@ -3262,6 +3262,23 @@ class TokensLoader(BaseItemLoader):
         clone._chunk_filepaths = {}
         return clone
 
+    def _ensure_chunk_ready(self, chunk_index: int, chunk_filepath: str, filesize_bytes: int) -> None:
+        if chunk_filepath in self._chunk_filepaths and not os.path.isfile(chunk_filepath):
+            del self._chunk_filepaths[chunk_filepath]
+            self._buffers.pop(chunk_index, None)
+            mm = self._mmaps.pop(chunk_index, None)
+            if mm is not None:
+                with contextlib.suppress(BufferError, ValueError, OSError):
+                    mm._mmap.close()
+            self._counter.pop(chunk_index, None)
+            rs = get_rust_module()
+            if rs is not None:
+                rs.evict_chunk(chunk_filepath)
+
+        if chunk_filepath not in self._chunk_filepaths:
+            self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
+            self._chunk_filepaths[chunk_filepath] = True
+
     def load_item_from_chunk(
         self,
         index: int,
@@ -3276,13 +3293,7 @@ class TokensLoader(BaseItemLoader):
         # Hot-path hit: buffer is already mapped in memory (skip per-sample os.path.isfile stat!).
         buffer = self._buffers.get(chunk_index)
         if buffer is None:
-            if chunk_filepath in self._chunk_filepaths and not os.path.isfile(chunk_filepath):
-                del self._chunk_filepaths[chunk_filepath]
-
-            if chunk_filepath not in self._chunk_filepaths:
-                self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
-                self._chunk_filepaths[chunk_filepath] = True
-
+            self._ensure_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
             self._load_chunk(chunk_index, chunk_filepath)
             buffer = self._buffers.get(chunk_index)
             if buffer is None:
@@ -3316,13 +3327,7 @@ class TokensLoader(BaseItemLoader):
     def _ensure_chunk_memmap(self, chunk_index: int, chunk_filepath: str, filesize_bytes: int) -> np.memmap:
         mm = self._mmaps.get(chunk_index)
         if mm is None or chunk_index not in self._buffers:
-            if chunk_filepath in self._chunk_filepaths and not os.path.isfile(chunk_filepath):
-                del self._chunk_filepaths[chunk_filepath]
-
-            if chunk_filepath not in self._chunk_filepaths:
-                self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
-                self._chunk_filepaths[chunk_filepath] = True
-
+            self._ensure_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
             self._load_chunk(chunk_index, chunk_filepath)
             mm = self._mmaps.get(chunk_index)
             if mm is None:
@@ -3360,9 +3365,7 @@ class TokensLoader(BaseItemLoader):
         if rs is not None:
             if index < begin:
                 return False
-            if chunk_filepath not in self._chunk_filepaths:
-                self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
-                self._chunk_filepaths[chunk_filepath] = True
+            self._ensure_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
             header_offset = (1 + self._chunks[chunk_index]["chunk_size"] + 1) * 4
             block_bytes = self._dtype.itemsize * self._block_size
             rs.read_tokens_batch_into(
@@ -3409,9 +3412,7 @@ class TokensLoader(BaseItemLoader):
         if rs is not None:
             if any(idx < begin for idx in indices):
                 return False
-            if chunk_filepath not in self._chunk_filepaths:
-                self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
-                self._chunk_filepaths[chunk_filepath] = True
+            self._ensure_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
             header_offset = (1 + self._chunks[chunk_index]["chunk_size"] + 1) * 4
             block_bytes = self._dtype.itemsize * self._block_size
             rel_indices = [idx - begin for idx in indices]
@@ -3448,9 +3449,7 @@ class TokensLoader(BaseItemLoader):
         if any(idx < begin for idx in indices):
             return None
         chunk_index = _as_chunk_index(chunk_index)
-        if chunk_filepath not in self._chunk_filepaths:
-            self._wait_until_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
-            self._chunk_filepaths[chunk_filepath] = True
+        self._ensure_chunk_ready(chunk_index, chunk_filepath, filesize_bytes)
         header_offset = (1 + self._chunks[chunk_index]["chunk_size"] + 1) * 4
         block_bytes = self._dtype.itemsize * self._block_size
         rel_indices = [idx - begin for idx in indices]
