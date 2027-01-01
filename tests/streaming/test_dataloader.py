@@ -1,5 +1,6 @@
 import os
 import sys
+from copy import deepcopy
 
 import pytest
 import torch
@@ -416,6 +417,122 @@ def test_dataloader_states_with_persistent_workers(tmpdir):
         assert dataloader.current_epoch == 3, "Current epoch should be 3"
         count += 1
     assert count >= 25, "There should be at least 25 batches in the third epoch"
+
+
+def _write_cache(path, start):
+    cache = Cache(input_dir=str(path), chunk_size=8)
+    for i in range(32):
+        cache[i] = start + i
+    cache.done()
+    cache.merge()
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.skipif(
+    sys.platform == "darwin" and sys.version_info >= (3, 14),
+    reason="macOS + Python 3.14 CI hangs shutting down DataLoader workers after load_state_dict",
+)
+@pytest.mark.parametrize("dataset_type", ["streaming", "combined", "parallel", "parallel_resume"])
+def test_persistent_workers_load_state_dict_after_iterating(tmp_path, dataset_type):
+    paths = [tmp_path / "a", tmp_path / "b"]
+    for idx, path in enumerate(paths):
+        _write_cache(path, 100 * idx)
+
+    def run(persistent_workers):
+        datasets = [StreamingDataset(str(path), shuffle=True) for path in paths]
+        dataset = {
+            "streaming": lambda: datasets[0],
+            "combined": lambda: CombinedStreamingDataset(datasets, iterate_over_all=True, seed=42),
+            "parallel": lambda: ParallelStreamingDataset(datasets, length=20, resume=False),
+            "parallel_resume": lambda: ParallelStreamingDataset(datasets, length=20, resume=True),
+        }[dataset_type]()
+        dataloader = StreamingDataLoader(dataset, batch_size=4, num_workers=2, persistent_workers=persistent_workers)
+
+        epochs = [[]]
+        for batch_idx, batch in enumerate(dataloader):
+            epochs[0].append(torch.stack(list(batch)).tolist())
+            if batch_idx == 1:
+                state = deepcopy(dataloader.state_dict())
+
+        # Go back to the middle of the first epoch, finish it and run the next one.
+        dataloader.load_state_dict(state)
+        for _ in range(2):
+            epochs.append([torch.stack(list(batch)).tolist() for batch in dataloader])
+        return epochs
+
+    assert run(persistent_workers=True) == run(persistent_workers=False)
+
+
+@pytest.mark.timeout(120)
+def test_persistent_workers_are_reused_after_resumed_epoch(tmp_path):
+    _write_cache(tmp_path, 0)
+    dataloader = StreamingDataLoader(
+        StreamingDataset(str(tmp_path)), batch_size=4, num_workers=2, persistent_workers=True
+    )
+    next(iter(dataloader))
+    dataloader.load_state_dict(deepcopy(dataloader.state_dict()))
+
+    iterators = []
+    for _ in range(3):
+        list(dataloader)
+        iterators.append(dataloader._iterator)
+    assert iterators[0] is not iterators[1]
+    assert iterators[1] is iterators[2]
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin" and sys.version_info >= (3, 14),
+    reason="macOS + Python 3.14 CI hangs shutting down DataLoader workers after load_state_dict",
+)
+def test_load_state_dict_after_iterating_starts_at_the_next_worker(tmp_path):
+    _write_cache(tmp_path, 0)
+    dataloader = StreamingDataLoader(StreamingDataset(str(tmp_path)), batch_size=4, num_workers=2)
+    next(iter(dataloader))
+    state = deepcopy(dataloader.state_dict())
+    assert state["latest_worker_idx"] == 0
+
+    dataloader.load_state_dict(state)
+    next(iter(dataloader))
+    assert dataloader.state_dict()["latest_worker_idx"] == 1
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.skipif(
+    sys.platform == "darwin" and sys.version_info >= (3, 14),
+    reason="macOS + Python 3.14 CI hangs shutting down DataLoader workers after load_state_dict",
+)
+def test_parallel_dataset_next_epoch_starts_at_the_first_worker(tmp_path):
+    paths = [tmp_path / "a", tmp_path / "b"]
+    for path in paths:
+        cache = Cache(input_dir=str(path), chunk_size=5)
+        for i in range(40):
+            cache[i] = i
+        cache.done()
+        cache.merge()
+
+    dataset = ParallelStreamingDataset([StreamingDataset(str(path)) for path in paths], length=25, resume=True)
+    dataloader = StreamingDataLoader(dataset, batch_size=4, num_workers=2)
+    list(dataloader)
+    next(iter(dataloader))
+    assert dataloader.state_dict()["latest_worker_idx"] == 0
+
+
+@pytest.mark.parametrize("dataset_cls", [CombinedStreamingDataset, ParallelStreamingDataset])
+def test_load_state_dict_error_keeps_dataloader_state(tmp_path, dataset_cls):
+    _write_cache(tmp_path, 0)
+    dataloader = StreamingDataLoader(
+        dataset_cls([StreamingDataset(str(tmp_path)) for _ in range(2)]), batch_size=4, num_workers=0
+    )
+    list(dataloader)
+    state = deepcopy(dataloader.state_dict())
+
+    invalid_state = deepcopy(state)
+    invalid_state["current_epoch"] = 7
+    del invalid_state["dataset"]["1"]
+    with pytest.raises(RuntimeError, match="doesn't match the current number of datasets"):
+        dataloader.load_state_dict(invalid_state)
+    assert dataloader.current_epoch == state["current_epoch"]
+    assert dataloader.state_dict()["num_samples_yielded"] == state["num_samples_yielded"]
 
 
 @pytest.mark.timeout(180)

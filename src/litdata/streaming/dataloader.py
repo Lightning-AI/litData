@@ -2329,6 +2329,7 @@ class StreamingDataLoader(DataLoader):
         self._worker_idx_iter: Any | None = None
         self._latest_worker_idx = 0
         self.restore = False
+        self._workers_stale = False
         self._prefetch_factor = (2 if num_workers > 0 else None) if prefetch_factor is None else prefetch_factor
 
         # When PinnedBatchRing manages pinned host buffers in the consumer (non-thread backend or num_workers == 0),
@@ -2383,6 +2384,7 @@ class StreamingDataLoader(DataLoader):
         return None
 
     def __iter__(self) -> Any:
+        resuming = self.restore
         if (
             isinstance(self.dataset, ParallelStreamingDataset)
             and self.dataset.is_cycling()
@@ -2397,7 +2399,7 @@ class StreamingDataLoader(DataLoader):
             #    we skip re-saving state since the position was already restored from the checkpoint.
             # In both cases, we clear `self.restore` to ensure subsequent epochs trigger automatic state persistence.
             if not self.restore:
-                self.load_state_dict(self.state_dict())
+                self._load_state_dict(self.state_dict())
                 self.current_epoch += 1
             self.restore = False
         elif not self.restore:
@@ -2411,6 +2413,13 @@ class StreamingDataLoader(DataLoader):
             self._num_cycles = {}
             self.dataset.reset_state_dict()
             self.current_epoch += 1
+
+        # Persistent worker processes keep their own copy of the dataset, so a loaded state only reaches new ones.
+        # Workers started from a loaded state keep it as well, so they are replaced again for the next epoch.
+        if self._workers_stale and isinstance(self._iterator, _StreamingMultiProcessingDataLoaderIter):
+            self._iterator._shutdown_workers()
+            self._iterator = None
+        self._workers_stale = resuming
 
         self._zero_worker_dataset_state = None
         target_cuda_dev = self._resolve_target_cuda_device()
@@ -2995,10 +3004,10 @@ class StreamingDataLoader(DataLoader):
             obj (Any): The state.
 
         """
-        self._zero_worker_dataset_state = None
-        self.restore = False
-        self.current_epoch = obj["current_epoch"]
+        self._load_state_dict(obj, new_cycle=True)
+        self._workers_stale = True
 
+    def _load_state_dict(self, obj: dict[str, Any], new_cycle: bool = False) -> None:
         world_size = _DistributedEnv.detect().world_size
         num_workers = self.num_workers or 1
         batch_size = int(self.batch_size or 1)
@@ -3024,6 +3033,13 @@ class StreamingDataLoader(DataLoader):
                             "Elastic restripe is implemented for StreamingDataset "
                             "(and CombinedStreamingDataset with num_lanes)."
                         )
+            # The wrapped datasets validate the state, so load it before changing the dataloader.
+            self.dataset._set_use_streaming_dataloader(True)
+            self.dataset.load_state_dict(obj)
+
+        self._zero_worker_dataset_state = None
+        self.restore = False
+        self.current_epoch = obj["current_epoch"]
 
         elastic = combined_elastic
         topo_changed_streaming = False
@@ -3068,8 +3084,8 @@ class StreamingDataLoader(DataLoader):
             self._latest_worker_idx = 0
         else:
             self._latest_worker_idx = obj["latest_worker_idx"] + 1
-        # Initialize _worker_idx if not already set (e.g., when loading state before first iteration)
-        if self._worker_idx is None:
+        # Start a new cycle for a loaded checkpoint, as iterating or an earlier load may have advanced the current one.
+        if new_cycle or self._worker_idx is None:
             self._worker_idx = cycle(list(range(self.num_workers if self.num_workers > 0 else 1)))
         self._worker_idx_iter = iter(self._worker_idx)
         for _ in range(self._latest_worker_idx):
@@ -3080,8 +3096,8 @@ class StreamingDataLoader(DataLoader):
         # self.restore = True
 
         if isinstance(self.dataset, CombinedStreamingDataset):
-            self.dataset._set_use_streaming_dataloader(True)
             if combined_elastic:
+                self.dataset._set_use_streaming_dataloader(True)
                 raw_ds = obj.get("dataset")
                 ds_payload = raw_ds if isinstance(raw_ds, dict) else obj
                 if "weight_scheduler" not in ds_payload and obj.get("weight_scheduler") is not None:
@@ -3092,10 +3108,8 @@ class StreamingDataLoader(DataLoader):
                 self._elastic_worker_states = {}
                 self._num_samples_yielded_wrapper = {}
                 self.restore = True
-            else:
-                self.dataset.load_state_dict(obj)
-                if obj.get("weight_scheduler") is not None:
-                    self.dataset._apply_restored_weight_scheduler_state(obj["weight_scheduler"])
+            elif obj.get("weight_scheduler") is not None:
+                self.dataset._apply_restored_weight_scheduler_state(obj["weight_scheduler"])
 
             total_samples_yielded = sum([sum(samples) for samples in self._num_samples_yielded_wrapper.values()])
 
@@ -3114,8 +3128,6 @@ class StreamingDataLoader(DataLoader):
                 self.restore = True
 
         elif isinstance(self.dataset, ParallelStreamingDataset):
-            self.dataset._set_use_streaming_dataloader(True)
-            self.dataset.load_state_dict(obj)
             num_samples_yielded, num_cycles = self.dataset.get_num_samples_yielded(
                 self._num_samples_yielded_wrapper, self._num_cycles
             )
