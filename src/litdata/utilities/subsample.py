@@ -41,23 +41,49 @@ def shuffle_lists_together(
 def subsample_filenames_and_roi(
     chunks: list[dict[str, Any]], roi_list: list[tuple[int, int]], item_count: int
 ) -> tuple[list[str], list[tuple[int, int]], list[dict[str, Any]], list[tuple[int, int]]]:
-    assert len(chunks) == len(roi_list)
+    if len(chunks) != len(roi_list):
+        raise ValueError(f"chunks and roi_list must have the same length, got {len(chunks)} and {len(roi_list)}.")
+
+    if isinstance(item_count, bool) or not isinstance(item_count, (int, np.integer)):
+        raise TypeError(f"item_count must be an integer, got {type(item_count).__name__}.")
+    item_count = int(item_count)
+
+    if item_count < 0:
+        raise ValueError(f"item_count must be non-negative, got {item_count}.")
+
+    roi_lengths: list[int] = []
+    for start, end in roi_list:
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, (int, np.integer))
+            or not isinstance(end, (int, np.integer))
+        ):
+            raise TypeError(f"ROI bounds must be integers, got ({start!r}, {end!r}).")
+        start_i, end_i = int(start), int(end)
+        if start_i < 0 or end_i < start_i:
+            raise ValueError(f"Invalid ROI bounds ({start_i}, {end_i}): expected 0 <= start <= end.")
+        roi_lengths.append(end_i - start_i)
 
     if item_count == 0:
         return [], [], chunks, roi_list
 
-    cumsum_sizes = np.cumsum([r[1] - r[0] for r in roi_list])
+    total_items = sum(roi_lengths)
+    if item_count > total_items:
+        raise ValueError(f"Requested item_count ({item_count}) exceeds available items ({total_items}).")
 
-    match = np.argmax(cumsum_sizes >= item_count)
+    cumsum_sizes = np.cumsum(roi_lengths)
 
-    exact_item_count_match = cumsum_sizes[match] == item_count
+    match = int(np.argmax(cumsum_sizes >= item_count))
+
+    exact_item_count_match = int(cumsum_sizes[match]) == item_count
 
     subsampled_filenames = [c["filename"] for c in chunks[: match + 1]]
-    subsampled_chunk_roi = roi_list[: match + 1]
+    subsampled_chunk_roi = [(int(s), int(e)) for s, e in roi_list[: match + 1]]
     # bcoz tuple doesn't support item assignment
     subsampled_chunk_roi[-1] = (
         subsampled_chunk_roi[-1][0],
-        subsampled_chunk_roi[-1][1] - (cumsum_sizes[match] - item_count),
+        int(subsampled_chunk_roi[-1][1] - (int(cumsum_sizes[match]) - item_count)),
     )
 
     assert sum(_chnk[1] - _chnk[0] for _chnk in subsampled_chunk_roi) == item_count
@@ -65,7 +91,7 @@ def subsample_filenames_and_roi(
     if exact_item_count_match:
         match += 1  # start from next chunk
     left_over_chunks = chunks[match:]
-    left_over_chunk_roi = roi_list[match:]
+    left_over_chunk_roi = [(int(s), int(e)) for s, e in roi_list[match:]]
 
     if not exact_item_count_match:
         # bcoz tuple doesn't support item assignment
