@@ -2102,6 +2102,7 @@ def _append_records_to_root(
     from litdata.ldv2.crud import (
         _apply_ts_overrides,
         _extract_existing_pytree_codecs,
+        _is_native_scalar_or_array,
         _is_plain_json_struct,
         _preserve_existing_col_dtypes,
         _to_json_plain,
@@ -2127,7 +2128,7 @@ def _append_records_to_root(
 
     has_tagged_cols = any(isinstance(cd, dict) and cd.get("kind") == "tagged" for cd in existing_col_codec_map.values())
     has_non_native = has_tagged_cols or any(
-        not isinstance(v, _NATIVE_TYPES) and not (isinstance(v, (dict, list, tuple)) and _is_json_utf8_col(k))
+        not _is_native_scalar_or_array(v) and not (_is_plain_json_struct(v) and _is_json_utf8_col(k))
         for rec in records
         for k, v in rec.items()
     )

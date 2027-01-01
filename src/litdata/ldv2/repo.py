@@ -37,7 +37,7 @@ from litdata.ldv2._helpers import (
     _validate_ref_doc,
     rs,
 )
-from litdata.ldv2._ingest import normalize_ingest_source, parse_byte_size, parse_compression
+from litdata.ldv2._ingest import _merge_ingest_codec, normalize_ingest_source, parse_byte_size, parse_compression
 from litdata.ldv2.branch import Branch, BranchView, Transaction
 from litdata.ldv2.exceptions import (
     AmbiguousMergeBaseError,
@@ -1166,6 +1166,7 @@ class DatasetRepo:
 
         tx_id = uuid.uuid4().hex
         with WriterLease(self._get_store, tx_id=tx_id) as lease:
+            ingest_codecs: dict[str, dict[str, Any]] = {}
             dir_entries, schema_descs, total_rows, new_ca_keys = self._write_chunks_and_pages(
                 records=eff_records,
                 col_ids=None,
@@ -1175,8 +1176,11 @@ class DatasetRepo:
                 default_codec=default_codec,
                 key_id=key_id,
                 columnar_batches=eff_columnar,
+                pytree_codecs_out=ingest_codecs,
             )
             if ingest_state is not None:
+                for cname, codec in ingest_codecs.items():
+                    ingest_state.record_codec(cname, codec)
                 pytree_spec_json = ingest_state.build_pytree_spec_json(pytree_spec_json)
             return self._finalize_initial_commit(
                 store=self._get_store(),
@@ -2072,7 +2076,11 @@ class DatasetRepo:
         nullable_cols: set[str] | None = None,
         default_values: dict[str, Any] | None = None,
         existing_col_schemas: dict[str, dict[str, Any]] | None = None,
+        existing_pytree_codecs: dict[str, dict[str, Any]] | None = None,
+        pytree_codecs_out: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, list[str]]:
+        from litdata.ldv2.crud import _is_native_scalar_or_array, _normalize_column_for_v2
+
         enc_key_id, dek = self._resolve_write_encryption(key_id)
 
         buf: list[dict[str, Any]] = []
@@ -2094,6 +2102,9 @@ class DatasetRepo:
         used_stores_lock = threading.Lock()
         used_stores: list[Any] = []
         used_store_ids: set[int] = set()
+        codecs_lock = threading.Lock()
+        known_codecs: dict[str, dict[str, Any]] = dict(existing_pytree_codecs) if existing_pytree_codecs else {}
+        ser_map_tls = threading.local()
 
         def _track_store(st: Any) -> Any:
             sid = id(st)
@@ -2152,6 +2163,23 @@ class DatasetRepo:
         written_local_rels: list[str] = []
         written_local_lock = threading.Lock()
 
+        def _has_non_native_in_batch(batch_or_rows: Any, tagged_cols: set[str]) -> bool:
+            if isinstance(batch_or_rows, dict):
+                for cname, v in batch_or_rows.items():
+                    if cname in tagged_cols:
+                        return True
+                    if isinstance(v, np.ndarray):
+                        continue
+                    if isinstance(v, (list, tuple)):
+                        if any(not _is_native_scalar_or_array(x) for x in v):
+                            return True
+                    elif not _is_native_scalar_or_array(v):
+                        return True
+                return False
+            if tagged_cols:
+                return True
+            return any(not _is_native_scalar_or_array(v) for r in batch_or_rows for v in r.values())
+
         def _encode_and_put(
             batch_or_rows: Any, col_ids_snap: dict[str, int]
         ) -> tuple[int, list[dict[str, Any]], dict[str, Any]]:
@@ -2160,13 +2188,60 @@ class DatasetRepo:
             )
             ts_overrides: dict[str, int] = {}
             pack_input = batch_or_rows
+            with codecs_lock:
+                codecs_snap = dict(known_codecs)
+            tagged_cols = {k for k, v in codecs_snap.items() if isinstance(v, dict) and v.get("kind") == "tagged"}
+            col_batch: dict[str, Any] | None = None
+            if _has_non_native_in_batch(batch_or_rows, tagged_cols):
+                if isinstance(batch_or_rows, dict):
+                    col_batch = dict(batch_or_rows)
+                else:
+                    col_batch = {k: [r.get(k) for r in batch_or_rows] for k in col_ids_snap}
+                ser_cache: list[dict[str, Any] | None] | None = getattr(ser_map_tls, "cache", None)
+                if ser_cache is None:
+                    ser_cache = [None]
+                    ser_map_tls.cache = ser_cache
+                local_codecs: dict[str, dict[str, Any]] = {}
+                for cname in col_ids_snap:
+                    cvals = col_batch[cname]
+                    if isinstance(cvals, np.ndarray):
+                        continue
+                    if isinstance(cvals, tuple):
+                        cvals = list(cvals)
+                        col_batch[cname] = cvals
+                    if (
+                        cname in tagged_cols
+                        or not isinstance(cvals, list)
+                        or any(not _is_native_scalar_or_array(v) for v in cvals)
+                    ):
+                        col_batch[cname] = _normalize_column_for_v2(
+                            cname,
+                            cvals,
+                            ser_map_cache=ser_cache,
+                            pytree_codecs_out=local_codecs,
+                            col_meta=(existing_col_schemas or {}).get(cname),
+                            existing_pytree_codecs=set(codecs_snap) or None,
+                            existing_pytree_codec_map=codecs_snap or None,
+                        )
+                if local_codecs:
+                    with codecs_lock:
+                        for cname, codec in local_codecs.items():
+                            prev = known_codecs.get(cname)
+                            known_codecs[cname] = _merge_ingest_codec(cname, prev, codec) if prev is not None else codec
+                            if pytree_codecs_out is not None:
+                                prev_out = pytree_codecs_out.get(cname)
+                                pytree_codecs_out[cname] = (
+                                    _merge_ingest_codec(cname, prev_out, codec) if prev_out is not None else codec
+                                )
+                pack_input = col_batch
             if existing_col_schemas:
                 from litdata.ldv2.crud import _apply_ts_overrides, _preserve_existing_col_dtypes
 
-                if isinstance(batch_or_rows, dict):
-                    col_batch: dict[str, Any] = dict(batch_or_rows)
-                else:
-                    col_batch = {k: [r.get(k) for r in batch_or_rows] for k in col_ids_snap}
+                if col_batch is None:
+                    if isinstance(batch_or_rows, dict):
+                        col_batch = dict(batch_or_rows)
+                    else:
+                        col_batch = {k: [r.get(k) for r in batch_or_rows] for k in col_ids_snap}
                 ts_overrides = _preserve_existing_col_dtypes(col_batch, existing_col_schemas)
                 pack_input = col_batch
             nrows, rust_cols, sdescs = infer_and_pack_columns(pack_input, col_ids_snap, codecs=eff_codecs)

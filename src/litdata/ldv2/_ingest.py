@@ -301,6 +301,25 @@ def _is_polars_dataframe(data: Any) -> bool:
     return type(data).__module__.startswith("polars") and type(data).__name__ == "DataFrame"
 
 
+def _is_columnar_dict(data: Mapping[Any, Any]) -> bool:
+    """Return True if ``data`` looks like a columnar mapping (``{col: sequence_or_array}``), not a single record."""
+    if not data:
+        return False
+    for k, v in data.items():
+        if not isinstance(k, str):
+            return False
+        if isinstance(v, (np.ndarray,)) or _is_torch_tensor(v):
+            continue
+        if isinstance(v, (str, bytes, bytearray, memoryview, Mapping)):
+            return False
+        if _is_pil_image(v) or _is_litdata_media(v):
+            return False
+        if isinstance(v, Iterable) and hasattr(v, "__len__"):
+            continue
+        return False
+    return True
+
+
 def _is_indexable_dataset(data: Any) -> bool:
     """Detect PyTorch ``Dataset`` or indexable sequence objects that may not define ``__iter__``."""
     return (
@@ -573,48 +592,54 @@ def normalize_ingest_source(
     if fn is None and isinstance(data, Mapping):
         if not data:
             return [], True, state
+        if _is_columnar_dict(data):
 
-        def _iter_col_dict() -> Iterator[dict[str, Any]]:
-            norm_dict: dict[str, Any] = {}
-            for k, v in data.items():
-                ks = str(k)
-                if isinstance(v, (str, bytes, bytearray, memoryview)):
-                    raise TypeError(
-                        f"Columnar dict value for {ks!r} must be a sequence or array, got scalar {type(v).__name__!r}"
-                    )
-                if _is_torch_tensor(v):
-                    if v.ndim == 0:
-                        raise ValueError(f"Columnar tensor for {ks!r} must be at least 1-D (got 0-D scalar)")
-                    arr_or_raw, codec = _encode_torch_tensor(v)
-                    state.record_codec(ks, codec)
-                    if isinstance(arr_or_raw, RawTypedTensor):
-                        # Split leading batch dim into per-row RawTypedTensor cells
-                        n_rows = int(v.shape[0])
-                        row_shape = tuple(int(d) for d in v.shape[1:])
-                        elem_b = len(arr_or_raw.raw_bytes) // max(1, n_rows)
-                        norm_dict[ks] = [
-                            RawTypedTensor(
-                                elem_dtype_id=arr_or_raw.elem_dtype_id,
-                                shape=row_shape,
-                                raw_bytes=arr_or_raw.raw_bytes[i * elem_b : (i + 1) * elem_b],
-                            )
-                            for i in range(n_rows)
-                        ]
+            def _iter_col_dict() -> Iterator[dict[str, Any]]:
+                norm_dict: dict[str, Any] = {}
+                for k, v in data.items():
+                    ks = str(k)
+                    if isinstance(v, (str, bytes, bytearray, memoryview)):
+                        raise TypeError(
+                            f"Columnar dict value for {ks!r} must be a sequence or array, "
+                            f"got scalar {type(v).__name__!r}"
+                        )
+                    if _is_torch_tensor(v):
+                        if v.ndim == 0:
+                            raise ValueError(f"Columnar tensor for {ks!r} must be at least 1-D (got 0-D scalar)")
+                        arr_or_raw, codec = _encode_torch_tensor(v)
+                        state.record_codec(ks, codec)
+                        if isinstance(arr_or_raw, RawTypedTensor):
+                            # Split leading batch dim into per-row RawTypedTensor cells
+                            n_rows = int(v.shape[0])
+                            row_shape = tuple(int(d) for d in v.shape[1:])
+                            elem_b = len(arr_or_raw.raw_bytes) // max(1, n_rows)
+                            norm_dict[ks] = [
+                                RawTypedTensor(
+                                    elem_dtype_id=arr_or_raw.elem_dtype_id,
+                                    shape=row_shape,
+                                    raw_bytes=arr_or_raw.raw_bytes[i * elem_b : (i + 1) * elem_b],
+                                )
+                                for i in range(n_rows)
+                            ]
+                        else:
+                            norm_dict[ks] = arr_or_raw
+                    elif isinstance(v, np.ndarray):
+                        if v.ndim == 0:
+                            raise ValueError(f"Columnar array for {ks!r} must be at least 1-D (got 0-D scalar)")
+                        norm_dict[ks] = v
+                    elif isinstance(v, Iterable):
+                        norm_dict[ks] = _normalize_col_seq(ks, list(v), state)
                     else:
-                        norm_dict[ks] = arr_or_raw
-                elif isinstance(v, np.ndarray):
-                    if v.ndim == 0:
-                        raise ValueError(f"Columnar array for {ks!r} must be at least 1-D (got 0-D scalar)")
-                    norm_dict[ks] = v
-                elif isinstance(v, Iterable):
-                    norm_dict[ks] = _normalize_col_seq(ks, list(v), state)
-                else:
-                    raise TypeError(
-                        f"Columnar dict value for {ks!r} must be a sequence or array, got {type(v).__name__!r}"
-                    )
-            yield norm_dict
+                        raise TypeError(
+                            f"Columnar dict value for {ks!r} must be a sequence or array, got {type(v).__name__!r}"
+                        )
+                yield norm_dict
 
-        return _iter_col_dict(), True, state
+            return _iter_col_dict(), True, state
+
+        # Non-columnar mapping (e.g. a single record dict such as {"m": {"img": pil}} or {"id": 1, "x": "a"}):
+        # ingest as a single row instead of iterating nested dict keys as column values.
+        data = [dict(data)]
 
     # 6. General row iterable / generator / Dataset (+ optional fn & num_workers)
     raw_stream = _iter_raw_items(data)
