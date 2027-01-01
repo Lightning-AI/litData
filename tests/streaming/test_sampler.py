@@ -119,3 +119,49 @@ def test_batch_sampler_imagenet():
     cache = mock.MagicMock()
     cache.filled = False
     CacheBatchSampler(dataset_size, world_size, rank, num_workers, batch_size, False, True, cache)
+
+
+@pytest.mark.parametrize("num_replicas", [1, 2])
+@pytest.mark.parametrize("num_workers", [1, 3])
+def test_cache_batch_sampler_empty_dataset(num_replicas, num_workers):
+    """Empty datasets and empty chunk assignments yield zero batches without raising IndexError."""
+    seed_everything(42)
+
+    # Unfilled empty dataset (exercises __iter_non_distributed__, __iter_distributed__, and _validate)
+    cache = mock.MagicMock()
+    cache.filled = False
+    sampler = CacheBatchSampler(
+        0, num_replicas, 0, num_workers, batch_size=2, drop_last=False, shuffle=True, cache=cache
+    )
+    assert list(sampler) == []
+    assert list(sampler) == []
+
+    # Filled empty dataset with zero chunks (exercises __iter_from_chunks_*)
+    cache.filled = True
+    cache.get_chunk_intervals.return_value = []
+    sampler = CacheBatchSampler(
+        0, num_replicas, 0, num_workers, batch_size=2, drop_last=False, shuffle=True, cache=cache
+    )
+    assert list(sampler) == []
+    assert list(sampler) == []
+
+
+def test_cache_batch_sampler_empty_rank_and_empty_worker_batches():
+    """Ranks with zero assigned chunks and all-empty worker lists yield no batches cleanly."""
+    seed_everything(42)
+
+    # Distributed filled cache with fewer chunks than replicas -> rank 1 gets 0 chunks
+    cache = mock.MagicMock()
+    cache.filled = True
+    cache.get_chunk_intervals.return_value = [[0, 0, 5, 5]]
+    sampler = CacheBatchSampler(
+        5, num_replicas=2, global_rank=1, num_workers=2, batch_size=2, drop_last=False, shuffle=True, cache=cache
+    )
+    assert list(sampler) == []
+
+    # Direct call to __iter_indices_per_workers__ with all-empty worker batch lists
+    sampler_direct = CacheBatchSampler(
+        0, num_replicas=1, global_rank=0, num_workers=2, batch_size=2, drop_last=False, shuffle=False, cache=cache
+    )
+    assert list(sampler_direct.__iter_indices_per_workers__([[], []])) == []
+    assert list(sampler_direct.__iter_indices_per_workers__([])) == []
