@@ -391,13 +391,13 @@ class _Ldv2StreamingDatasetBase:
         pytree_meta = parse_pytree_spec(pytree_spec_json, allow_pickle=bool(getattr(self, "_allow_pickle", False)))
         has_pytree = pytree_meta is not None
 
-        # Detect dynamic TokensLoader(block_size=B) over variable-length or non-matching fixed token tensors.
+        # Detect dynamic TokensLoader(block_size=B, stride=S) over variable-length or non-matching fixed token tensors.
         dyn_tokens_cfg: dict[str, Any] | None = None
         tok_torch_dtype: str | None = None
         il = getattr(self, "_item_loader", None)
-        il_block = (
-            getattr(il, "_block_size", None) if (il is not None and type(il).__name__ == "TokensLoader") else None
-        )
+        is_tokens_loader = il is not None and type(il).__name__ == "TokensLoader"
+        il_block = getattr(il, "_block_size", None) if is_tokens_loader else None
+        il_stride = getattr(il, "_stride", il_block) if is_tokens_loader else None
         if len(col_names) == 1 and col_names[0] in schema_by_name:
             c0 = schema_by_name[col_names[0]]
             tid0 = int(c0["logical_type_id"])
@@ -410,15 +410,24 @@ class _Ldv2StreamingDatasetBase:
                     c0_codec = pytree_meta.get("col_codecs", {}).get(col_names[0])
                 if c0_codec and c0_codec.get("kind") == "torch":
                     tok_torch_dtype = str(c0_codec["dtype"])
-            if il_block is not None and int(il_block) > 0 and tid0 in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR):
+            if (
+                il_block is not None
+                and int(il_block) > 0
+                and il_stride is not None
+                and int(il_stride) > 0
+                and tid0 in (TYPE_FIXED_TENSOR, TYPE_VAR_TENSOR)
+            ):
+                bs_tok = int(il_block)
+                st_tok = int(il_stride)
                 shape0 = tuple(int(d) for d in (c0.get("shape") or []))
                 fixed_elems = 1
                 for d in shape0:
                     fixed_elems *= d
-                if tid0 == TYPE_VAR_TENSOR or not shape0 or fixed_elems != int(il_block):
+                if tid0 == TYPE_VAR_TENSOR or not shape0 or fixed_elems != bs_tok or st_tok != bs_tok:
                     dyn_tokens_cfg = {
                         "col": col_names[0],
-                        "block_size": int(il_block),
+                        "block_size": bs_tok,
+                        "stride": st_tok,
                         "tid": tid0,
                         "fixed_elems": fixed_elems if (tid0 == TYPE_FIXED_TENSOR and shape0) else 0,
                         "elem_dtype_id": int(c0.get("elem_dtype_id", 0)),
@@ -532,7 +541,8 @@ class _Ldv2StreamingDatasetBase:
                                 total_toks = int(cvals.size)
                             else:
                                 total_toks = sum(int(np.asarray(x).size) for x in cvals if x is not None)
-                    n_blocks = total_toks // bs_tok
+                    st_tok = int(dyn_tokens_cfg.get("stride", bs_tok))
+                    n_blocks = 0 if total_toks < bs_tok else 1 + (total_toks - bs_tok) // st_tok
                     if n_blocks <= 0:
                         continue
                     raw_entries.append((p_idx, slot_idx, ent, surviving, local_path))
@@ -911,13 +921,15 @@ class _Ldv2StreamingDatasetBase:
                 f"item_index {item_index} (rel={rel}) out of range for chunk {chunk_index} (len={eff_len})"
             )
 
-        # Dynamic TokensLoader(block_size=B) slicing over variable-length or non-matching fixed chunks
+        # Dynamic TokensLoader(block_size=B, stride=S) slicing over variable-length or non-matching fixed chunks
         dyn = meta.get("dynamic_tokens")
         if dyn is not None:
             block_idx = surviving[rel] if surviving is not None else rel
             bs_tok = int(dyn["block_size"])
+            st_tok = int(dyn.get("stride", bs_tok))
+            start = block_idx * st_tok
             flat = self._get_flat_tokens_for_chunk(chunk_index, meta)
-            block = flat[block_idx * bs_tok : (block_idx + 1) * bs_tok].copy()
+            block = flat[start : start + bs_tok].copy()
             return self._wrap_token_block(block, dyn.get("torch_dtype"))
 
         local_row = surviving[rel] if surviving is not None else rel
@@ -1248,6 +1260,7 @@ class _Ldv2StreamingDatasetBase:
         token_col: str | None = None
         token_np_dtype: Any = None
         token_block_size: int = 0
+        token_stride: int = 0
         token_shape: tuple[int, ...] = ()
         token_torch_dtype: str | None = tok_torch_dtype
         jpeg_decoder: Any = None
@@ -1259,6 +1272,7 @@ class _Ldv2StreamingDatasetBase:
             mode = "dynamic_tokens"
             token_col = str(dyn_tokens["col"])
             token_block_size = int(dyn_tokens["block_size"])
+            token_stride = int(dyn_tokens.get("stride", token_block_size))
             token_shape = (token_block_size,)
             token_torch_dtype = dyn_tokens.get("torch_dtype")
         elif (
@@ -1420,6 +1434,7 @@ class _Ldv2StreamingDatasetBase:
             token_col=token_col,
             token_np_dtype=token_np_dtype,
             token_block_size=token_block_size,
+            token_stride=token_stride,
             token_shape=token_shape,
             token_torch_dtype=token_torch_dtype,
             jpeg_decoder=jpeg_decoder,
@@ -1573,11 +1588,13 @@ class _Ldv2StreamingDatasetBase:
 
             if dyn_tokens is not None:
                 bs_tok = int(dyn_tokens["block_size"])
+                st_tok = int(dyn_tokens.get("stride", bs_tok))
                 tok_dt = dyn_tokens.get("torch_dtype")
                 flat = self._get_flat_tokens_for_chunk(s_idx, meta)
                 for b_idx in order:
                     self._rows_yielded += 1
-                    block = flat[b_idx * bs_tok : (b_idx + 1) * bs_tok].copy()
+                    start = b_idx * st_tok
+                    block = flat[start : start + bs_tok].copy()
                     yield self._apply_user_transform(self._wrap_token_block(block, tok_dt))
             elif len(order) < int(ent["num_rows"]):
                 cols = snap._read_chunk_columns(
@@ -1776,6 +1793,7 @@ class Ldv2SharedPlan:
     token_col: str | None = None
     token_np_dtype: Any = None
     token_block_size: int = 0
+    token_stride: int = 0
     token_shape: tuple[int, ...] = ()
     token_torch_dtype: str | None = None
     jpeg_decoder: Any = None
@@ -2729,10 +2747,12 @@ class Ldv2FastWorkerIter:
 
             if mode == "dynamic_tokens":
                 bs_tok = plan.token_block_size
+                st_tok = plan.token_stride if plan.token_stride > 0 else bs_tok
                 tok_dt = plan.token_torch_dtype
                 flat = self._get_flat_tokens()
                 for r in rows:
-                    block = flat[r * bs_tok : (r + 1) * bs_tok].copy()
+                    start = r * st_tok
+                    block = flat[start : start + bs_tok].copy()
                     val = _Ldv2StreamingDatasetBase._wrap_token_block(block, tok_dt)
                     items.append(self._apply_transform(val))
             elif mode == "tokens":
