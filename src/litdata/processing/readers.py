@@ -12,7 +12,10 @@
 # limitations under the License.
 
 import contextlib
+import hashlib
+import json
 import os
+import uuid
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -66,6 +69,8 @@ class ParquetReader(BaseReader):
         columns: list[str] | None = None,
         filters: Any | None = None,
     ) -> None:
+        if isinstance(num_rows, bool) or not isinstance(num_rows, int) or num_rows <= 0:
+            raise ValueError(f"num_rows must be a positive integer, got {num_rows!r}")
         super().__init__()
         self.cache_folder = cache_folder
         self.num_rows = num_rows
@@ -94,8 +99,26 @@ class ParquetReader(BaseReader):
             return pq.filters_to_expression(self.filters)
         return self.filters
 
+    def _shard_source_digest(self, filepath: str) -> str:
+        abs_path = os.path.abspath(filepath)
+        real_path = os.path.realpath(abs_path)
+        st = os.stat(abs_path)
+        filter_key = self._filter_expression() if self.filters is not None else None
+        key_payload = json.dumps(
+            {
+                "path": real_path,
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "columns": self.columns,
+                "filters": filter_key,
+            },
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
+
     def _write_shard(self, parquet_file: Any, start: int, end: int, dest: str) -> None:
-        """Write ``[start, end)`` using only the overlapping row groups."""
+        """Write ``[start, end)`` atomically using only the overlapping row groups."""
         import pyarrow.parquet as pq
 
         metadata = parquet_file.metadata
@@ -119,7 +142,14 @@ class ParquetReader(BaseReader):
         filter_expr = self._filter_expression()
         if filter_expr is not None:
             table = table.filter(filter_expr)
-        pq.write_table(table, dest)
+        tmp_dest = f"{dest}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        try:
+            pq.write_table(table, tmp_dest)
+            os.replace(tmp_dest, dest)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_dest)
+            raise
 
     def read(self, filepath: str) -> Any:
         """Read a parquet shard. Returns ``ParquetFile`` unless ``to_pandas``, ``columns``, or ``filters`` is set."""
@@ -149,6 +179,9 @@ class ParquetReader(BaseReader):
         """Reshard parquet files by ``num_rows`` without loading each file into memory."""
         import pyarrow.parquet as pq
 
+        if isinstance(self.num_rows, bool) or not isinstance(self.num_rows, int) or self.num_rows <= 0:
+            raise ValueError(f"num_rows must be a positive integer, got {self.num_rows!r}")
+
         print("Starting resharding the parquet files for optimized processing.")
 
         new_items = []
@@ -160,11 +193,12 @@ class ParquetReader(BaseReader):
 
         for filepath in filepaths:
             parquet_filename = os.path.basename(filepath)
+            source_digest = self._shard_source_digest(filepath)
             with pq.ParquetFile(filepath, memory_map=True) as parquet_file:
                 num_rows = int(parquet_file.metadata.num_rows)
                 for start in _tqdm(range(0, num_rows, self.num_rows)):
                     end = min(start + self.num_rows, num_rows)
-                    chunk_filepath = os.path.join(cache_folder, f"{start}_{end}_{parquet_filename}")
+                    chunk_filepath = os.path.join(cache_folder, f"{start}_{end}_{source_digest}_{parquet_filename}")
                     new_items.append(chunk_filepath)
                     if os.path.exists(chunk_filepath):
                         continue
