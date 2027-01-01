@@ -263,9 +263,20 @@ class ReaderLease:
         next_seq = getattr(self, "_renew_seq", 0) + 1
         payload = self._payload(renew_seq=next_seq)
         t_start = time.monotonic()
-        if (self._etag is not None or self._version is not None) and hasattr(st, "put_if_match"):
+        if hasattr(st, "put_if_match"):
+            etag, ver = self._etag, self._version
+            if etag is None and ver is None:
+                with contextlib.suppress(Exception):
+                    _, meta_cur = st.get(self.path)
+                    etag, ver = self._parse_put_etag_version(meta_cur)
+            if etag is None and ver is None:
+                self._acquired = False
+                self._stop_evt.set()
+                raise WriterLeaseExpiredError(
+                    f"ReaderLease {self.path!r} was evicted or lacks a CAS precondition token"
+                )
             try:
-                res = st.put_if_match(self.path, payload, self._etag, self._version, True)
+                res = st.put_if_match(self.path, payload, etag, ver, True)
             except Exception as exc:
                 cls_name = type(exc).__name__
                 if isinstance(exc, FileNotFoundError) or "CasConflict" in cls_name:
@@ -273,15 +284,16 @@ class ReaderLease:
                         with contextlib.suppress(Exception):
                             raw_cur, meta_cur = st.get(self.path)
                             cur_doc = json.loads(raw_cur.decode("utf-8"))
-                            if cur_doc.get("job_id") == self.job_id and int(cur_doc.get("renew_seq", -1)) >= getattr(
-                                self, "_renew_seq", 0
+                            cur_etag, cur_ver = self._parse_put_etag_version(meta_cur)
+                            if (
+                                (cur_etag is not None or cur_ver is not None)
+                                and cur_doc.get("job_id") == self.job_id
+                                and int(cur_doc.get("renew_seq", -1)) >= getattr(self, "_renew_seq", 0)
                             ):
-                                m = json.loads(meta_cur) if meta_cur else {}
-                                cur_etag, cur_ver = m.get("e_tag"), m.get("version")
                                 res = st.put_if_match(self.path, payload, cur_etag, cur_ver, True)
-                                etag, ver = self._parse_put_etag_version(res)
-                                self._etag = etag
-                                self._version = ver
+                                new_etag, new_ver = self._parse_put_etag_version(res)
+                                self._etag = new_etag
+                                self._version = new_ver
                                 self._renew_seq = next_seq
                                 self._last_ack_mono = t_start
                                 return
@@ -293,9 +305,9 @@ class ReaderLease:
                 raise
         else:
             res = st.put(self.path, payload, True)
-        etag, ver = self._parse_put_etag_version(res)
-        self._etag = etag
-        self._version = ver
+        new_etag, new_ver = self._parse_put_etag_version(res)
+        self._etag = new_etag
+        self._version = new_ver
         self._renew_seq = next_seq
         self._last_ack_mono = t_start
 
@@ -477,15 +489,24 @@ class WriterLease:
         return None, None
 
     def _renew_hb_cas_locked(self, st: Any) -> None:
-        """Renew `.hb` using conditional CAS when etag/version is known so a GC-deleted
-        heartbeat can never be silently resurrected.
-        """
+        """Renew `.hb` using conditional CAS so a GC-deleted heartbeat can never be silently resurrected."""
         next_seq = getattr(self, "_hb_renew_seq", 0) + 1
         payload = self._meta_bytes(renew_seq=next_seq)
         t_start = time.monotonic()
-        if (self._hb_etag is not None or self._hb_version is not None) and hasattr(st, "put_if_match"):
+        if hasattr(st, "put_if_match"):
+            etag, ver = self._hb_etag, self._hb_version
+            if etag is None and ver is None:
+                with contextlib.suppress(Exception):
+                    _, meta_cur = st.get(self.hb_path)
+                    etag, ver = self._parse_put_etag_version(meta_cur)
+            if etag is None and ver is None:
+                self._acquired = False
+                self._stop_evt.set()
+                raise WriterLeaseExpiredError(
+                    f"WriterLease heartbeat {self.hb_path!r} was evicted or lacks a CAS precondition token"
+                )
             try:
-                res = st.put_if_match(self.hb_path, payload, self._hb_etag, self._hb_version, True)
+                res = st.put_if_match(self.hb_path, payload, etag, ver, True)
             except Exception as exc:
                 cls_name = type(exc).__name__
                 if isinstance(exc, FileNotFoundError) or "CasConflict" in cls_name:
@@ -493,15 +514,16 @@ class WriterLease:
                         with contextlib.suppress(Exception):
                             raw_cur, meta_cur = st.get(self.hb_path)
                             cur_doc = json.loads(raw_cur.decode("utf-8"))
-                            if cur_doc.get("tx_id") == self.tx_id and int(cur_doc.get("renew_seq", -1)) >= getattr(
-                                self, "_hb_renew_seq", 0
+                            cur_etag, cur_ver = self._parse_put_etag_version(meta_cur)
+                            if (
+                                (cur_etag is not None or cur_ver is not None)
+                                and cur_doc.get("tx_id") == self.tx_id
+                                and int(cur_doc.get("renew_seq", -1)) >= getattr(self, "_hb_renew_seq", 0)
                             ):
-                                m = json.loads(meta_cur) if meta_cur else {}
-                                cur_etag, cur_ver = m.get("e_tag"), m.get("version")
                                 res = st.put_if_match(self.hb_path, payload, cur_etag, cur_ver, True)
-                                etag, ver = self._parse_put_etag_version(res)
-                                self._hb_etag = etag
-                                self._hb_version = ver
+                                new_etag, new_ver = self._parse_put_etag_version(res)
+                                self._hb_etag = new_etag
+                                self._hb_version = new_ver
                                 self._hb_renew_seq = next_seq
                                 self._last_hb_ack_mono = t_start
                                 return
@@ -513,9 +535,9 @@ class WriterLease:
                 raise
         else:
             res = st.put(self.hb_path, payload, True)
-        etag, ver = self._parse_put_etag_version(res)
-        self._hb_etag = etag
-        self._hb_version = ver
+        new_etag, new_ver = self._parse_put_etag_version(res)
+        self._hb_etag = new_etag
+        self._hb_version = new_ver
         self._hb_renew_seq = next_seq
         self._last_hb_ack_mono = t_start
 
