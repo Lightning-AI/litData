@@ -953,6 +953,118 @@ def test_shm_coalesce_edge_cases_and_validation(tmp_path):
         StreamingDataLoader(ds, batch_size=4, num_workers=0, shm_coalesce=0)  # type: ignore[arg-type]
 
 
+def test_worker_shm_pool_reuses_sufficient_free_slot_before_reallocating():
+    """_WorkerShmPool reuses sufficiently sized free slots across the ring and avoids unnecessary reallocations."""
+    import pickle
+
+    import litdata.streaming.shm_coalesce as shm_mod
+    from litdata.streaming.shm_coalesce import (
+        _SLOT_FREE,
+        _WorkerShmPool,
+        cleanup_receiver_shm,
+        maybe_coalesce_batch,
+    )
+
+    pool = _WorkerShmPool(num_slots=3)
+    try:
+        # 1. Allocate slot 0 (512 KiB) and slots 1, 2 (64 KiB) while earlier slots are in flight.
+        shm0, name0, sid0, gen0, os0 = pool.acquire(512 * 1024)
+        assert (sid0, gen0, os0) == (0, 1, False)
+
+        shm1, name1, sid1, gen1, os1 = pool.acquire(1024)
+        assert (sid1, gen1, os1) == (1, 1, False)
+
+        shm2, name2, sid2, gen2, os2 = pool.acquire(1024)
+        assert (sid2, gen2, os2) == (2, 1, False)
+
+        shm0.buf[0] = _SLOT_FREE
+        shm1.buf[0] = _SLOT_FREE
+        shm2.buf[0] = _SLOT_FREE
+
+        # Advance ring position to 1 by reusing slot 0 for a small payload, then freeing it.
+        shm_a, _, sid_a, gen_a, os_a = pool.acquire(1024)
+        assert (sid_a, gen_a, os_a) == (0, 1, False)
+        shm_a.buf[0] = _SLOT_FREE
+        assert pool._cursor == 1
+
+        # Ring position points at small free slot 1, but large free slot 0 already fits 256 KiB.
+        # Pool must reuse slot 0 instead of unlinking and reallocating slot 1.
+        shm_b, name_b, sid_b, gen_b, os_b = pool.acquire(256 * 1024)
+        assert (sid_b, gen_b, os_b) == (0, 1, False)
+        assert name_b == name0
+        assert pool._slots[1].generation == 1
+        assert pool._slots[1].name == name1
+        assert pool._slots[2].generation == 1
+        shm_b.buf[0] = _SLOT_FREE
+
+        # 2. When no existing free slot fits, prefer a virgin slot over destroying a smaller cached slot.
+        pool2 = _WorkerShmPool(num_slots=3)
+        try:
+            s0, n0, id0, g0, _ = pool2.acquire(1024)
+            s0.buf[0] = _SLOT_FREE
+            # Next request exceeds slot 0 capacity; must allocate virgin slot 1 without tearing down slot 0.
+            s1, n1, id1, g1, _ = pool2.acquire(256 * 1024)
+            assert (id0, g0) == (0, 1)
+            assert (id1, g1) == (1, 1)
+            assert pool2._slots[0].name == n0
+            assert pool2._slots[0].generation == 1
+            s1.buf[0] = _SLOT_FREE
+
+            # Keep slot 0 busy while slot 1 is free; large request reuses slot 1 without allocating slot 2.
+            s0_again, _, id0_again, g0_again, _ = pool2.acquire(1024)
+            assert (id0_again, g0_again) == (0, 1)
+            s1_again, n1_again, id1_again, g1_again, _ = pool2.acquire(256 * 1024)
+            assert (id1_again, g1_again) == (1, 1)
+            assert n1_again == n1
+            assert pool2._slots[2].shm is None
+
+            # 3. With slots 0 and 1 both in flight, a third concurrent request allocates virgin slot 2.
+            s2, n2, id2, g2, _ = pool2.acquire(1024)
+            assert (id2, g2) == (2, 1)
+            s0_again.buf[0] = _SLOT_FREE
+            s1_again.buf[0] = _SLOT_FREE
+            s2.buf[0] = _SLOT_FREE
+
+            # 4. When all slots are allocated and smaller than payload, grow a free slot rather than one-shot.
+            s_big, n_big, id_big, g_big, os_big = pool2.acquire(1024 * 1024)
+            assert os_big is False
+            assert id_big == 0
+            assert g_big == 2
+            assert n_big != n0
+            assert n_big != n1
+            assert n_big != n2
+            s_big.buf[0] = _SLOT_FREE
+        finally:
+            pool2.cleanup()
+
+        # 5. End-to-end roundtrip: alternating large/small batches reuses the large slot without receiver re-open.
+        orig_pool = shm_mod._WORKER_POOL
+        shm_mod._WORKER_POOL = pool
+        try:
+            p_large = {"data": np.arange(64 * 1024, dtype=np.uint8)}  # 64 KiB (exceeds 64 KiB - 16 B small slots)
+            p_small = {"data": np.arange(64, dtype=np.uint8)}  # 64 B
+            # Ring position is 1 -> small batch reuses free slot 1 (advances ring position to 2).
+            b0 = maybe_coalesce_batch(p_small, threshold_bytes=32)
+            assert b0._args[2] == 1
+            assert b0._args[3] == 1
+            r0 = pickle.loads(pickle.dumps(b0))  # noqa: S301
+            assert np.array_equal(r0["data"], p_small["data"])
+            assert pool._cursor == 2
+
+            # Ring position is 2 (small, free), while slot 0 (512 KiB) fits 64 KiB -> must reuse slot 0 (gen 1).
+            b1 = maybe_coalesce_batch(p_large, threshold_bytes=32)
+            assert b1._args[2] == 0
+            assert b1._args[3] == 1
+            r1 = pickle.loads(pickle.dumps(b1))  # noqa: S301
+            assert np.array_equal(r1["data"], p_large["data"])
+            assert pool._slots[2].generation == 1
+        finally:
+            shm_mod._WORKER_POOL = orig_pool
+    finally:
+        pool.cleanup()
+        cleanup_receiver_shm()
+
+
 def test_temporal_array_loader_shallow_clone_and_thread_worker_env():
     """TemporalArrayLoader.shallow_clone_for_thread preserves subclass; _WorkerEnv detects thread workers."""
     from litdata.streaming.temporal import TemporalArrayLoader

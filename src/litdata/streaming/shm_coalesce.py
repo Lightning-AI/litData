@@ -33,7 +33,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any
 
@@ -297,59 +297,79 @@ class _WorkerShmPool:
         needed = _HEADER_SIZE + payload_bytes
         with self._lock:
             n = self._num_slots
-            for offset in range(n):
-                idx = (self._cursor + offset) % n
-                slot = self._slots[idx]
-                if slot.shm is not None and slot.shm.buf is not None and slot.shm.buf[0] != _SLOT_FREE:
-                    continue
-                self._cursor = (idx + 1) % n
-                if slot.shm is not None and slot.capacity >= payload_bytes:
-                    assert slot.shm.buf is not None
-                    slot.shm.buf[0] = _SLOT_IN_USE
-                    return slot.shm, slot.name, slot.slot_id, slot.generation, False
 
-                # Allocate or grow this slot.
-                prev_capacity = slot.capacity
-                if slot.shm is not None:
-                    old_shm = slot.shm
-                    slot.shm = None
-                    slot.capacity = 0
-                    with contextlib.suppress(FileNotFoundError, OSError):
-                        old_shm.unlink()
-                    with contextlib.suppress(OSError):
-                        old_shm.close()
+            def _select_slot(predicate: Callable[[_PoolSlot], bool]) -> _PoolSlot | None:
+                for offset in range(n):
+                    idx = (self._cursor + offset) % n
+                    slot = self._slots[idx]
+                    if predicate(slot):
+                        self._cursor = (idx + 1) % n
+                        return slot
+                return None
 
-                slot.generation += 1
-                alloc_payload = max(payload_bytes, prev_capacity * 2)
-                alloc_size = _align_up(_HEADER_SIZE + alloc_payload, _ALLOC_GRANULARITY)
+            # 1. Prefer any already-allocated free slot with enough capacity (0 syscalls, 0 receiver re-open).
+            reusable = _select_slot(
+                lambda s: (
+                    s.shm is not None
+                    and s.shm.buf is not None
+                    and s.shm.buf[0] == _SLOT_FREE
+                    and s.capacity >= payload_bytes
+                )
+            )
+            if reusable is not None:
+                assert reusable.shm is not None
+                assert reusable.shm.buf is not None
+                reusable.shm.buf[0] = _SLOT_IN_USE
+                return reusable.shm, reusable.name, reusable.slot_id, reusable.generation, False
+
+            # 2. Otherwise allocate a virgin slot before tearing down a smaller cached slot;
+            # 3. Otherwise grow the first free under-sized slot.
+            slot = _select_slot(lambda s: s.shm is None) or _select_slot(
+                lambda s: s.shm is None or s.shm.buf is None or s.shm.buf[0] == _SLOT_FREE
+            )
+            if slot is None:
+                if sys.platform == "win32":
+                    # Windows deletes named shared memory when the last handle closes, so one-shot
+                    # handoff after close is unsupported; fall back to standard pickling.
+                    raise OSError("All SHM ring slots busy and one-shot SHM is unsupported on Windows")
+
+                # All ring slots are currently in flight — allocate a one-shot segment.
+                self._oneshot_seq += 1
+                seq = self._oneshot_seq
+                alloc_size = _align_up(needed, _ALLOC_GRANULARITY)
                 _check_dev_shm_space(alloc_size)
-                name = f"{_SHM_PREFIX}{self._pid}_{self._tag}_{slot.slot_id}_{slot.generation}"
-                # Remove any stale segment with the same name (e.g. PID reuse).
+                name = f"{_SHM_PREFIX}{self._pid}_{self._tag}_os_{seq}"
                 _unlink_name(name)
                 shm = _open_shm(name=name, create=True, size=alloc_size)
                 assert shm.buf is not None
                 shm.buf[0] = _SLOT_IN_USE
-                slot.shm = shm
-                slot.name = name
-                slot.capacity = alloc_size - _HEADER_SIZE
-                return shm, name, slot.slot_id, slot.generation, False
+                return shm, name, -1, seq, True
 
-            if sys.platform == "win32":
-                # Windows deletes named shared memory when the last handle closes, so one-shot
-                # handoff after close is unsupported; fall back to standard pickling.
-                raise OSError("All SHM ring slots busy and one-shot SHM is unsupported on Windows")
+            # Allocate or grow the selected slot.
+            prev_capacity = slot.capacity
+            if slot.shm is not None:
+                old_shm = slot.shm
+                slot.shm = None
+                slot.capacity = 0
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    old_shm.unlink()
+                with contextlib.suppress(OSError):
+                    old_shm.close()
 
-            # All ring slots are currently in flight — allocate a one-shot segment.
-            self._oneshot_seq += 1
-            seq = self._oneshot_seq
-            alloc_size = _align_up(needed, _ALLOC_GRANULARITY)
+            slot.generation += 1
+            alloc_payload = max(payload_bytes, prev_capacity * 2)
+            alloc_size = _align_up(_HEADER_SIZE + alloc_payload, _ALLOC_GRANULARITY)
             _check_dev_shm_space(alloc_size)
-            name = f"{_SHM_PREFIX}{self._pid}_{self._tag}_os_{seq}"
+            name = f"{_SHM_PREFIX}{self._pid}_{self._tag}_{slot.slot_id}_{slot.generation}"
+            # Remove any stale segment with the same name (e.g. PID reuse).
             _unlink_name(name)
             shm = _open_shm(name=name, create=True, size=alloc_size)
             assert shm.buf is not None
             shm.buf[0] = _SLOT_IN_USE
-            return shm, name, -1, seq, True
+            slot.shm = shm
+            slot.name = name
+            slot.capacity = alloc_size - _HEADER_SIZE
+            return shm, name, slot.slot_id, slot.generation, False
 
     def cleanup(self) -> None:
         if os.getpid() != self._pid:
