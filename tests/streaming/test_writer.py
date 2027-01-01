@@ -388,3 +388,67 @@ def test_writer_filled_false_during_optimize_append(tmpdir, monkeypatch):
     writer[0] = 1
     assert writer.done()
     assert os.path.isfile(os.path.join(tmpdir, "0.index.json"))
+
+
+@pytest.mark.parametrize(
+    ("env_overrides", "num_workers_per_node"),
+    [
+        ({"DATA_OPTIMIZER_NUM_NODES": "2", "DATA_OPTIMIZER_NUM_WORKERS": "2"}, 2),
+        ({"DATA_OPTIMIZER_NUM_NODES": "2"}, 1),
+        ({"DATA_OPTIMIZER_NODE_RANK": "0", "DATA_OPTIMIZER_NUM_WORKERS": "2"}, 2),
+    ],
+)
+def test_merge_no_wait_scopes_worker_indexes_to_node_rank_on_shared_dir(
+    tmpdir, monkeypatch, env_overrides, num_workers_per_node
+):
+    """Regression for #370: multi-node merge on a shared dir must only consume its own node's worker indexes."""
+    from litdata.constants import _INDEX_FILENAME
+    from litdata.streaming import Cache
+
+    shared_dir = str(tmpdir.mkdir("shared_output"))
+    num_nodes = 2
+    total_workers = num_nodes * num_workers_per_node
+
+    with monkeypatch.context() as mp:
+        mp.setenv("DATA_OPTIMIZER_NUM_NODES", str(num_nodes))
+        for rank in range(total_workers):
+            mp.setenv("DATA_OPTIMIZER_GLOBAL_RANK", str(rank))
+            mp.setenv("DATA_OPTIMIZER_NUM_WORKERS", str(num_workers_per_node))
+            cache = Cache(shared_dir, chunk_size=2)
+            cache[0] = 100 + rank
+            cache.done()
+
+    # Simulate all nodes merging into {node_rank}-index.json in the same shared directory (even out of order).
+    with monkeypatch.context() as mp:
+        for k, v in env_overrides.items():
+            mp.setenv(k, v)
+        for node_rank in (1, 0):
+            Cache(shared_dir, chunk_bytes=1)._merge_no_wait(node_rank=node_rank)
+
+    for node_rank in range(num_nodes):
+        node_idx_path = os.path.join(shared_dir, f"{node_rank}-{_INDEX_FILENAME}")
+        assert os.path.isfile(node_idx_path)
+        with open(node_idx_path) as f:
+            node_data = json.load(f)
+        expected_files = [f"chunk-{node_rank * num_workers_per_node + w}-0.bin" for w in range(num_workers_per_node)]
+        assert [c["filename"] for c in node_data["chunks"]] == expected_files
+        assert node_data["config"] is not None
+
+    # Final cross-node merge must succeed and include every worker's chunk.
+    with monkeypatch.context() as mp:
+        for k, v in env_overrides.items():
+            mp.setenv(k, v)
+        Cache(shared_dir, chunk_bytes=1)._merge_no_wait()
+
+    with open(os.path.join(shared_dir, _INDEX_FILENAME)) as f:
+        final_data = json.load(f)
+    all_expected = [f"chunk-{r}-0.bin" for r in range(total_workers)]
+    assert [c["filename"] for c in final_data["chunks"]] == all_expected
+    assert final_data["config"] is not None
+
+
+def test_merge_no_wait_rejects_negative_node_rank(tmpdir):
+    from litdata.streaming import Cache
+
+    with pytest.raises(ValueError, match="node_rank must be non-negative"):
+        Cache(str(tmpdir), chunk_bytes=1)._merge_no_wait(node_rank=-1)

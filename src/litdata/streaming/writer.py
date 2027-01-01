@@ -75,6 +75,41 @@ def _is_node_index_file(filename: str) -> bool:
     return bool(re.fullmatch(rf"\d+-{re.escape(_INDEX_FILENAME)}", filename))
 
 
+def _worker_index_files_for_node(files: list[str], node_rank: int) -> list[str]:
+    """Return ``{rank}.index.json`` worker files belonging to ``node_rank`` when multi-node topology is active."""
+    if node_rank < 0:
+        raise ValueError(f"node_rank must be non-negative, got {node_rank}.")
+    worker_files = [f for f in files if _is_worker_index_file(f)]
+
+    raw_num_nodes = os.getenv("DATA_OPTIMIZER_NUM_NODES")
+    raw_node_rank = os.getenv("DATA_OPTIMIZER_NODE_RANK")
+    if raw_num_nodes is None and raw_node_rank is None:
+        return worker_files
+
+    if raw_num_nodes is not None:
+        try:
+            num_nodes = int(raw_num_nodes)
+        except ValueError:
+            return worker_files
+        if num_nodes <= 1:
+            return worker_files
+
+    raw_num_workers = os.getenv("DATA_OPTIMIZER_NUM_WORKERS")
+    workers_per_node = 1
+    if raw_num_workers is not None:
+        try:
+            parsed_workers = int(raw_num_workers)
+            if parsed_workers > 0:
+                workers_per_node = parsed_workers
+        except ValueError:
+            pass
+
+    start_rank = node_rank * workers_per_node
+    end_rank = start_rank + workers_per_node
+    expected = {f"{rank}.{_INDEX_FILENAME}" for rank in range(start_rank, end_rank)}
+    return [f for f in worker_files if f in expected]
+
+
 def _config_body(config: dict[str, Any]) -> dict[str, Any]:
     """Config equality for merge, ignoring fused ``types`` (workers see different rows)."""
     return {key: value for key, value in config.items() if key != "types"}
@@ -828,7 +863,7 @@ class BinaryWriter:
         if node_rank is None:
             index_files = [f for f in files if _is_worker_index_file(f) or _is_node_index_file(f)]
         else:
-            index_files = [f for f in files if _is_worker_index_file(f)]
+            index_files = _worker_index_files_for_node(files, node_rank)
 
         chunks_info = []
         config = None
@@ -867,8 +902,11 @@ class BinaryWriter:
                 json.dump({"chunks": chunks_info, "config": config, "updated_at": str(time())}, f, sort_keys=True)
             os.replace(tmp, dest)
         else:
-            with open(os.path.join(self._cache_dir, f"{node_rank}-{_INDEX_FILENAME}"), "w") as f:
+            dest = os.path.join(self._cache_dir, f"{node_rank}-{_INDEX_FILENAME}")
+            tmp = dest + ".tmp"
+            with open(tmp, "w") as f:
                 json.dump({"chunks": chunks_info, "config": config}, f, sort_keys=True)
+            os.replace(tmp, dest)
 
     def _should_raise(self, data_format_1: list[str], data_format_2: list[str]) -> bool:
         if len(data_format_1) != len(data_format_2):
