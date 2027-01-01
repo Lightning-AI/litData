@@ -15,6 +15,7 @@ from litdata.streaming import (
     StreamingDataset,
 )
 from litdata.streaming import dataloader as streaming_dataloader_module
+from litdata.streaming.ipc_iceoryx2 import is_iceoryx2_available
 
 
 class TestStatefulDataset:
@@ -680,3 +681,28 @@ def test_dataloader_fork_parquet_loader_deadlock_guard():
 
     combined_pytree = DummyCombinedDataset([dataset_with_pytree, dataset_with_pytree])
     StreamingDataLoader(combined_pytree, num_workers=2, multiprocessing_context="fork")
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.skipif(not is_iceoryx2_available(), reason="iceoryx2 and msgpack are required")
+def test_dataloader_persistent_workers_with_iceoryx2(tmpdir, caplog):
+    """`persistent_workers=True` must not drop every epoch after the first with the iceoryx2 backend (#1066)."""
+    cache = Cache(input_dir=str(tmpdir), chunk_size=8)
+    for i in range(32):
+        cache[i] = i
+    cache.done()
+    cache.merge()
+
+    for persistent_workers in (False, True):
+        loader = StreamingDataLoader(
+            StreamingDataset(str(tmpdir)),
+            batch_size=4,
+            num_workers=2,
+            ipc_backend="iceoryx2",
+            persistent_workers=persistent_workers,
+        )
+        assert [len(list(loader)) for _ in range(3)] == [8, 8, 8]
+
+    assert any("has no effect with `ipc_backend='iceoryx2'`" in record.getMessage() for record in caplog.records), (
+        "the loader should warn that persistent_workers has no effect with the iceoryx2 backend"
+    )

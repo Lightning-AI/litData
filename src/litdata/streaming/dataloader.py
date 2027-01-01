@@ -2225,6 +2225,17 @@ class StreamingDataLoader(DataLoader):
                     "Install with `pip install iceoryx2 msgpack`."
                 )
 
+            if kwargs.get("persistent_workers"):
+                # The iceoryx2 iterator shuts its workers down at the end of every epoch, and PyTorch
+                # reuses the cached iterator when `persistent_workers=True`, so the reused one has no
+                # workers left and yields no batches (#1066). Take the non-persistent path instead.
+                logger.warning(
+                    "`persistent_workers=True` has no effect with `ipc_backend='iceoryx2'`: the "
+                    "iceoryx2 iterator shuts its workers down at the end of each epoch, so a new "
+                    "iterator is created for every epoch."
+                )
+                kwargs["persistent_workers"] = False
+
         if (
             resolved_backend == "process"
             and num_workers > 0
