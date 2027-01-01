@@ -715,6 +715,54 @@ def test_pipeline_pack_drop_remainder_and_map_batch_input_and_rl_edge_cases():
     assert grp_items[1]["tags"] == ["a"]
 
 
+def test_one_to_one_operators_reject_output_cardinality_changes():
+    class ShortBatchTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return [int(text)]
+
+        def encode_batch(self, texts, add_special_tokens=False):
+            return [self.encode(text) for text in texts[:-1]]
+
+    class ExtraBatchTokenizer(ShortBatchTokenizer):
+        def encode_batch(self, texts, add_special_tokens=False):
+            return [self.encode(text) for text in texts] + [[999]]
+
+    for tokenizer in (ShortBatchTokenizer(), ExtraBatchTokenizer()):
+        for runner, workers, parallelism in [("inline", 1, 1), ("thread", 2, 2)]:
+            pipe = Pipeline.from_dataset(
+                [str(i) for i in range(65)],
+                num_lanes=1,
+                shuffle=False,
+                runner=runner,
+                num_workers=workers,
+            ).tokenize(tokenizer, add_eos=False, parallelism=parallelism)
+            with pytest.raises(ValueError, match="tokenize: tokenizer returned"):
+                list(pipe)
+
+    for bad_map in (lambda batch: [1, 2], lambda batch: []):
+        pipe = Pipeline.from_dataset([0], num_lanes=1, shuffle=False).map(bad_map, batch_input=True)
+        with pytest.raises(ValueError, match="must preserve batch length"):
+            list(pipe)
+
+    class GoodBatchTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return [int(text)]
+
+        def encode_batch(self, texts, add_special_tokens=False):
+            return [self.encode(text) for text in texts]
+
+    good_pipe = Pipeline.from_dataset([str(i) for i in range(12)], num_lanes=1, shuffle=False).tokenize(
+        GoodBatchTokenizer(), add_eos=False, parallelism=2
+    )
+    assert len(list(good_pipe)) == 12
+    mapped = list(
+        Pipeline.from_dataset([0, 1], num_lanes=1, shuffle=False).map(
+            lambda batch: [value + 1 for value in batch], batch_input=True
+        )
+    )
+    assert mapped == [1, 2]
+
+
 def test_rl_group_repeat_mix_replay_batch_and_batch_groups():
     """Verify .group_repeat(G).mix_replay(...).batch(P*G) keeps groups intact & collates dicts + .batch_groups()."""
     G = 4
