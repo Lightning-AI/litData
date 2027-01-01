@@ -318,3 +318,96 @@ def test_fused_jpeg_non_jpeg_fallback_and_snapshot_pickle_and_cli_views_table(
     assert ldv2_cli.main(["inspect", str(tmp_path / "pk"), "--table", "--limit", "3"]) == 0
     out_i = capsys.readouterr().out
     assert "id" in out_i
+
+
+def test_ingest_nested_pil_tensor_mixed_lists_and_single_dict_append(tmp_path: Path) -> None:
+    """Nested PIL/Tensor dicts, mixed-type lists, and single-row dict appends work consistently across APIs."""
+    import torch
+    from PIL import Image
+
+    from litdata.ldv2 import Ldv2StreamingDataset
+
+    img0 = Image.new("RGB", (8, 8), color=(10, 20, 30))
+    img1 = Image.new("RGB", (8, 8), color=(40, 50, 60))
+    t0 = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    t1 = torch.tensor([3.0, 4.0], dtype=torch.float32)
+
+    # 1. DatasetRepo.create + Branch.append with nested PIL/Tensor dicts & mixed lists across chunks
+    r1 = create_dataset(
+        str(tmp_path / "nested_create"),
+        [
+            {"id": 0, "m": {"img": img0, "t": t0, "txt": "hi"}, "mix": [1, "hello"], "bool_int": [True, 1]},
+            {"id": 1, "m": {"img": img1, "t": t1, "txt": "yo"}, "mix": [2, "world"], "bool_int": [False, 2]},
+        ],
+        chunk_size=1,
+    )
+    r1.append(
+        [{"id": 2, "m": {"img": img0, "t": t0, "txt": "ok"}, "mix": [3, "end"], "bool_int": [True, 3]}],
+    )
+    ds1 = Ldv2StreamingDataset(r1)
+    rows1 = [ds1[i] for i in range(len(ds1))]
+    assert len(rows1) == 3
+    assert rows1[0]["m"]["txt"] == "hi"
+    assert rows1[0]["m"]["img"].size == (8, 8)
+    assert torch.allclose(rows1[0]["m"]["t"], t0)
+    assert rows1[0]["mix"] == [1, "hello"]
+    assert rows1[0]["bool_int"] == [True, 1]
+    assert type(rows1[0]["bool_int"][0]) is bool
+    assert type(rows1[0]["bool_int"][1]) is int
+    assert rows1[1]["m"]["txt"] == "yo"
+    assert torch.allclose(rows1[1]["m"]["t"], t1)
+    assert rows1[1]["bool_int"] == [False, 2]
+    assert rows1[2]["m"]["txt"] == "ok"
+    assert torch.allclose(rows1[2]["m"]["t"], t0)
+    assert rows1[2]["mix"] == [3, "end"]
+
+    # 2. Single-row dict append (Branch.append & Transaction.append) preserves nested dict instead of key names
+    r2 = create_dataset(str(tmp_path / "tx_init"), [{"id": 0, "m": {"a": 1}}], chunk_size=2)
+    with r2.transaction() as tx:
+        tx.append({"id": 1, "m": {"a": 2}})
+    rows2 = r2.to_list()
+    assert len(rows2) == 2
+    assert rows2[0] == {"id": 0, "m": '{"a": 1}'}
+    assert rows2[1] == {"id": 1, "m": '{"a": 2}'}
+
+    r2_direct = create_dataset(str(tmp_path / "direct_append"), [{"id": 0, "m": {"a": 1}}], chunk_size=2)
+    r2_direct.append({"id": 1, "m": {"a": 2}})
+    assert r2_direct.to_list() == [{"id": 0, "m": '{"a": 1}'}, {"id": 1, "m": '{"a": 2}'}]
+
+    r3 = create_dataset(str(tmp_path / "tx_empty"))
+    with r3.transaction() as tx:
+        tx.append({"m": {"img": img0, "t": t0}})
+    ds3 = Ldv2StreamingDataset(r3)
+    rows3 = [ds3[i] for i in range(len(ds3))]
+    assert len(rows3) == 1
+    assert isinstance(rows3[0]["m"], dict)
+    assert rows3[0]["m"]["img"].size == (8, 8)
+    assert torch.allclose(rows3[0]["m"]["t"], t0)
+
+    # 3. Transaction.append with mixed lists and list-of-dicts containing PIL images
+    r4 = create_dataset(str(tmp_path / "tx_mixed"))
+    with r4.transaction() as tx:
+        tx.append(
+            [
+                {"id": 0, "mix": [1, "hello"], "bool_int": [True, 1], "items": [{"img": img0}]},
+                {"id": 1, "mix": [2, "world"], "bool_int": [False, 2], "items": [{"img": img1}]},
+            ]
+        )
+    ds4 = Ldv2StreamingDataset(r4)
+    rows4 = [ds4[i] for i in range(len(ds4))]
+    assert len(rows4) == 2
+    assert rows4[0]["mix"] == [1, "hello"]
+    assert rows4[0]["bool_int"] == [True, 1]
+    assert type(rows4[0]["bool_int"][0]) is bool
+    assert type(rows4[0]["bool_int"][1]) is int
+    assert rows4[0]["items"][0]["img"].size == (8, 8)
+    assert rows4[1]["items"][0]["img"].size == (8, 8)
+
+    # 4. Valid columnar dicts (including mixed-list columns) and invalid columnar dicts preserve existing behavior
+    r5 = create_dataset(str(tmp_path / "col_ok"), {"x": [1, 2], "mix": [[1, "a"], [True, 2]]})
+    ds5 = Ldv2StreamingDataset(r5)
+    assert [ds5[i] for i in range(len(ds5))] == [{"x": 1, "mix": [1, "a"]}, {"x": 2, "mix": [True, 2]}]
+    with pytest.raises(ValueError, match="length"):
+        create_dataset(str(tmp_path / "col_bad_len"), {"a": [1, 2], "b": [1]})
+    with pytest.raises(ValueError, match="0-D|1-D"):
+        create_dataset(str(tmp_path / "col_0d"), {"a": np.array(5)})

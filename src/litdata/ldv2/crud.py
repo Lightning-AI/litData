@@ -189,6 +189,35 @@ def _sanitize_bitpack_codecs(rust_cols: list[dict[str, Any]]) -> None:
                 rc["codec_param"] = 0
 
 
+def _is_native_list_elements(val: list[Any]) -> bool:
+    if not val:
+        return True
+    first = val[0]
+    if first is None:
+        return False
+    if isinstance(first, (bool, np.bool_)):
+        return all(isinstance(x, (bool, np.bool_)) for x in val)
+    if isinstance(first, (int, np.integer, float, np.floating)):
+        return all(
+            isinstance(x, (int, np.integer, float, np.floating)) and not isinstance(x, (bool, np.bool_)) for x in val
+        )
+    if isinstance(first, (complex, np.complexfloating)):
+        return all(
+            isinstance(x, (int, np.integer, float, np.floating, complex, np.complexfloating))
+            and not isinstance(x, (bool, np.bool_))
+            for x in val
+        )
+    if isinstance(first, str):
+        return all(isinstance(x, str) for x in val)
+    if isinstance(first, (bytes, bytearray, memoryview)):
+        return all(isinstance(x, (bytes, bytearray, memoryview)) for x in val)
+    from litdata.ldv2.types import RawTypedTensor
+
+    if isinstance(first, (np.ndarray, np.generic, RawTypedTensor)):
+        return all(isinstance(x, (np.ndarray, np.generic, RawTypedTensor)) for x in val)
+    return False
+
+
 def _is_native_scalar_or_array(val: Any) -> bool:
     from litdata.ldv2.types import RawTypedTensor
 
@@ -197,20 +226,18 @@ def _is_native_scalar_or_array(val: Any) -> bool:
     ):
         return True
     if isinstance(val, list):
-        return all(
-            e is None
-            or isinstance(e, (bool, int, float, complex, str, bytes, bytearray, memoryview, np.generic, RawTypedTensor))
-            for e in val
-        )
+        return _is_native_list_elements(val)
     return False
 
 
 def _is_plain_json_struct(val: Any) -> bool:
-    """Return True if `val` is a JSON-serializable dict or nested list/tuple of primitives."""
+    """Return True if `val` is a JSON-serializable dict or homogeneous/nested list of primitives."""
     if isinstance(val, dict):
         return all(isinstance(k, str) and _is_plain_json_leaf_or_struct(v) for k, v in val.items())
-    if isinstance(val, (list, tuple)):
-        return all(_is_plain_json_leaf_or_struct(v) for v in val)
+    if isinstance(val, list):
+        return _is_native_list_elements(val) or all(
+            isinstance(v, (dict, list)) and _is_plain_json_struct(v) for v in val
+        )
     return False
 
 

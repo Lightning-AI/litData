@@ -1553,7 +1553,13 @@ class Branch:
         if not columnar_batches and ingest_state is None:
             eff_records, eff_columnar, ingest_state = normalize_ingest_source(records)
 
+        from litdata.ldv2.crud import _extract_existing_pytree_codecs
+
+        existing_pt_json = base_snap._root.get("schema", {}).get("pytree_spec_json") or "{}"
+        existing_col_codecs = _extract_existing_pytree_codecs(existing_pt_json, base_snap._root["schema"]["columns"])
+
         with WriterLease(self._repo._get_store, tx_id=tx_id, base_snapshot_id=base_snap.id) as lease:
+            append_codecs: dict[str, dict[str, Any]] = {}
             dir_entries, appended_schemas, added_rows, new_ca_keys = self._repo._write_chunks_and_pages(
                 records=eff_records,
                 col_ids=col_ids or None,
@@ -1566,17 +1572,27 @@ class Branch:
                 nullable_cols=nullable_base_cols,
                 default_values=default_base_vals or None,
                 existing_col_schemas=base_schema_by_name or None,
+                existing_pytree_codecs=existing_col_codecs or None,
+                pytree_codecs_out=append_codecs,
             )
             if not dir_entries:
                 return base_snap
 
             eff_pytree = pytree_spec_json
-            if ingest_state is not None:
+            if ingest_state is not None or append_codecs:
                 base_pt = (
                     eff_pytree
                     if eff_pytree and eff_pytree != "{}"
                     else base_snap._root["schema"].get("pytree_spec_json", "")
                 )
+                if append_codecs:
+                    if ingest_state is None:
+                        from litdata.ldv2._ingest import _IngestState
+
+                        ingest_state = _IngestState(eff_pytree)
+                    for cname, codec in append_codecs.items():
+                        ingest_state.record_codec(cname, codec)
+                assert ingest_state is not None
                 eff_pytree = ingest_state.build_pytree_spec_json(base_pt)
 
             return self._commit_appended_dir_entries(
