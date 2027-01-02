@@ -1916,3 +1916,68 @@ def test_chunks_config_cache_state_zero_fd_leak_without_gc(tmp_path, monkeypatch
 
     after = len(os.listdir(fd_dir))
     assert after - before <= 2, f"Leaked {after - before} FDs across 50 remote ChunksConfig instances"
+
+
+def test_claim_lru_victims_top_k_tie_breaking_and_bytes_to_free_parity(tmp_path, monkeypatch):
+    """O(E + k log k) LRU selection matches full stable argsort on ties, exclude, and multi-batch bytes_to_free."""
+    import numpy as np
+
+    from litdata.streaming.cache_state import _select_lru_candidates
+
+    monkeypatch.setenv("LITDATA_RUNTIME_DIR", str(tmp_path / "runtime"))
+    cache_dir = str(tmp_path / "lru_parity")
+    n = 4096
+    _make_index_json(
+        cache_dir,
+        [{"filename": f"chunk-0-{i}.bin", "chunk_bytes": 100, "chunk_size": 10, "dim": None} for i in range(n)],
+    )
+    st = CacheSharedState(cache_dir, n)
+    try:
+        rng = np.random.default_rng(7)
+        # Case 1: Unique & sparse ties -> compare k=1, k=8, k=32 against full stable argsort
+        ts = rng.integers(1, 500, size=n, dtype=np.uint64)
+        st._state.fill(CHUNK_EVICTABLE)
+        st._last_access[:] = ts
+        eligible = np.arange(n, dtype=np.int64)
+        full_order = eligible[np.argsort(ts, kind="stable")]
+        for k in (1, 8, 32):
+            got = _select_lru_candidates(eligible, st._last_access, k)
+            assert np.array_equal(got, full_order[:k])
+
+        # Case 2: Massive ties at cutoff (> 2048 chunks with identical timestamp=10)
+        ts_tied = np.full(n, 10, dtype=np.uint64)
+        ts_tied[:50] = rng.integers(1, 10, size=50, dtype=np.uint64)
+        st._last_access[:] = ts_tied
+        full_tied = eligible[np.argsort(ts_tied, kind="stable")]
+        for k in (1, 8, 64, 200):
+            got = _select_lru_candidates(eligible, st._last_access, k)
+            assert np.array_equal(got, full_tied[:k])
+
+        # Case 3: claim_lru_victims with exclude overlapping oldest candidates
+        st._last_access[:] = ts
+        oldest_exclude = [int(full_order[0]), int(full_order[2])]
+        victims = st.claim_lru_victims(max_victims=4, exclude=oldest_exclude)
+        expected = [int(c) for c in full_order if int(c) not in oldest_exclude][:4]
+        assert victims == expected
+        for cid in victims:
+            st.abort_evict(cid)
+
+        # Case 4: bytes_to_free spanning multiple progressive O(E + k log k) batches (> 16 chunks)
+        st._size_bytes.fill(10)
+        victims_bytes = st.claim_lru_victims(bytes_to_free=250, max_victims=0, exclude=oldest_exclude)
+        assert len(victims_bytes) == 25
+        expected_25 = [int(c) for c in full_order if int(c) not in oldest_exclude][:25]
+        assert victims_bytes == expected_25
+        for cid in victims_bytes:
+            st.abort_evict(cid)
+
+        # Case 5: touch() updates header access_clock accurately alongside lease refcount ops
+        before_clock = st._read_header_locked()[7]
+        st.touch(0)
+        st.touch(1)
+        after_clock = st._read_header_locked()[7]
+        assert after_clock == before_clock + 2
+        assert int(st._last_access[0]) == before_clock + 1
+        assert int(st._last_access[1]) == before_clock + 2
+    finally:
+        st.close()

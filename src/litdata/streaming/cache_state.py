@@ -39,8 +39,8 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from typing import Any
 
 import numpy as np
@@ -62,6 +62,10 @@ _STATE_VERSION = 1
 # used_bytes(8), max_cache_bytes(8), access_clock(8), initialized(8), generation(8)
 _HEADER_STRUCT = struct.Struct("<8sIIIIQQQQQ")
 _HEADER_SIZE = _HEADER_STRUCT.size  # 64 bytes
+_ACCESS_CLOCK_OFFSET = 40
+_U64_STRUCT = struct.Struct("<Q")
+_FLOCK_EX = fcntl.LOCK_EX if fcntl is not None else 0
+_FLOCK_UN = fcntl.LOCK_UN if fcntl is not None else 0
 
 CHUNK_ABSENT = 0
 CHUNK_DOWNLOADING = 1
@@ -71,9 +75,15 @@ CHUNK_EVICTING = 4
 
 _MAX_LEASES = 256
 _MAX_TRACKED_PER_LEASE = 256
+_LEASE_ROW_BYTES = _MAX_TRACKED_PER_LEASE * 4
+_I32_STRUCT = struct.Struct("<i")
+_I64_STRUCT = struct.Struct("<q")
+_EMPTY_LEASE_ROW = b"\xff" * _LEASE_ROW_BYTES
+_ZERO_LEASE_ROW = b"\x00" * _LEASE_ROW_BYTES
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
+_FORK_EPOCH: int = 0
 
 
 def _before_fork() -> None:
@@ -86,9 +96,10 @@ def _after_fork_parent() -> None:
 
 def _reset_after_fork() -> None:
     """Reset module-level locks in a forked child so no lock is inherited held."""
-    global _THREAD_LOCKS_GUARD, _THREAD_LOCKS
+    global _THREAD_LOCKS_GUARD, _THREAD_LOCKS, _FORK_EPOCH
     _THREAD_LOCKS_GUARD = threading.Lock()
     _THREAD_LOCKS = {}
+    _FORK_EPOCH += 1
 
 
 if hasattr(os, "register_at_fork"):
@@ -109,14 +120,18 @@ def shared_cache_state_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
-def _get_thread_lock(lock_path: str) -> threading.Lock:
+def _get_thread_lock_unlocked(lock_path: str) -> threading.Lock:
     key = os.path.realpath(lock_path)
+    lock = _THREAD_LOCKS.get(key)
+    if lock is None:
+        lock = threading.Lock()
+        _THREAD_LOCKS[key] = lock
+    return lock
+
+
+def _get_thread_lock(lock_path: str) -> threading.Lock:
     with _THREAD_LOCKS_GUARD:
-        lock = _THREAD_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _THREAD_LOCKS[key] = lock
-        return lock
+        return _get_thread_lock_unlocked(lock_path)
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -180,6 +195,56 @@ def _close_state_resources(mm: mmap.mmap | None, state_fd: int | None, lock_fd_b
             os.close(lfd)
 
 
+class _LockCtx:
+    """Lightweight reusable-slot context manager avoiding ``@contextmanager`` generator overhead."""
+
+    __slots__ = ("_lock", "_tlock", "_lfd")
+
+    def __init__(self, lock: _InterProcessLock) -> None:
+        self._lock = lock
+        self._tlock = lock._thread_lock
+        self._lfd = -1
+
+    def __enter__(self) -> None:
+        lock = self._lock
+        tlock = lock._refresh_thread_lock() if lock._fork_epoch != _FORK_EPOCH else lock._thread_lock
+        self._tlock = tlock
+        tlock.acquire()
+        try:
+            if lock._closed:
+                raise ValueError("CacheSharedState is closed")
+            lock._ensure_pid_locked()
+            if sys.platform == "win32":
+                win_lock = lock._win_lock
+                if win_lock is None:
+                    win_lock = FileLock(lock._lock_path, timeout=30)
+                    lock._win_lock = win_lock
+                win_lock.acquire()
+                self._lfd = -1
+            else:
+                lfd = lock._lock_fd_box[0]
+                assert lfd is not None
+                if fcntl is not None:
+                    fcntl.flock(lfd, _FLOCK_EX)
+                self._lfd = lfd
+        except BaseException:
+            tlock.release()
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            lfd = self._lfd
+            if lfd >= 0:
+                if fcntl is not None:
+                    fcntl.flock(lfd, _FLOCK_UN)
+            else:
+                win_lock = self._lock._win_lock
+                if win_lock is not None:
+                    win_lock.release()
+        finally:
+            self._tlock.release()
+
+
 class _InterProcessLock:
     """Thread-safe, fork-safe, cross-platform mutex over a node-local lock file."""
 
@@ -189,6 +254,9 @@ class _InterProcessLock:
         self._closed = False
         self._lock_fd_box: list[int | None] = [None]
         self._win_lock: FileLock | None = None
+        with _THREAD_LOCKS_GUARD:
+            self._fork_epoch = _FORK_EPOCH
+            self._thread_lock = _get_thread_lock_unlocked(self._lock_path)
         if sys.platform != "win32":
             self._open_fd()
         else:
@@ -204,7 +272,7 @@ class _InterProcessLock:
         self._lock_fd_box[0] = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 
     def _ensure_pid_locked(self) -> None:
-        """Must be called while holding ``_get_thread_lock(self._lock_path)``."""
+        """Must be called while holding ``self._thread_lock``."""
         cur_pid = os.getpid()
         if cur_pid != self._owner_pid:
             # Forked child must open a fresh Open File Description so flock()
@@ -222,32 +290,19 @@ class _InterProcessLock:
         elif sys.platform != "win32" and self._lock_fd_box[0] is None:
             self._open_fd()
 
-    @contextmanager
-    def acquire(self) -> Iterator[None]:
-        tlock = _get_thread_lock(self._lock_path)
-        with tlock:
-            if self._closed:
-                raise ValueError("CacheSharedState is closed")
-            self._ensure_pid_locked()
-            if sys.platform == "win32":
-                win_lock = self._win_lock
-                if win_lock is None:
-                    win_lock = FileLock(self._lock_path, timeout=30)
-                    self._win_lock = win_lock
-                with win_lock:
-                    yield
-            else:
-                assert fcntl is not None
-                lfd = self._lock_fd_box[0]
-                assert lfd is not None
-                fcntl.flock(lfd, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lfd, fcntl.LOCK_UN)
+    def _refresh_thread_lock(self) -> threading.Lock:
+        with _THREAD_LOCKS_GUARD:
+            epoch = _FORK_EPOCH
+            if self._fork_epoch != epoch:
+                self._thread_lock = _get_thread_lock_unlocked(self._lock_path)
+                self._fork_epoch = epoch
+            return self._thread_lock
+
+    def acquire(self) -> _LockCtx:
+        return _LockCtx(self)
 
     def close(self) -> None:
-        tlock = _get_thread_lock(self._lock_path)
+        tlock = self._refresh_thread_lock() if self._fork_epoch != _FORK_EPOCH else self._thread_lock
         with tlock:
             self._closed = True
             old_fd = self._lock_fd_box[0]
@@ -331,6 +386,39 @@ def _state_paths_for_cache_dir(cache_dir: str, n_chunks: int) -> tuple[str, str]
     return state_path, lock_path
 
 
+def _select_lru_candidates(eligible: np.ndarray, last_access: np.ndarray, limit: int) -> np.ndarray:
+    """Return up to ``limit`` chunk IDs from ascending ``eligible`` ordered by ascending
+    ``(last_access[cid], cid)`` in O(E + k log k) time when ``limit << len(eligible)``.
+    """
+    n = len(eligible)
+    if n <= 1 or limit <= 0:
+        return eligible[:limit]
+    if limit >= n // 8:
+        return eligible[np.argsort(last_access[eligible], kind="stable")[:limit]]
+
+    access = last_access[eligible]
+    if limit == 1:
+        # np.argmin breaks ties by first occurrence; since `eligible` is strictly ascending by
+        # chunk_index, this is identical to stable argsort[0].
+        min_pos = int(np.argmin(access))
+        return eligible[min_pos : min_pos + 1]
+
+    part = np.argpartition(access, limit - 1)[:limit]
+    cutoff = int(access[part].max())
+    strict = np.nonzero(access < cutoff)[0]
+    eq = np.nonzero(access == cutoff)[0]
+    tie_budget = max(limit * 4, 1024)
+    if len(strict) + len(eq) <= tie_budget:
+        if len(strict) == limit - 1:
+            ordered_strict = strict[np.argsort(access[strict], kind="stable")] if len(strict) > 1 else strict
+            return eligible[np.concatenate((ordered_strict, eq[:1]))]
+        cand = np.concatenate((strict, eq))
+        return eligible[cand[np.argsort(access[cand], kind="stable")[:limit]]]
+    ordered_strict = strict[np.argsort(access[strict], kind="stable")] if len(strict) > 1 else strict
+    take_eq = limit - len(ordered_strict)
+    return eligible[np.concatenate((ordered_strict, eq[:take_eq]))]
+
+
 class CacheSharedState:
     """Node-wide shared mmap state for chunk refcounting, byte accounting, and LRU eviction."""
 
@@ -370,6 +458,7 @@ class CacheSharedState:
         self._offsets = _layout_offsets(self._n_chunks, _MAX_LEASES)
         self._total_size = self._offsets["total_size"]
         self._owner_pid = os.getpid()
+        self._cached_lease_slot: int = -1
         self._closed = False
         self._last_reap_monotonic: float = 0.0
         self._fd: int | None = None
@@ -407,6 +496,11 @@ class CacheSharedState:
         self._lease_counts = np.frombuffer(
             self._mm, dtype="<i4", count=_MAX_LEASES * _MAX_TRACKED_PER_LEASE, offset=offs["lease_counts"]
         ).reshape(_MAX_LEASES, _MAX_TRACKED_PER_LEASE)
+        self._lease_pids_off = offs["lease_pids"]
+        self._lease_pids_end = offs["lease_pids"] + _MAX_LEASES * 8
+        self._lease_chunks_off = offs["lease_chunks"]
+        self._lease_counts_off = offs["lease_counts"]
+        self._lease_overflow_off = offs["lease_overflow"]
 
     def _read_header_locked(self) -> tuple[bytes, int, int, int, int, int, int, int, int, int]:
         assert self._mm is not None
@@ -449,6 +543,7 @@ class CacheSharedState:
         self._lease_overflow.fill(0)
         self._lease_chunks.fill(-1)
         self._lease_counts.fill(0)
+        self._cached_lease_slot = -1
         self._write_header_locked(
             reserved_slots=0,
             used_bytes=0,
@@ -534,49 +629,74 @@ class CacheSharedState:
                     self._owner_pid = cur_pid
 
     def _find_lease_slot_locked(self, pid: int) -> int:
-        matches = np.nonzero(self._lease_pids == pid)[0]
-        return int(matches[0]) if len(matches) > 0 else -1
+        slot = self._cached_lease_slot
+        mm = self._mm
+        assert mm is not None
+        pid_bytes = _I64_STRUCT.pack(pid)
+        if 0 <= slot < _MAX_LEASES:
+            off = self._lease_pids_off + slot * 8
+            if mm[off : off + 8] == pid_bytes:
+                return slot
+        boff = mm.find(pid_bytes, self._lease_pids_off, self._lease_pids_end)
+        return (boff - self._lease_pids_off) >> 3 if boff != -1 else -1
 
-    def _ensure_lease_slot_locked(self) -> int:
-        pid = os.getpid()
-        slot = self._find_lease_slot_locked(pid)
-        if slot != -1:
+    def _ensure_lease_slot_locked(self, pid: int | None = None) -> int:
+        if pid is None:
+            pid = os.getpid()
+        mm = self._mm
+        assert mm is not None
+        pid_bytes = _I64_STRUCT.pack(pid)
+        slot = self._cached_lease_slot
+        if 0 <= slot < _MAX_LEASES:
+            off = self._lease_pids_off + slot * 8
+            if mm[off : off + 8] == pid_bytes:
+                return slot
+        boff = mm.find(pid_bytes, self._lease_pids_off, self._lease_pids_end)
+        if boff != -1:
+            slot = (boff - self._lease_pids_off) >> 3
+            self._cached_lease_slot = slot
             return slot
-        free = np.nonzero(self._lease_pids == 0)[0]
-        if len(free) == 0:
+        zero_boff = mm.find(b"\x00" * 8, self._lease_pids_off, self._lease_pids_end)
+        if zero_boff == -1:
             self._reap_dead_leases_locked()
-            free = np.nonzero(self._lease_pids == 0)[0]
-        if len(free) == 0:
-            return -1
-        slot = int(free[0])
+            zero_boff = mm.find(b"\x00" * 8, self._lease_pids_off, self._lease_pids_end)
+            if zero_boff == -1:
+                self._cached_lease_slot = -1
+                return -1
+        slot = (zero_boff - self._lease_pids_off) >> 3
         self._lease_pids[slot] = pid
         self._lease_overflow[slot] = 0
-        self._lease_chunks[slot, :] = -1
-        self._lease_counts[slot, :] = 0
+        c_off = self._lease_chunks_off + slot * _LEASE_ROW_BYTES
+        mm[c_off : c_off + _LEASE_ROW_BYTES] = _EMPTY_LEASE_ROW
+        cnt_off = self._lease_counts_off + slot * _LEASE_ROW_BYTES
+        mm[cnt_off : cnt_off + _LEASE_ROW_BYTES] = _ZERO_LEASE_ROW
+        self._cached_lease_slot = slot
         return slot
 
-    def _record_lease_delta_locked(self, chunk_index: int, delta: int) -> None:
-        slot = self._ensure_lease_slot_locked()
+    def _record_lease_delta_locked(self, chunk_index: int, delta: int, pid: int | None = None) -> None:
+        slot = self._ensure_lease_slot_locked(pid)
         if slot == -1:
             return
-        chunks_row = self._lease_chunks[slot]
-        counts_row = self._lease_counts[slot]
-        matches = np.nonzero(chunks_row == chunk_index)[0]
-        if len(matches) > 0:
-            k = int(matches[0])
-            new_cnt = int(counts_row[k]) + delta
+        mm = self._mm
+        assert mm is not None
+        c_off = self._lease_chunks_off + slot * _LEASE_ROW_BYTES
+        c_end = c_off + _LEASE_ROW_BYTES
+        cnt_base = self._lease_counts_off + slot * _LEASE_ROW_BYTES
+        boff = mm.find(_I32_STRUCT.pack(chunk_index), c_off, c_end)
+        if boff != -1:
+            cnt_pos = cnt_base + (boff - c_off)
+            new_cnt = _I32_STRUCT.unpack_from(mm, cnt_pos)[0] + delta
             if new_cnt <= 0:
-                chunks_row[k] = -1
-                counts_row[k] = 0
+                _I32_STRUCT.pack_into(mm, boff, -1)
+                _I32_STRUCT.pack_into(mm, cnt_pos, 0)
             else:
-                counts_row[k] = new_cnt
+                _I32_STRUCT.pack_into(mm, cnt_pos, new_cnt)
             return
         if delta > 0:
-            empties = np.nonzero(chunks_row == -1)[0]
-            if len(empties) > 0:
-                k = int(empties[0])
-                chunks_row[k] = chunk_index
-                counts_row[k] = delta
+            empty_boff = mm.find(_EMPTY_LEASE_ROW[:4], c_off, c_end)
+            if empty_boff != -1:
+                _I32_STRUCT.pack_into(mm, empty_boff, chunk_index)
+                _I32_STRUCT.pack_into(mm, cnt_base + (empty_boff - c_off), delta)
             else:
                 self._lease_overflow[slot] = 1
 
@@ -592,6 +712,7 @@ class CacheSharedState:
         """Reclaim refcounts, orphaned READY chunks, and stale DOWNLOADING/EVICTING slots from dead PIDs."""
         my_pid = os.getpid()
         self._last_reap_monotonic = time.monotonic()
+        self._cached_lease_slot = -1
         reaped = 0
         any_overflow_dead = False
         other_alive = 0
@@ -968,17 +1089,11 @@ class CacheSharedState:
         if not (0 <= chunk_index < self._n_chunks):
             return
         with self._lock.acquire():
-            _, _, _, _, rslots, ubytes, max_b, clock, init_flag, gen = self._read_header_locked()
-            clock += 1
+            mm = self._mm
+            assert mm is not None
+            clock = _U64_STRUCT.unpack_from(mm, _ACCESS_CLOCK_OFFSET)[0] + 1
             self._last_access[chunk_index] = clock
-            self._write_header_locked(
-                reserved_slots=rslots,
-                used_bytes=ubytes,
-                max_cache_bytes=max_b,
-                access_clock=clock,
-                initialized=init_flag,
-                generation=gen,
-            )
+            _U64_STRUCT.pack_into(mm, _ACCESS_CLOCK_OFFSET, clock)
 
     def mark_absent(self, chunk_index: int, *, release_slot: bool = False, force: bool = False) -> int:
         """Mark ``chunk_index`` removed from disk and subtract its bytes from ``used_bytes``."""
@@ -1198,24 +1313,57 @@ class CacheSharedState:
                 else:
                     state_mask = self._state == CHUNK_EVICTABLE
                 eligible = np.nonzero(state_mask & (self._refcount == 0))[0]
-                if len(eligible) > 0:
-                    # Sort candidates by ascending logical access timestamp (oldest first).
-                    order = eligible[np.argsort(self._last_access[eligible], kind="stable")]
+                n_elig = len(eligible)
+                if n_elig > 0:
                     victims: list[int] = []
                     freed = 0
-                    for raw_cid in order:
-                        cid = int(raw_cid)
-                        if cid in excluded:
-                            continue
-                        self._state[cid] = CHUNK_EVICTING
-                        self._download_owner_pid[cid] = my_pid
-                        victims.append(cid)
-                        freed += max(1, int(self._size_bytes[cid]))
-                        if bytes_to_free > 0:
-                            if freed >= bytes_to_free or (max_victims > 0 and len(victims) >= max_victims):
+                    if bytes_to_free <= 0:
+                        target = max(1, max_victims)
+                        order = _select_lru_candidates(eligible, self._last_access, target + len(excluded))
+                        for raw_cid in order:
+                            cid = int(raw_cid)
+                            if cid in excluded:
+                                continue
+                            self._state[cid] = CHUNK_EVICTING
+                            self._download_owner_pid[cid] = my_pid
+                            victims.append(cid)
+                            if len(victims) >= target:
                                 break
-                        elif len(victims) >= max(1, max_victims):
-                            break
+                    else:
+                        # Select in exponentially growing O(E + k log k) batches until
+                        # `bytes_to_free` or `max_victims` is satisfied, avoiding full O(E log E)
+                        # sorts when a small prefix suffices.
+                        k = (max_victims if max_victims > 0 else 16) + len(excluded)
+                        seen_pos = 0
+                        order_full: np.ndarray | None = None
+                        while True:
+                            if order_full is None:
+                                batch = _select_lru_candidates(eligible, self._last_access, k)[seen_pos:]
+                            else:
+                                batch = order_full[seen_pos:]
+                            for raw_cid in batch:
+                                cid = int(raw_cid)
+                                if cid in excluded:
+                                    continue
+                                self._state[cid] = CHUNK_EVICTING
+                                self._download_owner_pid[cid] = my_pid
+                                victims.append(cid)
+                                freed += max(1, int(self._size_bytes[cid]))
+                                if freed >= bytes_to_free or (max_victims > 0 and len(victims) >= max_victims):
+                                    break
+                            if (
+                                (
+                                    victims
+                                    and (freed >= bytes_to_free or (max_victims > 0 and len(victims) >= max_victims))
+                                )
+                                or order_full is not None
+                                or k >= n_elig
+                            ):
+                                break
+                            seen_pos += len(batch)
+                            k *= 4
+                            if k >= n_elig // 8:
+                                order_full = eligible[np.argsort(self._last_access[eligible], kind="stable")]
                     if victims:
                         return victims
                 # No eligible victims found: try a rate-limited dead-lease reap once.
