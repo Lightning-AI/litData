@@ -50,6 +50,7 @@ import shutil
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from time import sleep
 from typing import Any
 from urllib import parse
@@ -120,13 +121,20 @@ def _natural_key(s: str) -> list:
     return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
 
 
+def _key_shard_normalized(nkey: str | int, num_shards: int) -> int:
+    """Stable shard id for an already-normalized ``str | int`` key."""
+    if num_shards <= 1:
+        return 0
+    raw = nkey.encode("utf-8") if isinstance(nkey, str) else str(nkey).encode("ascii")
+    digest = hashlib.blake2b(raw, digest_size=8).digest()
+    return int.from_bytes(digest, "little") % num_shards
+
+
 def key_shard(key: Any, num_shards: int) -> int:
     """Stable shard id for ``key`` in ``[0, num_shards)``."""
     if num_shards <= 1:
         return 0
-    nkey = normalize_key(key)
-    digest = hashlib.blake2b(str(nkey).encode("utf-8"), digest_size=8).digest()
-    return int.from_bytes(digest, "little") % num_shards
+    return _key_shard_normalized(normalize_key(key), num_shards)
 
 
 def _is_remote_uri(path: str) -> bool:
@@ -458,6 +466,22 @@ def _to_dataframe(
     return pl.DataFrame(data)
 
 
+def _save_keys_df(path: str, df: Any, *, sort_by_key: bool = True) -> None:
+    """Validate uniqueness, sort, and atomically write a Polars keys DataFrame to ``path``."""
+    if df["key"].n_unique() != df.height:
+        raise ValueError("Duplicate keys are not allowed in the keys sidecar.")
+
+    if sort_by_key and df.height > 0:
+        df = df.sort("key")
+
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp"
+    df.write_parquet(tmp, compression="zstd", row_group_size=min(1_000_000, max(df.height, 1)))
+    _atomic_replace(tmp, path)
+
+
 def save_keys(
     path: str,
     keys: Sequence[str | int],
@@ -471,20 +495,82 @@ def save_keys(
     if indices is None:
         indices = list(range(len(keys)))
     df = _to_dataframe(keys, indices, chunk_indices, chunk_offsets)
+    _save_keys_df(path, df, sort_by_key=sort_by_key)
 
-    n_unique = df["key"].n_unique()
-    if n_unique != df.height:
+
+def _compute_shard_ids_for_series(key_series: Any, num_shards: int) -> list[int]:
+    """Compute stable ``key_shard`` ids in ``[0, num_shards)`` for a typed Polars key Series."""
+    blake2b = hashlib.blake2b
+    from_bytes = int.from_bytes
+    if num_shards <= 1:
+        return [0] * len(key_series)
+    pl = _require_polars()
+    dtype = key_series.dtype
+    if dtype == pl.Utf8 or dtype == pl.String:
+        return [
+            from_bytes(blake2b(k.encode("utf-8"), digest_size=8).digest(), "little") % num_shards
+            for k in key_series.to_list()
+        ]
+    if dtype == pl.Int64:
+        return [
+            from_bytes(blake2b(str(k).encode("ascii"), digest_size=8).digest(), "little") % num_shards
+            for k in key_series.to_list()
+        ]
+    return [_key_shard_normalized(normalize_key(k), num_shards) for k in key_series.to_list()]
+
+
+def _write_keys_store_df(dataset_dir: str, df: Any, *, num_shards: int = _DEFAULT_KEYS_NUM_SHARDS) -> str:
+    """Validate, shard via single-pass ``partition_by``, and write ``keys/shard-*.parquet``."""
+    if num_shards < 1:
+        raise ValueError("num_shards must be >= 1")
+    if df["key"].n_unique() != df.height:
         raise ValueError("Duplicate keys are not allowed in the keys sidecar.")
 
-    if sort_by_key and df.height > 0:
-        df = df.sort("key")
+    out_dir = keys_dir(dataset_dir)
+    if os.path.isdir(out_dir):
+        shutil.rmtree(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
 
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp"
-    df.write_parquet(tmp, compression="zstd", row_group_size=min(1_000_000, max(df.height, 1)))
-    _atomic_replace(tmp, path)
+    if num_shards == 1:
+        path = shard_path(dataset_dir, 0)
+        if df.height > 0:
+            df = df.sort("key")
+        tmp = f"{path}.tmp"
+        df.write_parquet(tmp, compression="zstd", row_group_size=min(1_000_000, max(df.height, 1)))
+        _atomic_replace(tmp, path)
+    else:
+        pl = _require_polars()
+        shard_ids = _compute_shard_ids_for_series(df["key"], num_shards)
+        tagged = df.with_columns(pl.Series("_shard", shard_ids, dtype=pl.Int32))
+        empty_template = df.clear()
+        parts = tagged.partition_by("_shard", as_dict=True, maintain_order=False) if tagged.height > 0 else {}
+        shard_frames: list[tuple[str, Any]] = []
+        for shard in range(num_shards):
+            part = parts.get((shard,))
+            out_df = part.drop("_shard").sort("key") if part is not None and part.height > 0 else empty_template
+            shard_frames.append((shard_path(dataset_dir, shard), out_df))
+
+        def _write_one(item: tuple[str, Any]) -> None:
+            path, out_df = item
+            tmp = f"{path}.tmp"
+            out_df.write_parquet(tmp, compression="zstd", row_group_size=min(1_000_000, max(out_df.height, 1)))
+            _atomic_replace(tmp, path)
+
+        if len(shard_frames) >= 4 and df.height >= 4096:
+            with ThreadPoolExecutor(max_workers=min(len(shard_frames), 8)) as pool:
+                # Consume iterator so any write error is raised immediately.
+                for _ in pool.map(_write_one, shard_frames):
+                    pass
+        else:
+            for item in shard_frames:
+                _write_one(item)
+
+    set_keys_config_in_index(dataset_dir, num_shards=num_shards)
+    # Drop legacy single-file sidecar if present so readers prefer the store.
+    legacy = os.path.join(dataset_dir, _KEYS_FILENAME)
+    if os.path.isfile(legacy):
+        os.remove(legacy)
+    return out_dir
 
 
 def write_keys_store(
@@ -505,41 +591,7 @@ def write_keys_store(
         raise ValueError("keys and indices must have the same length")
 
     df = _to_dataframe(keys, indices, chunk_indices, chunk_offsets)
-    n_unique = df["key"].n_unique()
-    if n_unique != df.height:
-        raise ValueError("Duplicate keys are not allowed in the keys sidecar.")
-
-    out_dir = keys_dir(dataset_dir)
-    if os.path.isdir(out_dir):
-        shutil.rmtree(out_dir)
-    os.makedirs(out_dir, exist_ok=True)
-
-    if num_shards == 1:
-        path = shard_path(dataset_dir, 0)
-        if df.height > 0:
-            df = df.sort("key")
-        tmp = f"{path}.tmp"
-        df.write_parquet(tmp, compression="zstd", row_group_size=min(1_000_000, max(df.height, 1)))
-        _atomic_replace(tmp, path)
-    else:
-        shard_ids = [key_shard(k, num_shards) for k in df["key"].to_list()]
-        pl = _require_polars()
-        df = df.with_columns(pl.Series("_shard", shard_ids, dtype=pl.Int32))
-        for shard in range(num_shards):
-            part = df.filter(pl.col("_shard") == shard).drop("_shard")
-            if part.height > 0:
-                part = part.sort("key")
-            path = shard_path(dataset_dir, shard)
-            tmp = f"{path}.tmp"
-            part.write_parquet(tmp, compression="zstd", row_group_size=min(1_000_000, max(part.height, 1)))
-            _atomic_replace(tmp, path)
-
-    set_keys_config_in_index(dataset_dir, num_shards=num_shards)
-    # Drop legacy single-file sidecar if present so readers prefer the store.
-    legacy = os.path.join(dataset_dir, _KEYS_FILENAME)
-    if os.path.isfile(legacy):
-        os.remove(legacy)
-    return out_dir
+    return _write_keys_store_df(dataset_dir, df, num_shards=num_shards)
 
 
 def save_rank_keys(path: str, index_key_pairs: Sequence[tuple[int, str | int]]) -> None:
@@ -558,26 +610,52 @@ def save_rank_keys(path: str, index_key_pairs: Sequence[tuple[int, str | int]]) 
 def _chunk_columns_for_indices(
     global_indices: Sequence[int], index_json: dict[str, Any]
 ) -> tuple[list[int], list[int]]:
-    chunk_starts: list[int] = []
-    start = 0
-    for chunk in index_json["chunks"]:
-        chunk_starts.append(start)
-        start += int(chunk["chunk_size"])
+    import numpy as np
 
-    chunk_indices: list[int] = []
-    chunk_offsets: list[int] = []
-    for gidx in global_indices:
-        for ci, cstart in enumerate(chunk_starts):
-            csize = int(index_json["chunks"][ci]["chunk_size"])
-            if cstart <= gidx < cstart + csize:
-                chunk_indices.append(ci)
-                # For default (non-subsampled) layouts this matches
-                # ChunksConfig._get_chunk_index_from_index's first return value.
-                chunk_offsets.append(int(gidx))
-                break
-        else:
-            raise IndexError(f"Sample index {gidx} out of range for chunk layout")
-    return chunk_indices, chunk_offsets
+    chunks = index_json["chunks"]
+    n_list = len(global_indices)
+    if n_list == 0:
+        return [], []
+
+    n_chunks = len(chunks)
+    if n_chunks == 0:
+        raise IndexError(f"Sample index {global_indices[0]} out of range for chunk layout")
+
+    # Filter out zero-size chunks so chunk starts are strictly increasing; `searchsorted(..., "right") - 1`
+    # then yields the exact first chunk `ci` satisfying `cstart <= gidx < cstart + csize`.
+    chunk_sizes = np.fromiter((int(c["chunk_size"]) for c in chunks), dtype=np.int64, count=n_chunks)
+    nonzero_mask = chunk_sizes > 0
+    if not np.any(nonzero_mask):
+        raise IndexError(f"Sample index {global_indices[0]} out of range for chunk layout")
+
+    nonzero_ci = np.nonzero(nonzero_mask)[0]
+    nonzero_sizes = chunk_sizes[nonzero_ci]
+    starts = np.empty(len(nonzero_sizes), dtype=np.int64)
+    starts[0] = 0
+    if len(nonzero_sizes) > 1:
+        np.cumsum(nonzero_sizes[:-1], out=starts[1:])
+    total = int(starts[-1] + nonzero_sizes[-1])
+
+    gidx_arr = np.asarray(global_indices, dtype=np.int64)
+    if np.any((gidx_arr < 0) | (gidx_arr >= total)):
+        bad = int(gidx_arr[(gidx_arr < 0) | (gidx_arr >= total)][0])
+        raise IndexError(f"Sample index {bad} out of range for chunk layout")
+
+    pos = np.searchsorted(starts, gidx_arr, side="right") - 1
+    chunk_indices = nonzero_ci[pos]
+    # For default (non-subsampled) layouts this matches ChunksConfig._get_chunk_index_from_index's first return value.
+    chunk_offsets = gidx_arr
+    return chunk_indices.tolist(), chunk_offsets.tolist()
+
+
+def _attach_chunk_columns(df: Any, index_json: dict[str, Any]) -> Any:
+    """Return ``df`` with vectorized ``chunk_index`` and ``chunk_offset`` columns attached."""
+    pl = _require_polars()
+    chunk_indices, chunk_offsets = _chunk_columns_for_indices(df["index"], index_json)
+    return df.with_columns(
+        pl.Series("chunk_index", chunk_indices, dtype=pl.Int32),
+        pl.Series("chunk_offset", chunk_offsets, dtype=pl.Int32),
+    )
 
 
 def enrich_keys_with_chunks(path: str, index_json: dict[str, Any]) -> None:
@@ -592,29 +670,16 @@ def enrich_keys_with_chunks(path: str, index_json: dict[str, Any]) -> None:
             paths, num_shards = [], _DEFAULT_KEYS_NUM_SHARDS
         if not paths:
             return
-        # Re-load rows, enrich, rewrite store under the dataset dir.
+        # Re-load rows, enrich columnarly without Python list roundtrips, and rewrite store.
         dataset_dir = path if os.path.basename(path.rstrip(os.sep)) != _KEYS_DIRNAME else os.path.dirname(path)
         df = pl.concat([pl.read_parquet(p) for p in paths])
-        chunk_indices, chunk_offsets = _chunk_columns_for_indices(df["index"].to_list(), index_json)
-        write_keys_store(
-            dataset_dir,
-            df["key"].to_list(),
-            indices=df["index"].to_list(),
-            chunk_indices=chunk_indices,
-            chunk_offsets=chunk_offsets,
-            num_shards=num_shards,
-        )
+        enriched = _attach_chunk_columns(df, index_json)
+        _write_keys_store_df(dataset_dir, enriched, num_shards=num_shards)
         return
 
     df = pl.read_parquet(path)
-    chunk_indices, chunk_offsets = _chunk_columns_for_indices(df["index"].to_list(), index_json)
-    save_keys(
-        path,
-        df["key"].to_list(),
-        indices=df["index"].to_list(),
-        chunk_indices=chunk_indices,
-        chunk_offsets=chunk_offsets,
-    )
+    enriched = _attach_chunk_columns(df, index_json)
+    _save_keys_df(path, enriched, sort_by_key=True)
 
 
 class KeyIndex:
@@ -633,6 +698,7 @@ class KeyIndex:
         self.path = path
         self._storage_options = storage_options
         self._paths, self._num_shards, self._sharding = _resolve_key_paths(path, storage_options)
+        self._is_remote = bool(self._paths and _is_remote_uri(self._paths[0]))
         schema_names = list(self._scan(self._paths[0]).collect_schema().names())
         self._has_chunks = "chunk_index" in schema_names and "chunk_offset" in schema_names
         self._count: int | None = None
@@ -649,18 +715,27 @@ class KeyIndex:
     def _scan(self, paths: str | Sequence[str] | None = None) -> Any:
         pl = _require_polars()
         target = self._paths if paths is None else paths
+        if not self._is_remote:
+            return pl.scan_parquet(target if isinstance(target, str) or len(target) > 1 else target[0])
         target_list = [target] if isinstance(target, str) else list(target)
         cloud_paths, cloud_opts = _polars_cloud_paths_and_options(target_list, self._storage_options)
         if cloud_opts is not None:
             return pl.scan_parquet(cloud_paths if len(cloud_paths) > 1 else cloud_paths[0], storage_options=cloud_opts)
         return pl.scan_parquet(cloud_paths if len(cloud_paths) > 1 else cloud_paths[0])
 
-    def _paths_for_keys(self, keys: Sequence[Any]) -> list[str]:
+    def _path_for_single_key(self, nkey: str | int) -> list[str]:
         if self._num_shards <= 1 or self._sharding == "none":
             return self._paths
+        shard = _key_shard_normalized(nkey, self._num_shards)
+        return [self._paths[shard]] if shard < len(self._paths) else []
+
+    def _paths_for_keys(self, nkeys: Sequence[str | int]) -> list[str]:
+        if self._num_shards <= 1 or self._sharding == "none":
+            return self._paths
+        num_shards = self._num_shards
         by_shard: dict[int, None] = {}
-        for key in keys:
-            by_shard[key_shard(key, self._num_shards)] = None
+        for key in nkeys:
+            by_shard[_key_shard_normalized(key, num_shards)] = None
         return [self._paths[s] for s in sorted(by_shard) if s < len(self._paths)]
 
     def __len__(self) -> int:
@@ -672,18 +747,25 @@ class KeyIndex:
     def __contains__(self, key: Any) -> bool:
         return self.get(key) is not None
 
+    def _lookup_normalized(self, nkeys: Sequence[str | int], paths: Sequence[str] | None = None) -> Any:
+        """Fetch rows for already-normalized keys."""
+        pl = _require_polars()
+        cols = ["key", "index", "chunk_index", "chunk_offset"] if self._has_chunks else ["key", "index"]
+        target_paths = self._paths_for_keys(nkeys) if paths is None else paths
+        pred = (pl.col("key") == nkeys[0]) if len(nkeys) == 1 else pl.col("key").is_in(nkeys)
+        return self._scan(target_paths).filter(pred).select(cols).collect()
+
     def _lookup_rows(self, keys: Sequence[Any]) -> Any:
         """Fetch rows for the given keys."""
-        pl = _require_polars()
         nkeys = [normalize_key(k) for k in keys]
-        cols = ["key", "index"]
-        if self._has_chunks:
-            cols.extend(["chunk_index", "chunk_offset"])
-        paths = self._paths_for_keys(nkeys)
-        return self._scan(paths).filter(pl.col("key").is_in(nkeys)).select(cols).collect()
+        return self._lookup_normalized(nkeys)
 
     def get(self, key: Any, default: int | None = None) -> int | None:
-        df = self._lookup_rows([key])
+        pl = _require_polars()
+        nkey = normalize_key(key)
+        target_paths = self._path_for_single_key(nkey)
+        cols = ["index", "chunk_index", "chunk_offset"] if self._has_chunks else ["index"]
+        df = self._scan(target_paths).filter(pl.col("key") == nkey).select(cols).collect()
         if df.height == 0:
             return default
         return int(df["index"][0])
@@ -696,46 +778,49 @@ class KeyIndex:
 
     def resolve(self, key: Any) -> tuple[int, int, int]:
         """Return ``(global_index, chunk_index, chunk_offset)`` for ``key``."""
-        df = self._lookup_rows([key])
+        nkey = normalize_key(key)
+        df = self._lookup_normalized([nkey], paths=self._path_for_single_key(nkey))
         if df.height == 0:
-            raise KeyError(normalize_key(key))
+            raise KeyError(nkey)
         gidx = int(df["index"][0])
         if self._has_chunks:
             return gidx, int(df["chunk_index"][0]), int(df["chunk_offset"][0])
         return gidx, -1, -1
 
     def resolve_many(self, keys: Sequence[Any]) -> dict[Any, tuple[int, int, int]]:
-        """Batch resolve keys (routed per shard when sharded)."""
+        """Batch resolve keys (hash-routed across shards; columnar result extraction)."""
         if not keys:
             return {}
         nkeys = [normalize_key(k) for k in keys]
         if self._num_shards <= 1 or self._sharding == "none":
-            df = self._lookup_rows(nkeys)
+            df = self._lookup_normalized(nkeys)
+        elif not self._is_remote:
+            touched = self._paths_for_keys(nkeys)
+            df = self._lookup_normalized(nkeys, paths=touched)
         else:
             pl = _require_polars()
+            num_shards = self._num_shards
             grouped: dict[int, list[Any]] = defaultdict(list)
             for key in nkeys:
-                grouped[key_shard(key, self._num_shards)].append(key)
-            cols = ["key", "index"]
-            if self._has_chunks:
-                cols.extend(["chunk_index", "chunk_offset"])
+                grouped[_key_shard_normalized(key, num_shards)].append(key)
+            cols = ["key", "index", "chunk_index", "chunk_offset"] if self._has_chunks else ["key", "index"]
             frames = []
             for shard, shard_keys in grouped.items():
                 if shard >= len(self._paths):
                     continue
-                frames.append(
-                    self._scan(self._paths[shard]).filter(pl.col("key").is_in(shard_keys)).select(cols).collect()
-                )
+                pred = (pl.col("key") == shard_keys[0]) if len(shard_keys) == 1 else pl.col("key").is_in(shard_keys)
+                frames.append(self._scan(self._paths[shard]).filter(pred).select(cols).collect())
             df = pl.concat(frames) if frames else pl.DataFrame({c: [] for c in cols})
 
-        out: dict[Any, tuple[int, int, int]] = {}
-        for row in df.iter_rows(named=True):
-            key = row["key"]
-            if self._has_chunks:
-                out[key] = (int(row["index"]), int(row["chunk_index"]), int(row["chunk_offset"]))
-            else:
-                out[key] = (int(row["index"]), -1, -1)
-        return out
+        if df.height == 0:
+            return {}
+        key_col = df["key"].to_list()
+        idx_col = df["index"].to_list()
+        if self._has_chunks:
+            ci_col = df["chunk_index"].to_list()
+            co_col = df["chunk_offset"].to_list()
+            return {k: (i, ci, co) for k, i, ci, co in zip(key_col, idx_col, ci_col, co_col)}
+        return {k: (i, -1, -1) for k, i in zip(key_col, idx_col)}
 
     def key_at(self, index: int) -> str | int:
         """Return the key for a global sample index (filter — avoid on hot paths)."""
@@ -793,16 +878,18 @@ def merge_rank_key_files(
         global_base += df.height
         frames.append(df.select(["key", "index"]))
 
-    merged = pl.concat(frames) if frames else pl.DataFrame({"key": [], "index": []})
-    keys = merged["key"].to_list() if merged.height else []
-    indices = merged["index"].to_list() if merged.height else []
+    merged = (
+        pl.concat(frames)
+        if frames
+        else pl.DataFrame({"key": pl.Series([], dtype=pl.Utf8), "index": pl.Series([], dtype=pl.Int64)})
+    )
 
     if output_filename is not None:
         out_path = os.path.join(cache_dir, output_filename)
-        save_keys(out_path, keys, indices=indices, sort_by_key=True)
+        _save_keys_df(out_path, merged, sort_by_key=True)
         return out_path
 
-    return write_keys_store(cache_dir, keys, indices=indices, num_shards=num_shards)
+    return _write_keys_store_df(cache_dir, merged, num_shards=num_shards)
 
 
 def concatenate_key_files(
@@ -824,13 +911,12 @@ def concatenate_key_files(
         base += df.height
         frames.append(df)
 
-    merged = pl.concat(frames) if frames else pl.DataFrame({"key": [], "index": []})
-    return write_keys_store(
-        dataset_dir,
-        merged["key"].to_list() if merged.height else [],
-        indices=merged["index"].to_list() if merged.height else [],
-        num_shards=num_shards,
+    merged = (
+        pl.concat(frames)
+        if frames
+        else pl.DataFrame({"key": pl.Series([], dtype=pl.Utf8), "index": pl.Series([], dtype=pl.Int64)})
     )
+    return _write_keys_store_df(dataset_dir, merged, num_shards=num_shards)
 
 
 def iter_key_indexes(
