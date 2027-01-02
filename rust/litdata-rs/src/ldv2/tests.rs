@@ -4557,3 +4557,192 @@ fn test_zero_copy_dlpack_slice_and_mmap_take_advise() {
         other => panic!("unexpected decoded values: {other:?}"),
     }
 }
+
+#[test]
+fn test_take_columns_rows_parallel_and_contiguous_parity() {
+    use crate::ldv2::format::{CODEC_BITPACK, CODEC_LZ4, CODEC_NONE, CODEC_ZSTD, TYPE_I32};
+    use crate::ldv2::writer::{write_chunk_to_vec, ChunkWriteOptions, ColumnInput, ColumnPayload};
+
+    let num_rows = 2048u32;
+    let mut id_bytes = Vec::with_capacity(num_rows as usize * 4);
+    let mut val_a_bytes = Vec::with_capacity(num_rows as usize * 4);
+    let mut val_b_bytes = Vec::with_capacity(num_rows as usize * 4);
+    let mut flag_bytes = Vec::with_capacity(num_rows as usize);
+    let mut vl_offs = Vec::with_capacity(num_rows as usize + 1);
+    let mut vl_data = Vec::new();
+    vl_offs.push(0u64);
+
+    for i in 0..num_rows {
+        id_bytes.extend_from_slice(&(i as i32).to_le_bytes());
+        val_a_bytes.extend_from_slice(&((i as f32) * 1.25).to_le_bytes());
+        val_b_bytes.extend_from_slice(&((i as f32) * -0.5 + 3.0).to_le_bytes());
+        flag_bytes.push(u8::from(i % 3 == 0));
+        let s = format!("row_{i:05}_payload");
+        vl_data.extend_from_slice(s.as_bytes());
+        vl_offs.push(vl_data.len() as u64);
+    }
+
+    // 1. Mixed multi-column chunk: 4 standalone framed columns (ZSTD, LZ4, BITPACK, framed VARLEN)
+    //    + framed BOOL + packed group members (packed_val, packed_flag) with small frames (128 rows).
+    let cols = vec![
+        ColumnInput::scalar(0, "id_bp", TYPE_I32, id_bytes.clone())
+            .with_codec(CODEC_BITPACK, 0)
+            .standalone(),
+        ColumnInput::scalar(1, "val_a_zstd", TYPE_F32, val_a_bytes.clone())
+            .with_codec(CODEC_ZSTD, 1)
+            .standalone(),
+        ColumnInput::scalar(2, "val_b_lz4", TYPE_F32, val_b_bytes.clone())
+            .with_codec(CODEC_LZ4, 0)
+            .standalone(),
+        ColumnInput::scalar(3, "flag_framed", TYPE_BOOL, flag_bytes.clone())
+            .with_codec(CODEC_LZ4, 0)
+            .standalone(),
+        ColumnInput {
+            column_id: 4,
+            name: "txt_zstd".to_string(),
+            payload: ColumnPayload::VarLen {
+                is_utf8: true,
+                offsets: vl_offs.clone(),
+                data: vl_data.clone(),
+            },
+            validity: None,
+            codec_id: CODEC_ZSTD,
+            codec_param: 1,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: false,
+        },
+        // Uncompressed stripe-verified VARLEN + packed group members (auto-packed into Group 0)
+        ColumnInput {
+            column_id: 5,
+            name: "txt_unframed".to_string(),
+            payload: ColumnPayload::VarLen {
+                is_utf8: true,
+                offsets: vl_offs,
+                data: vl_data,
+            },
+            validity: None,
+            codec_id: CODEC_NONE,
+            codec_param: 0,
+            force_standalone: true,
+            explicit_group_id: None,
+            align_4k: false,
+        },
+        ColumnInput::scalar(6, "grp_a", TYPE_F32, val_a_bytes),
+        ColumnInput::scalar(7, "grp_b", TYPE_F32, val_b_bytes),
+        ColumnInput::scalar(8, "grp_flag", TYPE_BOOL, flag_bytes),
+    ];
+
+    let mut opts = ChunkWriteOptions::default();
+    opts.max_frame_rows = 128;
+    opts.max_frame_uncompressed_bytes = 64 * 1024;
+    opts.group_codecs = vec![(0, CODEC_ZSTD, 1)];
+
+    let written = write_chunk_to_vec(num_rows, cols, &opts).unwrap();
+    let reader = ChunkReaderV2::open_bytes(written.bytes, None).unwrap();
+
+    let all_names = [
+        "id_bp",
+        "val_a_zstd",
+        "val_b_lz4",
+        "flag_framed",
+        "txt_zstd",
+        "txt_unframed",
+        "grp_a",
+        "grp_b",
+        "grp_flag",
+    ];
+
+    // Test sequential contiguous runs, reverse runs, duplicates, shuffled batches, single-row, and empty.
+    let seq: Vec<u32> = (0..512).collect();
+    let rev: Vec<u32> = (1024..=1500).rev().collect();
+    let mut shuf: Vec<u32> = Vec::with_capacity(600);
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    for _ in 0..600 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        shuf.push(((state >> 32) as u32) % num_rows);
+    }
+    let dup = [0u32, 0, 127, 128, 129, 128, 2047, 0];
+
+    let full_cols = reader.read_columns(&all_names).unwrap();
+    let all_rows: Vec<u32> = (0..num_rows).collect();
+    assert_eq!(
+        reader.take_columns_rows(&all_names, &all_rows).unwrap(),
+        full_cols
+    );
+    for batch in [&all_rows[..], &seq[..], &rev[..], &shuf[..], &dup[..], &[], &[42u32]] {
+        let multi = reader.take_columns_rows(&all_names, batch).unwrap();
+        assert_eq!(multi.len(), all_names.len());
+
+        for got_col in &multi {
+            // Compare multi-column take_columns_rows against single-column take_column_rows.
+            let single = reader.take_column_rows(&got_col.name, batch).unwrap();
+            assert_eq!(
+                got_col, &single,
+                "multi vs single mismatch on column {}",
+                got_col.name
+            );
+            assert_eq!(got_col.num_rows, batch.len());
+            if let Some(pos) = batch.iter().position(|&r| r == 42) {
+                let ref_one = reader
+                    .take_column_rows(&got_col.name, &[42])
+                    .unwrap();
+                match (&got_col.values, &ref_one.values) {
+                    (
+                        DecodedValues::Fixed { data: gd, .. },
+                        DecodedValues::Fixed { data: rd, .. },
+                    ) => {
+                        let rw = match &got_col.values {
+                            DecodedValues::Fixed { row_byte_width, .. } => *row_byte_width,
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(&gd[pos * rw..(pos + 1) * rw], &rd[..]);
+                    }
+                    (
+                        DecodedValues::VarLen {
+                            offsets: go,
+                            data: gd,
+                            ..
+                        },
+                        DecodedValues::VarLen { data: rd, .. },
+                    ) => {
+                        assert_eq!(&gd[go[pos] as usize..go[pos + 1] as usize], &rd[..]);
+                    }
+                    _ => panic!("unexpected decoded variant"),
+                }
+            }
+        }
+    }
+
+    // 2. Sparse DecodedFrameStore path (> 512 frames: 1024 frames of 2 rows each).
+    let small_rows = 2048u32;
+    let mut s_data = Vec::with_capacity(small_rows as usize * 4);
+    for i in 0..small_rows {
+        s_data.extend_from_slice(&i.to_le_bytes());
+    }
+    let mut opts_sparse = ChunkWriteOptions::default();
+    opts_sparse.max_frame_rows = 2;
+    opts_sparse.max_frame_uncompressed_bytes = 8;
+    let written_sparse = write_chunk_to_vec(
+        small_rows,
+        vec![ColumnInput::scalar(0, "k", TYPE_I32, s_data)
+            .with_codec(CODEC_LZ4, 0)
+            .standalone()],
+        &opts_sparse,
+    )
+    .unwrap();
+    let rdr_sparse = ChunkReaderV2::open_bytes(written_sparse.bytes, None).unwrap();
+    let sparse_pick = [0u32, 1, 2, 1023, 1024, 1024, 2046, 2047];
+    let got_s = rdr_sparse.take_column_rows("k", &sparse_pick).unwrap();
+    assert_eq!(got_s.num_rows, sparse_pick.len());
+    match &got_s.values {
+        DecodedValues::Fixed { data, .. } => {
+            let vals: Vec<u32> = data
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(vals, sparse_pick);
+        }
+        other => panic!("unexpected decoded values: {other:?}"),
+    }
+}
