@@ -21,9 +21,9 @@
 #[cfg(not(windows))]
 use memmap2::Mmap;
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -244,12 +244,13 @@ pub enum ChunkHeader {
 }
 
 pub struct CachedChunk {
+    path_arc: Arc<str>,
     identity: FileIdentity,
     #[cfg(not(windows))]
     mmap: Mmap,
     #[cfg(windows)]
     data: Vec<u8>,
-    header: RwLock<Option<Arc<ChunkHeader>>>,
+    header: OnceLock<Arc<ChunkHeader>>,
     last_stat_ms: AtomicU64,
 }
 
@@ -267,16 +268,11 @@ impl CachedChunk {
     }
 
     pub fn ensure_header(&self) -> Result<Arc<ChunkHeader>, ChunkError> {
-        {
-            let rd = self.header.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(h) = rd.as_ref() {
-                return Ok(Arc::clone(h));
-            }
+        if let Some(h) = self.header.get() {
+            return Ok(Arc::clone(h));
         }
         let parsed = Arc::new(parse_chunk_header(self.bytes())?);
-        let mut wr = self.header.write().unwrap_or_else(|p| p.into_inner());
-        *wr = Some(Arc::clone(&parsed));
-        Ok(parsed)
+        Ok(Arc::clone(self.header.get_or_init(|| parsed)))
     }
 }
 
@@ -469,6 +465,100 @@ pub fn parse_framed_header(data: &[u8]) -> Result<ChunkHeader, ChunkError> {
     })
 }
 
+thread_local! {
+    static ZSTD_STREAM_DCTX: RefCell<Option<zstd::zstd_safe::DCtx<'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// Streaming zstd decompression using a thread-local reusable `ZSTD_DCtx` (zero per-frame DCtx
+/// allocation, zero intermediate read-buffer copy, strict `max_bytes` cap enforced BEFORE growth).
+fn decompress_zstd_stream_tls(
+    compressed: &[u8],
+    initial_cap: usize,
+    max_bytes: usize,
+    exact_len: Option<usize>,
+) -> Result<Vec<u8>, ChunkError> {
+    use zstd::zstd_safe;
+    let hard_cap = max_bytes.saturating_add(1);
+    let init = initial_cap.min(MAX_ZSTD_PREALLOC_BYTES).min(hard_cap);
+    let mut out = Vec::with_capacity(init);
+
+    ZSTD_STREAM_DCTX.with(|cell| -> Result<Vec<u8>, ChunkError> {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(zstd::zstd_safe::DCtx::create());
+        }
+        let dctx = slot.as_mut().unwrap();
+        dctx.init()
+            .map_err(|e| ChunkError::Decompress(format!("failed to init zstd decoder: {e}")))?;
+
+        let mut written = 0usize;
+        let mut in_pos = 0usize;
+        loop {
+            let (ret, need_out, need_in) = {
+                let mut out_buf = zstd_safe::OutBuffer::around_pos(&mut out, written);
+                let mut in_buf = zstd_safe::InBuffer::around(&compressed[in_pos..]);
+                let prev_in_abs = in_pos;
+                let prev_out = out_buf.pos();
+                let prev_in = in_buf.pos();
+                let ret = dctx.decompress_stream(&mut out_buf, &mut in_buf).map_err(|e| {
+                    ChunkError::Decompress(format!("zstd stream inflation failed: {e}"))
+                })?;
+                written = out_buf.pos();
+                in_pos = prev_in_abs + in_buf.pos();
+                if written > max_bytes {
+                    if let Some(exp) = exact_len {
+                        return Err(ChunkError::Decompress(format!(
+                            "zstd frame inflated past expected {exp} bytes"
+                        )));
+                    }
+                    return Err(ChunkError::Decompress(format!(
+                        "zstd sample exceeded max decompressed cap ({max_bytes} bytes)"
+                    )));
+                }
+                if ret == 0 && in_pos == compressed.len() {
+                    (ret, false, false)
+                } else {
+                    let need_out = written == prev_out && written == out_buf.capacity();
+                    let need_in = in_buf.pos() == prev_in && in_pos == compressed.len();
+                    (ret, need_out, need_in)
+                }
+            };
+            if ret == 0 && in_pos == compressed.len() {
+                break;
+            }
+            if need_out {
+                if written >= max_bytes {
+                    let target = written.saturating_add(1);
+                    if target > out.capacity() {
+                        out.reserve_exact(target - out.len());
+                    }
+                } else {
+                    let grow = out.capacity().clamp(128 * 1024, 4 * 1024 * 1024);
+                    let target = written.saturating_add(grow).min(hard_cap);
+                    if target > out.capacity() {
+                        out.reserve_exact(target - out.len());
+                    }
+                }
+            } else if need_in {
+                return Err(ChunkError::Decompress(
+                    "truncated or incomplete zstd stream".into(),
+                ));
+            }
+        }
+        out.truncate(written);
+        if let Some(exp) = exact_len {
+            if out.len() != exp {
+                return Err(ChunkError::Decompress(format!(
+                    "zstd frame inflated to {} bytes, expected {exp}",
+                    out.len()
+                )));
+            }
+        }
+        Ok(out)
+    })
+}
+
 /// Inflate a zstd frame with an exact expected uncompressed length (defends against OOM/zip-bombs).
 pub fn decompress_zstd_exact(
     compressed: &[u8],
@@ -479,7 +569,10 @@ pub fn decompress_zstd_exact(
             "requested decompressed size {expected_len} exceeds cap {MAX_DECOMPRESSED_BYTES}"
         )));
     }
-    if expected_len <= MAX_ZSTD_PREALLOC_BYTES {
+    if expected_len <= MAX_ZSTD_PREALLOC_BYTES
+        || (expected_len <= MAX_DECOMPRESSED_BYTES
+            && compressed.len() >= expected_len / 8)
+    {
         let mut out = vec![0u8; expected_len];
         if let Ok(written) = crate::ldv2::codecs::zstd_decompress_to_slice_tls(compressed, &mut out)
         {
@@ -490,22 +583,9 @@ pub fn decompress_zstd_exact(
                 "zstd frame inflated to {written} bytes, expected {expected_len}"
             )));
         }
-        // Fall through to streaming decoder for multi-frame / non-single-frame inputs.
+        // Fall through to thread-local streaming decoder for multi-frame / non-single-frame inputs.
     }
-    let mut decoder = zstd::stream::read::Decoder::new(compressed)
-        .map_err(|e| ChunkError::Decompress(format!("failed to create zstd decoder: {e}")))?;
-    let mut out = Vec::with_capacity(expected_len.min(MAX_ZSTD_PREALLOC_BYTES));
-    let mut limited = (&mut decoder).take((expected_len as u64) + 1);
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| ChunkError::Decompress(format!("zstd frame inflation failed: {e}")))?;
-    if out.len() != expected_len {
-        return Err(ChunkError::Decompress(format!(
-            "zstd frame inflated to {} bytes, expected {expected_len}",
-            out.len()
-        )));
-    }
-    Ok(out)
+    decompress_zstd_stream_tls(compressed, expected_len, expected_len, Some(expected_len))
 }
 
 /// Inflate a sample-level zstd payload with a strict upper bound on output bytes.
@@ -527,20 +607,9 @@ pub fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Ve
                 }
             }
         }
+        return decompress_zstd_stream_tls(compressed, sz, max_bytes, None);
     }
-    let mut decoder = zstd::stream::read::Decoder::new(compressed)
-        .map_err(|e| ChunkError::Decompress(format!("failed to create zstd decoder: {e}")))?;
-    let mut out = Vec::new();
-    let mut limited = (&mut decoder).take((max_bytes as u64) + 1);
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| ChunkError::Decompress(format!("zstd sample inflation failed: {e}")))?;
-    if out.len() > max_bytes {
-        return Err(ChunkError::Decompress(format!(
-            "zstd sample exceeded max decompressed cap ({max_bytes} bytes)"
-        )));
-    }
-    Ok(out)
+    decompress_zstd_stream_tls(compressed, 128 * 1024, max_bytes, None)
 }
 
 // ============================================================================
@@ -589,7 +658,7 @@ impl LruChunkMap {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FrameKey {
-    path: String,
+    path: Arc<str>,
     identity: FileIdentity,
     frame_idx: usize,
 }
@@ -624,7 +693,7 @@ impl LruFrameMap {
         let to_remove: Vec<FrameKey> = self
             .entries
             .keys()
-            .filter(|k| k.path == path)
+            .filter(|k| k.path.as_ref() == path)
             .cloned()
             .collect();
         for k in to_remove {
@@ -632,7 +701,7 @@ impl LruFrameMap {
                 self.cur_bytes = self.cur_bytes.saturating_sub(v.len());
             }
         }
-        self.order.retain(|k| k.path != path);
+        self.order.retain(|k| k.path.as_ref() != path);
     }
 
     fn get(&self, key: &FrameKey) -> Option<Arc<Vec<u8>>> {
@@ -803,9 +872,10 @@ impl ChunkCache {
                 )));
             }
             Arc::new(CachedChunk {
+                path_arc: Arc::<str>::from(path),
                 identity,
                 data,
-                header: RwLock::new(None),
+                header: OnceLock::new(),
                 last_stat_ms: AtomicU64::new(now_ms),
             })
         };
@@ -833,9 +903,10 @@ impl ChunkCache {
             }
 
             Arc::new(CachedChunk {
+                path_arc: Arc::<str>::from(path),
                 identity,
                 mmap,
-                header: RwLock::new(None),
+                header: OnceLock::new(),
                 last_stat_ms: AtomicU64::new(now_ms),
             })
         };
@@ -852,80 +923,83 @@ impl ChunkCache {
     }
 
     /// Ensure all frames needed for `needed_frame_indices` are inflated (in parallel via Rayon) and cached.
+    /// Returns inflated frame buffers aligned 1-to-1 with `needed_frame_indices` (zero HashMap overhead).
     fn get_or_inflate_frames(
         &self,
-        path: &str,
         chunk: &CachedChunk,
         frames_meta: &[FrameSpec],
         needed_frame_indices: &[usize],
-    ) -> Result<HashMap<usize, Arc<Vec<u8>>>, ChunkError> {
-        let mut resolved: HashMap<usize, Arc<Vec<u8>>> =
-            HashMap::with_capacity(needed_frame_indices.len());
-        let mut misses: Vec<usize> = Vec::new();
+    ) -> Result<Vec<Arc<Vec<u8>>>, ChunkError> {
+        let mut resolved: Vec<Option<Arc<Vec<u8>>>> = vec![None; needed_frame_indices.len()];
+        let mut misses: Vec<(usize, usize)> = Vec::new(); // (slot_in_needed, frame_idx)
 
         {
             let rd = self.frames.read().unwrap_or_else(|p| p.into_inner());
-            for &fi in needed_frame_indices {
+            for (slot, &fi) in needed_frame_indices.iter().enumerate() {
                 let key = FrameKey {
-                    path: path.to_string(),
+                    path: Arc::clone(&chunk.path_arc),
                     identity: chunk.identity,
                     frame_idx: fi,
                 };
                 if let Some(buf) = rd.get(&key) {
-                    resolved.insert(fi, buf);
+                    resolved[slot] = Some(buf);
                 } else {
-                    misses.push(fi);
+                    misses.push((slot, fi));
                 }
             }
         }
 
-        if misses.is_empty() {
-            return Ok(resolved);
-        }
+        if !misses.is_empty() {
+            let raw_chunk = chunk.bytes();
+            let inflate_one = |fi: usize| -> Result<InflatedFrame, ChunkError> {
+                let spec = frames_meta.get(fi).ok_or_else(|| {
+                    ChunkError::Bounds(format!("frame index {fi} out of bounds"))
+                })?;
+                let off = usize::try_from(spec.compressed_off).map_err(|_| {
+                    ChunkError::Corrupt("LDFZ01 compressed_off overflows usize".into())
+                })?;
+                let end = off.checked_add(spec.compressed_len as usize).ok_or_else(|| {
+                    ChunkError::Corrupt("LDFZ01 compressed range overflow".into())
+                })?;
+                if end > raw_chunk.len() {
+                    return Err(ChunkError::Corrupt(format!(
+                        "LDFZ01 frame {fi} compressed range [{off}..{end}] exceeds chunk len {}",
+                        raw_chunk.len()
+                    )));
+                }
+                let buf =
+                    decompress_zstd_exact(&raw_chunk[off..end], spec.uncompressed_len as usize)?;
+                Ok((fi, Arc::new(buf)))
+            };
 
-        let raw_chunk = chunk.bytes();
-        let inflate_one = |fi: usize| -> Result<InflatedFrame, ChunkError> {
-            let spec = frames_meta
-                .get(fi)
-                .ok_or_else(|| ChunkError::Bounds(format!("frame index {fi} out of bounds")))?;
-            let off = usize::try_from(spec.compressed_off)
-                .map_err(|_| ChunkError::Corrupt("LDFZ01 compressed_off overflows usize".into()))?;
-            let end = off
-                .checked_add(spec.compressed_len as usize)
-                .ok_or_else(|| ChunkError::Corrupt("LDFZ01 compressed range overflow".into()))?;
-            if end > raw_chunk.len() {
-                return Err(ChunkError::Corrupt(format!(
-                    "LDFZ01 frame {fi} compressed range [{off}..{end}] exceeds chunk len {}",
-                    raw_chunk.len()
-                )));
+            let inflated: Result<Vec<InflatedFrame>, ChunkError> = if misses.len() >= 2 {
+                crate::ldv2::ldv2_rayon_pool()
+                    .install(|| misses.par_iter().map(|&(_, fi)| inflate_one(fi)).collect())
+            } else {
+                misses.iter().map(|&(_, fi)| inflate_one(fi)).collect()
+            };
+
+            let inflated = inflated?;
+            {
+                let mut wr = self.frames.write().unwrap_or_else(|p| p.into_inner());
+                for &(fi, ref buf) in &inflated {
+                    let key = FrameKey {
+                        path: Arc::clone(&chunk.path_arc),
+                        identity: chunk.identity,
+                        frame_idx: fi,
+                    };
+                    wr.insert(key, Arc::clone(buf));
+                }
             }
-            let buf = decompress_zstd_exact(&raw_chunk[off..end], spec.uncompressed_len as usize)?;
-            Ok((fi, Arc::new(buf)))
-        };
-
-        let inflated: Result<Vec<InflatedFrame>, ChunkError> = if misses.len() >= 2 {
-            crate::ldv2::ldv2_rayon_pool()
-                .install(|| misses.par_iter().map(|&fi| inflate_one(fi)).collect())
-        } else {
-            misses.iter().map(|&fi| inflate_one(fi)).collect()
-        };
-
-        let inflated = inflated?;
-        {
-            let mut wr = self.frames.write().unwrap_or_else(|p| p.into_inner());
-            for &(fi, ref buf) in &inflated {
-                let key = FrameKey {
-                    path: path.to_string(),
-                    identity: chunk.identity,
-                    frame_idx: fi,
-                };
-                wr.insert(key, Arc::clone(buf));
+            for ((slot, _), (_, buf)) in misses.into_iter().zip(inflated) {
+                resolved[slot] = Some(buf);
             }
         }
-        for (fi, buf) in inflated {
-            resolved.insert(fi, buf);
-        }
-        Ok(resolved)
+
+        Ok(resolved
+            .into_iter()
+            .map(|opt| opt.expect("all needed frames resolved"))
+            .collect())
     }
 
     /// Resolve a batch of raw item payloads for `item_indices` from classic, framed zstd, or
@@ -1015,56 +1089,135 @@ impl ChunkCache {
                         )));
                     }
                 }
+                let n_frames = frames.len();
                 let mut needed_frames: Vec<usize> = Vec::new();
-                for &idx in item_indices {
-                    if idx >= *num_items {
-                        return Err(ChunkError::Bounds(format!(
-                            "item index {idx} out of bounds for framed chunk with {num_items} items"
-                        )));
+                if n_frames <= 256 {
+                    // O(1) stack bitset dedup (zero heap allocation, zero O(B*F) linear scans).
+                    let mut seen = [0u64; 4];
+                    let mut last_fi: Option<usize> = None;
+                    for &idx in item_indices {
+                        if idx >= *num_items {
+                            return Err(ChunkError::Bounds(format!(
+                                "item index {idx} out of bounds for framed chunk with {num_items} items"
+                            )));
+                        }
+                        let fi = idx / *frame_rows;
+                        if last_fi == Some(fi) {
+                            continue;
+                        }
+                        let spec = frames.get(fi).ok_or_else(|| {
+                            ChunkError::Corrupt(format!(
+                                "computed frame index {fi} exceeds n_frames {n_frames}"
+                            ))
+                        })?;
+                        let first = spec.first_item as usize;
+                        let end_item = first + (spec.n_items as usize);
+                        if idx < first || idx >= end_item {
+                            return Err(ChunkError::Corrupt(format!(
+                                "LDFZ01 frame {fi} covers [{first}..{end_item}), does not contain item {idx}"
+                            )));
+                        }
+                        last_fi = Some(fi);
+                        let word = fi >> 6;
+                        let bit = 1u64 << (fi & 63);
+                        if (seen[word] & bit) == 0 {
+                            seen[word] |= bit;
+                            needed_frames.push(fi);
+                        }
                     }
-                    let fi = idx / *frame_rows;
-                    let spec = frames.get(fi).ok_or_else(|| {
-                        ChunkError::Corrupt(format!(
-                            "computed frame index {fi} exceeds n_frames {}",
-                            frames.len()
-                        ))
-                    })?;
-                    let first = spec.first_item as usize;
-                    let end_item = first + (spec.n_items as usize);
-                    if idx < first || idx >= end_item {
-                        return Err(ChunkError::Corrupt(format!(
-                            "LDFZ01 frame {fi} covers [{first}..{end_item}), does not contain item {idx}"
-                        )));
-                    }
-                    if !needed_frames.contains(&fi) {
-                        needed_frames.push(fi);
+                } else {
+                    let mut seen = vec![false; n_frames];
+                    for &idx in item_indices {
+                        if idx >= *num_items {
+                            return Err(ChunkError::Bounds(format!(
+                                "item index {idx} out of bounds for framed chunk with {num_items} items"
+                            )));
+                        }
+                        let fi = idx / *frame_rows;
+                        let spec = frames.get(fi).ok_or_else(|| {
+                            ChunkError::Corrupt(format!(
+                                "computed frame index {fi} exceeds n_frames {n_frames}"
+                            ))
+                        })?;
+                        let first = spec.first_item as usize;
+                        let end_item = first + (spec.n_items as usize);
+                        if idx < first || idx >= end_item {
+                            return Err(ChunkError::Corrupt(format!(
+                                "LDFZ01 frame {fi} covers [{first}..{end_item}), does not contain item {idx}"
+                            )));
+                        }
+                        if !seen[fi] {
+                            seen[fi] = true;
+                            needed_frames.push(fi);
+                        }
                     }
                 }
 
-                let frame_map = self.get_or_inflate_frames(path, &chunk, frames, &needed_frames)?;
+                let frame_table = self.get_or_inflate_frames(&chunk, frames, &needed_frames)?;
                 let mut entries = Vec::with_capacity(item_indices.len());
-                for &idx in item_indices {
-                    let fi = idx / *frame_rows;
-                    let spec = &frames[fi];
-                    let base = offsets[spec.first_item as usize] as usize;
-                    let lo = (offsets[idx] as usize).checked_sub(base).ok_or_else(|| {
-                        ChunkError::Corrupt("framed item offset precedes frame base".into())
-                    })?;
-                    let hi = (offsets[idx + 1] as usize)
-                        .checked_sub(base)
-                        .ok_or_else(|| {
-                            ChunkError::Corrupt("framed item end precedes frame base".into())
-                        })?;
-                    let buf = Arc::clone(&frame_map[&fi]);
-                    if hi > buf.len() || lo > hi {
-                        return Err(ChunkError::Corrupt(format!(
-                            "framed item slice [{lo}..{hi}] out of frame len {}",
-                            buf.len()
-                        )));
+                if n_frames <= 4096 {
+                    // Direct O(1) frame_idx -> frame_table slot lookup (zero per-item HashMap or Arc::clone).
+                    let mut frame_to_slot = vec![u32::MAX; n_frames];
+                    for (slot, &fi) in needed_frames.iter().enumerate() {
+                        frame_to_slot[fi] = slot as u32;
                     }
-                    entries.push((buf, lo, hi));
+                    for &idx in item_indices {
+                        let fi = idx / *frame_rows;
+                        let slot = frame_to_slot[fi] as usize;
+                        let spec = &frames[fi];
+                        let base = offsets[spec.first_item as usize] as usize;
+                        let lo = (offsets[idx] as usize).checked_sub(base).ok_or_else(|| {
+                            ChunkError::Corrupt("framed item offset precedes frame base".into())
+                        })?;
+                        let hi = (offsets[idx + 1] as usize)
+                            .checked_sub(base)
+                            .ok_or_else(|| {
+                                ChunkError::Corrupt("framed item end precedes frame base".into())
+                            })?;
+                        let buf = &frame_table[slot];
+                        if hi > buf.len() || lo > hi {
+                            return Err(ChunkError::Corrupt(format!(
+                                "framed item slice [{lo}..{hi}] out of frame len {}",
+                                buf.len()
+                            )));
+                        }
+                        entries.push((slot as u32, lo, hi));
+                    }
+                } else {
+                    let mut frame_to_slot: HashMap<usize, u32> =
+                        HashMap::with_capacity(needed_frames.len());
+                    for (slot, &fi) in needed_frames.iter().enumerate() {
+                        frame_to_slot.insert(fi, slot as u32);
+                    }
+                    for &idx in item_indices {
+                        let fi = idx / *frame_rows;
+                        let slot = *frame_to_slot.get(&fi).ok_or_else(|| {
+                            ChunkError::Corrupt(format!("missing frame slot for frame {fi}"))
+                        })? as usize;
+                        let spec = &frames[fi];
+                        let base = offsets[spec.first_item as usize] as usize;
+                        let lo = (offsets[idx] as usize).checked_sub(base).ok_or_else(|| {
+                            ChunkError::Corrupt("framed item offset precedes frame base".into())
+                        })?;
+                        let hi = (offsets[idx + 1] as usize)
+                            .checked_sub(base)
+                            .ok_or_else(|| {
+                                ChunkError::Corrupt("framed item end precedes frame base".into())
+                            })?;
+                        let buf = &frame_table[slot];
+                        if hi > buf.len() || lo > hi {
+                            return Err(ChunkError::Corrupt(format!(
+                                "framed item slice [{lo}..{hi}] out of frame len {}",
+                                buf.len()
+                            )));
+                        }
+                        entries.push((slot as u32, lo, hi));
+                    }
                 }
-                Ok(Some(RawItemsBatch::FrameSlices(entries)))
+                Ok(Some(RawItemsBatch::FrameSlices {
+                    frames: frame_table,
+                    slices: entries,
+                }))
             }
             ChunkHeader::RawOnly => {
                 Err(ChunkError::Corrupt("chunk has no structured header".into()))
@@ -1078,7 +1231,10 @@ pub enum RawItemsBatch {
         chunk: Arc<CachedChunk>,
         slices: Vec<(usize, usize)>,
     },
-    FrameSlices(Vec<(Arc<Vec<u8>>, usize, usize)>),
+    FrameSlices {
+        frames: Vec<Arc<Vec<u8>>>,
+        slices: Vec<(u32, usize, usize)>,
+    },
     Owned(Vec<Vec<u8>>),
 }
 
@@ -1087,7 +1243,7 @@ impl RawItemsBatch {
     pub fn len(&self) -> usize {
         match self {
             RawItemsBatch::MmapSlices { slices, .. } => slices.len(),
-            RawItemsBatch::FrameSlices(v) => v.len(),
+            RawItemsBatch::FrameSlices { slices, .. } => slices.len(),
             RawItemsBatch::Owned(v) => v.len(),
         }
     }
@@ -1104,9 +1260,9 @@ impl RawItemsBatch {
                 let (lo, hi) = slices[idx];
                 &chunk.bytes()[lo..hi]
             }
-            RawItemsBatch::FrameSlices(v) => {
-                let (ref buf, lo, hi) = v[idx];
-                &buf[lo..hi]
+            RawItemsBatch::FrameSlices { frames, slices } => {
+                let (slot, lo, hi) = slices[idx];
+                &frames[slot as usize][lo..hi]
             }
             RawItemsBatch::Owned(v) => &v[idx],
         }
@@ -1272,6 +1428,41 @@ pub fn split_pytree_item_ranges(
     Ok(out)
 }
 
+/// Split a serialized PyTree item (`[u32; num_fields]` sizes followed by leaf bytes) into
+/// `(start_offset, byte_len)` integer ranges written directly into `out` (zero heap allocation).
+#[inline]
+pub fn split_pytree_item_into(
+    item: &[u8],
+    num_fields: usize,
+    out: &mut [(usize, usize)],
+) -> Result<(), ChunkError> {
+    let header_bytes = num_fields
+        .checked_mul(4)
+        .ok_or_else(|| ChunkError::Corrupt("num_fields overflow".into()))?;
+    if item.len() < header_bytes {
+        return Err(ChunkError::Corrupt(format!(
+            "item payload ({} bytes) smaller than field header ({header_bytes} bytes)",
+            item.len()
+        )));
+    }
+    let mut field_off = header_bytes;
+    for (f, slot) in out.iter_mut().take(num_fields).enumerate() {
+        let sz = u32::from_le_bytes(item[f * 4..f * 4 + 4].try_into().unwrap()) as usize;
+        let end = field_off
+            .checked_add(sz)
+            .ok_or_else(|| ChunkError::Corrupt("field end overflow".into()))?;
+        if end > item.len() {
+            return Err(ChunkError::Corrupt(format!(
+                "field {f} slice [{field_off}..{end}] exceeds item len {}",
+                item.len()
+            )));
+        }
+        *slot = (field_off, sz);
+        field_off = end;
+    }
+    Ok(())
+}
+
 /// Split a serialized PyTree item (`[u32; num_fields]` sizes followed by leaf bytes) into field slices.
 #[inline]
 pub fn split_pytree_item(item: &[u8], num_fields: usize) -> Result<Vec<&[u8]>, ChunkError> {
@@ -1280,6 +1471,90 @@ pub fn split_pytree_item(item: &[u8], num_fields: usize) -> Result<Vec<&[u8]>, C
         .into_iter()
         .map(|(start, len)| &item[start..start + len])
         .collect())
+}
+
+/// Validate a `TensorSerializer` leaf against an expected canonical torch dtype, shape, and
+/// payload byte length WITHOUT allocating a `Vec<usize>` for the shape. Returns payload offset.
+#[inline]
+pub fn validate_tensor_leaf_shape(
+    leaf: &[u8],
+    expected_canonical: u32,
+    expected_shape: &[usize],
+    expected_payload_len: usize,
+) -> Option<usize> {
+    if leaf.len() < 8 {
+        return None;
+    }
+    let dtype_idx = u32::from_be_bytes(leaf[0..4].try_into().unwrap());
+    let rank = u32::from_be_bytes(leaf[4..8].try_into().unwrap()) as usize;
+    if rank > MAX_TENSOR_RANK || rank != expected_shape.len() {
+        return None;
+    }
+    if canonical_torch_dtype(dtype_idx) != Some(expected_canonical) {
+        return None;
+    }
+    let elem_size = torch_dtype_elem_size(dtype_idx)?;
+    let data_off = 8 + rank * 4;
+    if data_off > leaf.len() {
+        return None;
+    }
+    let mut numel: usize = 1;
+    for d in 0..rank {
+        let dim = u32::from_be_bytes(leaf[8 + d * 4..12 + d * 4].try_into().unwrap()) as usize;
+        if dim != expected_shape[d] {
+            return None;
+        }
+        numel = numel.checked_mul(dim)?;
+    }
+    if numel.checked_mul(elem_size)? != expected_payload_len {
+        return None;
+    }
+    if leaf.len() - data_off != expected_payload_len {
+        return None;
+    }
+    Some(data_off)
+}
+
+/// Validate a `NumpySerializer` leaf against an expected canonical torch dtype, shape, and
+/// payload byte length WITHOUT allocating a `Vec<usize>` for the shape. Returns payload offset.
+#[inline]
+pub fn validate_numpy_leaf_shape(
+    leaf: &[u8],
+    expected_canonical: u32,
+    expected_shape: &[usize],
+    expected_payload_len: usize,
+) -> Option<usize> {
+    if leaf.len() < 8 {
+        return None;
+    }
+    let dtype_idx = u32::from_ne_bytes(leaf[0..4].try_into().unwrap());
+    let rank = u32::from_ne_bytes(leaf[4..8].try_into().unwrap()) as usize;
+    if rank > MAX_TENSOR_RANK || rank != expected_shape.len() {
+        return None;
+    }
+    if numpy_to_canonical_torch_dtype(dtype_idx) != Some(expected_canonical) {
+        return None;
+    }
+    let elem_size = numpy_dtype_elem_size(dtype_idx)?;
+    let data_off = 8 + rank * 4;
+    if data_off > leaf.len() {
+        return None;
+    }
+    let mut numel: usize = 1;
+    for d in 0..rank {
+        let dim = u32::from_ne_bytes(leaf[8 + d * 4..12 + d * 4].try_into().unwrap()) as usize;
+        if dim != expected_shape[d] {
+            return None;
+        }
+        numel = numel.checked_mul(dim)?;
+    }
+    if numel.checked_mul(elem_size)? != expected_payload_len {
+        return None;
+    }
+    if leaf.len() - data_off != expected_payload_len {
+        return None;
+    }
+    Some(data_off)
 }
 
 /// Parse `TensorSerializer` leaf (`>II` dtype_idx, rank + `>rank*I` shape + raw payload).
@@ -1554,6 +1829,13 @@ pub mod py_bindings {
         Bool,
     }
 
+    #[derive(Clone, Copy)]
+    struct CopyOp {
+        rel: usize,
+        len: usize,
+        kind: CopyKind,
+    }
+
     fn chunk_err_to_py(e: ChunkError) -> PyErr {
         match e {
             ChunkError::InvalidArg(s) | ChunkError::Bounds(s) => PyValueError::new_err(s),
@@ -1567,6 +1849,115 @@ pub mod py_bindings {
 
     pub fn global_cache() -> Arc<ChunkCache> {
         Arc::clone(GLOBAL_CACHE.get_or_init(|| Arc::new(ChunkCache::default_cache())))
+    }
+
+    /// Copy uniform-stride slices from `raw_batch` into contiguous `dst`, coalescing adjacent
+    /// source runs into single `copy_from_slice` calls (1 memcpy per contiguous run instead of B).
+    #[inline]
+    fn copy_uniform_ranges_coalesced(
+        raw_batch: &RawItemsBatch,
+        ranges: &[ItemByteRange],
+        elem_bytes: usize,
+        dst: &mut [u8],
+    ) {
+        let mut run_ptr: *const u8 = std::ptr::null();
+        let mut run_dst: usize = 0;
+        let mut run_len: usize = 0;
+        for (i, &(b, rel, len)) in ranges.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let src_ptr = unsafe { raw_batch.get(b).as_ptr().add(rel) };
+            let dst_off = i * elem_bytes;
+            if run_len > 0 && src_ptr == unsafe { run_ptr.add(run_len) } {
+                run_len += len;
+            } else {
+                if run_len > 0 {
+                    let src = unsafe { std::slice::from_raw_parts(run_ptr, run_len) };
+                    dst[run_dst..run_dst + run_len].copy_from_slice(src);
+                }
+                run_ptr = src_ptr;
+                run_dst = dst_off;
+                run_len = len;
+            }
+        }
+        if run_len > 0 {
+            let src = unsafe { std::slice::from_raw_parts(run_ptr, run_len) };
+            dst[run_dst..run_dst + run_len].copy_from_slice(src);
+        }
+    }
+
+    /// Copy one validated column `f` from `raw_batch` into its disjoint destination ring slice `dst_slice`,
+    /// coalescing contiguous ascending `RawBytes` runs into single `memcpy` calls.
+    #[inline]
+    fn copy_pytree_field_column(
+        raw_batch: &RawItemsBatch,
+        ops: &[CopyOp],
+        f: usize,
+        num_fields: usize,
+        batch_len: usize,
+        start_row: usize,
+        rb: usize,
+        dst_slice: SendMutSlice,
+    ) {
+        let mut run_ptr: *const u8 = std::ptr::null();
+        let mut run_dst_off: usize = 0;
+        let mut run_len: usize = 0;
+
+        for b in 0..batch_len {
+            let item = raw_batch.get(b);
+            let op = ops[b * num_fields + f];
+            let dst_off = (start_row + b) * rb;
+            match op.kind {
+                CopyKind::RawBytes => {
+                    if op.len > 0 {
+                        let src_ptr = unsafe { item.as_ptr().add(op.rel) };
+                        if run_len > 0 && src_ptr == unsafe { run_ptr.add(run_len) } {
+                            run_len += op.len;
+                        } else {
+                            if run_len > 0 {
+                                let src = unsafe { std::slice::from_raw_parts(run_ptr, run_len) };
+                                unsafe { dst_slice.write_nonoverlapping(run_dst_off, src) };
+                            }
+                            run_ptr = src_ptr;
+                            run_dst_off = dst_off;
+                            run_len = op.len;
+                        }
+                    }
+                }
+                CopyKind::Bool => {
+                    if run_len > 0 {
+                        let src = unsafe { std::slice::from_raw_parts(run_ptr, run_len) };
+                        unsafe { dst_slice.write_nonoverlapping(run_dst_off, src) };
+                        run_len = 0;
+                    }
+                    let val = u8::from(item[op.rel] != 0);
+                    unsafe { dst_slice.write_byte(dst_off, val) };
+                }
+                CopyKind::LeI64 => {
+                    if run_len > 0 {
+                        let src = unsafe { std::slice::from_raw_parts(run_ptr, run_len) };
+                        unsafe { dst_slice.write_nonoverlapping(run_dst_off, src) };
+                        run_len = 0;
+                    }
+                    let v = i64::from_le_bytes(item[op.rel..op.rel + 8].try_into().unwrap());
+                    unsafe { dst_slice.write_nonoverlapping(dst_off, &v.to_ne_bytes()) };
+                }
+                CopyKind::LeF64 => {
+                    if run_len > 0 {
+                        let src = unsafe { std::slice::from_raw_parts(run_ptr, run_len) };
+                        unsafe { dst_slice.write_nonoverlapping(run_dst_off, src) };
+                        run_len = 0;
+                    }
+                    let v = f64::from_le_bytes(item[op.rel..op.rel + 8].try_into().unwrap());
+                    unsafe { dst_slice.write_nonoverlapping(dst_off, &v.to_ne_bytes()) };
+                }
+            }
+        }
+        if run_len > 0 {
+            let src = unsafe { std::slice::from_raw_parts(run_ptr, run_len) };
+            unsafe { dst_slice.write_nonoverlapping(run_dst_off, src) };
+        }
     }
 
     /// Decoded batch column referencing slices in `RawItemsBatch` so zero intermediate
@@ -1960,167 +2351,201 @@ pub mod py_bindings {
                 return Ok(true);
             }
 
-            // Phase 1: validate every item's field headers & compute exact integer byte offsets
-            // inside `raw_batch.get(b)` without mutating ANY destination buffer!
-            let mut ops: Vec<Vec<(usize, usize, CopyKind)>> = Vec::with_capacity(batch_len);
+            // Pre-validate field specs once per batch (hoisted out of the O(batch_len * num_fields) loop).
+            let mut expected_canonicals: Vec<Option<u32>> = Vec::with_capacity(num_fields);
+            for &exp_dt in &expected_dtypes {
+                expected_canonicals.push(if exp_dt >= 0 {
+                    canonical_torch_dtype(exp_dt as u32)
+                } else {
+                    None
+                });
+            }
+            for (f, sp) in specs.iter().enumerate() {
+                let exp_canonical = expected_canonicals[f];
+                let expected_rb = row_bytes[f];
+                match *sp {
+                    FieldSpec::NoHeaderTensor {
+                        dtype_idx,
+                        elem_size,
+                    } => {
+                        let shape_ok = expected_shapes[f].len() == 1
+                            && expected_shapes[f][0]
+                                .checked_mul(elem_size)
+                                .is_some_and(|b| b == expected_rb);
+                        if exp_canonical.is_none()
+                            || canonical_torch_dtype(dtype_idx) != exp_canonical
+                            || !shape_ok
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    FieldSpec::NoHeaderNumpy {
+                        dtype_idx,
+                        elem_size,
+                    } => {
+                        let shape_ok = expected_shapes[f].len() == 1
+                            && expected_shapes[f][0]
+                                .checked_mul(elem_size)
+                                .is_some_and(|b| b == expected_rb);
+                        if exp_canonical.is_none()
+                            || numpy_to_canonical_torch_dtype(dtype_idx) != exp_canonical
+                            || !shape_ok
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    FieldSpec::Tensor | FieldSpec::Numpy => {
+                        if exp_canonical.is_none() {
+                            return Ok(false);
+                        }
+                    }
+                    FieldSpec::Int => {
+                        if expected_rb != 8 || exp_canonical != Some(17) {
+                            return Ok(false);
+                        }
+                    }
+                    FieldSpec::Float => {
+                        if expected_rb != 8 || exp_canonical != Some(2) {
+                            return Ok(false);
+                        }
+                    }
+                    FieldSpec::Bool => {
+                        if expected_rb != 1 || exp_canonical != Some(19) {
+                            return Ok(false);
+                        }
+                    }
+                    _ => return Ok(false),
+                }
+            }
 
-            for b in 0..batch_len {
-                let item = raw_batch.get(b);
-                let leaf_ranges = split_pytree_item_ranges(item, num_fields)?;
-                let mut row_ops = Vec::with_capacity(num_fields);
-
-                for (f, &(leaf_start, leaf_len)) in leaf_ranges.iter().enumerate() {
-                    let leaf = &item[leaf_start..leaf_start + leaf_len];
-                    let expected_rb = row_bytes[f];
-                    let exp_dt = expected_dtypes[f];
-                    let exp_canonical = if exp_dt >= 0 {
-                        canonical_torch_dtype(exp_dt as u32)
-                    } else {
-                        None
-                    };
-
-                    // Reject overlapping source mmap & destination buffer before any write.
-                    if ranges_overlap(
-                        send_slices[f].as_mut_ptr() as *const u8,
-                        send_slices[f].len,
-                        leaf.as_ptr(),
-                        leaf.len(),
-                    ) {
+            // Check source-vs-destination overlap ONCE per backing buffer instead of per (row, field).
+            let check_backing_overlap = |src_ptr: *const u8, src_len: usize| -> Result<(), ChunkError> {
+                for dst in &send_slices {
+                    if ranges_overlap(dst.as_mut_ptr() as *const u8, dst.len, src_ptr, src_len) {
                         return Err(ChunkError::InvalidArg(
                             "source chunk overlaps destination ring buffer".into(),
                         ));
                     }
+                }
+                Ok(())
+            };
+            match &raw_batch {
+                RawItemsBatch::MmapSlices { chunk, .. } => {
+                    let b = chunk.bytes();
+                    check_backing_overlap(b.as_ptr(), b.len())?;
+                }
+                RawItemsBatch::FrameSlices { frames, .. } => {
+                    for frame in frames {
+                        check_backing_overlap(frame.as_ptr(), frame.len())?;
+                    }
+                }
+                RawItemsBatch::Owned(items) => {
+                    for item in items {
+                        check_backing_overlap(item.as_ptr(), item.len())?;
+                    }
+                }
+            }
+
+            // Phase 1: validate every item's field headers & record flat CopyOps (single allocation).
+            let total_ops = batch_len
+                .checked_mul(num_fields)
+                .ok_or_else(|| ChunkError::InvalidArg("batch op count overflow".into()))?;
+            let mut ops: Vec<CopyOp> = Vec::with_capacity(total_ops);
+            let mut row_ranges: Vec<(usize, usize)> = vec![(0usize, 0usize); num_fields];
+
+            for b in 0..batch_len {
+                let item = raw_batch.get(b);
+                let base = ops.len();
+                ops.resize(
+                    base + num_fields,
+                    CopyOp {
+                        rel: 0,
+                        len: 0,
+                        kind: CopyKind::RawBytes,
+                    },
+                );
+                split_pytree_item_into(item, num_fields, &mut row_ranges)?;
+                let row_ops = &mut ops[base..base + num_fields];
+
+                for (f, (op, &(leaf_start, leaf_len))) in
+                    row_ops.iter_mut().zip(row_ranges.iter()).enumerate()
+                {
+                    let leaf = &item[leaf_start..leaf_start + leaf_len];
+                    let expected_rb = row_bytes[f];
+                    let exp_canonical = expected_canonicals[f].unwrap();
 
                     match specs[f] {
-                        FieldSpec::NoHeaderTensor {
-                            dtype_idx,
-                            elem_size,
-                        } => {
-                            let shape_ok = expected_shapes[f].len() == 1
-                                && expected_shapes[f][0]
-                                    .checked_mul(elem_size)
-                                    .is_some_and(|b| b == expected_rb);
-                            if exp_canonical.is_none()
-                                || canonical_torch_dtype(dtype_idx) != exp_canonical
-                                || !shape_ok
-                                || leaf_len != expected_rb
-                            {
+                        FieldSpec::NoHeaderTensor { .. } | FieldSpec::NoHeaderNumpy { .. } => {
+                            if leaf_len != expected_rb {
                                 return Ok(false);
                             }
-                            row_ops.push((leaf_start, leaf_len, CopyKind::RawBytes));
-                        }
-                        FieldSpec::NoHeaderNumpy {
-                            dtype_idx,
-                            elem_size,
-                        } => {
-                            let shape_ok = expected_shapes[f].len() == 1
-                                && expected_shapes[f][0]
-                                    .checked_mul(elem_size)
-                                    .is_some_and(|b| b == expected_rb);
-                            if exp_canonical.is_none()
-                                || numpy_to_canonical_torch_dtype(dtype_idx) != exp_canonical
-                                || !shape_ok
-                                || leaf_len != expected_rb
-                            {
-                                return Ok(false);
-                            }
-                            row_ops.push((leaf_start, leaf_len, CopyKind::RawBytes));
+                            op.kind = CopyKind::RawBytes;
                         }
                         FieldSpec::Tensor => {
-                            let Ok((dtype_idx, shape, payload_off, payload)) =
-                                parse_tensor_leaf_with_offset(leaf)
-                            else {
+                            let Some(payload_off) = validate_tensor_leaf_shape(
+                                leaf,
+                                exp_canonical,
+                                &expected_shapes[f],
+                                expected_rb,
+                            ) else {
                                 return Ok(false);
                             };
-                            if exp_canonical.is_none()
-                                || canonical_torch_dtype(dtype_idx) != exp_canonical
-                                || shape != expected_shapes[f]
-                                || payload.len() != expected_rb
-                            {
-                                return Ok(false);
-                            }
-                            row_ops.push((
-                                leaf_start + payload_off,
-                                payload.len(),
-                                CopyKind::RawBytes,
-                            ));
+                            op.rel = leaf_start + payload_off;
+                            op.len = expected_rb;
+                            op.kind = CopyKind::RawBytes;
                         }
                         FieldSpec::Numpy => {
-                            let Ok((dtype_idx, shape, payload_off, payload)) =
-                                parse_numpy_leaf_with_offset(leaf)
-                            else {
+                            let Some(payload_off) = validate_numpy_leaf_shape(
+                                leaf,
+                                exp_canonical,
+                                &expected_shapes[f],
+                                expected_rb,
+                            ) else {
                                 return Ok(false);
                             };
-                            if exp_canonical.is_none()
-                                || numpy_to_canonical_torch_dtype(dtype_idx) != exp_canonical
-                                || shape != expected_shapes[f]
-                                || payload.len() != expected_rb
-                            {
-                                return Ok(false);
-                            }
-                            row_ops.push((
-                                leaf_start + payload_off,
-                                payload.len(),
-                                CopyKind::RawBytes,
-                            ));
+                            op.rel = leaf_start + payload_off;
+                            op.len = expected_rb;
+                            op.kind = CopyKind::RawBytes;
                         }
                         FieldSpec::Int => {
-                            if leaf_len != 8 || expected_rb != 8 || exp_canonical != Some(17) {
+                            if leaf_len != 8 {
                                 return Ok(false);
                             }
-                            row_ops.push((leaf_start, 8, CopyKind::LeI64));
+                            op.len = 8;
+                            op.kind = CopyKind::LeI64;
                         }
                         FieldSpec::Float => {
-                            if leaf_len != 8 || expected_rb != 8 || exp_canonical != Some(2) {
+                            if leaf_len != 8 {
                                 return Ok(false);
                             }
-                            row_ops.push((leaf_start, 8, CopyKind::LeF64));
+                            op.len = 8;
+                            op.kind = CopyKind::LeF64;
                         }
                         FieldSpec::Bool => {
-                            if leaf_len != 1 || expected_rb != 1 || exp_canonical != Some(19) {
+                            if leaf_len != 1 {
                                 return Ok(false);
                             }
-                            row_ops.push((leaf_start, 1, CopyKind::Bool));
+                            op.len = 1;
+                            op.kind = CopyKind::Bool;
                         }
                         _ => return Ok(false),
                     }
                 }
-                ops.push(row_ops);
             }
 
-            // Phase 2: all rows validated -> write directly into destination ring slots.
-            for (b, row_ops) in ops.iter().enumerate() {
-                let item = raw_batch.get(b);
-                let dst_row = start_row + b;
-                for (f, &(rel, len, kind)) in row_ops.iter().enumerate() {
-                    let dst_off = dst_row * row_bytes[f];
-                    match kind {
-                        CopyKind::Bool => {
-                            let val = u8::from(item[rel] != 0);
-                            unsafe { send_slices[f].write_byte(dst_off, val) };
-                        }
-                        CopyKind::LeI64 => {
-                            let v = i64::from_le_bytes(item[rel..rel + 8].try_into().unwrap());
-                            unsafe {
-                                send_slices[f].write_nonoverlapping(dst_off, &v.to_ne_bytes());
-                            }
-                        }
-                        CopyKind::LeF64 => {
-                            let v = f64::from_le_bytes(item[rel..rel + 8].try_into().unwrap());
-                            unsafe {
-                                send_slices[f].write_nonoverlapping(dst_off, &v.to_ne_bytes());
-                            }
-                        }
-                        CopyKind::RawBytes => {
-                            if len > 0 {
-                                unsafe {
-                                    send_slices[f]
-                                        .write_nonoverlapping(dst_off, &item[rel..rel + len]);
-                                }
-                            }
-                        }
-                    }
-                }
+            // Phase 2: column-major writes into destination ring buffers with contiguous RawBytes run
+            // coalescing (kept on the calling thread to avoid Rayon wakeup contention across workers).
+            for f in 0..num_fields {
+                copy_pytree_field_column(
+                    &raw_batch,
+                    &ops,
+                    f,
+                    num_fields,
+                    batch_len,
+                    start_row,
+                    row_bytes[f],
+                    send_slices[f],
+                );
             }
 
             Ok(true)
@@ -2171,19 +2596,27 @@ pub mod py_bindings {
                     let batch_len = raw_batch.len();
                     let mut cols: Vec<DecodedColumn> = Vec::with_capacity(num_fields);
 
-                    // Pre-split all items into field `(rel_offset, len)` integer tuples.
-                    let mut split_ranges: Vec<Vec<(usize, usize)>> = Vec::with_capacity(batch_len);
+                    // Pre-split all items into a single flat `(rel_offset, len)` array (1 alloc vs batch_len allocs).
+                    let total_ranges = batch_len
+                        .checked_mul(num_fields)
+                        .ok_or_else(|| ChunkError::InvalidArg("split range count overflow".into()))?;
+                    let mut split_ranges: Vec<(usize, usize)> = vec![(0usize, 0usize); total_ranges];
                     for b in 0..batch_len {
                         let item = raw_batch.get(b);
-                        split_ranges.push(split_pytree_item_ranges(item, num_fields)?);
+                        let row_start = b * num_fields;
+                        split_pytree_item_into(
+                            item,
+                            num_fields,
+                            &mut split_ranges[row_start..row_start + num_fields],
+                        )?;
                     }
 
                     for (f, &spec) in specs.iter().enumerate() {
                         let col = match spec {
                             FieldSpec::Int => {
                                 let mut vals = Vec::with_capacity(batch_len);
-                                for (b, row) in split_ranges.iter().enumerate() {
-                                    let (rel, len) = row[f];
+                                for b in 0..batch_len {
+                                    let (rel, len) = split_ranges[b * num_fields + f];
                                     if len != 8 {
                                         return Err(ChunkError::Corrupt(format!(
                                             "IntegerSerializer field {f} len {len} != 8"
@@ -2196,8 +2629,8 @@ pub mod py_bindings {
                             }
                             FieldSpec::Float => {
                                 let mut vals = Vec::with_capacity(batch_len);
-                                for (b, row) in split_ranges.iter().enumerate() {
-                                    let (rel, len) = row[f];
+                                for b in 0..batch_len {
+                                    let (rel, len) = split_ranges[b * num_fields + f];
                                     if len != 8 {
                                         return Err(ChunkError::Corrupt(format!(
                                             "FloatSerializer field {f} len {len} != 8"
@@ -2210,8 +2643,8 @@ pub mod py_bindings {
                             }
                             FieldSpec::Bool => {
                                 let mut vals = Vec::with_capacity(batch_len);
-                                for (b, row) in split_ranges.iter().enumerate() {
-                                    let (rel, len) = row[f];
+                                for b in 0..batch_len {
+                                    let (rel, len) = split_ranges[b * num_fields + f];
                                     if len != 1 {
                                         return Err(ChunkError::Corrupt(format!(
                                             "BooleanSerializer field {f} len {len} != 1"
@@ -2223,24 +2656,24 @@ pub mod py_bindings {
                             }
                             FieldSpec::Bytes => {
                                 let mut ranges = Vec::with_capacity(batch_len);
-                                for (b, row) in split_ranges.iter().enumerate() {
-                                    let (rel, len) = row[f];
+                                for b in 0..batch_len {
+                                    let (rel, len) = split_ranges[b * num_fields + f];
                                     ranges.push((b, rel, len));
                                 }
                                 DecodedColumn::Bytes(ranges)
                             }
                             FieldSpec::Raw => {
                                 let mut ranges = Vec::with_capacity(batch_len);
-                                for (b, row) in split_ranges.iter().enumerate() {
-                                    let (rel, len) = row[f];
+                                for b in 0..batch_len {
+                                    let (rel, len) = split_ranges[b * num_fields + f];
                                     ranges.push((b, rel, len));
                                 }
                                 DecodedColumn::Raw(ranges)
                             }
                             FieldSpec::Str => {
                                 let mut ranges = Vec::with_capacity(batch_len);
-                                for (b, row) in split_ranges.iter().enumerate() {
-                                    let (rel, len) = row[f];
+                                for b in 0..batch_len {
+                                    let (rel, len) = split_ranges[b * num_fields + f];
                                     let leaf = &raw_batch.get(b)[rel..rel + len];
                                     std::str::from_utf8(leaf).map_err(|e| {
                                         ChunkError::Corrupt(format!(
@@ -2263,14 +2696,15 @@ pub mod py_bindings {
                                         ranges: Vec::new(),
                                     }
                                 } else {
-                                    let first_len = split_ranges[0][f].1;
-                                    let uniform =
-                                        split_ranges.iter().all(|r| r[f].1 == first_len);
+                                    let first_len = split_ranges[f].1;
+                                    let uniform = (1..batch_len)
+                                        .all(|b| split_ranges[b * num_fields + f].1 == first_len);
                                     if uniform && first_len.is_multiple_of(elem_size) {
-                                        let ranges = split_ranges
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(b, r)| (b, r[f].0, r[f].1))
+                                        let ranges = (0..batch_len)
+                                            .map(|b| {
+                                                let (rel, len) = split_ranges[b * num_fields + f];
+                                                (b, rel, len)
+                                            })
                                             .collect();
                                         DecodedColumn::UniformTensor {
                                             dtype_idx,
@@ -2280,8 +2714,8 @@ pub mod py_bindings {
                                         }
                                     } else {
                                         let mut items = Vec::with_capacity(batch_len);
-                                        for (b, row) in split_ranges.iter().enumerate() {
-                                            let (rel, len) = row[f];
+                                        for b in 0..batch_len {
+                                            let (rel, len) = split_ranges[b * num_fields + f];
                                             if !len.is_multiple_of(elem_size) {
                                                 return Err(ChunkError::Corrupt(format!(
                                                     "NoHeaderTensor len {len} not divisible by elem_size {elem_size}"
@@ -2298,36 +2732,49 @@ pub mod py_bindings {
                                 }
                             }
                             FieldSpec::Tensor => {
-                                let mut parsed: Vec<ParsedLeafEntry> =
-                                    Vec::with_capacity(batch_len);
-                                for (b, row) in split_ranges.iter().enumerate() {
-                                    let (rel, len) = row[f];
-                                    let item = raw_batch.get(b);
-                                    let (dt, sh, p_off, payload) =
-                                        parse_tensor_leaf_with_offset(&item[rel..rel + len])?;
-                                    parsed.push((dt, sh, (b, rel + p_off, payload.len())));
-                                }
-                                if parsed.is_empty() {
+                                if batch_len == 0 {
                                     DecodedColumn::RaggedTensor(Vec::new())
                                 } else {
-                                    let (dt0, ref sh0, (_, _, plen0)) = parsed[0];
+                                    let (rel0, len0) = split_ranges[f];
+                                    let (dt0, sh0, p_off0, payload0) =
+                                        parse_tensor_leaf_with_offset(&raw_batch.get(0)[rel0..rel0 + len0])?;
+                                    let plen0 = payload0.len();
                                     let c0 = canonical_torch_dtype(dt0);
-                                    let uniform = parsed.iter().all(|(dt, sh, (_, _, pl))| {
-                                        canonical_torch_dtype(*dt) == c0
-                                            && sh == sh0
-                                            && *pl == plen0
-                                    });
+                                    let mut ranges = Vec::with_capacity(batch_len);
+                                    ranges.push((0usize, rel0 + p_off0, plen0));
+                                    let mut uniform = true;
+                                    for b in 1..batch_len {
+                                        let (rel, len) = split_ranges[b * num_fields + f];
+                                        let leaf = &raw_batch.get(b)[rel..rel + len];
+                                        if let Some(p_off) = validate_tensor_leaf_shape(
+                                            leaf,
+                                            c0.unwrap_or(u32::MAX),
+                                            &sh0,
+                                            plen0,
+                                        ) {
+                                            ranges.push((b, rel + p_off, plen0));
+                                        } else {
+                                            uniform = false;
+                                            break;
+                                        }
+                                    }
                                     if uniform {
-                                        let shape = sh0.clone();
-                                        let ranges =
-                                            parsed.into_iter().map(|(_, _, r)| r).collect();
                                         DecodedColumn::UniformTensor {
                                             dtype_idx: dt0,
-                                            shape,
+                                            shape: sh0,
                                             elem_bytes: plen0,
                                             ranges,
                                         }
                                     } else {
+                                        let mut parsed: Vec<ParsedLeafEntry> =
+                                            Vec::with_capacity(batch_len);
+                                        parsed.push((dt0, sh0, (0usize, rel0 + p_off0, plen0)));
+                                        for b in 1..batch_len {
+                                            let (rel, len) = split_ranges[b * num_fields + f];
+                                            let (dt, sh, p_off, payload) =
+                                                parse_tensor_leaf_with_offset(&raw_batch.get(b)[rel..rel + len])?;
+                                            parsed.push((dt, sh, (b, rel + p_off, payload.len())));
+                                        }
                                         DecodedColumn::RaggedTensor(parsed)
                                     }
                                 }
@@ -2344,14 +2791,15 @@ pub mod py_bindings {
                                         ranges: Vec::new(),
                                     }
                                 } else {
-                                    let first_len = split_ranges[0][f].1;
-                                    let uniform =
-                                        split_ranges.iter().all(|r| r[f].1 == first_len);
+                                    let first_len = split_ranges[f].1;
+                                    let uniform = (1..batch_len)
+                                        .all(|b| split_ranges[b * num_fields + f].1 == first_len);
                                     if uniform && first_len.is_multiple_of(elem_size) {
-                                        let ranges = split_ranges
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(b, r)| (b, r[f].0, r[f].1))
+                                        let ranges = (0..batch_len)
+                                            .map(|b| {
+                                                let (rel, len) = split_ranges[b * num_fields + f];
+                                                (b, rel, len)
+                                            })
                                             .collect();
                                         DecodedColumn::UniformNumpy {
                                             dtype_idx,
@@ -2361,8 +2809,8 @@ pub mod py_bindings {
                                         }
                                     } else {
                                         let mut items = Vec::with_capacity(batch_len);
-                                        for (b, row) in split_ranges.iter().enumerate() {
-                                            let (rel, len) = row[f];
+                                        for b in 0..batch_len {
+                                            let (rel, len) = split_ranges[b * num_fields + f];
                                             if !len.is_multiple_of(elem_size) {
                                                 return Err(ChunkError::Corrupt(format!(
                                                     "NoHeaderNumpy len {len} not divisible by elem_size {elem_size}"
@@ -2379,33 +2827,49 @@ pub mod py_bindings {
                                 }
                             }
                             FieldSpec::Numpy => {
-                                let mut parsed: Vec<ParsedLeafEntry> =
-                                    Vec::with_capacity(batch_len);
-                                for (b, row) in split_ranges.iter().enumerate() {
-                                    let (rel, len) = row[f];
-                                    let item = raw_batch.get(b);
-                                    let (dt, sh, p_off, payload) =
-                                        parse_numpy_leaf_with_offset(&item[rel..rel + len])?;
-                                    parsed.push((dt, sh, (b, rel + p_off, payload.len())));
-                                }
-                                if parsed.is_empty() {
+                                if batch_len == 0 {
                                     DecodedColumn::RaggedNumpy(Vec::new())
                                 } else {
-                                    let (dt0, ref sh0, (_, _, plen0)) = parsed[0];
-                                    let uniform = parsed.iter().all(|(dt, sh, (_, _, pl))| {
-                                        *dt == dt0 && sh == sh0 && *pl == plen0
-                                    });
+                                    let (rel0, len0) = split_ranges[f];
+                                    let (dt0, sh0, p_off0, payload0) =
+                                        parse_numpy_leaf_with_offset(&raw_batch.get(0)[rel0..rel0 + len0])?;
+                                    let plen0 = payload0.len();
+                                    let c0 = numpy_to_canonical_torch_dtype(dt0);
+                                    let mut ranges = Vec::with_capacity(batch_len);
+                                    ranges.push((0usize, rel0 + p_off0, plen0));
+                                    let mut uniform = true;
+                                    for b in 1..batch_len {
+                                        let (rel, len) = split_ranges[b * num_fields + f];
+                                        let leaf = &raw_batch.get(b)[rel..rel + len];
+                                        if let Some(p_off) = validate_numpy_leaf_shape(
+                                            leaf,
+                                            c0.unwrap_or(u32::MAX),
+                                            &sh0,
+                                            plen0,
+                                        ) {
+                                            ranges.push((b, rel + p_off, plen0));
+                                        } else {
+                                            uniform = false;
+                                            break;
+                                        }
+                                    }
                                     if uniform {
-                                        let shape = sh0.clone();
-                                        let ranges =
-                                            parsed.into_iter().map(|(_, _, r)| r).collect();
                                         DecodedColumn::UniformNumpy {
                                             dtype_idx: dt0,
-                                            shape,
+                                            shape: sh0,
                                             elem_bytes: plen0,
                                             ranges,
                                         }
                                     } else {
+                                        let mut parsed: Vec<ParsedLeafEntry> =
+                                            Vec::with_capacity(batch_len);
+                                        parsed.push((dt0, sh0, (0usize, rel0 + p_off0, plen0)));
+                                        for b in 1..batch_len {
+                                            let (rel, len) = split_ranges[b * num_fields + f];
+                                            let (dt, sh, p_off, payload) =
+                                                parse_numpy_leaf_with_offset(&raw_batch.get(b)[rel..rel + len])?;
+                                            parsed.push((dt, sh, (b, rel + p_off, payload.len())));
+                                        }
                                         DecodedColumn::RaggedNumpy(parsed)
                                     }
                                 }
@@ -2474,12 +2938,7 @@ pub mod py_bindings {
                         PyByteArray::new(py, &[])
                     } else {
                         PyByteArray::new_with(py, total_bytes, |dst| {
-                            for (i, &(b, rel, len)) in ranges.iter().enumerate() {
-                                if len > 0 {
-                                    dst[i * elem_bytes..i * elem_bytes + len]
-                                        .copy_from_slice(&raw_batch.get(b)[rel..rel + len]);
-                                }
-                            }
+                            copy_uniform_ranges_coalesced(&raw_batch, &ranges, elem_bytes, dst);
                             Ok(())
                         })?
                     };
@@ -2509,12 +2968,7 @@ pub mod py_bindings {
                         PyByteArray::new(py, &[])
                     } else {
                         PyByteArray::new_with(py, total_bytes, |dst| {
-                            for (i, &(b, rel, len)) in ranges.iter().enumerate() {
-                                if len > 0 {
-                                    dst[i * elem_bytes..i * elem_bytes + len]
-                                        .copy_from_slice(&raw_batch.get(b)[rel..rel + len]);
-                                }
-                            }
+                            copy_uniform_ranges_coalesced(&raw_batch, &ranges, elem_bytes, dst);
                             Ok(())
                         })?
                     };
@@ -2981,5 +3435,87 @@ mod tests {
         bad_item.extend_from_slice(&100u32.to_le_bytes());
         bad_item.extend_from_slice(&[1, 2, 3]);
         assert!(split_pytree_item(&bad_item, 1).is_err());
+    }
+
+    #[test]
+    fn test_zero_alloc_leaf_validation_and_large_framed_dedup() {
+        // 1. Zero-alloc TensorSerializer & NumpySerializer shape validation parity
+        let mut t_leaf = Vec::new();
+        t_leaf.extend_from_slice(&1u32.to_be_bytes()); // dtype_idx=1 -> canonical 0 (f32)
+        t_leaf.extend_from_slice(&2u32.to_be_bytes());
+        t_leaf.extend_from_slice(&4u32.to_be_bytes());
+        t_leaf.extend_from_slice(&8u32.to_be_bytes());
+        t_leaf.extend_from_slice(&[0u8; 4 * 8 * 4]);
+        assert_eq!(validate_tensor_leaf_shape(&t_leaf, 0, &[4, 8], 128), Some(16));
+        assert_eq!(validate_tensor_leaf_shape(&t_leaf, 0, &[4, 7], 128), None);
+        assert_eq!(validate_tensor_leaf_shape(&t_leaf, 0, &[4], 128), None);
+        assert_eq!(validate_tensor_leaf_shape(&t_leaf, 2, &[4, 8], 128), None);
+        assert_eq!(validate_tensor_leaf_shape(&t_leaf, 0, &[4, 8], 124), None);
+
+        let mut n_leaf = Vec::new();
+        n_leaf.extend_from_slice(&9u32.to_ne_bytes()); // numpy dtype_idx=9 -> canonical 0 (f32)
+        n_leaf.extend_from_slice(&2u32.to_ne_bytes());
+        n_leaf.extend_from_slice(&3u32.to_ne_bytes());
+        n_leaf.extend_from_slice(&5u32.to_ne_bytes());
+        n_leaf.extend_from_slice(&[0u8; 3 * 5 * 4]);
+        assert_eq!(validate_numpy_leaf_shape(&n_leaf, 0, &[3, 5], 60), Some(16));
+        assert_eq!(validate_numpy_leaf_shape(&n_leaf, 0, &[3, 6], 60), None);
+        assert_eq!(validate_numpy_leaf_shape(&n_leaf, 2, &[3, 5], 60), None);
+
+        // 2. Zero-alloc split_pytree_item_into across 10 fields
+        let mut raw_item = Vec::new();
+        for i in 0..10u32 {
+            raw_item.extend_from_slice(&(i + 1).to_le_bytes());
+        }
+        for i in 0..10u8 {
+            raw_item.extend(std::iter::repeat_n(i, (i + 1) as usize));
+        }
+        let mut out = [(0usize, 0usize); 10];
+        split_pytree_item_into(&raw_item, 10, &mut out).unwrap();
+        let mut expected_off = 40usize;
+        for (i, &(rel, len)) in out.iter().enumerate() {
+            assert_eq!(rel, expected_off);
+            assert_eq!(len, i + 1);
+            expected_off += len;
+        }
+
+        // 3. Large (> 4 MiB prealloc cap) zstd streaming TLS exact + multi-frame + > 256 frames dedup
+        let big_plain = vec![0x5Au8; 5 * 1024 * 1024];
+        let big_comp = zstd::bulk::compress(&big_plain, 1).unwrap();
+        let inflated = decompress_zstd_exact(&big_comp, big_plain.len()).unwrap();
+        assert_eq!(inflated, big_plain);
+        // Truncated stream rejected cleanly without infinite loop or panic
+        assert!(decompress_zstd_exact(&big_comp[..big_comp.len() / 2], big_plain.len()).is_err());
+        // Multi-frame concatenated zstd stream inflated to exact sum
+        let p1 = vec![0x11u8; 4096];
+        let p2 = vec![0x22u8; 8192];
+        let mut multi = zstd::bulk::compress(&p1, 1).unwrap();
+        multi.extend_from_slice(&zstd::bulk::compress(&p2, 1).unwrap());
+        let mut expected_multi = p1;
+        expected_multi.extend_from_slice(&p2);
+        assert_eq!(
+            decompress_zstd_exact(&multi, expected_multi.len()).unwrap(),
+            expected_multi
+        );
+
+        // > 256 frames (300 frames x 2 items) exercises Vec<bool> frame dedup & compact FrameSlices
+        let items: Vec<Vec<u8>> = (0..600)
+            .map(|i| format!("frame-item-{i:04}-payload").into_bytes())
+            .collect();
+        let bytes = build_framed_zstd_chunk_bytes(&items, 2, 1).unwrap();
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let cache = ChunkCache::default_cache();
+        let mut indices: Vec<usize> = (0..300).map(|k| (k * 2) + (k % 2)).collect();
+        indices.reverse();
+        let batch = cache
+            .fetch_raw_items(tmp.path().to_str().unwrap(), &indices, false, true, Some(600))
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.len(), 300);
+        for (pos, &idx) in indices.iter().enumerate() {
+            assert_eq!(batch.get(pos), &items[idx][..]);
+        }
     }
 }
