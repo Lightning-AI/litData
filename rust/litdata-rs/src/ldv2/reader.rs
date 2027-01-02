@@ -2768,8 +2768,14 @@ impl ChunkReaderV2 {
     }
 
     #[cfg(unix)]
-    fn advise_take_rows(&self, names: &[&str], row_indices: &[u32]) {
-        if row_indices.is_empty() {
+    fn advise_take_rows_with_tables(
+        &self,
+        col_indices: &[usize],
+        row_indices: &[u32],
+        precol_tables: &HashMap<usize, Vec<FrameDescriptor>>,
+        pregroup_tables: &PreGroupFrameTables,
+    ) {
+        if row_indices.is_empty() || col_indices.is_empty() {
             return;
         }
         let (mmap, mmap_len) = match &self.backing {
@@ -2780,7 +2786,7 @@ impl ChunkReaderV2 {
         if mmap_len == 0 {
             return;
         }
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(col_indices.len() * 4);
         let mut advised_groups = vec![false; self.groups.len()];
 
         let push_clamped = |ranges: &mut Vec<(usize, usize)>, off: u64, len: u64| {
@@ -2791,14 +2797,110 @@ impl ChunkReaderV2 {
             let Ok(l) = usize::try_from(len) else { return };
             let e = s.saturating_add(l).min(mmap_len);
             if s < e {
+                if let Some(last) = ranges.last_mut() {
+                    if s <= last.1.saturating_add(64 * 1024) && s >= last.0 {
+                        if e > last.1 {
+                            last.1 = e;
+                        }
+                        return;
+                    }
+                }
                 ranges.push((s, e));
             }
         };
 
-        for &name in names {
-            let Some(&idx) = self.name_to_index.get(name) else {
-                continue;
-            };
+        let advise_frame_table = |ranges: &mut Vec<(usize, usize)>,
+                                  data_off: u64,
+                                  frames: &[FrameDescriptor],
+                                  precomputed_row_frames: Option<&[usize]>| {
+            if frames.is_empty() {
+                return;
+            }
+            // When batch row count strongly exceeds frame count, virtually every frame is touched:
+            // advise the contiguous compressed frame span directly in O(1) without redundant binary searches.
+            if precomputed_row_frames.is_none()
+                && frames.len() > 8
+                && row_indices.len() >= frames.len().saturating_mul(4)
+            {
+                let first = &frames[0];
+                let last = &frames[frames.len() - 1];
+                let span_start = data_off.saturating_add(first.comp_off);
+                let span_end = data_off
+                    .saturating_add(last.comp_off)
+                    .saturating_add(u64::from(last.comp_len));
+                push_clamped(ranges, span_start, span_end.saturating_sub(span_start));
+                return;
+            }
+            let mut seen = vec![false; frames.len()];
+            let mut min_fi = usize::MAX;
+            let mut max_fi = 0usize;
+            let mut unique_count = 0usize;
+            if let Some(rfs) = precomputed_row_frames {
+                for &fi in rfs {
+                    if !seen[fi] {
+                        seen[fi] = true;
+                        unique_count += 1;
+                        if fi < min_fi {
+                            min_fi = fi;
+                        }
+                        if fi > max_fi {
+                            max_fi = fi;
+                        }
+                        let f = &frames[fi];
+                        push_clamped(
+                            ranges,
+                            data_off.saturating_add(f.comp_off),
+                            u64::from(f.comp_len),
+                        );
+                    }
+                }
+            } else {
+                let mut last_fi = 0usize;
+                let mut last_first = frames[0].first_row;
+                let mut last_end = last_first.saturating_add(frames[0].row_count);
+                for &r in row_indices {
+                    let fi = if r >= last_first && r < last_end {
+                        last_fi
+                    } else if let Ok(idx) = find_frame_for_row(frames, r) {
+                        let f = &frames[idx];
+                        last_fi = idx;
+                        last_first = f.first_row;
+                        last_end = last_first.saturating_add(f.row_count);
+                        idx
+                    } else {
+                        continue;
+                    };
+                    if !seen[fi] {
+                        seen[fi] = true;
+                        unique_count += 1;
+                        if fi < min_fi {
+                            min_fi = fi;
+                        }
+                        if fi > max_fi {
+                            max_fi = fi;
+                        }
+                        let f = &frames[fi];
+                        push_clamped(
+                            ranges,
+                            data_off.saturating_add(f.comp_off),
+                            u64::from(f.comp_len),
+                        );
+                    }
+                }
+            }
+            if unique_count > 8 && unique_count * 2 >= frames.len() && min_fi <= max_fi {
+                let first = &frames[min_fi];
+                let last = &frames[max_fi];
+                let span_start = data_off.saturating_add(first.comp_off);
+                let span_end = data_off
+                    .saturating_add(last.comp_off)
+                    .saturating_add(u64::from(last.comp_len));
+                ranges.clear();
+                push_clamped(ranges, span_start, span_end.saturating_sub(span_start));
+            }
+        };
+
+        for &idx in col_indices {
             let desc = &self.columns[idx];
             if desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
                 let Ok(gi) = self.group_index_for_id(desc.group_id) else {
@@ -2848,27 +2950,30 @@ impl ChunkReaderV2 {
                             }
                         }
                     } else {
-                        for &r in row_indices {
-                            let b0 = (r as usize).saturating_mul(stride);
+                        let mut i = 0;
+                        while i < row_indices.len() {
+                            let start_r = row_indices[i];
+                            let mut prev_r = start_r;
+                            let mut j = i + 1;
+                            while j < row_indices.len() && row_indices[j] == prev_r + 1 {
+                                prev_r = row_indices[j];
+                                j += 1;
+                            }
+                            let b0 = (start_r as usize).saturating_mul(stride);
+                            let run_len = (j - i).saturating_mul(stride);
                             push_clamped(
                                 &mut ranges,
                                 g.data_off.saturating_add(b0 as u64),
-                                stride as u64,
+                                run_len as u64,
                             );
+                            i = j;
                         }
                     }
                 } else if g.is_framed() && g.frame_count > 0 {
-                    if let Ok(frames) = self.read_group_frame_table(g) {
-                        for &r in row_indices {
-                            if let Ok(fi) = find_frame_for_row(&frames, r) {
-                                let f = &frames[fi];
-                                push_clamped(
-                                    &mut ranges,
-                                    g.data_off.saturating_add(f.comp_off),
-                                    u64::from(f.comp_len),
-                                );
-                            }
-                        }
+                    if let Some((frames, rfs, _)) = pregroup_tables.get(&gi) {
+                        advise_frame_table(&mut ranges, g.data_off, frames, Some(rfs));
+                    } else if let Ok(frames) = self.read_group_frame_table(g) {
+                        advise_frame_table(&mut ranges, g.data_off, &frames, None);
                     }
                 }
                 continue;
@@ -2932,31 +3037,37 @@ impl ChunkReaderV2 {
                         }
                     }
                 } else {
-                    for &r in row_indices {
+                    let mut i = 0;
+                    while i < row_indices.len() {
+                        let start_r = row_indices[i];
+                        let mut prev_r = start_r;
+                        let mut j = i + 1;
+                        while j < row_indices.len() && row_indices[j] == prev_r + 1 {
+                            prev_r = row_indices[j];
+                            j += 1;
+                        }
+                        let count = j - i;
                         let (b0, blen) = if is_scalar_bool {
-                            ((r as usize) >> 3, 1usize)
+                            (
+                                (start_r as usize) >> 3,
+                                ((prev_r as usize) >> 3) - ((start_r as usize) >> 3) + 1,
+                            )
                         } else {
-                            ((r as usize).saturating_mul(width), width)
+                            ((start_r as usize).saturating_mul(width), count.saturating_mul(width))
                         };
                         push_clamped(
                             &mut ranges,
                             desc.data_off.saturating_add(b0 as u64),
                             blen as u64,
                         );
+                        i = j;
                     }
                 }
             } else if desc.is_framed() && desc.frame_count > 0 {
-                if let Ok(frames) = self.read_column_frame_table(desc) {
-                    for &r in row_indices {
-                        if let Ok(fi) = find_frame_for_row(&frames, r) {
-                            let f = &frames[fi];
-                            push_clamped(
-                                &mut ranges,
-                                desc.data_off.saturating_add(f.comp_off),
-                                u64::from(f.comp_len),
-                            );
-                        }
-                    }
+                if let Some(frames) = precol_tables.get(&idx) {
+                    advise_frame_table(&mut ranges, desc.data_off, frames, None);
+                } else if let Ok(frames) = self.read_column_frame_table(desc) {
+                    advise_frame_table(&mut ranges, desc.data_off, &frames, None);
                 }
             } else if !desc.is_framed() && desc.offsets_len > 0 {
                 push_clamped(&mut ranges, desc.offsets_off, desc.offsets_len);
@@ -2974,8 +3085,6 @@ impl ChunkReaderV2 {
                         && row_indices.len() >= 16
                         && desc.data_len <= 8 * 1024 * 1024
                     {
-                        // For varlen unframed columns, if many rows are requested across a small column,
-                        // advise the column payload so NVMe streams sequentially instead of QD=1 4 KiB faults.
                         push_clamped(&mut ranges, desc.data_off, desc.data_len);
                     }
                 }
@@ -3006,10 +3115,18 @@ impl ChunkReaderV2 {
     }
 
     #[cfg(not(unix))]
-    fn advise_take_rows(&self, _names: &[&str], _row_indices: &[u32]) {}
+    fn advise_take_rows_with_tables(
+        &self,
+        _col_indices: &[usize],
+        _row_indices: &[u32],
+        _precol_tables: &HashMap<usize, Vec<FrameDescriptor>>,
+        _pregroup_tables: &HashMap<usize, (Vec<FrameDescriptor>, Vec<usize>, Vec<usize>)>,
+    ) {
+    }
 
     /// Reads specific row indices across multiple columns in a single pass, decoding each
-    /// touched framed packed `ColumnGroup` frame at most once across all requested columns.
+    /// touched framed packed `ColumnGroup` frame at most once across all requested columns and
+    /// parallelizing multi-column / multi-frame decoding across the LDV2 Rayon pool.
     pub fn take_columns_rows(
         &self,
         names: &[&str],
@@ -3023,161 +3140,416 @@ impl ChunkReaderV2 {
                 )));
             }
         }
-        self.advise_take_rows(names, row_indices);
-        let mut group_frame_tables: HashMap<usize, Vec<FrameDescriptor>> = HashMap::new();
-        let mut group_frame_cache: HashMap<(usize, usize), Vec<u8>> = HashMap::new();
-        let mut out = Vec::with_capacity(names.len());
-
+        let mut col_indices = Vec::with_capacity(names.len());
         for &name in names {
             let &idx = self
                 .name_to_index
                 .get(name)
                 .ok_or_else(|| Ldv2Error::InvalidArgument(format!("column '{name}' not found")))?;
+            col_indices.push(idx);
+        }
+
+        if row_indices.is_empty() {
+            let mut out = Vec::with_capacity(names.len());
+            for (&name, &idx) in names.iter().zip(col_indices.iter()) {
+                let desc = &self.columns[idx];
+                let shape = self.column_shape(desc);
+                out.push(DecodedColumn {
+                    column_id: desc.column_id,
+                    name: name.to_string(),
+                    logical_type_id: desc.logical_type_id,
+                    elem_dtype_id: desc.elem_dtype_id,
+                    num_rows: 0,
+                    validity: if desc.is_nullable() {
+                        Some(Vec::new())
+                    } else {
+                        None
+                    },
+                    values: empty_decoded_values(desc, shape),
+                });
+            }
+            return Ok(out);
+        }
+
+        let n_cols = col_indices.len();
+        let n_rows = row_indices.len();
+
+        struct PackedMemberPlan {
+            out_pos: usize,
+            col_idx: usize,
+            spec: PackedMemberSpec,
+        }
+        struct FramedGroupBatch {
+            gi: usize,
+            frames: Vec<FrameDescriptor>,
+            needed: Vec<usize>,
+            row_frames: Vec<usize>,
+            members: Vec<PackedMemberPlan>,
+        }
+
+        // Pre-read frame tables for framed standalone columns and touched framed ColumnGroups
+        // ONCE so we never compute frame-table CRC32C + parse twice across advise and decode.
+        // Frame tables are tiny (~24 B/frame), so reading them sequentially avoids a redundant
+        // Rayon pool wakeup and lets us issue MADV_WILLNEED BEFORE frame decompression starts.
+        let mut precol_tables: HashMap<usize, Vec<FrameDescriptor>> = HashMap::new();
+        let mut standalone_positions: Vec<usize> = Vec::new();
+        let mut unframed_packed_positions: Vec<usize> = Vec::new();
+        let mut framed_group_batches: Vec<FramedGroupBatch> = Vec::new();
+        let mut group_batch_idx: HashMap<usize, usize> = HashMap::new();
+        let mut pregroup_tables: PreGroupFrameTables = HashMap::new();
+
+        for (pos, &idx) in col_indices.iter().enumerate() {
             let desc = &self.columns[idx];
-            if !row_indices.is_empty() && desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
+            if desc.encoding_id == ENC_PACKED_GROUP_MEMBER {
                 let gi = self.group_index_for_id(desc.group_id)?;
                 let g = self.groups.get(gi).ok_or_else(|| {
                     Ldv2Error::InvalidFormat(format!("group index {gi} out of bounds"))
                 })?;
-                let stride = g.row_stride as usize;
-                let field_off = desc.group_field_off as usize;
-                let width = desc.data_len as usize;
-                let shape = self.column_shape(desc);
-                let is_bool = desc.logical_type_id == TYPE_BOOL
-                    || (desc.logical_type_id == TYPE_FIXED_TENSOR
-                        && desc.elem_dtype_id == TYPE_BOOL);
-
-                if !g.is_framed() {
-                    let buf_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
-                        Ldv2Error::InvalidFormat("output buffer size overflow".into())
-                    })?;
-                    let mut buf = Vec::with_capacity(buf_cap);
-                    match self.slice_range(g.data_off, g.data_len) {
-                        Ok(raw) => {
-                            for &r in row_indices {
-                                let base = (r as usize)
-                                    .checked_mul(stride)
-                                    .and_then(|v| v.checked_add(field_off))
-                                    .ok_or_else(|| {
-                                        Ldv2Error::InvalidFormat(
-                                            "packed group row offset overflow".into(),
-                                        )
-                                    })?;
-                                let end = base.checked_add(width).ok_or_else(|| {
-                                    Ldv2Error::InvalidFormat(
-                                        "packed group field end overflow".into(),
-                                    )
-                                })?;
-                                if end > raw.len() {
-                                    return Err(Ldv2Error::InvalidFormat(
-                                        "packed group row exceeds data_len".into(),
-                                    ));
-                                }
-                                self.verify_group_stripes_for_range(gi, g, raw, base, end)?;
-                                let slice = &raw[base..end];
-                                if is_bool {
-                                    validate_bool_bytes(slice)?;
-                                }
-                                buf.extend_from_slice(slice);
-                            }
-                        }
-                        Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
-                            // Sparse 1-RTT/2-RTT path: only touched stripes / per-row slices are resident.
-                            for &r in row_indices {
-                                let rel_off = (r as u64)
-                                    .checked_mul(stride as u64)
-                                    .and_then(|v| v.checked_add(field_off as u64))
-                                    .ok_or_else(|| {
-                                        Ldv2Error::InvalidFormat(
-                                            "packed group field offset overflow".into(),
-                                        )
-                                    })?;
-                                let rel_end =
-                                    rel_off.checked_add(width as u64).ok_or_else(|| {
-                                        Ldv2Error::InvalidFormat(
-                                            "packed group row end overflow".into(),
-                                        )
-                                    })?;
-                                if rel_end > g.data_len {
-                                    return Err(Ldv2Error::InvalidFormat(
-                                        "packed group row exceeds data_len".into(),
-                                    ));
-                                }
-                                self.verify_sparse_group_stripes_for_range(
-                                    gi, g, rel_off, rel_end,
-                                )?;
-                                let row_off = g.data_off.checked_add(rel_off).ok_or_else(|| {
-                                    Ldv2Error::InvalidFormat(
-                                        "packed group abs offset overflow".into(),
-                                    )
-                                })?;
-                                let slice = self.slice_range(row_off, width as u64)?;
-                                if is_bool {
-                                    validate_bool_bytes(slice)?;
-                                }
-                                buf.extend_from_slice(slice);
-                            }
-                        }
-                        Err(err) => return Err(err),
-                    }
-                    out.push(DecodedColumn {
-                        column_id: desc.column_id,
-                        name: name.to_string(),
-                        logical_type_id: desc.logical_type_id,
-                        elem_dtype_id: desc.elem_dtype_id,
-                        num_rows: row_indices.len(),
-                        validity: None,
-                        values: DecodedValues::Fixed {
-                            row_byte_width: width,
-                            shape,
-                            data: buf,
+                if g.is_framed() {
+                    let b_idx = if let Some(&existing) = group_batch_idx.get(&gi) {
+                        existing
+                    } else {
+                        let frames = self.read_group_frame_table(g)?;
+                        let (needed, row_frames) =
+                            collect_unique_frames_fast(&frames, row_indices)?;
+                        pregroup_tables.insert(gi, (frames.clone(), needed.clone(), Vec::new()));
+                        let new_idx = framed_group_batches.len();
+                        framed_group_batches.push(FramedGroupBatch {
+                            gi,
+                            frames,
+                            needed,
+                            row_frames,
+                            members: Vec::new(),
+                        });
+                        group_batch_idx.insert(gi, new_idx);
+                        new_idx
+                    };
+                    framed_group_batches[b_idx].members.push(PackedMemberPlan {
+                        out_pos: pos,
+                        col_idx: idx,
+                        spec: PackedMemberSpec {
+                            stride: g.row_stride as usize,
+                            field_off: desc.group_field_off as usize,
+                            width: desc.data_len as usize,
+                            is_bool: desc.logical_type_id == TYPE_BOOL
+                                || (desc.logical_type_id == TYPE_FIXED_TENSOR
+                                    && desc.elem_dtype_id == TYPE_BOOL),
                         },
                     });
                 } else {
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        group_frame_tables.entry(gi)
-                    {
-                        e.insert(self.read_group_frame_table(g)?);
-                    }
-                    let frames = &group_frame_tables[&gi];
-                    let buf_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
-                        Ldv2Error::InvalidFormat("output buffer size overflow".into())
-                    })?;
-                    let mut buf = Vec::with_capacity(buf_cap);
-                    for &r in row_indices {
-                        let fi = find_frame_for_row(frames, r)?;
-                        let frame_data = match group_frame_cache.get(&(gi, fi)) {
-                            Some(v) => v,
-                            None => {
-                                let dec = self.decode_group_frame(g, fi, &frames[fi])?;
-                                group_frame_cache.insert((gi, fi), dec);
-                                group_frame_cache.get(&(gi, fi)).unwrap()
-                            }
-                        };
-                        let local_r = (r - frames[fi].first_row) as usize;
-                        let base = local_r * stride + field_off;
-                        let slice = &frame_data[base..base + width];
-                        if is_bool {
-                            validate_bool_bytes(slice)?;
-                        }
-                        buf.extend_from_slice(slice);
-                    }
-                    out.push(DecodedColumn {
-                        column_id: desc.column_id,
-                        name: name.to_string(),
-                        logical_type_id: desc.logical_type_id,
-                        elem_dtype_id: desc.elem_dtype_id,
-                        num_rows: row_indices.len(),
-                        validity: None,
-                        values: DecodedValues::Fixed {
-                            row_byte_width: width,
-                            shape,
-                            data: buf,
-                        },
-                    });
+                    unframed_packed_positions.push(pos);
                 }
             } else {
-                out.push(self.take_column_rows_inner(name, row_indices, false)?);
+                if desc.is_framed() {
+                    precol_tables.insert(idx, self.read_column_frame_table(desc)?);
+                }
+                standalone_positions.push(pos);
+            }
+        }
+
+        // Issue coalesced MADV_WILLNEED BEFORE decompressing any frames so kernel readahead
+        // overlaps with frame-table processing and decode startup.
+        self.advise_take_rows_with_tables(
+            &col_indices,
+            row_indices,
+            &precol_tables,
+            &pregroup_tables,
+        );
+        drop(pregroup_tables);
+
+        let mut slots: Vec<Option<DecodedColumn>> = (0..n_cols).map(|_| None).collect();
+
+        // Phase 1: Frame-major L2-resident parallel decode + gather for framed packed
+        // ColumnGroups. Each touched frame is decoded into a thread-local reusable scratch
+        // buffer and immediately gathered across all requested members while hot in L2 cache.
+        for batch in &framed_group_batches {
+            let g = &self.groups[batch.gi];
+            let member_cols = self.gather_framed_group_members(
+                g,
+                &batch.frames,
+                &batch.needed,
+                &batch.row_frames,
+                row_indices,
+                &batch.members,
+                |m| &m.spec,
+            )?;
+            for (m, data) in batch.members.iter().zip(member_cols) {
+                let name = names[m.out_pos];
+                let desc = &self.columns[m.col_idx];
+                let shape = self.column_shape(desc);
+                slots[m.out_pos] = Some(DecodedColumn {
+                    column_id: desc.column_id,
+                    name: name.to_string(),
+                    logical_type_id: desc.logical_type_id,
+                    elem_dtype_id: desc.elem_dtype_id,
+                    num_rows: n_rows,
+                    validity: None,
+                    values: DecodedValues::Fixed {
+                        row_byte_width: m.spec.width,
+                        shape,
+                        data,
+                    },
+                });
+            }
+        }
+
+        // Phase 2: Unframed packed-group members (direct slice/striped gather).
+        for &pos in &unframed_packed_positions {
+            let name = names[pos];
+            let idx = col_indices[pos];
+            slots[pos] = Some(self.take_packed_group_member_rows_unframed(
+                name,
+                &self.columns[idx],
+                row_indices,
+            )?);
+        }
+
+        // Phase 3: Standalone columns (parallelized across columns when >= 2 standalone columns
+        // are decoding independently, with frame-level parallelism when only 1 standalone column).
+        let standalone_count = standalone_positions.len();
+        let parallel_cols =
+            standalone_count >= 2 && (standalone_count >= 4 || standalone_count * n_rows >= 2048);
+
+        if parallel_cols {
+            let decoded_standalone: Ldv2Result<Vec<(usize, DecodedColumn)>> =
+                install_or_run_in_ldv2_pool(|| {
+                    standalone_positions
+                        .par_iter()
+                        .map(|&pos| {
+                            let name = names[pos];
+                            let idx = col_indices[pos];
+                            let col = self.take_column_rows_resolved(
+                                name,
+                                idx,
+                                row_indices,
+                                false,
+                                false,
+                                precol_tables.get(&idx).map(|v| v.as_slice()),
+                            )?;
+                            Ok((pos, col))
+                        })
+                        .collect()
+                });
+            for (pos, col) in decoded_standalone? {
+                slots[pos] = Some(col);
+            }
+        } else {
+            for &pos in &standalone_positions {
+                let name = names[pos];
+                let idx = col_indices[pos];
+                slots[pos] = Some(self.take_column_rows_resolved(
+                    name,
+                    idx,
+                    row_indices,
+                    false,
+                    true,
+                    precol_tables.get(&idx).map(|v| v.as_slice()),
+                )?);
+            }
+        }
+
+        Ok(slots.into_iter().flatten().collect())
+    }
+
+    fn take_packed_group_member_rows_unframed(
+        &self,
+        name: &str,
+        desc: &ColumnDescriptor,
+        row_indices: &[u32],
+    ) -> Ldv2Result<DecodedColumn> {
+        let gi = self.group_index_for_id(desc.group_id)?;
+        let g = self.groups.get(gi).ok_or_else(|| {
+            Ldv2Error::InvalidFormat(format!("group index {gi} out of bounds"))
+        })?;
+        let stride = g.row_stride as usize;
+        let field_off = desc.group_field_off as usize;
+        let width = desc.data_len as usize;
+        let shape = self.column_shape(desc);
+        let is_bool = desc.logical_type_id == TYPE_BOOL
+            || (desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL);
+
+        let buf = match self.slice_range(g.data_off, g.data_len) {
+            Ok(raw) => gather_unframed_fixed_runs(
+                raw,
+                row_indices,
+                stride,
+                field_off,
+                width,
+                is_bool,
+                "packed group",
+                |base, end| self.verify_group_stripes_for_range(gi, g, raw, base, end),
+            )?,
+            Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
+                let buf_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("output buffer size overflow".into())
+                })?;
+                let mut buf = Vec::with_capacity(buf_cap);
+                for &r in row_indices {
+                    let rel_off = (r as u64)
+                        .checked_mul(stride as u64)
+                        .and_then(|v| v.checked_add(field_off as u64))
+                        .ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("packed group field offset overflow".into())
+                        })?;
+                    let rel_end = rel_off.checked_add(width as u64).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("packed group row end overflow".into())
+                    })?;
+                    if rel_end > g.data_len {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "packed group row exceeds data_len".into(),
+                        ));
+                    }
+                    self.verify_sparse_group_stripes_for_range(gi, g, rel_off, rel_end)?;
+                    let row_off = g.data_off.checked_add(rel_off).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("packed group abs offset overflow".into())
+                    })?;
+                    let slice = self.slice_range(row_off, width as u64)?;
+                    if is_bool {
+                        validate_bool_bytes(slice)?;
+                    }
+                    buf.extend_from_slice(slice);
+                }
+                buf
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(DecodedColumn {
+            column_id: desc.column_id,
+            name: name.to_string(),
+            logical_type_id: desc.logical_type_id,
+            elem_dtype_id: desc.elem_dtype_id,
+            num_rows: row_indices.len(),
+            validity: None,
+            values: DecodedValues::Fixed {
+                row_byte_width: width,
+                shape,
+                data: buf,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_framed_group_members<T, F>(
+        &self,
+        g: &ColumnGroupDescriptor,
+        frames: &[FrameDescriptor],
+        needed: &[usize],
+        row_frames: &[usize],
+        row_indices: &[u32],
+        items: &[T],
+        get_spec: F,
+    ) -> Ldv2Result<Vec<Vec<u8>>>
+    where
+        T: Sync,
+        F: Fn(&T) -> &PackedMemberSpec + Sync,
+    {
+        let n_members = items.len();
+        let n_rows = row_indices.len();
+        let n_frames = frames.len();
+        let total_comp_bytes: u64 = needed.iter().map(|&fi| frames[fi].comp_len as u64).sum();
+
+        #[derive(Clone, Copy)]
+        struct GatherEntry {
+            row_pos: u32,
+            m_idx: u32,
+            local_r: u32,
+        }
+
+        // Build compact per-frame CSR of (row_pos, member_idx, local_row) entries in
+        // O(n_rows * n_members). Both the parallel gather pass and the scatter pass traverse
+        // `entries[start..end]` in identical order, restoring exact `row_indices` output order
+        // even for arbitrary shuffled/interleaved frames.
+        let mut frame_counts = vec![0usize; n_frames];
+        for &fi in row_frames {
+            frame_counts[fi] += 1;
+        }
+        let mut frame_offsets = vec![0usize; n_frames + 1];
+        for fi in 0..n_frames {
+            frame_offsets[fi + 1] = frame_offsets[fi] + frame_counts[fi] * n_members;
+        }
+        let mut write_off = frame_offsets[..n_frames].to_vec();
+        let mut entries = Vec::with_capacity(n_rows * n_members);
+        entries.resize(
+            n_rows * n_members,
+            GatherEntry {
+                row_pos: 0,
+                m_idx: 0,
+                local_r: 0,
+            },
+        );
+        for (row_pos, &fi) in row_frames.iter().enumerate() {
+            let local_r = row_indices[row_pos] - frames[fi].first_row;
+            let base = write_off[fi];
+            for m_idx in 0..n_members {
+                entries[base + m_idx] = GatherEntry {
+                    row_pos: row_pos as u32,
+                    m_idx: m_idx as u32,
+                    local_r,
+                };
+            }
+            write_off[fi] = base + n_members;
+        }
+
+        let use_parallel = needed.len() >= 2 && total_comp_bytes >= 32 * 1024;
+        let decode_and_pack = |scratch: &mut Vec<u8>, fi: usize| -> Ldv2Result<Vec<u8>> {
+            let expected = (frames[fi].row_count as usize).saturating_mul(g.row_stride as usize);
+            if expected > self.max_frame_alloc {
+                return Err(Ldv2Error::InvalidFormat(format!(
+                    "frame uncomp_len {expected} exceeds MAX_READER_FRAME_ALLOC ({})",
+                    self.max_frame_alloc
+                )));
+            }
+            scratch.resize(expected, 0);
+            self.decode_group_frame_into(g, fi, &frames[fi], scratch)?;
+            let start = frame_offsets[fi];
+            let end = frame_offsets[fi + 1];
+            let frame_out_bytes: usize = entries[start..end]
+                .iter()
+                .map(|e| get_spec(&items[e.m_idx as usize]).width)
+                .sum();
+            let mut packed = Vec::with_capacity(frame_out_bytes);
+            for e in &entries[start..end] {
+                let spec = get_spec(&items[e.m_idx as usize]);
+                let src = (e.local_r as usize) * spec.stride + spec.field_off;
+                let slice = &scratch[src..src + spec.width];
+                if spec.is_bool {
+                    validate_bool_bytes(slice)?;
+                }
+                packed.extend_from_slice(slice);
+            }
+            Ok(packed)
+        };
+
+        let per_frame: Ldv2Result<Vec<Vec<u8>>> = if use_parallel {
+            install_or_run_in_ldv2_pool(|| {
+                needed
+                    .par_iter()
+                    .map_init(Vec::new, |scratch, &fi| decode_and_pack(scratch, fi))
+                    .collect()
+            })
+        } else {
+            let mut scratch = Vec::new();
+            needed
+                .iter()
+                .map(|&fi| decode_and_pack(&mut scratch, fi))
+                .collect()
+        };
+        let per_frame = per_frame?;
+
+        let mut out: Vec<Vec<u8>> = items
+            .iter()
+            .map(|item| vec![0u8; n_rows.saturating_mul(get_spec(item).width)])
+            .collect();
+        for (&fi, packed) in needed.iter().zip(per_frame.iter()) {
+            let start = frame_offsets[fi];
+            let end = frame_offsets[fi + 1];
+            let mut off = 0usize;
+            for e in &entries[start..end] {
+                let w = get_spec(&items[e.m_idx as usize]).width;
+                let dst_off = (e.row_pos as usize) * w;
+                out[e.m_idx as usize][dst_off..dst_off + w]
+                    .copy_from_slice(&packed[off..off + w]);
+                off += w;
             }
         }
         Ok(out)
@@ -3431,6 +3803,18 @@ impl ChunkReaderV2 {
             .name_to_index
             .get(name)
             .ok_or_else(|| Ldv2Error::InvalidArgument(format!("column '{name}' not found")))?;
+        self.take_column_rows_resolved(name, idx, row_indices, advise, true, None)
+    }
+
+    fn take_column_rows_resolved(
+        &self,
+        name: &str,
+        idx: usize,
+        row_indices: &[u32],
+        advise: bool,
+        allow_parallel_frames: bool,
+        preloaded_frame_table: Option<&[FrameDescriptor]>,
+    ) -> Ldv2Result<DecodedColumn> {
         let desc = &self.columns[idx];
         for &r in row_indices {
             if r >= self.header.num_rows {
@@ -3441,7 +3825,9 @@ impl ChunkReaderV2 {
             }
         }
         if advise {
-            self.advise_take_rows(&[name], row_indices);
+            let empty_cols = HashMap::new();
+            let empty_groups = HashMap::new();
+            self.advise_take_rows_with_tables(&[idx], row_indices, &empty_cols, &empty_groups);
         }
         let shape = self.column_shape(desc);
         if row_indices.is_empty() {
@@ -3472,39 +3858,23 @@ impl ChunkReaderV2 {
             let is_bool = desc.logical_type_id == TYPE_BOOL
                 || (desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL);
             if !g.is_framed() {
-                let out_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
-                    Ldv2Error::InvalidFormat("output buffer size overflow".into())
-                })?;
-                let mut out = Vec::with_capacity(out_cap);
-                match self.slice_range(g.data_off, g.data_len) {
-                    Ok(raw) => {
-                        for &r in row_indices {
-                            let base = (r as usize)
-                                .checked_mul(stride)
-                                .and_then(|v| v.checked_add(field_off))
-                                .ok_or_else(|| {
-                                    Ldv2Error::InvalidFormat(
-                                        "packed group row offset overflow".into(),
-                                    )
-                                })?;
-                            let end = base.checked_add(width).ok_or_else(|| {
-                                Ldv2Error::InvalidFormat("packed group field end overflow".into())
-                            })?;
-                            if end > raw.len() {
-                                return Err(Ldv2Error::InvalidFormat(
-                                    "packed group row exceeds data_len".into(),
-                                ));
-                            }
-                            self.verify_group_stripes_for_range(gi, g, raw, base, end)?;
-                            let slice = &raw[base..end];
-                            if is_bool {
-                                validate_bool_bytes(slice)?;
-                            }
-                            out.extend_from_slice(slice);
-                        }
-                    }
+                let out = match self.slice_range(g.data_off, g.data_len) {
+                    Ok(raw) => gather_unframed_fixed_runs(
+                        raw,
+                        row_indices,
+                        stride,
+                        field_off,
+                        width,
+                        is_bool,
+                        "packed group",
+                        |base, end| self.verify_group_stripes_for_range(gi, g, raw, base, end),
+                    )?,
                     Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
                         // Sparse 1-RTT/2-RTT path: only touched stripes / per-row slices are resident.
+                        let out_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("output buffer size overflow".into())
+                        })?;
+                        let mut out = Vec::with_capacity(out_cap);
                         for &r in row_indices {
                             let rel_off = (r as u64)
                                 .checked_mul(stride as u64)
@@ -3532,9 +3902,10 @@ impl ChunkReaderV2 {
                             }
                             out.extend_from_slice(slice);
                         }
+                        out
                     }
                     Err(err) => return Err(err),
-                }
+                };
                 return Ok(DecodedColumn {
                     column_id: desc.column_id,
                     name: name.to_string(),
@@ -3549,35 +3920,22 @@ impl ChunkReaderV2 {
                     },
                 });
             }
-            // Framed group: decode only touched frames!
+            // Framed group: decode only touched frames (in parallel when warranted)!
             let frames = self.read_group_frame_table(g)?;
-            let mut cache: HashMap<usize, Vec<u8>> = HashMap::new();
-            let out_cap = row_indices
-                .len()
-                .checked_mul(width)
-                .ok_or_else(|| Ldv2Error::InvalidFormat("output buffer size overflow".into()))?;
-            let mut out = Vec::with_capacity(out_cap);
-            for &r in row_indices {
-                let fi = find_frame_for_row(&frames, r)?;
-                let frame_data = match cache.get(&fi) {
-                    Some(v) => v,
-                    None => {
-                        let dec = self.decode_group_frame(g, fi, &frames[fi])?;
-                        cache.insert(fi, dec);
-                        cache.get(&fi).unwrap()
-                    }
-                };
-                let local_r = (r - frames[fi].first_row) as usize;
-                let base = local_r * stride + field_off;
-                let slice = &frame_data[base..base + width];
-                if desc.logical_type_id == TYPE_BOOL
-                    || (desc.logical_type_id == TYPE_FIXED_TENSOR
-                        && desc.elem_dtype_id == TYPE_BOOL)
-                {
-                    validate_bool_bytes(slice)?;
-                }
-                out.extend_from_slice(slice);
-            }
+            let (needed, row_frames) = collect_unique_frames_fast(&frames, row_indices)?;
+            let store = decode_frame_store_opt(&frames, &needed, allow_parallel_frames, |fi, fd| {
+                self.decode_group_frame(g, fi, fd)
+            })?;
+            let out = gather_fixed_from_frame_store(
+                &store,
+                &frames,
+                &row_frames,
+                row_indices,
+                stride,
+                field_off,
+                width,
+                is_bool,
+            )?;
             return Ok(DecodedColumn {
                 column_id: desc.column_id,
                 name: name.to_string(),
@@ -3667,36 +4025,24 @@ impl ChunkReaderV2 {
                 });
             }
             let width = standalone_fixed_row_bytes(desc, &shape)?;
-            let out_cap = row_indices
-                .len()
-                .checked_mul(width)
-                .ok_or_else(|| Ldv2Error::InvalidFormat("output buffer size overflow".into()))?;
-            let mut out = Vec::with_capacity(out_cap);
             let check_bool =
                 desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL;
-            match self.slice_range(desc.data_off, desc.data_len) {
-                Ok(raw) => {
-                    for &r in row_indices {
-                        let base = (r as usize).checked_mul(width).ok_or_else(|| {
-                            Ldv2Error::InvalidFormat("FIXED_WIDTH row offset overflow".into())
-                        })?;
-                        let end = base.checked_add(width).ok_or_else(|| {
-                            Ldv2Error::InvalidFormat("FIXED_WIDTH row end overflow".into())
-                        })?;
-                        if end > raw.len() {
-                            return Err(Ldv2Error::InvalidFormat(
-                                "FIXED_WIDTH row exceeds data_len".into(),
-                            ));
-                        }
-                        self.verify_col_stripes_for_range(idx, desc, raw, base, end)?;
-                        let slice = &raw[base..end];
-                        if check_bool {
-                            validate_bool_bytes(slice)?;
-                        }
-                        out.extend_from_slice(slice);
-                    }
-                }
+            let out = match self.slice_range(desc.data_off, desc.data_len) {
+                Ok(raw) => gather_unframed_fixed_runs(
+                    raw,
+                    row_indices,
+                    width,
+                    0,
+                    width,
+                    check_bool,
+                    "FIXED_WIDTH",
+                    |base, end| self.verify_col_stripes_for_range(idx, desc, raw, base, end),
+                )?,
                 Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
+                    let out_cap = row_indices.len().checked_mul(width).ok_or_else(|| {
+                        Ldv2Error::InvalidFormat("output buffer size overflow".into())
+                    })?;
+                    let mut out = Vec::with_capacity(out_cap);
                     for &r in row_indices {
                         let rel_off = (r as u64).checked_mul(width as u64).ok_or_else(|| {
                             Ldv2Error::InvalidFormat("FIXED_WIDTH row offset overflow".into())
@@ -3719,9 +4065,10 @@ impl ChunkReaderV2 {
                         }
                         out.extend_from_slice(slice);
                     }
+                    out
                 }
                 Err(err) => return Err(err),
-            }
+            };
             return Ok(DecodedColumn {
                 column_id: desc.column_id,
                 name: name.to_string(),
@@ -3938,31 +4285,38 @@ impl ChunkReaderV2 {
             });
         }
 
-        // Framed FIXED_WIDTH random-row fast path (decode ONLY touched frames!)
+        // Framed FIXED_WIDTH random-row fast path (decode ONLY touched frames, in parallel!)
         if desc.is_framed() && desc.encoding_id == ENC_FIXED_WIDTH {
-            let frames = self.read_column_frame_table(desc)?;
-            let mut cache: HashMap<usize, Vec<u8>> = HashMap::new();
+            let frames_owned;
+            let frames: &[FrameDescriptor] = if let Some(tbl) = preloaded_frame_table {
+                tbl
+            } else {
+                frames_owned = self.read_column_frame_table(desc)?;
+                &frames_owned
+            };
+            let (needed, row_frames) = collect_unique_frames_fast(frames, row_indices)?;
             if desc.logical_type_id == TYPE_BOOL {
+                let store = decode_frame_store_opt(frames, &needed, allow_parallel_frames, |fi, fd| {
+                    let dec = self.decode_column_frame(desc, fi, fd)?;
+                    let rc = fd.row_count;
+                    if dec.len() != bitmap_bytes(rc) {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "framed BOOL bitmap length mismatch".into(),
+                        ));
+                    }
+                    validate_trailing_bitmap_zero_reader(&dec, rc)?;
+                    Ok(dec)
+                })?;
                 let mut out = Vec::with_capacity(row_indices.len());
-                for &r in row_indices {
-                    let fi = find_frame_for_row(&frames, r)?;
-                    let frame_data = match cache.get(&fi) {
-                        Some(v) => v,
-                        None => {
-                            let dec = self.decode_column_frame(desc, fi, &frames[fi])?;
-                            let rc = frames[fi].row_count;
-                            if dec.len() != bitmap_bytes(rc) {
-                                return Err(Ldv2Error::InvalidFormat(
-                                    "framed BOOL bitmap length mismatch".into(),
-                                ));
-                            }
-                            validate_trailing_bitmap_zero_reader(&dec, rc)?;
-                            cache.insert(fi, dec);
-                            cache.get(&fi).unwrap()
-                        }
-                    };
+                let mut cached_fi = usize::MAX;
+                let mut cached_slice: &[u8] = &[];
+                for (&r, &fi) in row_indices.iter().zip(row_frames.iter()) {
+                    if fi != cached_fi {
+                        cached_slice = store.get(fi);
+                        cached_fi = fi;
+                    }
                     let local_r = (r - frames[fi].first_row) as usize;
-                    out.push((frame_data[local_r >> 3] >> (local_r & 7)) & 1);
+                    out.push((cached_slice[local_r >> 3] >> (local_r & 7)) & 1);
                 }
                 return Ok(DecodedColumn {
                     column_id: desc.column_id,
@@ -3979,40 +4333,33 @@ impl ChunkReaderV2 {
                 });
             }
             let width = standalone_fixed_row_bytes(desc, &shape)?;
-            let out_cap = row_indices
-                .len()
-                .checked_mul(width)
-                .ok_or_else(|| Ldv2Error::InvalidFormat("output buffer size overflow".into()))?;
-            let mut out = Vec::with_capacity(out_cap);
-            for &r in row_indices {
-                let fi = find_frame_for_row(&frames, r)?;
-                let frame_data = match cache.get(&fi) {
-                    Some(v) => v,
-                    None => {
-                        let dec = self.decode_column_frame(desc, fi, &frames[fi])?;
-                        let expected = (frames[fi].row_count as usize)
-                            .checked_mul(width)
-                            .ok_or_else(|| {
-                                Ldv2Error::InvalidFormat("framed FIXED_WIDTH size overflow".into())
-                            })?;
-                        if dec.len() != expected {
-                            return Err(Ldv2Error::InvalidFormat(
-                                "framed FIXED_WIDTH length mismatch".into(),
-                            ));
-                        }
-                        if desc.logical_type_id == TYPE_FIXED_TENSOR
-                            && desc.elem_dtype_id == TYPE_BOOL
-                        {
-                            validate_bool_bytes(&dec)?;
-                        }
-                        cache.insert(fi, dec);
-                        cache.get(&fi).unwrap()
-                    }
-                };
-                let local_r = (r - frames[fi].first_row) as usize;
-                let base = local_r * width;
-                out.extend_from_slice(&frame_data[base..base + width]);
-            }
+            let check_bool =
+                desc.logical_type_id == TYPE_FIXED_TENSOR && desc.elem_dtype_id == TYPE_BOOL;
+            let store = decode_frame_store_opt(frames, &needed, allow_parallel_frames, |fi, fd| {
+                let dec = self.decode_column_frame(desc, fi, fd)?;
+                let expected = (fd.row_count as usize).checked_mul(width).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("framed FIXED_WIDTH size overflow".into())
+                })?;
+                if dec.len() != expected {
+                    return Err(Ldv2Error::InvalidFormat(
+                        "framed FIXED_WIDTH length mismatch".into(),
+                    ));
+                }
+                if check_bool {
+                    validate_bool_bytes(&dec)?;
+                }
+                Ok(dec)
+            })?;
+            let out = gather_fixed_from_frame_store(
+                &store,
+                frames,
+                &row_frames,
+                row_indices,
+                width,
+                0,
+                width,
+                false,
+            )?;
             return Ok(DecodedColumn {
                 column_id: desc.column_id,
                 name: name.to_string(),
@@ -4044,9 +4391,10 @@ impl ChunkReaderV2 {
             let is_utf8 = desc.logical_type_id == TYPE_UTF8;
             let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
             out_offs.push(0u64);
-            let mut out_data = Vec::new();
-            match self.slice_range(desc.data_off, desc.data_len) {
+            let out_data = match self.slice_range(desc.data_off, desc.data_len) {
                 Ok(data_raw) => {
+                    // Pre-size output buffer in one fast bounds-checked pass to avoid log2(N) reallocs.
+                    let mut total_bytes: usize = 0;
                     for &r in row_indices {
                         let ri = r as usize;
                         let s =
@@ -4059,10 +4407,23 @@ impl ChunkReaderV2 {
                                 "VARLEN offset out of bounds".into(),
                             ));
                         }
-                        self.verify_col_stripes_for_range(
-                            idx, desc, data_raw, s as usize, e as usize,
-                        )?;
-                        let slice = &data_raw[s as usize..e as usize];
+                        total_bytes = total_bytes
+                            .checked_add((e - s) as usize)
+                            .ok_or_else(|| {
+                                Ldv2Error::InvalidFormat("VARLEN total byte count overflow".into())
+                            })?;
+                    }
+                    let mut out_data = Vec::with_capacity(total_bytes);
+                    for &r in row_indices {
+                        let ri = r as usize;
+                        let s =
+                            u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap())
+                                as usize;
+                        let e = u64::from_le_bytes(
+                            offs_raw[(ri + 1) * 8..(ri + 2) * 8].try_into().unwrap(),
+                        ) as usize;
+                        self.verify_col_stripes_for_range(idx, desc, data_raw, s, e)?;
+                        let slice = &data_raw[s..e];
                         if is_utf8 && std::str::from_utf8(slice).is_err() {
                             return Err(Ldv2Error::InvalidFormat(
                                 "invalid UTF-8 in VARLEN row".into(),
@@ -4071,9 +4432,11 @@ impl ChunkReaderV2 {
                         out_data.extend_from_slice(slice);
                         out_offs.push(out_data.len() as u64);
                     }
+                    out_data
                 }
                 Err(_) if matches!(self.backing, Backing::Sparse(_)) => {
                     // Sparse 2-RTT path: only the touched stripes / row slices are resident in Backing.
+                    let mut out_data = Vec::new();
                     let stripe_ctx = if desc.has_stripe_crcs() {
                         if desc.stripe_shift == STRIPE_SHIFT_INLINE {
                             return Err(Ldv2Error::InvalidFormat(
@@ -4169,9 +4532,10 @@ impl ChunkReaderV2 {
                         }
                         out_offs.push(out_data.len() as u64);
                     }
+                    out_data
                 }
                 Err(err) => return Err(err),
-            }
+            };
             return Ok(DecodedColumn {
                 column_id: desc.column_id,
                 name: name.to_string(),
@@ -4200,9 +4564,27 @@ impl ChunkReaderV2 {
             let total_elems = (data_raw.len() / elem_w) as u64;
             let expected_offs_len = (self.header.num_rows as usize + 1) * 8;
             if offs_raw.len() == expected_offs_len && data_raw.len().is_multiple_of(elem_w) {
+                let mut total_out_elems: usize = 0;
+                for &r in row_indices {
+                    let ri = r as usize;
+                    let s = u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap());
+                    let e = u64::from_le_bytes(
+                        offs_raw[(ri + 1) * 8..(ri + 2) * 8].try_into().unwrap(),
+                    );
+                    if e < s || e > total_elems {
+                        return Err(Ldv2Error::InvalidFormat(
+                            "LIST_VARLEN offset out of bounds".into(),
+                        ));
+                    }
+                    total_out_elems = total_out_elems
+                        .checked_add((e - s) as usize)
+                        .ok_or_else(|| {
+                            Ldv2Error::InvalidFormat("LIST_VARLEN element count overflow".into())
+                        })?;
+                }
                 let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
                 out_offs.push(0u64);
-                let mut out_data = Vec::new();
+                let mut out_data = Vec::with_capacity(total_out_elems.saturating_mul(elem_w));
                 for &r in row_indices {
                     let ri = r as usize;
                     let s = u64::from_le_bytes(offs_raw[ri * 8..(ri + 1) * 8].try_into().unwrap());
@@ -4541,48 +4923,84 @@ impl ChunkReaderV2 {
             });
         }
 
-        // Framed VARLEN random-row fast path (decode only touched frames!)
+        // Framed VARLEN random-row fast path (decode only touched frames, in parallel!)
         if desc.is_framed() && desc.encoding_id == ENC_VARLEN {
-            let frames = self.read_column_frame_table(desc)?;
-            let mut cache: HashMap<usize, Vec<u8>> = HashMap::new();
-            let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
-            out_offs.push(0u64);
-            let mut out_data = Vec::new();
-            let is_utf8 = desc.logical_type_id == TYPE_UTF8;
-            for &r in row_indices {
-                let fi = find_frame_for_row(&frames, r)?;
-                let frame_data = match cache.get(&fi) {
-                    Some(v) => v,
-                    None => {
-                        let dec = self.decode_column_frame(desc, fi, &frames[fi])?;
-                        cache.insert(fi, dec);
-                        cache.get(&fi).unwrap()
-                    }
-                };
-                let rc = frames[fi].row_count as usize;
-                let local_r = (r - frames[fi].first_row) as usize;
+            let frames_owned;
+            let frames: &[FrameDescriptor] = if let Some(tbl) = preloaded_frame_table {
+                tbl
+            } else {
+                frames_owned = self.read_column_frame_table(desc)?;
+                &frames_owned
+            };
+            let (needed, row_frames) = collect_unique_frames_fast(frames, row_indices)?;
+            let store = decode_frame_store_opt(frames, &needed, allow_parallel_frames, |fi, fd| {
+                let dec = self.decode_column_frame(desc, fi, fd)?;
+                let rc = fd.row_count as usize;
                 let hdr_bytes = (rc + 1) * 4;
-                if frame_data.len() < hdr_bytes {
+                if dec.len() < hdr_bytes {
                     return Err(Ldv2Error::InvalidFormat(
                         "truncated framed VARLEN header".into(),
                     ));
                 }
+                Ok(dec)
+            })?;
+            // Pre-size output buffer across all requested rows to avoid repeated reallocations.
+            let mut total_bytes: usize = 0;
+            let mut cached_fi = usize::MAX;
+            let mut cached_frame: &[u8] = &[];
+            for (&r, &fi) in row_indices.iter().zip(row_frames.iter()) {
+                if fi != cached_fi {
+                    cached_frame = store.get(fi);
+                    cached_fi = fi;
+                }
+                let rc = frames[fi].row_count as usize;
+                let local_r = (r - frames[fi].first_row) as usize;
+                let hdr_bytes = (rc + 1) * 4;
                 let s = u32::from_le_bytes(
-                    frame_data[local_r * 4..(local_r + 1) * 4]
+                    cached_frame[local_r * 4..(local_r + 1) * 4]
                         .try_into()
                         .unwrap(),
                 ) as usize;
                 let e = u32::from_le_bytes(
-                    frame_data[(local_r + 1) * 4..(local_r + 2) * 4]
+                    cached_frame[(local_r + 1) * 4..(local_r + 2) * 4]
                         .try_into()
                         .unwrap(),
                 ) as usize;
-                let pay = &frame_data[hdr_bytes..];
+                let pay = &cached_frame[hdr_bytes..];
                 if e < s || e > pay.len() {
                     return Err(Ldv2Error::InvalidFormat(
                         "framed VARLEN offset out of bounds".into(),
                     ));
                 }
+                total_bytes = total_bytes.checked_add(e - s).ok_or_else(|| {
+                    Ldv2Error::InvalidFormat("framed VARLEN total byte count overflow".into())
+                })?;
+            }
+            let mut out_offs = Vec::with_capacity(row_indices.len() + 1);
+            out_offs.push(0u64);
+            let mut out_data = Vec::with_capacity(total_bytes);
+            let is_utf8 = desc.logical_type_id == TYPE_UTF8;
+            cached_fi = usize::MAX;
+            cached_frame = &[];
+            for (&r, &fi) in row_indices.iter().zip(row_frames.iter()) {
+                if fi != cached_fi {
+                    cached_frame = store.get(fi);
+                    cached_fi = fi;
+                }
+                let rc = frames[fi].row_count as usize;
+                let local_r = (r - frames[fi].first_row) as usize;
+                let hdr_bytes = (rc + 1) * 4;
+                let s = u32::from_le_bytes(
+                    cached_frame[local_r * 4..(local_r + 1) * 4]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                let e = u32::from_le_bytes(
+                    cached_frame[(local_r + 1) * 4..(local_r + 2) * 4]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                let pay = &cached_frame[hdr_bytes..];
                 let slice = &pay[s..e];
                 if is_utf8 && std::str::from_utf8(slice).is_err() {
                     return Err(Ldv2Error::InvalidFormat(
@@ -7445,6 +7863,246 @@ fn parse_and_validate_frame_table(
     }
 
     Ok(frames)
+}
+
+/// Single-pass row -> frame mapping + O(1) bitvec deduplication of touched frames.
+fn collect_unique_frames_fast(
+    frames: &[FrameDescriptor],
+    row_indices: &[u32],
+) -> Ldv2Result<(Vec<usize>, Vec<usize>)> {
+    let mut row_frames = Vec::with_capacity(row_indices.len());
+    let mut seen = vec![false; frames.len()];
+    let mut needed = Vec::new();
+    let mut last_fi = 0usize;
+    let mut last_first = frames.first().map_or(0, |f| f.first_row);
+    let mut last_end = frames
+        .first()
+        .map_or(0, |f| last_first.saturating_add(f.row_count));
+
+    for &r in row_indices {
+        let fi = if !frames.is_empty() && r >= last_first && r < last_end {
+            last_fi
+        } else {
+            let idx = find_frame_for_row(frames, r)?;
+            let f = &frames[idx];
+            last_fi = idx;
+            last_first = f.first_row;
+            last_end = last_first.saturating_add(f.row_count);
+            idx
+        };
+        if !seen[fi] {
+            seen[fi] = true;
+            needed.push(fi);
+        }
+        row_frames.push(fi);
+    }
+    Ok((needed, row_frames))
+}
+
+struct PackedMemberSpec {
+    stride: usize,
+    field_off: usize,
+    width: usize,
+    is_bool: bool,
+}
+
+type PreGroupFrameTables = HashMap<usize, (Vec<FrameDescriptor>, Vec<usize>, Vec<usize>)>;
+
+/// Lookup-optimized store for decoded frames in a single batch take.
+/// Uses O(1) direct indexing when `frames.len() <= 512` (zero SipHash overhead) and a
+/// sparse `HashMap` for very high frame counts so memory stays O(needed.len()).
+enum DecodedFrameStore {
+    Dense(Vec<Option<Vec<u8>>>),
+    Sparse(HashMap<usize, Vec<u8>>),
+}
+
+impl DecodedFrameStore {
+    fn with_capacity(total_frames: usize, needed_len: usize) -> Self {
+        if total_frames <= 512 {
+            let mut slots = Vec::with_capacity(total_frames);
+            slots.resize_with(total_frames, || None);
+            Self::Dense(slots)
+        } else {
+            Self::Sparse(HashMap::with_capacity(needed_len))
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, fi: usize, buf: Vec<u8>) {
+        match self {
+            Self::Dense(slots) => slots[fi] = Some(buf),
+            Self::Sparse(map) => {
+                map.insert(fi, buf);
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, fi: usize) -> &[u8] {
+        match self {
+            Self::Dense(slots) => slots[fi].as_deref().unwrap_or(&[]),
+            Self::Sparse(map) => map[&fi].as_slice(),
+        }
+    }
+}
+
+fn decode_frame_store_opt<F>(
+    frames: &[FrameDescriptor],
+    needed: &[usize],
+    allow_parallel: bool,
+    decode_fn: F,
+) -> Ldv2Result<DecodedFrameStore>
+where
+    F: Fn(usize, &FrameDescriptor) -> Ldv2Result<Vec<u8>> + Sync,
+{
+    let mut store = DecodedFrameStore::with_capacity(frames.len(), needed.len());
+    if needed.is_empty() {
+        return Ok(store);
+    }
+    let total_comp_bytes: u64 = needed.iter().map(|&fi| frames[fi].comp_len as u64).sum();
+    let use_parallel = allow_parallel && needed.len() >= 2 && total_comp_bytes >= 32 * 1024;
+    if use_parallel {
+        let decoded: Ldv2Result<Vec<(usize, Vec<u8>)>> = install_or_run_in_ldv2_pool(|| {
+            needed
+                .par_iter()
+                .map(|&fi| Ok((fi, decode_fn(fi, &frames[fi])?)))
+                .collect()
+        });
+        for (fi, buf) in decoded? {
+            store.insert(fi, buf);
+        }
+    } else {
+        for &fi in needed {
+            store.insert(fi, decode_fn(fi, &frames[fi])?);
+        }
+    }
+    Ok(store)
+}
+
+/// Gather fixed-width rows from pre-decoded frame buffers, coalescing consecutive rows within a frame.
+#[allow(clippy::too_many_arguments)]
+fn gather_fixed_from_frame_store(
+    frame_store: &DecodedFrameStore,
+    frames: &[FrameDescriptor],
+    row_frames: &[usize],
+    row_indices: &[u32],
+    stride: usize,
+    field_off: usize,
+    width: usize,
+    is_bool: bool,
+) -> Ldv2Result<Vec<u8>> {
+    let out_cap = row_indices
+        .len()
+        .checked_mul(width)
+        .ok_or_else(|| Ldv2Error::InvalidFormat("output buffer size overflow".into()))?;
+    let mut out = Vec::with_capacity(out_cap);
+    let mut cached_fi = usize::MAX;
+    let mut cached_frame: &[u8] = &[];
+
+    let mut i = 0;
+    let n = row_indices.len();
+    while i < n {
+        let fi = row_frames[i];
+        if fi != cached_fi {
+            cached_frame = frame_store.get(fi);
+            cached_fi = fi;
+        }
+        let frame_first = frames[fi].first_row;
+        let start_r = row_indices[i];
+        let mut prev_r = start_r;
+        let mut j = i + 1;
+        // Coalesce consecutive ascending rows within the same frame ONLY when rows are
+        // contiguous (`stride == width && field_off == 0`); strided packed-group members
+        // must copy one `width`-byte field slice per row so sibling fields are never included.
+        while stride == width
+            && field_off == 0
+            && j < n
+            && row_frames[j] == fi
+            && row_indices[j] == prev_r + 1
+        {
+            prev_r = row_indices[j];
+            j += 1;
+        }
+        let local_start = (start_r - frame_first) as usize;
+        let base = local_start * stride + field_off;
+        if stride == width && field_off == 0 {
+            let run_bytes = (j - i) * width;
+            let slice = &cached_frame[base..base + run_bytes];
+            if is_bool {
+                validate_bool_bytes(slice)?;
+            }
+            out.extend_from_slice(slice);
+        } else {
+            for k in i..j {
+                let src = base + (k - i) * stride;
+                let slice = &cached_frame[src..src + width];
+                if is_bool {
+                    validate_bool_bytes(slice)?;
+                }
+                out.extend_from_slice(slice);
+            }
+        }
+        i = j;
+    }
+    Ok(out)
+}
+
+/// Gather unframed fixed-width rows from `raw`, coalescing consecutive ascending row indices
+/// into single stripe-verified `extend_from_slice` runs.
+#[allow(clippy::too_many_arguments)]
+fn gather_unframed_fixed_runs<F>(
+    raw: &[u8],
+    row_indices: &[u32],
+    stride: usize,
+    field_off: usize,
+    width: usize,
+    is_bool: bool,
+    label: &str,
+    mut verify_range: F,
+) -> Ldv2Result<Vec<u8>>
+where
+    F: FnMut(usize, usize) -> Ldv2Result<()>,
+{
+    let out_cap = row_indices
+        .len()
+        .checked_mul(width)
+        .ok_or_else(|| Ldv2Error::InvalidFormat("output buffer size overflow".into()))?;
+    let mut out = Vec::with_capacity(out_cap);
+    let mut i = 0;
+    let n = row_indices.len();
+    while i < n {
+        let start_r = row_indices[i];
+        let mut prev_r = start_r;
+        let mut j = i + 1;
+        // Coalesce consecutive ascending rows ONLY when rows are contiguous in `raw`
+        // (`stride == width && field_off == 0`); packed-group members with `stride > width`
+        // are strided across sibling fields and must copy one field slice per row.
+        while stride == width && field_off == 0 && j < n && row_indices[j] == prev_r + 1 {
+            prev_r = row_indices[j];
+            j += 1;
+        }
+        let base = (start_r as usize)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(field_off))
+            .ok_or_else(|| Ldv2Error::InvalidFormat(format!("{label} row offset overflow")))?;
+        let run_bytes = (j - i - 1) * stride + width;
+        let end = base
+            .checked_add(run_bytes)
+            .ok_or_else(|| Ldv2Error::InvalidFormat(format!("{label} row end overflow")))?;
+        if end > raw.len() {
+            return Err(Ldv2Error::InvalidFormat(format!(
+                "{label} row exceeds data_len"
+            )));
+        }
+        verify_range(base, end)?;
+        let slice = &raw[base..end];
+        if is_bool {
+            validate_bool_bytes(slice)?;
+        }
+        out.extend_from_slice(slice);
+        i = j;
+    }
+    Ok(out)
 }
 
 fn find_frame_for_row(frames: &[FrameDescriptor], row: u32) -> Ldv2Result<usize> {
