@@ -15,6 +15,640 @@ use crate::ldv2::format::{
 use crate::ldv2::install_or_run_in_ldv2_pool;
 use rayon::prelude::*;
 use std::cell::RefCell;
+#[cfg(target_arch = "x86_64")]
+use std::sync::OnceLock;
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn minmax_u16_avx2(raw: &[u8]) -> (u16, u16) {
+    use std::arch::x86_64::*;
+    let mut mn0 = _mm256_set1_epi16(u16::MAX as i16);
+    let mut mx0 = _mm256_setzero_si256();
+    let mut mn1 = mn0;
+    let mut mx1 = mx0;
+    let mut ptr = raw.as_ptr();
+    let blocks = raw.len() / 64;
+    for _ in 0..blocks {
+        let v0 = _mm256_loadu_si256(ptr as *const __m256i);
+        let v1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+        mn0 = _mm256_min_epu16(mn0, v0);
+        mx0 = _mm256_max_epu16(mx0, v0);
+        mn1 = _mm256_min_epu16(mn1, v1);
+        mx1 = _mm256_max_epu16(mx1, v1);
+        ptr = ptr.add(64);
+    }
+    let mnv = _mm256_min_epu16(mn0, mn1);
+    let mxv = _mm256_max_epu16(mx0, mx1);
+    let mut mn_lanes = [0u16; 16];
+    let mut mx_lanes = [0u16; 16];
+    _mm256_storeu_si256(mn_lanes.as_mut_ptr() as *mut __m256i, mnv);
+    _mm256_storeu_si256(mx_lanes.as_mut_ptr() as *mut __m256i, mxv);
+    let mut mn = mn_lanes[0];
+    let mut mx = mx_lanes[0];
+    for i in 1..16 {
+        mn = mn.min(mn_lanes[i]);
+        mx = mx.max(mx_lanes[i]);
+    }
+    for c in raw[blocks * 64..].chunks_exact(2) {
+        let v = u16::from_le_bytes([c[0], c[1]]);
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    (mn, mx)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn minmax_u32_avx2(raw: &[u8]) -> (u32, u32) {
+    use std::arch::x86_64::*;
+    let mut mn0 = _mm256_set1_epi32(u32::MAX as i32);
+    let mut mx0 = _mm256_setzero_si256();
+    let mut mn1 = mn0;
+    let mut mx1 = mx0;
+    let mut ptr = raw.as_ptr();
+    let blocks = raw.len() / 64;
+    for _ in 0..blocks {
+        let v0 = _mm256_loadu_si256(ptr as *const __m256i);
+        let v1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+        mn0 = _mm256_min_epu32(mn0, v0);
+        mx0 = _mm256_max_epu32(mx0, v0);
+        mn1 = _mm256_min_epu32(mn1, v1);
+        mx1 = _mm256_max_epu32(mx1, v1);
+        ptr = ptr.add(64);
+    }
+    let mnv = _mm256_min_epu32(mn0, mn1);
+    let mxv = _mm256_max_epu32(mx0, mx1);
+    let mut mn_lanes = [0u32; 8];
+    let mut mx_lanes = [0u32; 8];
+    _mm256_storeu_si256(mn_lanes.as_mut_ptr() as *mut __m256i, mnv);
+    _mm256_storeu_si256(mx_lanes.as_mut_ptr() as *mut __m256i, mxv);
+    let mut mn = mn_lanes[0];
+    let mut mx = mx_lanes[0];
+    for i in 1..8 {
+        mn = mn.min(mn_lanes[i]);
+        mx = mx.max(mx_lanes[i]);
+    }
+    for c in raw[blocks * 64..].chunks_exact(4) {
+        let v = u32::from_le_bytes(c.try_into().unwrap());
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    (mn, mx)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn minmax_u64_avx2(raw: &[u8]) -> (u64, u64) {
+    use std::arch::x86_64::*;
+    let bias = _mm256_set1_epi64x(i64::MIN);
+    let mut mn0 = _mm256_set1_epi64x(u64::MAX as i64);
+    let mut mx0 = _mm256_setzero_si256();
+    let mut mn1 = mn0;
+    let mut mx1 = mx0;
+    let mut ptr = raw.as_ptr();
+    let blocks = raw.len() / 64;
+    for _ in 0..blocks {
+        let v0 = _mm256_loadu_si256(ptr as *const __m256i);
+        let v1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+        let v0b = _mm256_xor_si256(v0, bias);
+        let v1b = _mm256_xor_si256(v1, bias);
+        let gt0 = _mm256_cmpgt_epi64(v0b, _mm256_xor_si256(mx0, bias));
+        let lt0 = _mm256_cmpgt_epi64(_mm256_xor_si256(mn0, bias), v0b);
+        mx0 = _mm256_blendv_epi8(mx0, v0, gt0);
+        mn0 = _mm256_blendv_epi8(mn0, v0, lt0);
+        let gt1 = _mm256_cmpgt_epi64(v1b, _mm256_xor_si256(mx1, bias));
+        let lt1 = _mm256_cmpgt_epi64(_mm256_xor_si256(mn1, bias), v1b);
+        mx1 = _mm256_blendv_epi8(mx1, v1, gt1);
+        mn1 = _mm256_blendv_epi8(mn1, v1, lt1);
+        ptr = ptr.add(64);
+    }
+    let mnv = _mm256_blendv_epi8(
+        mn0,
+        mn1,
+        _mm256_cmpgt_epi64(_mm256_xor_si256(mn0, bias), _mm256_xor_si256(mn1, bias)),
+    );
+    let mxv = _mm256_blendv_epi8(
+        mx0,
+        mx1,
+        _mm256_cmpgt_epi64(_mm256_xor_si256(mx1, bias), _mm256_xor_si256(mx0, bias)),
+    );
+    let mut mn_lanes = [0u64; 4];
+    let mut mx_lanes = [0u64; 4];
+    _mm256_storeu_si256(mn_lanes.as_mut_ptr() as *mut __m256i, mnv);
+    _mm256_storeu_si256(mx_lanes.as_mut_ptr() as *mut __m256i, mxv);
+    let mut mn = mn_lanes[0];
+    let mut mx = mx_lanes[0];
+    for i in 1..4 {
+        mn = mn.min(mn_lanes[i]);
+        mx = mx.max(mx_lanes[i]);
+    }
+    for c in raw[blocks * 64..].chunks_exact(8) {
+        let v = u64::from_le_bytes(c.try_into().unwrap());
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    (mn, mx)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn minmax_i16_avx2(raw: &[u8]) -> (i16, i16) {
+    use std::arch::x86_64::*;
+    let mut mn0 = _mm256_set1_epi16(i16::MAX);
+    let mut mx0 = _mm256_set1_epi16(i16::MIN);
+    let mut mn1 = mn0;
+    let mut mx1 = mx0;
+    let mut ptr = raw.as_ptr();
+    let blocks = raw.len() / 64;
+    for _ in 0..blocks {
+        let v0 = _mm256_loadu_si256(ptr as *const __m256i);
+        let v1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+        mn0 = _mm256_min_epi16(mn0, v0);
+        mx0 = _mm256_max_epi16(mx0, v0);
+        mn1 = _mm256_min_epi16(mn1, v1);
+        mx1 = _mm256_max_epi16(mx1, v1);
+        ptr = ptr.add(64);
+    }
+    let mnv = _mm256_min_epi16(mn0, mn1);
+    let mxv = _mm256_max_epi16(mx0, mx1);
+    let mut mn_lanes = [0i16; 16];
+    let mut mx_lanes = [0i16; 16];
+    _mm256_storeu_si256(mn_lanes.as_mut_ptr() as *mut __m256i, mnv);
+    _mm256_storeu_si256(mx_lanes.as_mut_ptr() as *mut __m256i, mxv);
+    let mut mn = mn_lanes[0];
+    let mut mx = mx_lanes[0];
+    for i in 1..16 {
+        mn = mn.min(mn_lanes[i]);
+        mx = mx.max(mx_lanes[i]);
+    }
+    for c in raw[blocks * 64..].chunks_exact(2) {
+        let v = i16::from_le_bytes([c[0], c[1]]);
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    (mn, mx)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn minmax_i32_avx2(raw: &[u8]) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let mut mn0 = _mm256_set1_epi32(i32::MAX);
+    let mut mx0 = _mm256_set1_epi32(i32::MIN);
+    let mut mn1 = mn0;
+    let mut mx1 = mx0;
+    let mut ptr = raw.as_ptr();
+    let blocks = raw.len() / 64;
+    for _ in 0..blocks {
+        let v0 = _mm256_loadu_si256(ptr as *const __m256i);
+        let v1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+        mn0 = _mm256_min_epi32(mn0, v0);
+        mx0 = _mm256_max_epi32(mx0, v0);
+        mn1 = _mm256_min_epi32(mn1, v1);
+        mx1 = _mm256_max_epi32(mx1, v1);
+        ptr = ptr.add(64);
+    }
+    let mnv = _mm256_min_epi32(mn0, mn1);
+    let mxv = _mm256_max_epi32(mx0, mx1);
+    let mut mn_lanes = [0i32; 8];
+    let mut mx_lanes = [0i32; 8];
+    _mm256_storeu_si256(mn_lanes.as_mut_ptr() as *mut __m256i, mnv);
+    _mm256_storeu_si256(mx_lanes.as_mut_ptr() as *mut __m256i, mxv);
+    let mut mn = mn_lanes[0];
+    let mut mx = mx_lanes[0];
+    for i in 1..8 {
+        mn = mn.min(mn_lanes[i]);
+        mx = mx.max(mx_lanes[i]);
+    }
+    for c in raw[blocks * 64..].chunks_exact(4) {
+        let v = i32::from_le_bytes(c.try_into().unwrap());
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    (mn, mx)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn minmax_i64_avx2(raw: &[u8]) -> (i64, i64) {
+    use std::arch::x86_64::*;
+    let mut mn0 = _mm256_set1_epi64x(i64::MAX);
+    let mut mx0 = _mm256_set1_epi64x(i64::MIN);
+    let mut mn1 = mn0;
+    let mut mx1 = mx0;
+    let mut ptr = raw.as_ptr();
+    let blocks = raw.len() / 64;
+    for _ in 0..blocks {
+        let v0 = _mm256_loadu_si256(ptr as *const __m256i);
+        let v1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+        mx0 = _mm256_blendv_epi8(mx0, v0, _mm256_cmpgt_epi64(v0, mx0));
+        mn0 = _mm256_blendv_epi8(mn0, v0, _mm256_cmpgt_epi64(mn0, v0));
+        mx1 = _mm256_blendv_epi8(mx1, v1, _mm256_cmpgt_epi64(v1, mx1));
+        mn1 = _mm256_blendv_epi8(mn1, v1, _mm256_cmpgt_epi64(mn1, v1));
+        ptr = ptr.add(64);
+    }
+    let mnv = _mm256_blendv_epi8(mn0, mn1, _mm256_cmpgt_epi64(mn0, mn1));
+    let mxv = _mm256_blendv_epi8(mx0, mx1, _mm256_cmpgt_epi64(mx1, mx0));
+    let mut mn_lanes = [0i64; 4];
+    let mut mx_lanes = [0i64; 4];
+    _mm256_storeu_si256(mn_lanes.as_mut_ptr() as *mut __m256i, mnv);
+    _mm256_storeu_si256(mx_lanes.as_mut_ptr() as *mut __m256i, mxv);
+    let mut mn = mn_lanes[0];
+    let mut mx = mx_lanes[0];
+    for i in 1..4 {
+        mn = mn.min(mn_lanes[i]);
+        mx = mx.max(mx_lanes[i]);
+    }
+    for c in raw[blocks * 64..].chunks_exact(8) {
+        let v = i64::from_le_bytes(c.try_into().unwrap());
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    (mn, mx)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn zone_map_f32_nonnull_avx2(raw: &[u8]) -> (bool, bool, u64, u32, u32, u32) {
+    use std::arch::x86_64::*;
+    let mut has_nan = false;
+    let mut valid_cnt = 0u32;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut min_bits = 0x7FC0_0000u32;
+    let mut max_bits = 0x7FC0_0000u32;
+
+    let mut vmin0 = _mm256_set1_ps(f32::INFINITY);
+    let mut vmax0 = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut vmin1 = vmin0;
+    let mut vmax1 = vmax0;
+    let mut any_zero = _mm256_setzero_si256();
+    let zero_i = _mm256_setzero_si256();
+    let abs_mask = _mm256_set1_epi32(0x7FFF_FFFF);
+
+    let mut ptr = raw.as_ptr();
+    let blocks = raw.len() / 64;
+    for bi in 0..blocks {
+        let ch = &raw[bi * 64..bi * 64 + 64];
+        let v0 = _mm256_loadu_ps(ptr as *const f32);
+        let v1 = _mm256_loadu_ps(ptr.add(32) as *const f32);
+        ptr = ptr.add(64);
+        let nan0 = _mm256_cmp_ps(v0, v0, _CMP_UNORD_Q);
+        let nan1 = _mm256_cmp_ps(v1, v1, _CMP_UNORD_Q);
+        if _mm256_movemask_ps(_mm256_or_ps(nan0, nan1)) == 0 {
+            vmin0 = _mm256_min_ps(vmin0, v0);
+            vmax0 = _mm256_max_ps(vmax0, v0);
+            vmin1 = _mm256_min_ps(vmin1, v1);
+            vmax1 = _mm256_max_ps(vmax1, v1);
+            let a0 = _mm256_and_si256(_mm256_castps_si256(v0), abs_mask);
+            let a1 = _mm256_and_si256(_mm256_castps_si256(v1), abs_mask);
+            any_zero = _mm256_or_si256(
+                any_zero,
+                _mm256_or_si256(
+                    _mm256_cmpeq_epi32(a0, zero_i),
+                    _mm256_cmpeq_epi32(a1, zero_i),
+                ),
+            );
+            valid_cnt += 16;
+        } else {
+            has_nan = true;
+            for c in ch.chunks_exact(4) {
+                let b = u32::from_le_bytes(c.try_into().unwrap());
+                let v = f32::from_bits(b);
+                if v.is_nan() {
+                    continue;
+                }
+                if valid_cnt == 0 || v < min_v {
+                    min_v = v;
+                    min_bits = b;
+                }
+                if valid_cnt == 0 || v > max_v {
+                    max_v = v;
+                    max_bits = b;
+                }
+                valid_cnt += 1;
+            }
+        }
+    }
+
+    let vmin_v = _mm256_min_ps(vmin0, vmin1);
+    let vmax_v = _mm256_max_ps(vmax0, vmax1);
+    let mut min_lanes = [0.0f32; 8];
+    let mut max_lanes = [0.0f32; 8];
+    _mm256_storeu_ps(min_lanes.as_mut_ptr(), vmin_v);
+    _mm256_storeu_ps(max_lanes.as_mut_ptr(), vmax_v);
+    for i in 0..8 {
+        let v = min_lanes[i];
+        if v < min_v {
+            min_v = v;
+            min_bits = v.to_bits();
+        }
+        let v = max_lanes[i];
+        if v > max_v {
+            max_v = v;
+            max_bits = v.to_bits();
+        }
+    }
+
+    let mut tail = &raw[blocks * 64..];
+    let mut saw_zero_in_valid = _mm256_testz_si256(any_zero, any_zero) == 0;
+    for c in tail.chunks_exact(4) {
+        let b = u32::from_le_bytes(c.try_into().unwrap());
+        let v = f32::from_bits(b);
+        if v.is_nan() {
+            has_nan = true;
+            continue;
+        }
+        if v == 0.0 {
+            saw_zero_in_valid = true;
+        }
+        if valid_cnt == 0 || v < min_v {
+            min_v = v;
+            min_bits = b;
+        }
+        if valid_cnt == 0 || v > max_v {
+            max_v = v;
+            max_bits = b;
+        }
+        valid_cnt += 1;
+    }
+    let _ = &mut tail;
+
+    if valid_cnt > 0 {
+        if min_v == f32::INFINITY {
+            min_bits = f32::INFINITY.to_bits();
+        }
+        if max_v == f32::NEG_INFINITY {
+            max_bits = f32::NEG_INFINITY.to_bits();
+        }
+    }
+
+    if saw_zero_in_valid && (min_v == 0.0 || max_v == 0.0) {
+        // Match upstream first-zero tie-breaking for exact `+0.0` vs `-0.0` bit parity.
+        let mut first_zero_bits: Option<u32> = None;
+        let mut first_min_bits: Option<u32> = None;
+        let mut first_max_bits: Option<u32> = None;
+        let mut local_cnt = 0u32;
+        for c in raw.chunks_exact(4) {
+            let b = u32::from_le_bytes(c.try_into().unwrap());
+            let v = f32::from_bits(b);
+            if v.is_nan() {
+                continue;
+            }
+            if first_zero_bits.is_none() && v == 0.0 {
+                first_zero_bits = Some(b);
+            }
+            if local_cnt == 0 || v < f32::from_bits(first_min_bits.unwrap()) {
+                first_min_bits = Some(b);
+            }
+            if local_cnt == 0 || v > f32::from_bits(first_max_bits.unwrap()) {
+                first_max_bits = Some(b);
+            }
+            local_cnt += 1;
+        }
+        if min_v == 0.0 {
+            min_bits = first_min_bits.unwrap_or(0);
+        }
+        if max_v == 0.0 {
+            max_bits = first_max_bits.unwrap_or(0);
+        }
+    }
+
+    (false, has_nan, (raw.len() / 4) as u64, valid_cnt, min_bits, max_bits)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn zone_map_f64_nonnull_avx2(raw: &[u8]) -> (bool, bool, u64, u32, u64, u64) {
+    use std::arch::x86_64::*;
+    let mut has_nan = false;
+    let mut valid_cnt = 0u32;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut min_bits = 0x7FF8_0000_0000_0000u64;
+    let mut max_bits = 0x7FF8_0000_0000_0000u64;
+
+    let mut vmin0 = _mm256_set1_pd(f64::INFINITY);
+    let mut vmax0 = _mm256_set1_pd(f64::NEG_INFINITY);
+    let mut vmin1 = vmin0;
+    let mut vmax1 = vmax0;
+    let mut any_zero = _mm256_setzero_si256();
+    let zero_i = _mm256_setzero_si256();
+    let abs_mask = _mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF);
+
+    let mut ptr = raw.as_ptr();
+    let blocks = raw.len() / 64;
+    for bi in 0..blocks {
+        let ch = &raw[bi * 64..bi * 64 + 64];
+        let v0 = _mm256_loadu_pd(ptr as *const f64);
+        let v1 = _mm256_loadu_pd(ptr.add(32) as *const f64);
+        ptr = ptr.add(64);
+        let nan0 = _mm256_cmp_pd(v0, v0, _CMP_UNORD_Q);
+        let nan1 = _mm256_cmp_pd(v1, v1, _CMP_UNORD_Q);
+        if _mm256_movemask_pd(_mm256_or_pd(nan0, nan1)) == 0 {
+            vmin0 = _mm256_min_pd(vmin0, v0);
+            vmax0 = _mm256_max_pd(vmax0, v0);
+            vmin1 = _mm256_min_pd(vmin1, v1);
+            vmax1 = _mm256_max_pd(vmax1, v1);
+            let a0 = _mm256_and_si256(_mm256_castpd_si256(v0), abs_mask);
+            let a1 = _mm256_and_si256(_mm256_castpd_si256(v1), abs_mask);
+            let z0 = _mm256_cmpeq_epi64(a0, zero_i);
+            let z1 = _mm256_cmpeq_epi64(a1, zero_i);
+            any_zero = _mm256_or_si256(any_zero, _mm256_or_si256(z0, z1));
+            valid_cnt += 8;
+        } else {
+            has_nan = true;
+            for c in ch.chunks_exact(8) {
+                let b = u64::from_le_bytes(c.try_into().unwrap());
+                let v = f64::from_bits(b);
+                if v.is_nan() {
+                    continue;
+                }
+                if valid_cnt == 0 || v < min_v {
+                    min_v = v;
+                    min_bits = b;
+                }
+                if valid_cnt == 0 || v > max_v {
+                    max_v = v;
+                    max_bits = b;
+                }
+                valid_cnt += 1;
+            }
+        }
+    }
+
+    let vmin_v = _mm256_min_pd(vmin0, vmin1);
+    let vmax_v = _mm256_max_pd(vmax0, vmax1);
+    let mut min_lanes = [0.0f64; 4];
+    let mut max_lanes = [0.0f64; 4];
+    _mm256_storeu_pd(min_lanes.as_mut_ptr(), vmin_v);
+    _mm256_storeu_pd(max_lanes.as_mut_ptr(), vmax_v);
+    for i in 0..4 {
+        let v = min_lanes[i];
+        if v < min_v {
+            min_v = v;
+            min_bits = v.to_bits();
+        }
+        let v = max_lanes[i];
+        if v > max_v {
+            max_v = v;
+            max_bits = v.to_bits();
+        }
+    }
+
+    let mut saw_zero_in_valid = _mm256_testz_si256(any_zero, any_zero) == 0;
+    for c in raw[blocks * 64..].chunks_exact(8) {
+        let b = u64::from_le_bytes(c.try_into().unwrap());
+        let v = f64::from_bits(b);
+        if v.is_nan() {
+            has_nan = true;
+            continue;
+        }
+        if v == 0.0 {
+            saw_zero_in_valid = true;
+        }
+        if valid_cnt == 0 || v < min_v {
+            min_v = v;
+            min_bits = b;
+        }
+        if valid_cnt == 0 || v > max_v {
+            max_v = v;
+            max_bits = b;
+        }
+        valid_cnt += 1;
+    }
+
+    if valid_cnt > 0 {
+        if min_v == f64::INFINITY {
+            min_bits = f64::INFINITY.to_bits();
+        }
+        if max_v == f64::NEG_INFINITY {
+            max_bits = f64::NEG_INFINITY.to_bits();
+        }
+    }
+
+    if saw_zero_in_valid && (min_v == 0.0 || max_v == 0.0) {
+        // Match upstream first-zero tie-breaking for exact `+0.0` vs `-0.0` bit parity.
+        let mut first_min_bits: Option<u64> = None;
+        let mut first_max_bits: Option<u64> = None;
+        let mut local_cnt = 0u32;
+        for c in raw.chunks_exact(8) {
+            let b = u64::from_le_bytes(c.try_into().unwrap());
+            let v = f64::from_bits(b);
+            if v.is_nan() {
+                continue;
+            }
+            if local_cnt == 0 || v < f64::from_bits(first_min_bits.unwrap()) {
+                first_min_bits = Some(b);
+            }
+            if local_cnt == 0 || v > f64::from_bits(first_max_bits.unwrap()) {
+                first_max_bits = Some(b);
+            }
+            local_cnt += 1;
+        }
+        if min_v == 0.0 {
+            min_bits = first_min_bits.unwrap_or(0);
+        }
+        if max_v == 0.0 {
+            max_bits = first_max_bits.unwrap_or(0);
+        }
+    }
+
+    (false, has_nan, (raw.len() / 8) as u64, valid_cnt, min_bits, max_bits)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fill_u16_avx2(val: u16, out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let v = _mm256_set1_epi16(val as i16);
+    let mut ptr = out.as_mut_ptr();
+    let blocks = out.len() / 128;
+    for _ in 0..blocks {
+        _mm256_storeu_si256(ptr as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(32) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(64) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(96) as *mut __m256i, v);
+        ptr = ptr.add(128);
+    }
+    let rem = &mut out[blocks * 128..];
+    let chunks32 = rem.len() / 32;
+    for i in 0..chunks32 {
+        _mm256_storeu_si256(rem.as_mut_ptr().add(i * 32) as *mut __m256i, v);
+    }
+    let b = val.to_le_bytes();
+    for c in rem[chunks32 * 32..].chunks_exact_mut(2) {
+        c.copy_from_slice(&b);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fill_u32_avx2(val: u32, out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let v = _mm256_set1_epi32(val as i32);
+    let mut ptr = out.as_mut_ptr();
+    let blocks = out.len() / 128;
+    for _ in 0..blocks {
+        _mm256_storeu_si256(ptr as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(32) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(64) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(96) as *mut __m256i, v);
+        ptr = ptr.add(128);
+    }
+    let rem = &mut out[blocks * 128..];
+    let chunks32 = rem.len() / 32;
+    for i in 0..chunks32 {
+        _mm256_storeu_si256(rem.as_mut_ptr().add(i * 32) as *mut __m256i, v);
+    }
+    let b = val.to_le_bytes();
+    for c in rem[chunks32 * 32..].chunks_exact_mut(4) {
+        c.copy_from_slice(&b);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fill_u64_avx2(val: u64, out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let v = _mm256_set1_epi64x(val as i64);
+    let mut ptr = out.as_mut_ptr();
+    let blocks = out.len() / 128;
+    for _ in 0..blocks {
+        _mm256_storeu_si256(ptr as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(32) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(64) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(96) as *mut __m256i, v);
+        ptr = ptr.add(128);
+    }
+    let rem = &mut out[blocks * 128..];
+    let chunks32 = rem.len() / 32;
+    for i in 0..chunks32 {
+        _mm256_storeu_si256(rem.as_mut_ptr().add(i * 32) as *mut __m256i, v);
+    }
+    let b = val.to_le_bytes();
+    for c in rem[chunks32 * 32..].chunks_exact_mut(8) {
+        c.copy_from_slice(&b);
+    }
+}
 
 thread_local! {
     static ZSTD_CCTX: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
@@ -214,11 +848,52 @@ pub const fn bitpack_encoded_len_param(elem_count: usize, param: BitpackParam) -
 fn pack_bp128_u32(vals: &[u32; 128], w: u8, out: &mut [u8]) {
     let wu = w as u32;
     debug_assert_eq!(out.len(), 16 * (w as usize));
-    if w == 32 {
-        for (i, &v) in vals.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    match w {
+        32 => {
+            for (dst, &v) in out.chunks_exact_mut(4).zip(vals.iter()) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            return;
         }
-        return;
+        16 => {
+            for (k, dst) in out.chunks_exact_mut(16).enumerate() {
+                let b = k * 8;
+                for l in 0..4 {
+                    let v0 = vals[b + l] as u16;
+                    let v1 = vals[b + 4 + l] as u16;
+                    let packed = (v0 as u32) | ((v1 as u32) << 16);
+                    dst[l * 4..l * 4 + 4].copy_from_slice(&packed.to_le_bytes());
+                }
+            }
+            return;
+        }
+        8 => {
+            for (k, dst) in out.chunks_exact_mut(16).enumerate() {
+                let b = k * 16;
+                for l in 0..4 {
+                    let packed = (vals[b + l])
+                        | (vals[b + 4 + l] << 8)
+                        | (vals[b + 8 + l] << 16)
+                        | (vals[b + 12 + l] << 24);
+                    dst[l * 4..l * 4 + 4].copy_from_slice(&packed.to_le_bytes());
+                }
+            }
+            return;
+        }
+        4 => {
+            for (k, dst) in out.chunks_exact_mut(16).enumerate() {
+                let b = k * 32;
+                for l in 0..4 {
+                    let mut packed = 0u32;
+                    for g in 0..8 {
+                        packed |= (vals[b + g * 4 + l] & 0xF) << (g * 4);
+                    }
+                    dst[l * 4..l * 4 + 4].copy_from_slice(&packed.to_le_bytes());
+                }
+            }
+            return;
+        }
+        _ => {}
     }
     let mut cur = [0u32; 4];
     let mut bit_pos: u32 = 0;
@@ -226,22 +901,25 @@ fn pack_bp128_u32(vals: &[u32; 128], w: u8, out: &mut [u8]) {
     for k in 0..32usize {
         let base = k * 4;
         let v = [vals[base], vals[base + 1], vals[base + 2], vals[base + 3]];
-        for l in 0..4 {
-            cur[l] |= v[l] << bit_pos;
-        }
+        cur[0] |= v[0] << bit_pos;
+        cur[1] |= v[1] << bit_pos;
+        cur[2] |= v[2] << bit_pos;
+        cur[3] |= v[3] << bit_pos;
         bit_pos += wu;
         if bit_pos >= 32 {
             let off = word_idx * 16;
-            for l in 0..4 {
-                out[off + l * 4..off + l * 4 + 4].copy_from_slice(&cur[l].to_le_bytes());
-            }
+            out[off..off + 4].copy_from_slice(&cur[0].to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&cur[1].to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&cur[2].to_le_bytes());
+            out[off + 12..off + 16].copy_from_slice(&cur[3].to_le_bytes());
             word_idx += 1;
             bit_pos -= 32;
             if bit_pos > 0 {
                 let shift = wu - bit_pos;
-                for l in 0..4 {
-                    cur[l] = v[l] >> shift;
-                }
+                cur[0] = v[0] >> shift;
+                cur[1] = v[1] >> shift;
+                cur[2] = v[2] >> shift;
+                cur[3] = v[3] >> shift;
             } else {
                 cur = [0u32; 4];
             }
@@ -256,11 +934,75 @@ fn pack_bp128_u32(vals: &[u32; 128], w: u8, out: &mut [u8]) {
 fn unpack_bp128_u32(inp: &[u8], w: u8, out: &mut [u32; 128]) {
     let wu = w as u32;
     debug_assert_eq!(inp.len(), 16 * (w as usize));
-    if w == 32 {
-        for (i, dst) in out.iter_mut().enumerate() {
-            *dst = u32::from_le_bytes(inp[i * 4..i * 4 + 4].try_into().unwrap());
+    match w {
+        32 => {
+            for (dst, src) in out.iter_mut().zip(inp.chunks_exact(4)) {
+                *dst = u32::from_le_bytes(src.try_into().unwrap());
+            }
+            return;
         }
-        return;
+        16 => {
+            for (k, src) in inp.chunks_exact(16).enumerate() {
+                let b = k * 8;
+                let w0 = u32::from_le_bytes(src[0..4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(src[4..8].try_into().unwrap());
+                let w2 = u32::from_le_bytes(src[8..12].try_into().unwrap());
+                let w3 = u32::from_le_bytes(src[12..16].try_into().unwrap());
+                out[b] = w0 & 0xFFFF;
+                out[b + 1] = w1 & 0xFFFF;
+                out[b + 2] = w2 & 0xFFFF;
+                out[b + 3] = w3 & 0xFFFF;
+                out[b + 4] = w0 >> 16;
+                out[b + 5] = w1 >> 16;
+                out[b + 6] = w2 >> 16;
+                out[b + 7] = w3 >> 16;
+            }
+            return;
+        }
+        8 => {
+            for (k, src) in inp.chunks_exact(16).enumerate() {
+                let b = k * 16;
+                let w0 = u32::from_le_bytes(src[0..4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(src[4..8].try_into().unwrap());
+                let w2 = u32::from_le_bytes(src[8..12].try_into().unwrap());
+                let w3 = u32::from_le_bytes(src[12..16].try_into().unwrap());
+                out[b] = w0 & 0xFF;
+                out[b + 1] = w1 & 0xFF;
+                out[b + 2] = w2 & 0xFF;
+                out[b + 3] = w3 & 0xFF;
+                out[b + 4] = (w0 >> 8) & 0xFF;
+                out[b + 5] = (w1 >> 8) & 0xFF;
+                out[b + 6] = (w2 >> 8) & 0xFF;
+                out[b + 7] = (w3 >> 8) & 0xFF;
+                out[b + 8] = (w0 >> 16) & 0xFF;
+                out[b + 9] = (w1 >> 16) & 0xFF;
+                out[b + 10] = (w2 >> 16) & 0xFF;
+                out[b + 11] = (w3 >> 16) & 0xFF;
+                out[b + 12] = w0 >> 24;
+                out[b + 13] = w1 >> 24;
+                out[b + 14] = w2 >> 24;
+                out[b + 15] = w3 >> 24;
+            }
+            return;
+        }
+        4 => {
+            for (k, src) in inp.chunks_exact(16).enumerate() {
+                let b = k * 32;
+                let w0 = u32::from_le_bytes(src[0..4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(src[4..8].try_into().unwrap());
+                let w2 = u32::from_le_bytes(src[8..12].try_into().unwrap());
+                let w3 = u32::from_le_bytes(src[12..16].try_into().unwrap());
+                for g in 0..8 {
+                    let sh = g * 4;
+                    out[b + g * 4] = (w0 >> sh) & 0xF;
+                    out[b + g * 4 + 1] = (w1 >> sh) & 0xF;
+                    out[b + g * 4 + 2] = (w2 >> sh) & 0xF;
+                    out[b + g * 4 + 3] = (w3 >> sh) & 0xF;
+                }
+            }
+            return;
+        }
+        _ => {}
     }
     let mask = ((1u64 << w) - 1) as u32;
     let load_word = |idx: usize| -> [u32; 4] {
@@ -278,9 +1020,10 @@ fn unpack_bp128_u32(inp: &[u8], w: u8, out: &mut [u32; 128]) {
     for k in 0..32usize {
         let base = k * 4;
         if bit_pos + wu <= 32 {
-            for l in 0..4 {
-                out[base + l] = (cur[l] >> bit_pos) & mask;
-            }
+            out[base] = (cur[0] >> bit_pos) & mask;
+            out[base + 1] = (cur[1] >> bit_pos) & mask;
+            out[base + 2] = (cur[2] >> bit_pos) & mask;
+            out[base + 3] = (cur[3] >> bit_pos) & mask;
             bit_pos += wu;
             if bit_pos == 32 && k < 31 {
                 cur = load_word(word_idx);
@@ -291,9 +1034,10 @@ fn unpack_bp128_u32(inp: &[u8], w: u8, out: &mut [u32; 128]) {
             let lo_bits = 32 - bit_pos;
             let next = load_word(word_idx);
             word_idx += 1;
-            for l in 0..4 {
-                out[base + l] = ((cur[l] >> bit_pos) | (next[l] << lo_bits)) & mask;
-            }
+            out[base] = ((cur[0] >> bit_pos) | (next[0] << lo_bits)) & mask;
+            out[base + 1] = ((cur[1] >> bit_pos) | (next[1] << lo_bits)) & mask;
+            out[base + 2] = ((cur[2] >> bit_pos) | (next[2] << lo_bits)) & mask;
+            out[base + 3] = ((cur[3] >> bit_pos) | (next[3] << lo_bits)) & mask;
             cur = next;
             bit_pos = wu - lo_bits;
         }
@@ -524,6 +1268,234 @@ fn unpack_block8_u64(inp: &[u8], w: u8, out: &mut [u64; 8]) {
     debug_assert_eq!(pos, w as usize);
 }
 
+/// SIMD-vectorizable min/max over non-empty native little-endian unsigned integer bytes.
+#[inline]
+fn minmax_unsigned_le(dtype_id: u16, raw: &[u8]) -> (u64, u64) {
+    match dtype_id {
+        TYPE_U8 => {
+            let (mut mn, mut mx) = (u8::MAX, 0u8);
+            let mut chunks = raw.chunks_exact(16);
+            for ch in &mut chunks {
+                for &b in ch {
+                    mn = mn.min(b);
+                    mx = mx.max(b);
+                }
+            }
+            for &b in chunks.remainder() {
+                mn = mn.min(b);
+                mx = mx.max(b);
+            }
+            (mn as u64, mx as u64)
+        }
+        TYPE_U16 => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: AVX2 support was checked via `has_avx2()`.
+                let (mn, mx) = unsafe { minmax_u16_avx2(raw) };
+                return (mn as u64, mx as u64);
+            }
+            let (mut mn, mut mx) = (u16::MAX, 0u16);
+            let mut chunks = raw.chunks_exact(32);
+            for ch in &mut chunks {
+                for c in ch.chunks_exact(2) {
+                    let v = u16::from_le_bytes([c[0], c[1]]);
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                }
+            }
+            for c in chunks.remainder().chunks_exact(2) {
+                let v = u16::from_le_bytes([c[0], c[1]]);
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            (mn as u64, mx as u64)
+        }
+        TYPE_U32 => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: AVX2 support was checked via `has_avx2()`.
+                let (mn, mx) = unsafe { minmax_u32_avx2(raw) };
+                return (mn as u64, mx as u64);
+            }
+            let (mut mn0, mut mx0) = (u32::MAX, 0u32);
+            let (mut mn1, mut mx1) = (u32::MAX, 0u32);
+            let mut chunks = raw.chunks_exact(32);
+            for ch in &mut chunks {
+                let v0 = u32::from_le_bytes(ch[0..4].try_into().unwrap());
+                let v1 = u32::from_le_bytes(ch[4..8].try_into().unwrap());
+                let v2 = u32::from_le_bytes(ch[8..12].try_into().unwrap());
+                let v3 = u32::from_le_bytes(ch[12..16].try_into().unwrap());
+                let v4 = u32::from_le_bytes(ch[16..20].try_into().unwrap());
+                let v5 = u32::from_le_bytes(ch[20..24].try_into().unwrap());
+                let v6 = u32::from_le_bytes(ch[24..28].try_into().unwrap());
+                let v7 = u32::from_le_bytes(ch[28..32].try_into().unwrap());
+                mn0 = mn0.min(v0.min(v1).min(v2).min(v3));
+                mx0 = mx0.max(v0.max(v1).max(v2).max(v3));
+                mn1 = mn1.min(v4.min(v5).min(v6).min(v7));
+                mx1 = mx1.max(v4.max(v5).max(v6).max(v7));
+            }
+            let mut mn = mn0.min(mn1);
+            let mut mx = mx0.max(mx1);
+            for c in chunks.remainder().chunks_exact(4) {
+                let v = u32::from_le_bytes(c.try_into().unwrap());
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            (mn as u64, mx as u64)
+        }
+        TYPE_U64 => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: AVX2 support was checked via `has_avx2()`.
+                return unsafe { minmax_u64_avx2(raw) };
+            }
+            let (mut mn0, mut mx0) = (u64::MAX, 0u64);
+            let (mut mn1, mut mx1) = (u64::MAX, 0u64);
+            let mut chunks = raw.chunks_exact(64);
+            for ch in &mut chunks {
+                for g in 0..2 {
+                    let b = g * 32;
+                    let v0 = u64::from_le_bytes(ch[b..b + 8].try_into().unwrap());
+                    let v1 = u64::from_le_bytes(ch[b + 8..b + 16].try_into().unwrap());
+                    let v2 = u64::from_le_bytes(ch[b + 16..b + 24].try_into().unwrap());
+                    let v3 = u64::from_le_bytes(ch[b + 24..b + 32].try_into().unwrap());
+                    if g == 0 {
+                        mn0 = mn0.min(v0.min(v1).min(v2).min(v3));
+                        mx0 = mx0.max(v0.max(v1).max(v2).max(v3));
+                    } else {
+                        mn1 = mn1.min(v0.min(v1).min(v2).min(v3));
+                        mx1 = mx1.max(v0.max(v1).max(v2).max(v3));
+                    }
+                }
+            }
+            let mut mn = mn0.min(mn1);
+            let mut mx = mx0.max(mx1);
+            for c in chunks.remainder().chunks_exact(8) {
+                let v = u64::from_le_bytes(c.try_into().unwrap());
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            (mn, mx)
+        }
+        _ => unreachable!("minmax_unsigned_le called on non-unsigned dtype {dtype_id}"),
+    }
+}
+
+/// SIMD-vectorizable min/max over non-empty native little-endian signed integer/timestamp bytes.
+#[inline]
+fn minmax_signed_le(dtype_id: u16, raw: &[u8]) -> (i64, i64) {
+    match dtype_id {
+        TYPE_I8 => {
+            let (mut mn, mut mx) = (i8::MAX, i8::MIN);
+            let mut chunks = raw.chunks_exact(16);
+            for ch in &mut chunks {
+                for &b in ch {
+                    let v = b as i8;
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                }
+            }
+            for &b in chunks.remainder() {
+                let v = b as i8;
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            (mn as i64, mx as i64)
+        }
+        TYPE_I16 => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: AVX2 support was checked via `has_avx2()`.
+                let (mn, mx) = unsafe { minmax_i16_avx2(raw) };
+                return (mn as i64, mx as i64);
+            }
+            let (mut mn, mut mx) = (i16::MAX, i16::MIN);
+            let mut chunks = raw.chunks_exact(32);
+            for ch in &mut chunks {
+                for c in ch.chunks_exact(2) {
+                    let v = i16::from_le_bytes([c[0], c[1]]);
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                }
+            }
+            for c in chunks.remainder().chunks_exact(2) {
+                let v = i16::from_le_bytes([c[0], c[1]]);
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            (mn as i64, mx as i64)
+        }
+        TYPE_I32 => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: AVX2 support was checked via `has_avx2()`.
+                let (mn, mx) = unsafe { minmax_i32_avx2(raw) };
+                return (mn as i64, mx as i64);
+            }
+            let (mut mn0, mut mx0) = (i32::MAX, i32::MIN);
+            let (mut mn1, mut mx1) = (i32::MAX, i32::MIN);
+            let mut chunks = raw.chunks_exact(32);
+            for ch in &mut chunks {
+                let v0 = i32::from_le_bytes(ch[0..4].try_into().unwrap());
+                let v1 = i32::from_le_bytes(ch[4..8].try_into().unwrap());
+                let v2 = i32::from_le_bytes(ch[8..12].try_into().unwrap());
+                let v3 = i32::from_le_bytes(ch[12..16].try_into().unwrap());
+                let v4 = i32::from_le_bytes(ch[16..20].try_into().unwrap());
+                let v5 = i32::from_le_bytes(ch[20..24].try_into().unwrap());
+                let v6 = i32::from_le_bytes(ch[24..28].try_into().unwrap());
+                let v7 = i32::from_le_bytes(ch[28..32].try_into().unwrap());
+                mn0 = mn0.min(v0.min(v1).min(v2).min(v3));
+                mx0 = mx0.max(v0.max(v1).max(v2).max(v3));
+                mn1 = mn1.min(v4.min(v5).min(v6).min(v7));
+                mx1 = mx1.max(v4.max(v5).max(v6).max(v7));
+            }
+            let mut mn = mn0.min(mn1);
+            let mut mx = mx0.max(mx1);
+            for c in chunks.remainder().chunks_exact(4) {
+                let v = i32::from_le_bytes(c.try_into().unwrap());
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            (mn as i64, mx as i64)
+        }
+        TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: AVX2 support was checked via `has_avx2()`.
+                return unsafe { minmax_i64_avx2(raw) };
+            }
+            let (mut mn0, mut mx0) = (i64::MAX, i64::MIN);
+            let (mut mn1, mut mx1) = (i64::MAX, i64::MIN);
+            let mut chunks = raw.chunks_exact(64);
+            for ch in &mut chunks {
+                for g in 0..2 {
+                    let b = g * 32;
+                    let v0 = i64::from_le_bytes(ch[b..b + 8].try_into().unwrap());
+                    let v1 = i64::from_le_bytes(ch[b + 8..b + 16].try_into().unwrap());
+                    let v2 = i64::from_le_bytes(ch[b + 16..b + 24].try_into().unwrap());
+                    let v3 = i64::from_le_bytes(ch[b + 24..b + 32].try_into().unwrap());
+                    if g == 0 {
+                        mn0 = mn0.min(v0.min(v1).min(v2).min(v3));
+                        mx0 = mx0.max(v0.max(v1).max(v2).max(v3));
+                    } else {
+                        mn1 = mn1.min(v0.min(v1).min(v2).min(v3));
+                        mx1 = mx1.max(v0.max(v1).max(v2).max(v3));
+                    }
+                }
+            }
+            let mut mn = mn0.min(mn1);
+            let mut mx = mx0.max(mx1);
+            for c in chunks.remainder().chunks_exact(8) {
+                let v = i64::from_le_bytes(c.try_into().unwrap());
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            (mn, mx)
+        }
+        _ => unreachable!("minmax_signed_le called on non-signed dtype {dtype_id}"),
+    }
+}
+
 /// Auto-selects the tightest legal `BitpackParam` (evaluating both direct and FOR + `w=0` constant
 /// modes up to 63-bit deltas) for native little-endian integer/timestamp bytes, or `None` if
 /// values exceed the 63-bit span domain (caller falls back to `NONE`).
@@ -573,13 +1545,7 @@ pub fn choose_bitpack_param(
     };
 
     if is_unsigned_int(dtype_id) {
-        let mut min_v = u64::MAX;
-        let mut max_v = 0u64;
-        for c in native_bytes.chunks_exact(elem_w) {
-            let v = read_unsigned_le(dtype_id, c);
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-        }
+        let (min_v, max_v) = minmax_unsigned_le(dtype_id, native_bytes);
         // Candidate 1: direct non-FOR unsigned
         if max_v <= bit_mask(type_bits.min(63)) {
             let w = if max_v == 0 {
@@ -610,13 +1576,7 @@ pub fn choose_bitpack_param(
             });
         }
     } else {
-        let mut min_v = i64::MAX;
-        let mut max_v = i64::MIN;
-        for c in native_bytes.chunks_exact(elem_w) {
-            let v = read_signed_le(dtype_id, c);
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-        }
+        let (min_v, max_v) = minmax_signed_le(dtype_id, native_bytes);
         // Candidate 1: non-FOR non-negative signed
         if min_v >= 0 {
             let limit = bit_mask((type_bits - 1).min(63));
@@ -669,39 +1629,67 @@ pub fn choose_bitpack_param(
 }
 
 #[inline]
-fn encode_payload_u32<F>(
+fn encode_payload_u32<const ELEM_W: usize, F>(
     native_bytes: &[u8],
-    elem_w: usize,
     w: u8,
     out: &mut [u8],
-    mut convert: F,
+    convert: F,
 ) -> Ldv2Result<()>
 where
-    F: FnMut(&[u8]) -> Ldv2Result<u32>,
+    F: Fn(&[u8; ELEM_W]) -> Ldv2Result<u32> + Sync,
 {
     let w_usize = w as usize;
-    let count = native_bytes.len() / elem_w;
+    let count = native_bytes.len() / ELEM_W;
     let full_128 = count / 128;
-    let mut in_off = 0usize;
-    let mut out_off = 0usize;
-    let mut blk128 = [0u32; 128];
     let bp128_bytes = 16 * w_usize;
-    for _ in 0..full_128 {
-        for dst in &mut blk128 {
-            *dst = convert(&native_bytes[in_off..in_off + elem_w])?;
-            in_off += elem_w;
+    let in_blk_bytes = 128 * ELEM_W;
+
+    if full_128 >= 2048 {
+        let main_in = &native_bytes[..full_128 * in_blk_bytes];
+        let main_out = &mut out[..full_128 * bp128_bytes];
+        install_or_run_in_ldv2_pool(|| {
+            main_in
+                .par_chunks_exact(in_blk_bytes)
+                .with_min_len(64)
+                .zip(main_out.par_chunks_exact_mut(bp128_bytes))
+                .try_for_each_init(
+                    || [0u32; 128],
+                    |blk128, (src_blk, dst_blk)| {
+                        for (dst, c) in blk128.iter_mut().zip(src_blk.chunks_exact(ELEM_W)) {
+                            let arr: &[u8; ELEM_W] = c.try_into().unwrap();
+                            *dst = convert(arr)?;
+                        }
+                        pack_bp128_u32(blk128, w, dst_blk);
+                        Ok::<(), Ldv2Error>(())
+                    },
+                )
+        })?;
+    } else {
+        let mut blk128 = [0u32; 128];
+        let main_in = &native_bytes[..full_128 * in_blk_bytes];
+        let main_out = &mut out[..full_128 * bp128_bytes];
+        for (src_blk, dst_blk) in main_in
+            .chunks_exact(in_blk_bytes)
+            .zip(main_out.chunks_exact_mut(bp128_bytes))
+        {
+            for (dst, c) in blk128.iter_mut().zip(src_blk.chunks_exact(ELEM_W)) {
+                let arr: &[u8; ELEM_W] = c.try_into().unwrap();
+                *dst = convert(arr)?;
+            }
+            pack_bp128_u32(&blk128, w, dst_blk);
         }
-        pack_bp128_u32(&blk128, w, &mut out[out_off..out_off + bp128_bytes]);
-        out_off += bp128_bytes;
     }
 
+    let mut in_off = full_128 * in_blk_bytes;
+    let mut out_off = full_128 * bp128_bytes;
     let rem = count - full_128 * 128;
     let full_8 = rem / 8;
     let mut blk8 = [0u32; 8];
     for _ in 0..full_8 {
         for dst in &mut blk8 {
-            *dst = convert(&native_bytes[in_off..in_off + elem_w])?;
-            in_off += elem_w;
+            let arr: &[u8; ELEM_W] = native_bytes[in_off..in_off + ELEM_W].try_into().unwrap();
+            *dst = convert(arr)?;
+            in_off += ELEM_W;
         }
         pack_block8_u32(&blk8, w, &mut out[out_off..out_off + w_usize]);
         out_off += w_usize;
@@ -710,8 +1698,9 @@ where
     if tail > 0 {
         blk8 = [0u32; 8];
         for dst in blk8.iter_mut().take(tail) {
-            *dst = convert(&native_bytes[in_off..in_off + elem_w])?;
-            in_off += elem_w;
+            let arr: &[u8; ELEM_W] = native_bytes[in_off..in_off + ELEM_W].try_into().unwrap();
+            *dst = convert(arr)?;
+            in_off += ELEM_W;
         }
         pack_block8_u32(&blk8, w, &mut out[out_off..out_off + w_usize]);
     }
@@ -796,61 +1785,112 @@ pub fn bitpack_encode_into(
     let max_val = bit_mask(w);
 
     if param.for_mode {
-        let base_u64: u64 = if count == 0 {
-            0
+        let (base_u64, max_seen_u64): (u64, u64) = if count == 0 {
+            (0, 0)
         } else if is_unsigned_int(dtype_id) {
-            let mut mn = u64::MAX;
-            for c in native_bytes.chunks_exact(elem_w) {
-                mn = mn.min(read_unsigned_le(dtype_id, c));
-            }
-            mn
+            minmax_unsigned_le(dtype_id, native_bytes)
         } else {
-            let mut mn = i64::MAX;
-            for c in native_bytes.chunks_exact(elem_w) {
-                mn = mn.min(read_signed_le(dtype_id, c));
-            }
-            mn as u64
+            let (mn, mx) = minmax_signed_le(dtype_id, native_bytes);
+            (mn as u64, mx as u64)
         };
         out[0..8].copy_from_slice(&base_u64.to_le_bytes());
         let payload = &mut out[8..];
         if w == 0 {
-            // Constant mode: verify every element equals `base_u64`
-            for c in native_bytes.chunks_exact(elem_w) {
-                let raw_u64 = if is_unsigned_int(dtype_id) {
-                    read_unsigned_le(dtype_id, c)
-                } else {
-                    read_signed_le(dtype_id, c) as u64
-                };
-                if raw_u64 != base_u64 {
-                    return Err(Ldv2Error::InvalidArgument(
-                        "BITPACK FOR w=0 received non-constant values".into(),
-                    ));
-                }
+            // `min == max` holds iff every element in `native_bytes` equals `base_u64`.
+            if count > 0 && base_u64 != max_seen_u64 {
+                return Err(Ldv2Error::InvalidArgument(
+                    "BITPACK FOR w=0 received non-constant values".into(),
+                ));
             }
             return Ok(());
         }
         if count == 0 {
             return Ok(());
         }
-        let is_u = is_unsigned_int(dtype_id);
         if w <= 32 {
-            return encode_payload_u32(native_bytes, elem_w, w, payload, |c| {
-                let raw_u64 = if is_u {
-                    read_unsigned_le(dtype_id, c)
-                } else {
-                    read_signed_le(dtype_id, c) as u64
-                };
-                let delta = raw_u64.wrapping_sub(base_u64);
-                if delta > max_val {
-                    return Err(Ldv2Error::InvalidArgument(format!(
-                        "BITPACK FOR delta {delta} exceeds {w}-bit max {max_val}"
-                    )));
+            return match dtype_id {
+                TYPE_U8 => encode_payload_u32::<1, _>(native_bytes, w, payload, |c| {
+                    let delta = (c[0] as u64).wrapping_sub(base_u64);
+                    if delta > max_val {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "BITPACK FOR delta {delta} exceeds {w}-bit max {max_val}"
+                        )));
+                    }
+                    Ok(delta as u32)
+                }),
+                TYPE_I8 => encode_payload_u32::<1, _>(native_bytes, w, payload, |c| {
+                    let delta = ((c[0] as i8 as i64) as u64).wrapping_sub(base_u64);
+                    if delta > max_val {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "BITPACK FOR delta {delta} exceeds {w}-bit max {max_val}"
+                        )));
+                    }
+                    Ok(delta as u32)
+                }),
+                TYPE_U16 => encode_payload_u32::<2, _>(native_bytes, w, payload, |c| {
+                    let delta = (u16::from_le_bytes([c[0], c[1]]) as u64).wrapping_sub(base_u64);
+                    if delta > max_val {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "BITPACK FOR delta {delta} exceeds {w}-bit max {max_val}"
+                        )));
+                    }
+                    Ok(delta as u32)
+                }),
+                TYPE_I16 => encode_payload_u32::<2, _>(native_bytes, w, payload, |c| {
+                    let delta =
+                        ((i16::from_le_bytes([c[0], c[1]]) as i64) as u64).wrapping_sub(base_u64);
+                    if delta > max_val {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "BITPACK FOR delta {delta} exceeds {w}-bit max {max_val}"
+                        )));
+                    }
+                    Ok(delta as u32)
+                }),
+                TYPE_U32 => encode_payload_u32::<4, _>(native_bytes, w, payload, |c| {
+                    let delta =
+                        (u32::from_le_bytes(*c) as u64).wrapping_sub(base_u64);
+                    if delta > max_val {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "BITPACK FOR delta {delta} exceeds {w}-bit max {max_val}"
+                        )));
+                    }
+                    Ok(delta as u32)
+                }),
+                TYPE_I32 => encode_payload_u32::<4, _>(native_bytes, w, payload, |c| {
+                    let delta =
+                        ((i32::from_le_bytes(*c) as i64) as u64).wrapping_sub(base_u64);
+                    if delta > max_val {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "BITPACK FOR delta {delta} exceeds {w}-bit max {max_val}"
+                        )));
+                    }
+                    Ok(delta as u32)
+                }),
+                TYPE_U64 => encode_payload_u32::<8, _>(native_bytes, w, payload, |c| {
+                    let delta = u64::from_le_bytes(*c).wrapping_sub(base_u64);
+                    if delta > max_val {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "BITPACK FOR delta {delta} exceeds {w}-bit max {max_val}"
+                        )));
+                    }
+                    Ok(delta as u32)
+                }),
+                TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
+                    encode_payload_u32::<8, _>(native_bytes, w, payload, |c| {
+                        let delta = (i64::from_le_bytes(*c) as u64).wrapping_sub(base_u64);
+                        if delta > max_val {
+                            return Err(Ldv2Error::InvalidArgument(format!(
+                                "BITPACK FOR delta {delta} exceeds {w}-bit max {max_val}"
+                            )));
+                        }
+                        Ok(delta as u32)
+                    })
                 }
-                Ok(delta as u32)
-            });
+                _ => unreachable!(),
+            };
         } else {
             return encode_payload_u64(native_bytes, elem_w, w, payload, |c| {
-                let raw_u64 = if is_u {
+                let raw_u64 = if is_unsigned_int(dtype_id) {
                     read_unsigned_le(dtype_id, c)
                 } else {
                     read_signed_le(dtype_id, c) as u64
@@ -873,7 +1913,7 @@ pub fn bitpack_encode_into(
     if w <= 32 {
         let max_u32 = max_val as u32;
         match (dtype_id, param.zigzag) {
-            (TYPE_U8, _) => encode_payload_u32(native_bytes, 1, w, out, |c| {
+            (TYPE_U8, _) => encode_payload_u32::<1, _>(native_bytes, w, out, |c| {
                 let v = c[0] as u32;
                 if v > max_u32 {
                     return Err(Ldv2Error::InvalidArgument(format!(
@@ -882,8 +1922,8 @@ pub fn bitpack_encode_into(
                 }
                 Ok(v)
             }),
-            (TYPE_U16, _) => encode_payload_u32(native_bytes, 2, w, out, |c| {
-                let v = u16::from_le_bytes([c[0], c[1]]) as u32;
+            (TYPE_U16, _) => encode_payload_u32::<2, _>(native_bytes, w, out, |c| {
+                let v = u16::from_le_bytes(*c) as u32;
                 if v > max_u32 {
                     return Err(Ldv2Error::InvalidArgument(format!(
                         "BITPACK value {v} exceeds {w}-bit max {max_u32}"
@@ -891,8 +1931,8 @@ pub fn bitpack_encode_into(
                 }
                 Ok(v)
             }),
-            (TYPE_U32, _) => encode_payload_u32(native_bytes, 4, w, out, |c| {
-                let v = u32::from_le_bytes(c.try_into().unwrap());
+            (TYPE_U32, _) => encode_payload_u32::<4, _>(native_bytes, w, out, |c| {
+                let v = u32::from_le_bytes(*c);
                 if v > max_u32 {
                     return Err(Ldv2Error::InvalidArgument(format!(
                         "BITPACK value {v} exceeds {w}-bit max {max_u32}"
@@ -900,8 +1940,8 @@ pub fn bitpack_encode_into(
                 }
                 Ok(v)
             }),
-            (TYPE_U64, _) => encode_payload_u32(native_bytes, 8, w, out, |c| {
-                let v = u64::from_le_bytes(c.try_into().unwrap());
+            (TYPE_U64, _) => encode_payload_u32::<8, _>(native_bytes, w, out, |c| {
+                let v = u64::from_le_bytes(*c);
                 if v > max_val {
                     return Err(Ldv2Error::InvalidArgument(format!(
                         "BITPACK value {v} exceeds {w}-bit max {max_val}"
@@ -909,11 +1949,8 @@ pub fn bitpack_encode_into(
                 }
                 Ok(v as u32)
             }),
-            (
-                TYPE_I8 | TYPE_I16 | TYPE_I32 | TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS,
-                false,
-            ) => encode_payload_u32(native_bytes, elem_w, w, out, |c| {
-                let v = read_signed_le(dtype_id, c);
+            (TYPE_I8, false) => encode_payload_u32::<1, _>(native_bytes, w, out, |c| {
+                let v = c[0] as i8 as i64;
                 if v < 0 || (v as u64) > max_val {
                     return Err(Ldv2Error::InvalidArgument(format!(
                         "signed BITPACK unsigned-mode value {v} out of range 0..={max_val}"
@@ -921,11 +1958,37 @@ pub fn bitpack_encode_into(
                 }
                 Ok(v as u32)
             }),
-            (
-                TYPE_I8 | TYPE_I16 | TYPE_I32 | TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS,
-                true,
-            ) => encode_payload_u32(native_bytes, elem_w, w, out, |c| {
-                let v = read_signed_le(dtype_id, c);
+            (TYPE_I16, false) => encode_payload_u32::<2, _>(native_bytes, w, out, |c| {
+                let v = i16::from_le_bytes(*c) as i64;
+                if v < 0 || (v as u64) > max_val {
+                    return Err(Ldv2Error::InvalidArgument(format!(
+                        "signed BITPACK unsigned-mode value {v} out of range 0..={max_val}"
+                    )));
+                }
+                Ok(v as u32)
+            }),
+            (TYPE_I32, false) => encode_payload_u32::<4, _>(native_bytes, w, out, |c| {
+                let v = i32::from_le_bytes(*c) as i64;
+                if v < 0 || (v as u64) > max_val {
+                    return Err(Ldv2Error::InvalidArgument(format!(
+                        "signed BITPACK unsigned-mode value {v} out of range 0..={max_val}"
+                    )));
+                }
+                Ok(v as u32)
+            }),
+            (TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS, false) => {
+                encode_payload_u32::<8, _>(native_bytes, w, out, |c| {
+                    let v = i64::from_le_bytes(*c);
+                    if v < 0 || (v as u64) > max_val {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "signed BITPACK unsigned-mode value {v} out of range 0..={max_val}"
+                        )));
+                    }
+                    Ok(v as u32)
+                })
+            }
+            (TYPE_I8, true) => encode_payload_u32::<1, _>(native_bytes, w, out, |c| {
+                let v = c[0] as i8 as i64;
                 let zz = zigzag_encode_i64(v);
                 if zz > max_val {
                     return Err(Ldv2Error::InvalidArgument(format!(
@@ -934,6 +1997,38 @@ pub fn bitpack_encode_into(
                 }
                 Ok(zz as u32)
             }),
+            (TYPE_I16, true) => encode_payload_u32::<2, _>(native_bytes, w, out, |c| {
+                let v = i16::from_le_bytes(*c) as i64;
+                let zz = zigzag_encode_i64(v);
+                if zz > max_val {
+                    return Err(Ldv2Error::InvalidArgument(format!(
+                        "signed BITPACK zigzag({v})={zz} exceeds {w}-bit max {max_val}"
+                    )));
+                }
+                Ok(zz as u32)
+            }),
+            (TYPE_I32, true) => encode_payload_u32::<4, _>(native_bytes, w, out, |c| {
+                let v = i32::from_le_bytes(*c) as i64;
+                let zz = zigzag_encode_i64(v);
+                if zz > max_val {
+                    return Err(Ldv2Error::InvalidArgument(format!(
+                        "signed BITPACK zigzag({v})={zz} exceeds {w}-bit max {max_val}"
+                    )));
+                }
+                Ok(zz as u32)
+            }),
+            (TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS, true) => {
+                encode_payload_u32::<8, _>(native_bytes, w, out, |c| {
+                    let v = i64::from_le_bytes(*c);
+                    let zz = zigzag_encode_i64(v);
+                    if zz > max_val {
+                        return Err(Ldv2Error::InvalidArgument(format!(
+                            "signed BITPACK zigzag({v})={zz} exceeds {w}-bit max {max_val}"
+                        )));
+                    }
+                    Ok(zz as u32)
+                })
+            }
             _ => unreachable!(),
         }
     } else {
@@ -1002,26 +2097,51 @@ fn decode_payload_u32<const ELEM_W: usize, F>(
     w: u8,
     elem_count: usize,
     out: &mut [u8],
-    mut emit: F,
+    emit: F,
 ) -> Ldv2Result<()>
 where
-    F: FnMut(u32, &mut [u8]),
+    F: Fn(u32, &mut [u8]) + Sync,
 {
     let w_usize = w as usize;
     let full_128 = elem_count / 128;
     let bp128_bytes = 16 * w_usize;
-    let mut in_off = 0usize;
-    let mut out_off = 0usize;
-    let mut blk128 = [0u32; 128];
-    for _ in 0..full_128 {
-        unpack_bp128_u32(&packed[in_off..in_off + bp128_bytes], w, &mut blk128);
-        in_off += bp128_bytes;
-        for &v in &blk128 {
-            emit(v, &mut out[out_off..out_off + ELEM_W]);
-            out_off += ELEM_W;
+    let out_blk_bytes = 128 * ELEM_W;
+
+    if full_128 >= 2048 {
+        let main_in = &packed[..full_128 * bp128_bytes];
+        let main_out = &mut out[..full_128 * out_blk_bytes];
+        install_or_run_in_ldv2_pool(|| {
+            main_in
+                .par_chunks_exact(bp128_bytes)
+                .with_min_len(64)
+                .zip(main_out.par_chunks_exact_mut(out_blk_bytes))
+                .for_each_init(
+                    || [0u32; 128],
+                    |blk128, (inp_blk, dst_blk)| {
+                        unpack_bp128_u32(inp_blk, w, blk128);
+                        for (&v, dst) in blk128.iter().zip(dst_blk.chunks_exact_mut(ELEM_W)) {
+                            emit(v, dst);
+                        }
+                    },
+                );
+        });
+    } else {
+        let mut blk128 = [0u32; 128];
+        let main_in = &packed[..full_128 * bp128_bytes];
+        let main_out = &mut out[..full_128 * out_blk_bytes];
+        for (inp_blk, dst_blk) in main_in
+            .chunks_exact(bp128_bytes)
+            .zip(main_out.chunks_exact_mut(out_blk_bytes))
+        {
+            unpack_bp128_u32(inp_blk, w, &mut blk128);
+            for (&v, dst) in blk128.iter().zip(dst_blk.chunks_exact_mut(ELEM_W)) {
+                emit(v, dst);
+            }
         }
     }
 
+    let mut in_off = full_128 * bp128_bytes;
+    let mut out_off = full_128 * out_blk_bytes;
     let rem = elem_count - full_128 * 128;
     let full_8 = rem / 8;
     let mut blk8 = [0u32; 8];
@@ -1058,25 +2178,51 @@ fn decode_payload_u64<const ELEM_W: usize, F>(
     w: u8,
     elem_count: usize,
     out: &mut [u8],
-    mut emit: F,
+    emit: F,
 ) -> Ldv2Result<()>
 where
-    F: FnMut(u64, &mut [u8]),
+    F: Fn(u64, &mut [u8]) + Sync,
 {
     let w_usize = w as usize;
     let full_128 = elem_count / 128;
     let bp128_bytes = 16 * w_usize;
-    let mut in_off = 0usize;
-    let mut out_off = 0usize;
-    let mut blk128 = [0u64; 128];
-    for _ in 0..full_128 {
-        unpack_bp128_u64(&packed[in_off..in_off + bp128_bytes], w, &mut blk128);
-        in_off += bp128_bytes;
-        for &v in &blk128 {
-            emit(v, &mut out[out_off..out_off + ELEM_W]);
-            out_off += ELEM_W;
+    let out_blk_bytes = 128 * ELEM_W;
+
+    if full_128 >= 2048 {
+        let main_in = &packed[..full_128 * bp128_bytes];
+        let main_out = &mut out[..full_128 * out_blk_bytes];
+        install_or_run_in_ldv2_pool(|| {
+            main_in
+                .par_chunks_exact(bp128_bytes)
+                .with_min_len(64)
+                .zip(main_out.par_chunks_exact_mut(out_blk_bytes))
+                .for_each_init(
+                    || [0u64; 128],
+                    |blk128, (inp_blk, dst_blk)| {
+                        unpack_bp128_u64(inp_blk, w, blk128);
+                        for (&v, dst) in blk128.iter().zip(dst_blk.chunks_exact_mut(ELEM_W)) {
+                            emit(v, dst);
+                        }
+                    },
+                );
+        });
+    } else {
+        let mut blk128 = [0u64; 128];
+        let main_in = &packed[..full_128 * bp128_bytes];
+        let main_out = &mut out[..full_128 * out_blk_bytes];
+        for (inp_blk, dst_blk) in main_in
+            .chunks_exact(bp128_bytes)
+            .zip(main_out.chunks_exact_mut(out_blk_bytes))
+        {
+            unpack_bp128_u64(inp_blk, w, &mut blk128);
+            for (&v, dst) in blk128.iter().zip(dst_blk.chunks_exact_mut(ELEM_W)) {
+                emit(v, dst);
+            }
         }
     }
+
+    let mut in_off = full_128 * bp128_bytes;
+    let mut out_off = full_128 * out_blk_bytes;
 
     let rem = elem_count - full_128 * 128;
     let full_8 = rem / 8;
@@ -1109,13 +2255,44 @@ where
 }
 
 #[inline]
-fn write_elem_le(dtype_id: u16, raw_u64: u64, dst: &mut [u8]) {
+fn fill_elem_le(dtype_id: u16, raw_u64: u64, out: &mut [u8]) {
     match dtype_id {
-        TYPE_U8 | TYPE_I8 => dst[0] = raw_u64 as u8,
-        TYPE_U16 | TYPE_I16 => dst.copy_from_slice(&(raw_u64 as u16).to_le_bytes()),
-        TYPE_U32 | TYPE_I32 => dst.copy_from_slice(&(raw_u64 as u32).to_le_bytes()),
+        TYPE_U8 | TYPE_I8 => out.fill(raw_u64 as u8),
+        TYPE_U16 | TYPE_I16 => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: AVX2 support was checked via `has_avx2()`.
+                unsafe { fill_u16_avx2(raw_u64 as u16, out) };
+                return;
+            }
+            let b = (raw_u64 as u16).to_le_bytes();
+            for chunk in out.chunks_exact_mut(2) {
+                chunk.copy_from_slice(&b);
+            }
+        }
+        TYPE_U32 | TYPE_I32 => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: AVX2 support was checked via `has_avx2()`.
+                unsafe { fill_u32_avx2(raw_u64 as u32, out) };
+                return;
+            }
+            let b = (raw_u64 as u32).to_le_bytes();
+            for chunk in out.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&b);
+            }
+        }
         TYPE_U64 | TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
-            dst.copy_from_slice(&raw_u64.to_le_bytes());
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: AVX2 support was checked via `has_avx2()`.
+                unsafe { fill_u64_avx2(raw_u64, out) };
+                return;
+            }
+            let b = raw_u64.to_le_bytes();
+            for chunk in out.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&b);
+            }
         }
         _ => unreachable!(),
     }
@@ -1158,9 +2335,7 @@ pub fn bitpack_decode_into(
             return Ok(());
         }
         if w == 0 {
-            for chunk in out.chunks_exact_mut(elem_w) {
-                write_elem_le(dtype_id, base_u64, chunk);
-            }
+            fill_elem_le(dtype_id, base_u64, out);
             return Ok(());
         }
         if w <= 32 {
@@ -1683,56 +2858,172 @@ pub fn compute_scalar_zone_map(
         }
     }
 
-    let mut has_nulls = false;
-    let mut has_nan = false;
-    let mut non_null_count = 0u32;
-    let mut valid_value_count = 0u32;
+    let mut flags = COL_FLAG_HAS_ZONE_MAP;
+    let n_rows = num_rows as usize;
 
-    let mut min_u64 = u64::MAX;
-    let mut max_u64 = u64::MIN;
-    let mut min_i64 = i64::MAX;
-    let mut max_i64 = i64::MIN;
-    let mut min_f64 = f64::INFINITY;
-    let mut max_f64 = f64::NEG_INFINITY;
-    let mut min_raw = [0u8; 8];
-    let mut max_raw = [0u8; 8];
-
-    for row in 0..num_rows as usize {
-        if let Some(bm) = validity_bitmap {
-            let valid = (bm[row >> 3] >> (row & 7)) & 1;
-            if valid == 0 {
-                has_nulls = true;
-                continue;
+    // Dispatch once on `logical_type_id` and hoist validity-bitmap handling out of the inner
+    // loop so non-null runs (and all-valid 64-row bitmap words) execute SIMD-vectorizable kernels.
+    match logical_type_id {
+        TYPE_BOOL => {
+            if let Some(bm) = validity_bitmap {
+                let (has_nulls, non_null, min_v, max_v) =
+                    zone_map_bool_nullable(raw_bytes, n_rows, bm, is_bitpacked_bool);
+                if non_null == 0 {
+                    return Ok(ZoneMapStats {
+                        flags: flags | COL_FLAG_ZONE_HAS_NULLS | COL_FLAG_ZONE_ALL_NULL,
+                        min: [0; 8],
+                        max: [0; 8],
+                    });
+                }
+                if has_nulls {
+                    flags |= COL_FLAG_ZONE_HAS_NULLS;
+                }
+                Ok(ZoneMapStats {
+                    flags,
+                    min: u64_to_padded(min_v),
+                    max: u64_to_padded(max_v),
+                })
+            } else {
+                let (min_v, max_v) = zone_map_bool_nonnull(raw_bytes, n_rows, is_bitpacked_bool);
+                Ok(ZoneMapStats {
+                    flags,
+                    min: u64_to_padded(min_v),
+                    max: u64_to_padded(max_v),
+                })
             }
         }
-        non_null_count += 1;
-
-        match logical_type_id {
-            TYPE_BOOL => {
-                let v = if is_bitpacked_bool {
-                    (raw_bytes[row >> 3] >> (row & 7)) & 1
+        TYPE_U8 | TYPE_U16 | TYPE_U32 | TYPE_U64 => {
+            let (has_nulls, non_null, min_v, max_v) = if let Some(bm) = validity_bitmap {
+                zone_map_uint_nullable(logical_type_id, width, raw_bytes, n_rows, bm)
+            } else {
+                let (mn, mx) = minmax_unsigned_le(logical_type_id, &raw_bytes[..n_rows * width]);
+                (false, n_rows as u64, mn, mx)
+            };
+            if non_null == 0 {
+                return Ok(ZoneMapStats {
+                    flags: flags | COL_FLAG_ZONE_HAS_NULLS | COL_FLAG_ZONE_ALL_NULL,
+                    min: [0; 8],
+                    max: [0; 8],
+                });
+            }
+            if has_nulls {
+                flags |= COL_FLAG_ZONE_HAS_NULLS;
+            }
+            Ok(ZoneMapStats {
+                flags,
+                min: u64_to_width(min_v, width),
+                max: u64_to_width(max_v, width),
+            })
+        }
+        TYPE_I8 | TYPE_I16 | TYPE_I32 | TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
+            let (has_nulls, non_null, min_v, max_v) = if let Some(bm) = validity_bitmap {
+                zone_map_int_nullable(logical_type_id, width, raw_bytes, n_rows, bm)
+            } else {
+                let (mn, mx) = minmax_signed_le(logical_type_id, &raw_bytes[..n_rows * width]);
+                (false, n_rows as u64, mn, mx)
+            };
+            if non_null == 0 {
+                return Ok(ZoneMapStats {
+                    flags: flags | COL_FLAG_ZONE_HAS_NULLS | COL_FLAG_ZONE_ALL_NULL,
+                    min: [0; 8],
+                    max: [0; 8],
+                });
+            }
+            if has_nulls {
+                flags |= COL_FLAG_ZONE_HAS_NULLS;
+            }
+            Ok(ZoneMapStats {
+                flags,
+                min: i64_to_width(min_v, width),
+                max: i64_to_width(max_v, width),
+            })
+        }
+        TYPE_F32 => {
+            let (has_nulls, has_nan, non_null, valid_cnt, min_b, max_b) =
+                if let Some(bm) = validity_bitmap {
+                    zone_map_f32_nullable(raw_bytes, n_rows, bm)
                 } else {
-                    raw_bytes[row]
-                } as u64;
-                min_u64 = min_u64.min(v);
-                max_u64 = max_u64.max(v);
-                valid_value_count += 1;
+                    zone_map_f32_nonnull(&raw_bytes[..n_rows * 4])
+                };
+            if non_null == 0 {
+                return Ok(ZoneMapStats {
+                    flags: flags | COL_FLAG_ZONE_HAS_NULLS | COL_FLAG_ZONE_ALL_NULL,
+                    min: [0; 8],
+                    max: [0; 8],
+                });
             }
-            TYPE_U8 | TYPE_U16 | TYPE_U32 | TYPE_U64 => {
-                let v =
-                    read_unsigned_le(logical_type_id, &raw_bytes[row * width..(row + 1) * width]);
-                min_u64 = min_u64.min(v);
-                max_u64 = max_u64.max(v);
-                valid_value_count += 1;
+            if has_nulls {
+                flags |= COL_FLAG_ZONE_HAS_NULLS;
             }
-            TYPE_I8 | TYPE_I16 | TYPE_I32 | TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
-                let v = read_signed_le(logical_type_id, &raw_bytes[row * width..(row + 1) * width]);
-                min_i64 = min_i64.min(v);
-                max_i64 = max_i64.max(v);
-                valid_value_count += 1;
+            if has_nan {
+                flags |= COL_FLAG_ZONE_HAS_NAN;
             }
-            TYPE_F16 | TYPE_BF16 | TYPE_F32 | TYPE_F64 | TYPE_FP8_E4M3FN | TYPE_FP8_E5M2
-            | TYPE_FP8_E4M3FNUZ | TYPE_FP8_E5M2FNUZ | TYPE_FP8_E8M0 => {
+            if valid_cnt == 0 {
+                let nan_bytes = canonical_float_nan_bytes(TYPE_F32);
+                return Ok(ZoneMapStats {
+                    flags,
+                    min: nan_bytes,
+                    max: nan_bytes,
+                });
+            }
+            Ok(ZoneMapStats {
+                flags,
+                min: u32_to_width(min_b),
+                max: u32_to_width(max_b),
+            })
+        }
+        TYPE_F64 => {
+            let (has_nulls, has_nan, non_null, valid_cnt, min_b, max_b) =
+                if let Some(bm) = validity_bitmap {
+                    zone_map_f64_nullable(raw_bytes, n_rows, bm)
+                } else {
+                    zone_map_f64_nonnull(&raw_bytes[..n_rows * 8])
+                };
+            if non_null == 0 {
+                return Ok(ZoneMapStats {
+                    flags: flags | COL_FLAG_ZONE_HAS_NULLS | COL_FLAG_ZONE_ALL_NULL,
+                    min: [0; 8],
+                    max: [0; 8],
+                });
+            }
+            if has_nulls {
+                flags |= COL_FLAG_ZONE_HAS_NULLS;
+            }
+            if has_nan {
+                flags |= COL_FLAG_ZONE_HAS_NAN;
+            }
+            if valid_cnt == 0 {
+                let nan_bytes = canonical_float_nan_bytes(TYPE_F64);
+                return Ok(ZoneMapStats {
+                    flags,
+                    min: nan_bytes,
+                    max: nan_bytes,
+                });
+            }
+            Ok(ZoneMapStats {
+                flags,
+                min: min_b.to_le_bytes(),
+                max: max_b.to_le_bytes(),
+            })
+        }
+        TYPE_F16 | TYPE_BF16 | TYPE_FP8_E4M3FN | TYPE_FP8_E5M2 | TYPE_FP8_E4M3FNUZ
+        | TYPE_FP8_E5M2FNUZ | TYPE_FP8_E8M0 => {
+            let mut has_nulls = false;
+            let mut has_nan = false;
+            let mut non_null_count = 0u32;
+            let mut valid_value_count = 0u32;
+            let mut min_f64 = f64::INFINITY;
+            let mut max_f64 = f64::NEG_INFINITY;
+            let mut min_raw = [0u8; 8];
+            let mut max_raw = [0u8; 8];
+            for row in 0..n_rows {
+                if let Some(bm) = validity_bitmap {
+                    if ((bm[row >> 3] >> (row & 7)) & 1) == 0 {
+                        has_nulls = true;
+                        continue;
+                    }
+                }
+                non_null_count += 1;
                 let slice = &raw_bytes[row * width..(row + 1) * width];
                 let v = decode_float_to_f64(logical_type_id, slice);
                 if v.is_nan() {
@@ -1751,59 +3042,567 @@ pub fn compute_scalar_zone_map(
                 }
                 valid_value_count += 1;
             }
-            _ => return Ok(ZoneMapStats::default()),
+            if has_nulls {
+                flags |= COL_FLAG_ZONE_HAS_NULLS;
+            }
+            if non_null_count == 0 {
+                flags |= COL_FLAG_ZONE_ALL_NULL;
+                return Ok(ZoneMapStats {
+                    flags,
+                    min: [0; 8],
+                    max: [0; 8],
+                });
+            }
+            if has_nan {
+                flags |= COL_FLAG_ZONE_HAS_NAN;
+            }
+            if valid_value_count == 0 {
+                let nan_bytes = canonical_float_nan_bytes(logical_type_id);
+                return Ok(ZoneMapStats {
+                    flags,
+                    min: nan_bytes,
+                    max: nan_bytes,
+                });
+            }
+            Ok(ZoneMapStats {
+                flags,
+                min: min_raw,
+                max: max_raw,
+            })
         }
+        _ => Ok(ZoneMapStats::default()),
     }
+}
 
-    let mut flags = COL_FLAG_HAS_ZONE_MAP;
-    if has_nulls {
-        flags |= COL_FLAG_ZONE_HAS_NULLS;
+#[inline]
+fn u32_to_width(v: u32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&v.to_le_bytes());
+    out
+}
+
+#[inline]
+fn u64_to_padded(v: u64) -> [u8; 8] {
+    v.to_le_bytes()
+}
+
+#[inline]
+fn u64_to_width(v: u64, width: usize) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..width].copy_from_slice(&v.to_le_bytes()[..width]);
+    out
+}
+
+#[inline]
+fn i64_to_width(v: i64, width: usize) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..width].copy_from_slice(&v.to_le_bytes()[..width]);
+    out
+}
+
+#[inline]
+fn zone_map_bool_nonnull(raw_bytes: &[u8], n_rows: usize, is_bitpacked_bool: bool) -> (u64, u64) {
+    if is_bitpacked_bool {
+        let bm = &raw_bytes[..n_rows.div_ceil(8)];
+        let full_bytes = n_rows / 8;
+        let mut or_all = 0u8;
+        let mut and_all = 0xFFu8;
+        for &b in &bm[..full_bytes] {
+            or_all |= b;
+            and_all &= b;
+        }
+        let rem = n_rows & 7;
+        if rem > 0 {
+            let mask = (1u8 << rem) - 1;
+            let b = bm[full_bytes] & mask;
+            or_all |= b;
+            and_all = (and_all & !mask) | (b & mask);
+        }
+        // min == 0 iff any valid bit is 0 (and_all != 0xFF); max == 1 iff any valid bit is 1 (or_all != 0).
+        (u64::from(and_all == 0xFF), u64::from(or_all != 0))
+    } else {
+        let (mn, mx) = minmax_unsigned_le(TYPE_U8, &raw_bytes[..n_rows]);
+        (mn.min(1), mx.min(1))
     }
-    if non_null_count == 0 {
-        flags |= COL_FLAG_ZONE_ALL_NULL;
-        return Ok(ZoneMapStats {
-            flags,
-            min: [0; 8],
-            max: [0; 8],
-        });
+}
+
+#[inline]
+fn read_validity_word(bm: &[u8], word_idx: usize, rem: usize) -> u64 {
+    let off = word_idx * 8;
+    if rem >= 64 {
+        u64::from_le_bytes(bm[off..off + 8].try_into().unwrap())
+    } else {
+        let mut wb = [0u8; 8];
+        let avail = (bm.len() - off).min(8);
+        wb[..avail].copy_from_slice(&bm[off..off + avail]);
+        u64::from_le_bytes(wb) & ((1u64 << rem) - 1)
     }
-    if has_nan {
-        flags |= COL_FLAG_ZONE_HAS_NAN;
-    }
-    if valid_value_count == 0 {
-        // Non-null rows exist, all NaN: write canonical quiet-NaN bytes so float zone-map
-        // readers decode min/max as NaN rather than 0.0.
-        let nan_bytes = if has_nan {
-            canonical_float_nan_bytes(logical_type_id)
+}
+
+fn zone_map_bool_nullable(
+    raw_bytes: &[u8],
+    n_rows: usize,
+    bm: &[u8],
+    is_bitpacked_bool: bool,
+) -> (bool, u64, u64, u64) {
+    let mut has_nulls = false;
+    let mut non_null = 0u64;
+    let mut mn = 1u64;
+    let mut mx = 0u64;
+    for word_idx in 0..n_rows.div_ceil(64) {
+        let base = word_idx * 64;
+        let rem = n_rows - base;
+        let w = read_validity_word(bm, word_idx, rem);
+        if w == 0 {
+            has_nulls = true;
+            continue;
+        }
+        let pop = w.count_ones() as u64;
+        if pop < 64 {
+            has_nulls = true;
+        }
+        non_null += pop;
+        if !is_bitpacked_bool {
+            let (cmn, cmx) = if pop == 64 {
+                minmax_unsigned_le(TYPE_U8, &raw_bytes[base..base + 64])
+            } else {
+                let mut lmn = 1u64;
+                let mut lmx = 0u64;
+                let mut m = w;
+                while m != 0 {
+                    let bit = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let v = raw_bytes[base + bit] as u64;
+                    lmn = lmn.min(v);
+                    lmx = lmx.max(v);
+                }
+                (lmn, lmx)
+            };
+            mn = mn.min(cmn);
+            mx = mx.max(cmx);
         } else {
-            [0; 8]
-        };
-        return Ok(ZoneMapStats {
-            flags,
-            min: nan_bytes,
-            max: nan_bytes,
-        });
+            let b_off = word_idx * 8;
+            let raw_w = u64::from_le_bytes(raw_bytes[b_off..b_off + 8].try_into().unwrap()) & w;
+            if raw_w != 0 {
+                mn = 0;
+            }
+            if raw_w != w {
+                mx = 1;
+            }
+        }
     }
+    (has_nulls, non_null, mn, mx)
+}
 
-    let (min, max) = match logical_type_id {
-        TYPE_BOOL | TYPE_U8 | TYPE_U16 | TYPE_U32 | TYPE_U64 => {
-            let mut mn = [0u8; 8];
-            let mut mx = [0u8; 8];
-            mn[..width].copy_from_slice(&min_u64.to_le_bytes()[..width]);
-            mx[..width].copy_from_slice(&max_u64.to_le_bytes()[..width]);
-            (mn, mx)
+fn zone_map_uint_nullable(
+    dtype_id: u16,
+    width: usize,
+    raw_bytes: &[u8],
+    n_rows: usize,
+    bm: &[u8],
+) -> (bool, u64, u64, u64) {
+    let mut has_nulls = false;
+    let mut non_null = 0u64;
+    let mut mn = u64::MAX;
+    let mut mx = 0u64;
+    let mut scratch = [0u8; 64 * 8];
+    for word_idx in 0..n_rows.div_ceil(64) {
+        let base = word_idx * 64;
+        let rem = n_rows - base;
+        let w = read_validity_word(bm, word_idx, rem);
+        if w == 0 {
+            has_nulls = true;
+            continue;
         }
-        TYPE_I8 | TYPE_I16 | TYPE_I32 | TYPE_I64 | TYPE_TIMESTAMP_US | TYPE_TIMESTAMP_NS => {
-            let mut mn = [0u8; 8];
-            let mut mx = [0u8; 8];
-            mn[..width].copy_from_slice(&min_i64.to_le_bytes()[..width]);
-            mx[..width].copy_from_slice(&max_i64.to_le_bytes()[..width]);
-            (mn, mx)
+        let pop = w.count_ones() as u64;
+        if pop < 64 {
+            has_nulls = true;
         }
-        _ => (min_raw, max_raw),
-    };
+        non_null += pop;
+        let (cmn, cmx) = if pop == 64 {
+            minmax_unsigned_le(dtype_id, &raw_bytes[base * width..(base + 64) * width])
+        } else {
+            let mut s_off = 0usize;
+            let mut m = w;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let src = (base + bit) * width;
+                scratch[s_off..s_off + width].copy_from_slice(&raw_bytes[src..src + width]);
+                s_off += width;
+            }
+            minmax_unsigned_le(dtype_id, &scratch[..s_off])
+        };
+        mn = mn.min(cmn);
+        mx = mx.max(cmx);
+    }
+    (has_nulls, non_null, mn, mx)
+}
 
-    Ok(ZoneMapStats { flags, min, max })
+fn zone_map_int_nullable(
+    dtype_id: u16,
+    width: usize,
+    raw_bytes: &[u8],
+    n_rows: usize,
+    bm: &[u8],
+) -> (bool, u64, i64, i64) {
+    let mut has_nulls = false;
+    let mut non_null = 0u64;
+    let mut mn = i64::MAX;
+    let mut mx = i64::MIN;
+    let mut scratch = [0u8; 64 * 8];
+    for word_idx in 0..n_rows.div_ceil(64) {
+        let base = word_idx * 64;
+        let rem = n_rows - base;
+        let w = read_validity_word(bm, word_idx, rem);
+        if w == 0 {
+            has_nulls = true;
+            continue;
+        }
+        let pop = w.count_ones() as u64;
+        if pop < 64 {
+            has_nulls = true;
+        }
+        non_null += pop;
+        let (cmn, cmx) = if pop == 64 {
+            minmax_signed_le(dtype_id, &raw_bytes[base * width..(base + 64) * width])
+        } else {
+            let mut s_off = 0usize;
+            let mut m = w;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let src = (base + bit) * width;
+                scratch[s_off..s_off + width].copy_from_slice(&raw_bytes[src..src + width]);
+                s_off += width;
+            }
+            minmax_signed_le(dtype_id, &scratch[..s_off])
+        };
+        mn = mn.min(cmn);
+        mx = mx.max(cmx);
+    }
+    (has_nulls, non_null, mn, mx)
+}
+
+#[inline]
+fn zone_map_f32_nonnull(raw: &[u8]) -> (bool, bool, u64, u32, u32, u32) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: AVX2 support was checked via `has_avx2()`.
+        return unsafe { zone_map_f32_nonnull_avx2(raw) };
+    }
+    let mut has_nan = false;
+    let mut valid_cnt = 0u32;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut min_bits = 0x7FC0_0000u32;
+    let mut max_bits = 0x7FC0_0000u32;
+
+    let mut chunks = raw.chunks_exact(32);
+    for ch in &mut chunks {
+        let b0 = u32::from_le_bytes(ch[0..4].try_into().unwrap());
+        let b1 = u32::from_le_bytes(ch[4..8].try_into().unwrap());
+        let b2 = u32::from_le_bytes(ch[8..12].try_into().unwrap());
+        let b3 = u32::from_le_bytes(ch[12..16].try_into().unwrap());
+        let b4 = u32::from_le_bytes(ch[16..20].try_into().unwrap());
+        let b5 = u32::from_le_bytes(ch[20..24].try_into().unwrap());
+        let b6 = u32::from_le_bytes(ch[24..28].try_into().unwrap());
+        let b7 = u32::from_le_bytes(ch[28..32].try_into().unwrap());
+        let max_exp = (b0 & 0x7FFF_FFFF)
+            | (b1 & 0x7FFF_FFFF)
+            | (b2 & 0x7FFF_FFFF)
+            | (b3 & 0x7FFF_FFFF)
+            | (b4 & 0x7FFF_FFFF)
+            | (b5 & 0x7FFF_FFFF)
+            | (b6 & 0x7FFF_FFFF)
+            | (b7 & 0x7FFF_FFFF);
+        if max_exp <= 0x7F80_0000 {
+            let v0 = f32::from_bits(b0);
+            let v1 = f32::from_bits(b1);
+            let v2 = f32::from_bits(b2);
+            let v3 = f32::from_bits(b3);
+            let v4 = f32::from_bits(b4);
+            let v5 = f32::from_bits(b5);
+            let v6 = f32::from_bits(b6);
+            let v7 = f32::from_bits(b7);
+            let cmin = v0.min(v1).min(v2.min(v3)).min(v4.min(v5).min(v6.min(v7)));
+            let cmax = v0.max(v1).max(v2.max(v3)).max(v4.max(v5).max(v6.max(v7)));
+            if cmin < min_v {
+                min_v = cmin;
+                min_bits = cmin.to_bits();
+            } else if (cmin == 0.0 && min_v == 0.0 && cmin.to_bits() != min_bits)
+                || (cmax == 0.0 && max_v == 0.0 && cmax.to_bits() != max_bits)
+            {
+                // Preserve exact first-seen signed-zero semantics on the rare zero path.
+                for &b in &[b0, b1, b2, b3, b4, b5, b6, b7] {
+                    let v = f32::from_bits(b);
+                    if valid_cnt == 0 || v < min_v {
+                        min_v = v;
+                        min_bits = b;
+                    }
+                    if valid_cnt == 0 || v > max_v {
+                        max_v = v;
+                        max_bits = b;
+                    }
+                    valid_cnt += 1;
+                }
+                continue;
+            }
+            if cmax > max_v {
+                max_v = cmax;
+                max_bits = cmax.to_bits();
+            }
+            valid_cnt += 8;
+        } else {
+            has_nan = true;
+            for c in ch.chunks_exact(4) {
+                let b = u32::from_le_bytes(c.try_into().unwrap());
+                let v = f32::from_bits(b);
+                if v.is_nan() {
+                    continue;
+                }
+                if valid_cnt == 0 || v < min_v {
+                    min_v = v;
+                    min_bits = b;
+                }
+                if valid_cnt == 0 || v > max_v {
+                    max_v = v;
+                    max_bits = b;
+                }
+                valid_cnt += 1;
+            }
+        }
+    }
+    for c in chunks.remainder().chunks_exact(4) {
+        let b = u32::from_le_bytes(c.try_into().unwrap());
+        let v = f32::from_bits(b);
+        if v.is_nan() {
+            has_nan = true;
+            continue;
+        }
+        if valid_cnt == 0 || v < min_v {
+            min_v = v;
+            min_bits = b;
+        }
+        if valid_cnt == 0 || v > max_v {
+            max_v = v;
+            max_bits = b;
+        }
+        valid_cnt += 1;
+    }
+    (false, has_nan, (raw.len() / 4) as u64, valid_cnt, min_bits, max_bits)
+}
+
+fn zone_map_f32_nullable(raw_bytes: &[u8], n_rows: usize, bm: &[u8]) -> (bool, bool, u64, u32, u32, u32) {
+    let mut has_nulls = false;
+    let mut has_nan = false;
+    let mut non_null = 0u64;
+    let mut valid_cnt = 0u32;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut min_bits = 0x7FC0_0000u32;
+    let mut max_bits = 0x7FC0_0000u32;
+    let mut scratch = [0u8; 64 * 4];
+    for word_idx in 0..n_rows.div_ceil(64) {
+        let base = word_idx * 64;
+        let rem = n_rows - base;
+        let w = read_validity_word(bm, word_idx, rem);
+        if w == 0 {
+            has_nulls = true;
+            continue;
+        }
+        let pop = w.count_ones() as u64;
+        if pop < 64 {
+            has_nulls = true;
+        }
+        non_null += pop;
+        let slice = if pop == 64 {
+            &raw_bytes[base * 4..(base + 64) * 4]
+        } else {
+            let mut s_off = 0usize;
+            let mut m = w;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let src = (base + bit) * 4;
+                scratch[s_off..s_off + 4].copy_from_slice(&raw_bytes[src..src + 4]);
+                s_off += 4;
+            }
+            &scratch[..s_off]
+        };
+        let (_, chunk_nan, _, chunk_cnt, cmn_b, cmx_b) = zone_map_f32_nonnull(slice);
+        if chunk_nan {
+            has_nan = true;
+        }
+        if chunk_cnt > 0 {
+            let cmn = f32::from_bits(cmn_b);
+            let cmx = f32::from_bits(cmx_b);
+            if valid_cnt == 0 || cmn < min_v {
+                min_v = cmn;
+                min_bits = cmn_b;
+            }
+            if valid_cnt == 0 || cmx > max_v {
+                max_v = cmx;
+                max_bits = cmx_b;
+            }
+            valid_cnt += chunk_cnt;
+        }
+    }
+    (has_nulls, has_nan, non_null, valid_cnt, min_bits, max_bits)
+}
+
+#[inline]
+fn zone_map_f64_nonnull(raw: &[u8]) -> (bool, bool, u64, u32, u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: AVX2 support was checked via `has_avx2()`.
+        return unsafe { zone_map_f64_nonnull_avx2(raw) };
+    }
+    let mut has_nan = false;
+    let mut valid_cnt = 0u32;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut min_bits = 0x7FF8_0000_0000_0000u64;
+    let mut max_bits = 0x7FF8_0000_0000_0000u64;
+
+    let mut chunks = raw.chunks_exact(32);
+    for ch in &mut chunks {
+        let b0 = u64::from_le_bytes(ch[0..8].try_into().unwrap());
+        let b1 = u64::from_le_bytes(ch[8..16].try_into().unwrap());
+        let b2 = u64::from_le_bytes(ch[16..24].try_into().unwrap());
+        let b3 = u64::from_le_bytes(ch[24..32].try_into().unwrap());
+        let max_exp = (b0 & 0x7FFF_FFFF_FFFF_FFFF)
+            | (b1 & 0x7FFF_FFFF_FFFF_FFFF)
+            | (b2 & 0x7FFF_FFFF_FFFF_FFFF)
+            | (b3 & 0x7FFF_FFFF_FFFF_FFFF);
+        if max_exp <= 0x7FF0_0000_0000_0000 {
+            let v0 = f64::from_bits(b0);
+            let v1 = f64::from_bits(b1);
+            let v2 = f64::from_bits(b2);
+            let v3 = f64::from_bits(b3);
+            let cmin = v0.min(v1).min(v2.min(v3));
+            let cmax = v0.max(v1).max(v2.max(v3));
+            if cmin < min_v {
+                min_v = cmin;
+                min_bits = cmin.to_bits();
+            } else if (cmin == 0.0 && min_v == 0.0 && cmin.to_bits() != min_bits)
+                || (cmax == 0.0 && max_v == 0.0 && cmax.to_bits() != max_bits)
+            {
+                for &b in &[b0, b1, b2, b3] {
+                    let v = f64::from_bits(b);
+                    if valid_cnt == 0 || v < min_v {
+                        min_v = v;
+                        min_bits = b;
+                    }
+                    if valid_cnt == 0 || v > max_v {
+                        max_v = v;
+                        max_bits = b;
+                    }
+                    valid_cnt += 1;
+                }
+                continue;
+            }
+            if cmax > max_v {
+                max_v = cmax;
+                max_bits = cmax.to_bits();
+            }
+            valid_cnt += 4;
+        } else {
+            has_nan = true;
+            for c in ch.chunks_exact(8) {
+                let b = u64::from_le_bytes(c.try_into().unwrap());
+                let v = f64::from_bits(b);
+                if v.is_nan() {
+                    continue;
+                }
+                if valid_cnt == 0 || v < min_v {
+                    min_v = v;
+                    min_bits = b;
+                }
+                if valid_cnt == 0 || v > max_v {
+                    max_v = v;
+                    max_bits = b;
+                }
+                valid_cnt += 1;
+            }
+        }
+    }
+    for c in chunks.remainder().chunks_exact(8) {
+        let b = u64::from_le_bytes(c.try_into().unwrap());
+        let v = f64::from_bits(b);
+        if v.is_nan() {
+            has_nan = true;
+            continue;
+        }
+        if valid_cnt == 0 || v < min_v {
+            min_v = v;
+            min_bits = b;
+        }
+        if valid_cnt == 0 || v > max_v {
+            max_v = v;
+            max_bits = b;
+        }
+        valid_cnt += 1;
+    }
+    (false, has_nan, (raw.len() / 8) as u64, valid_cnt, min_bits, max_bits)
+}
+
+fn zone_map_f64_nullable(raw_bytes: &[u8], n_rows: usize, bm: &[u8]) -> (bool, bool, u64, u32, u64, u64) {
+    let mut has_nulls = false;
+    let mut has_nan = false;
+    let mut non_null = 0u64;
+    let mut valid_cnt = 0u32;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut min_bits = 0x7FF8_0000_0000_0000u64;
+    let mut max_bits = 0x7FF8_0000_0000_0000u64;
+    let mut scratch = [0u8; 64 * 8];
+    for word_idx in 0..n_rows.div_ceil(64) {
+        let base = word_idx * 64;
+        let rem = n_rows - base;
+        let w = read_validity_word(bm, word_idx, rem);
+        if w == 0 {
+            has_nulls = true;
+            continue;
+        }
+        let pop = w.count_ones() as u64;
+        if pop < 64 {
+            has_nulls = true;
+        }
+        non_null += pop;
+        let slice = if pop == 64 {
+            &raw_bytes[base * 8..(base + 64) * 8]
+        } else {
+            let mut s_off = 0usize;
+            let mut m = w;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let src = (base + bit) * 8;
+                scratch[s_off..s_off + 8].copy_from_slice(&raw_bytes[src..src + 8]);
+                s_off += 8;
+            }
+            &scratch[..s_off]
+        };
+        let (_, chunk_nan, _, chunk_cnt, cmn_b, cmx_b) = zone_map_f64_nonnull(slice);
+        if chunk_nan {
+            has_nan = true;
+        }
+        if chunk_cnt > 0 {
+            let cmn = f64::from_bits(cmn_b);
+            let cmx = f64::from_bits(cmx_b);
+            if valid_cnt == 0 || cmn < min_v {
+                min_v = cmn;
+                min_bits = cmn_b;
+            }
+            if valid_cnt == 0 || cmx > max_v {
+                max_v = cmx;
+                max_bits = cmx_b;
+            }
+            valid_cnt += chunk_cnt;
+        }
+    }
+    (has_nulls, has_nan, non_null, valid_cnt, min_bits, max_bits)
 }
 
 /// Returns canonical quiet-NaN LE bytes (zero-padded to 8 B) for a floating-point `logical_type_id`.

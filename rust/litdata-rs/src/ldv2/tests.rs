@@ -3798,6 +3798,290 @@ fn test_verify_fast_fixed_row_catches_stripe_corruption() {
 }
 
 #[test]
+fn test_simd_zonemap_and_parallel_bitpack_parity() {
+    use crate::ldv2::codecs::{
+        bitpack_decode_into, bitpack_encode_into, bitpack_encoded_len_param,
+        compute_scalar_zone_map, BitpackParam,
+    };
+
+    // 1. ZoneMap edge sizes and IEEE-754 edge values across SIMD + tail remainders.
+    for &len in &[0usize, 1, 7, 8, 15, 16, 17, 63, 64, 65, 129, 263] {
+        let i16_b: Vec<u8> = (0..len)
+            .flat_map(|i| ((i as i16).wrapping_mul(313).wrapping_sub(5000)).to_le_bytes())
+            .collect();
+        let zm_i16 = compute_scalar_zone_map(TYPE_I16, len as u32, &i16_b, None, false).unwrap();
+        let expected_i16: Vec<i16> = i16_b
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if len == 0 {
+            assert_eq!(zm_i16.flags, 0);
+        } else {
+            let mn = *expected_i16.iter().min().unwrap();
+            let mx = *expected_i16.iter().max().unwrap();
+            assert_eq!(zm_i16.flags & COL_FLAG_ZONE_HAS_NULLS, 0);
+            assert_eq!(&zm_i16.min[..2], &mn.to_le_bytes());
+            assert_eq!(&zm_i16.max[..2], &mx.to_le_bytes());
+        }
+
+        let u32_b: Vec<u8> = (0..len)
+            .flat_map(|i| ((i as u32).wrapping_mul(2654435761) ^ 0xAAAA_5555).to_le_bytes())
+            .collect();
+        let zm_u32 = compute_scalar_zone_map(TYPE_U32, len as u32, &u32_b, None, false).unwrap();
+        if len == 0 {
+            assert_eq!(zm_u32.flags, 0);
+        } else {
+            let mn = u32_b
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .min()
+                .unwrap();
+            let mx = u32_b
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .max()
+                .unwrap();
+            assert_eq!(zm_u32.flags & COL_FLAG_ZONE_HAS_NULLS, 0);
+            assert_eq!(&zm_u32.min[..4], &mn.to_le_bytes());
+            assert_eq!(&zm_u32.max[..4], &mx.to_le_bytes());
+        }
+
+        // u64 / i64 full-range extremes
+        if len >= 2 {
+            let mut u64_vals = vec![u64::MAX; len];
+            u64_vals[len / 2] = u64::MIN;
+            if len > 3 {
+                u64_vals[len - 1] = 0x8000_0000_0000_0001;
+            }
+            let u64_b: Vec<u8> = u64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let zm_u64 =
+                compute_scalar_zone_map(TYPE_U64, len as u32, &u64_b, None, false).unwrap();
+            assert_eq!(zm_u64.min, u64::MIN.to_le_bytes());
+            assert_eq!(zm_u64.max, u64::MAX.to_le_bytes());
+
+            let mut i64_vals = vec![0i64; len];
+            i64_vals[0] = i64::MAX;
+            i64_vals[len - 1] = i64::MIN;
+            let i64_b: Vec<u8> = i64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let zm_i64 =
+                compute_scalar_zone_map(TYPE_I64, len as u32, &i64_b, None, false).unwrap();
+            assert_eq!(zm_i64.min, i64::MIN.to_le_bytes());
+            assert_eq!(zm_i64.max, i64::MAX.to_le_bytes());
+        }
+
+        // f32 / f64: +0.0 vs -0.0 tie-breaking in both orders, all-NaN, all-+inf, all--inf
+        if len >= 2 {
+            // All <= 0 with [-0.0, +0.0] at indices 0..2 -> max is first-seen zero (-0.0)
+            let f32_neg_first: Vec<u8> = (0..len)
+                .flat_map(|i| {
+                    let v: f32 = match i {
+                        0 => -0.0,
+                        1 => 0.0,
+                        _ => -((i + 1) as f32) * 0.25,
+                    };
+                    v.to_le_bytes()
+                })
+                .collect();
+            let zm_nf =
+                compute_scalar_zone_map(TYPE_F32, len as u32, &f32_neg_first, None, false)
+                    .unwrap();
+            let exp_nf_max = -((len as f32) * 0.25);
+            assert_eq!(&zm_nf.min[..4], &exp_nf_max.to_le_bytes());
+            assert_eq!(&zm_nf.max[..4], &(-0.0f32).to_le_bytes());
+
+            // All >= 0 with [+0.0, -0.0] at indices 0..2 -> min is first-seen zero (+0.0)
+            let f32_pos_first: Vec<u8> = (0..len)
+                .flat_map(|i| {
+                    let v: f32 = match i {
+                        0 => 0.0,
+                        1 => -0.0,
+                        _ => ((i + 1) as f32) * 0.25,
+                    };
+                    v.to_le_bytes()
+                })
+                .collect();
+            let zm_pf =
+                compute_scalar_zone_map(TYPE_F32, len as u32, &f32_pos_first, None, false)
+                    .unwrap();
+            let exp_pf_min = (len as f32) * 0.25;
+            assert_eq!(&zm_pf.min[..4], &(0.0f32).to_le_bytes());
+            assert_eq!(&zm_pf.max[..4], &exp_pf_min.to_le_bytes());
+
+            let f64_neg_first: Vec<u8> = (0..len)
+                .flat_map(|i| {
+                    let v: f64 = match i {
+                        0 => -0.0,
+                        1 => 0.0,
+                        _ => -((i + 1) as f64) * 0.25,
+                    };
+                    v.to_le_bytes()
+                })
+                .collect();
+            let zm_nd =
+                compute_scalar_zone_map(TYPE_F64, len as u32, &f64_neg_first, None, false)
+                    .unwrap();
+            let exp_nd_max = -((len as f64) * 0.25);
+            assert_eq!(zm_nd.min, exp_nd_max.to_le_bytes());
+            assert_eq!(zm_nd.max, (-0.0f64).to_le_bytes());
+
+            let f64_pos_first: Vec<u8> = (0..len)
+                .flat_map(|i| {
+                    let v: f64 = match i {
+                        0 => 0.0,
+                        1 => -0.0,
+                        _ => ((i + 1) as f64) * 0.25,
+                    };
+                    v.to_le_bytes()
+                })
+                .collect();
+            let zm_pd =
+                compute_scalar_zone_map(TYPE_F64, len as u32, &f64_pos_first, None, false)
+                    .unwrap();
+            let exp_pd_min = (len as f64) * 0.25;
+            assert_eq!(zm_pd.min, (0.0f64).to_le_bytes());
+            assert_eq!(zm_pd.max, exp_pd_min.to_le_bytes());
+
+            // All +inf and all -inf
+            let all_pos_inf: Vec<u8> = f32::INFINITY.to_le_bytes().repeat(len);
+            let zm_pinf =
+                compute_scalar_zone_map(TYPE_F32, len as u32, &all_pos_inf, None, false).unwrap();
+            assert_eq!(&zm_pinf.min[..4], &f32::INFINITY.to_le_bytes());
+            assert_eq!(&zm_pinf.max[..4], &f32::INFINITY.to_le_bytes());
+
+            let all_neg_inf: Vec<u8> = f64::NEG_INFINITY.to_le_bytes().repeat(len);
+            let zm_ninf =
+                compute_scalar_zone_map(TYPE_F64, len as u32, &all_neg_inf, None, false).unwrap();
+            assert_eq!(zm_ninf.min, f64::NEG_INFINITY.to_le_bytes());
+            assert_eq!(zm_ninf.max, f64::NEG_INFINITY.to_le_bytes());
+
+            // All NaN -> HAS_NAN set and min/max carry canonical quiet-NaN bytes
+            let all_nan32: Vec<u8> = f32::NAN.to_le_bytes().repeat(len);
+            let zm_nan32 =
+                compute_scalar_zone_map(TYPE_F32, len as u32, &all_nan32, None, false).unwrap();
+            assert_ne!(zm_nan32.flags & COL_FLAG_ZONE_HAS_NAN, 0);
+            assert_eq!(&zm_nan32.min[..4], &0x7FC0_0000u32.to_le_bytes());
+
+            let all_nan64: Vec<u8> = f64::NAN.to_le_bytes().repeat(len);
+            let zm_nan64 =
+                compute_scalar_zone_map(TYPE_F64, len as u32, &all_nan64, None, false).unwrap();
+            assert_ne!(zm_nan64.flags & COL_FLAG_ZONE_HAS_NAN, 0);
+            assert_eq!(zm_nan64.min, 0x7FF8_0000_0000_0000u64.to_le_bytes());
+        }
+    }
+
+    // 1b. Nullable ZoneMaps with unpadded 1..=17-byte validity bitmaps (3, 17, 64, 65, 130 rows).
+    for &n_rows in &[3usize, 17, 64, 65, 130] {
+        let bm_len = n_rows.div_ceil(8);
+        let mut bm = vec![0u8; bm_len];
+        let f64_raw: Vec<u8> = (0..n_rows)
+            .flat_map(|i| {
+                if i % 6 == 0 {
+                    f64::NAN.to_le_bytes() // masked out by validity bit = 0
+                } else {
+                    if i % 2 == 1 {
+                        bm[i / 8] |= 1u8 << (i % 8);
+                    }
+                    ((i as f64) - 5.0).to_le_bytes()
+                }
+            })
+            .collect();
+        let zm = compute_scalar_zone_map(TYPE_F64, n_rows as u32, &f64_raw, Some(&bm), false)
+            .unwrap();
+        assert_eq!(zm.flags & COL_FLAG_ZONE_ALL_NULL, 0);
+        assert_eq!(zm.min, (-4.0f64).to_le_bytes());
+        // Mark at least two rows valid (row 1 -> -4.0, and last row if different)
+        bm[0] |= 1u8 << 1;
+        if n_rows > 2 {
+            bm[(n_rows - 1) / 8] |= 1u8 << ((n_rows - 1) % 8);
+        }
+        let zm2 = compute_scalar_zone_map(TYPE_F64, n_rows as u32, &f64_raw, Some(&bm), false)
+            .unwrap();
+        assert_eq!(zm2.flags & COL_FLAG_ZONE_ALL_NULL, 0);
+        let mut expected_vals = Vec::new();
+        for i in 0..n_rows {
+            if (bm[i / 8] >> (i % 8)) & 1 != 0 {
+                expected_vals.push((i as f64) - 5.0);
+            }
+        }
+        let emin = expected_vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let emax = expected_vals
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!(zm2.min, emin.to_le_bytes());
+        assert_eq!(zm2.max, emax.to_le_bytes());
+    }
+
+    // 2. FOR w=0 constant roundtrip and non-constant rejection across all integer/timestamp dtypes.
+    let bp_for0 = BitpackParam {
+        bit_width: 0,
+        zigzag: false,
+        for_mode: true,
+    };
+    for &(dtype_id, w_bytes) in &[
+        (TYPE_U8, 1usize),
+        (TYPE_I8, 1),
+        (TYPE_U16, 2),
+        (TYPE_I16, 2),
+        (TYPE_U32, 4),
+        (TYPE_I32, 4),
+        (TYPE_U64, 8),
+        (TYPE_I64, 8),
+        (TYPE_TIMESTAMP_US, 8),
+        (TYPE_TIMESTAMP_NS, 8),
+    ] {
+        let elem = vec![0x2Au8; w_bytes];
+        let raw = elem.repeat(137);
+        let mut enc = vec![0u8; bitpack_encoded_len_param(137, bp_for0)];
+        bitpack_encode_into(dtype_id, bp_for0, &raw, &mut enc).unwrap();
+        let mut dec = vec![0u8; raw.len()];
+        bitpack_decode_into(dtype_id, bp_for0, &enc, 137, &mut dec).unwrap();
+        assert_eq!(dec, raw);
+
+        // Non-constant input must be rejected
+        let mut bad = raw.clone();
+        bad[w_bytes] ^= 1;
+        assert!(bitpack_encode_into(dtype_id, bp_for0, &bad, &mut enc).is_err());
+    }
+
+    // 3. Large parallel BITPACK roundtrip (`full_128 >= 2048` + full_8 + tail) across widths 1..=63.
+    let big_n = 263_173usize; // 2056 * 128 + 5 * 8 + 5
+    for w in [1u8, 4, 7, 8, 10, 12, 16, 20, 24] {
+        let mask = (1u32 << w) - 1;
+        let raw_u32_big: Vec<u8> = (0..big_n)
+            .flat_map(|i| ((i as u32).wrapping_mul(7919) & mask).to_le_bytes())
+            .collect();
+        let bp = BitpackParam {
+            bit_width: w,
+            zigzag: false,
+            for_mode: false,
+        };
+        let mut enc = vec![0u8; bitpack_encoded_len_param(big_n, bp)];
+        bitpack_encode_into(TYPE_U32, bp, &raw_u32_big, &mut enc).unwrap();
+        let mut dec = vec![0u8; raw_u32_big.len()];
+        bitpack_decode_into(TYPE_U32, bp, &enc, big_n, &mut dec).unwrap();
+        assert_eq!(dec, raw_u32_big, "u32 width={w} parallel roundtrip mismatch");
+    }
+
+    for w in [33u8, 40, 48, 56, 63] {
+        let mask = (1u64 << w) - 1;
+        let raw_u64_big: Vec<u8> = (0..big_n)
+            .flat_map(|i| ((i as u64).wrapping_mul(1_000_003) & mask).to_le_bytes())
+            .collect();
+        let bp = BitpackParam {
+            bit_width: w,
+            zigzag: false,
+            for_mode: false,
+        };
+        let mut enc = vec![0u8; bitpack_encoded_len_param(big_n, bp)];
+        bitpack_encode_into(TYPE_U64, bp, &raw_u64_big, &mut enc).unwrap();
+        let mut dec = vec![0u8; raw_u64_big.len()];
+        bitpack_decode_into(TYPE_U64, bp, &enc, big_n, &mut dec).unwrap();
+        assert_eq!(dec, raw_u64_big, "u64 width={w} parallel roundtrip mismatch");
+    }
+}
+
+#[test]
 fn test_open_from_dir_spans_invariants_duplicates_bitset_oom_and_zero_dim() {
     use crate::ldv2::reader::{DirChunkMeta, DirColumnSpec};
 
