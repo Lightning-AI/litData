@@ -475,3 +475,72 @@ def test_streaming_dataset_missing_keys_raises_on_str_key(tmpdir):
     ds = StreamingDataset(out, shuffle=False)
     with pytest.raises(KeyError, match="keys/"):
         _ = ds["item-0"]
+
+
+def test_chunk_columns_for_indices_vectorized_edge_cases():
+    from litdata.utilities.keys_index import _chunk_columns_for_indices
+
+    # Includes zero-size chunks at start, middle, and end to verify strict equivalence with linear scan.
+    index_json = {
+        "chunks": [
+            {"chunk_size": 0},
+            {"chunk_size": 3},
+            {"chunk_size": 0},
+            {"chunk_size": 2},
+            {"chunk_size": 4},
+            {"chunk_size": 0},
+        ]
+    }
+    # Valid non-empty indices: chunks 1 (0..2), 3 (3..4), 4 (5..8)
+    indices = [8, 0, 3, 5, 2, 4, 0, 7]
+    ci, co = _chunk_columns_for_indices(indices, index_json)
+    assert ci == [4, 1, 3, 4, 1, 3, 1, 4]
+    assert co == indices
+
+    assert _chunk_columns_for_indices([], index_json) == ([], [])
+
+    for bad_idx in (-1, 9, 100):
+        with pytest.raises(IndexError):
+            _chunk_columns_for_indices([0, bad_idx], index_json)
+
+    with pytest.raises(IndexError):
+        _chunk_columns_for_indices([0], {"chunks": []})
+
+    with pytest.raises(IndexError):
+        _chunk_columns_for_indices([0], {"chunks": [{"chunk_size": 0}]})
+
+
+def test_write_keys_store_partitioning_and_columnar_enrichment_parity(tmp_path):
+    # Mix empty shards (num_shards=16 > len(keys)=6) for both Utf8 and Int64 keys.
+    for label, keys in [("utf8", [f"key-{i}" for i in range(6)]), ("int64", list(range(6)))]:
+        ds_dir = tmp_path / f"ds_{label}"
+        ds_dir.mkdir()
+        index_json = {
+            "chunks": [{"chunk_size": 2}, {"chunk_size": 0}, {"chunk_size": 3}, {"chunk_size": 1}],
+        }
+        (ds_dir / _INDEX_FILENAME).write_text(json.dumps(index_json), encoding="utf-8")
+        write_keys_store(str(ds_dir), keys, num_shards=16)
+        for s in range(16):
+            assert os.path.isfile(shard_path(str(ds_dir), s))
+
+        enrich_keys_with_chunks(str(ds_dir), index_json)
+        with KeyIndex(str(ds_dir)) as idx:
+            resolved = idx.resolve_many(keys)
+            assert len(resolved) == 6
+            for i, k in enumerate(keys):
+                assert idx.get(k) == i
+                gidx, ci, co = idx.resolve(k)
+                assert (gidx, ci, co) == resolved[k]
+                assert gidx == i
+                assert co == i
+                expected_ci = 0 if i < 2 else (2 if i < 5 else 3)
+                assert ci == expected_ci
+
+    # Single-file enrichment without Python list roundtrip.
+    single_path = str(tmp_path / "single.parquet")
+    save_keys(single_path, [f"s-{i}" for i in range(9)], indices=list(range(9)))
+    enrich_keys_with_chunks(single_path, {"chunks": [{"chunk_size": 4}, {"chunk_size": 5}]})
+    with KeyIndex(single_path) as idx:
+        assert idx.resolve("s-0") == (0, 0, 0)
+        assert idx.resolve("s-4") == (4, 1, 4)
+        assert idx.resolve("s-8") == (8, 1, 8)
