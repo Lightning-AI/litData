@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::ldv2::codecs::{decode_float_to_f64, f16_to_f32, f64_to_bf16_rne, f64_to_f16_rne};
 use crate::ldv2::crud::ops::{
@@ -29,7 +30,7 @@ use crate::ldv2::format::{
     generate_uuid_v4, hex_to_uuid, uuid_to_hex, BlobRefTables, InitSegmentEntry, Ldv2Error,
     Ldv2Result, SidecarProvenance, CODEC_NONE, COL_FLAG_ALIGN_4K, ENC_PACKED_GROUP_MEMBER,
     FILE_KIND_BASE_CHUNK, FILE_KIND_SIDECAR_CHUNK, TYPE_BF16, TYPE_BINARY, TYPE_BLOB_REF,
-    TYPE_COMPLEX128, TYPE_COMPLEX64, TYPE_F16, TYPE_F32, TYPE_F64, TYPE_FIXED_TENSOR,
+    TYPE_BOOL, TYPE_COMPLEX128, TYPE_COMPLEX64, TYPE_F16, TYPE_F32, TYPE_F64, TYPE_FIXED_TENSOR,
     TYPE_FP8_E4M3FN, TYPE_FP8_E4M3FNUZ, TYPE_FP8_E5M2, TYPE_FP8_E5M2FNUZ, TYPE_FP8_E8M0, TYPE_I16,
     TYPE_I32, TYPE_I64, TYPE_I8, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_US, TYPE_U16, TYPE_U32,
     TYPE_U64, TYPE_U8, TYPE_UTF8, TYPE_VIDEO_SEGMENT,
@@ -183,7 +184,86 @@ fn verify_content_addressed_page(rel: &str, bytes: &[u8]) -> Ldv2Result<()> {
     Ok(())
 }
 
-/// Batch-loads a set of unique `.ldsv` deletion pages concurrently via `store.get_many`.
+/// Zero-allocation ascending scan_iter over an optional `RoaringBitmap` deletion vector.
+/// Avoids per-row `RoaringBitmap::contains()` binary searches when scanning rows in ascending order.
+struct DelCursor<'a> {
+    iter: Option<roaring::bitmap::Iter<'a>>,
+    next: u32,
+}
+
+impl<'a> DelCursor<'a> {
+    #[inline]
+    fn new(bm: Option<&'a RoaringBitmap>) -> Self {
+        match bm {
+            Some(b) if !b.is_empty() => {
+                let mut it = b.iter();
+                let next = it.next().unwrap_or(u32::MAX);
+                Self {
+                    iter: Some(it),
+                    next,
+                }
+            }
+            _ => Self {
+                iter: None,
+                next: u32::MAX,
+            },
+        }
+    }
+
+    #[inline]
+    fn is_deleted(&mut self, row: u32) -> bool {
+        let Some(ref mut it) = self.iter else {
+            return false;
+        };
+        if row < self.next {
+            return false;
+        }
+        if row == self.next {
+            self.next = it.next().unwrap_or(u32::MAX);
+            return true;
+        }
+        for d in it.by_ref() {
+            if d == row {
+                self.next = it.next().unwrap_or(u32::MAX);
+                return true;
+            }
+            if d > row {
+                self.next = d;
+                return false;
+            }
+        }
+        self.next = u32::MAX;
+        self.iter = None;
+        false
+    }
+}
+
+/// Builds the strictly ascending list of surviving rows in `0..num_rows` not present in `del_bm`
+/// via a single sequential two-pointer run merge (zero per-row `RoaringBitmap::contains()` calls).
+fn surviving_rows_excluding(num_rows: u32, del_bm: &RoaringBitmap) -> Vec<u32> {
+    if del_bm.is_empty() {
+        return (0..num_rows).collect();
+    }
+    let del_count = del_bm.len() as usize;
+    let mut rows = Vec::with_capacity((num_rows as usize).saturating_sub(del_count));
+    let mut cur = 0u32;
+    for d in del_bm.iter() {
+        if d >= num_rows {
+            break;
+        }
+        if cur < d {
+            rows.extend(cur..d);
+        }
+        cur = d.saturating_add(1);
+    }
+    if cur < num_rows {
+        rows.extend(cur..num_rows);
+    }
+    rows
+}
+
+/// Batch-loads a set of unique `.ldsv` deletion pages concurrently via `store.get_many`,
+/// parallelizing BLAKE3 verification and LDSV decoding when multiple pages are loaded.
 fn load_deletion_pages_batch(
     store: &Ldv2Store,
     rels: &HashSet<String>,
@@ -194,21 +274,45 @@ fn load_deletion_pages_batch(
     }
     let rel_vec: Vec<String> = rels.iter().cloned().collect();
     let bufs = store.get_many(&rel_vec, 32)?;
-    let mut out = HashMap::with_capacity(rel_vec.len());
-    for (rel, bytes) in rel_vec.into_iter().zip(bufs) {
-        verify_content_addressed_page(&rel, &bytes)?;
-        let decoded = decode_ldsv_page(&bytes, base_chunk_rows)?;
-        let mut map = HashMap::with_capacity(decoded.chunks.len());
-        for ch in decoded.chunks {
-            map.insert(ch.chunk_uuid, ch.bitmap);
+    if rel_vec.len() >= 4 {
+        let decoded_pages: Vec<(String, HashMap<[u8; 16], RoaringBitmap>)> =
+            ldv2_rayon_pool().install(|| {
+                rel_vec
+                    .into_par_iter()
+                    .zip(bufs.into_par_iter())
+                    .map(|(rel, bytes)| -> Ldv2Result<(String, HashMap<[u8; 16], RoaringBitmap>)> {
+                        verify_content_addressed_page(&rel, &bytes)?;
+                        let decoded = decode_ldsv_page(&bytes, base_chunk_rows)?;
+                        let mut map = HashMap::with_capacity(decoded.chunks.len());
+                        for ch in decoded.chunks {
+                            map.insert(ch.chunk_uuid, ch.bitmap);
+                        }
+                        Ok((rel, map))
+                    })
+                    .collect::<Ldv2Result<Vec<_>>>()
+            })?;
+        let mut out = HashMap::with_capacity(decoded_pages.len());
+        for (rel, map) in decoded_pages {
+            out.insert(rel, map);
         }
-        out.insert(rel, map);
+        Ok(out)
+    } else {
+        let mut out = HashMap::with_capacity(rel_vec.len());
+        for (rel, bytes) in rel_vec.into_iter().zip(bufs) {
+            verify_content_addressed_page(&rel, &bytes)?;
+            let decoded = decode_ldsv_page(&bytes, base_chunk_rows)?;
+            let mut map = HashMap::with_capacity(decoded.chunks.len());
+            for ch in decoded.chunks {
+                map.insert(ch.chunk_uuid, ch.bitmap);
+            }
+            out.insert(rel, map);
+        }
+        Ok(out)
     }
-    Ok(out)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct InitSegKey {
+#[derive(Clone, Copy)]
+struct InitSegFields<'a> {
     uri_id: u32,
     version_id_idx: u32,
     etag_hint64: u64,
@@ -220,7 +324,61 @@ struct InitSegKey {
     height: u16,
     timescale: u32,
     track_id: u32,
-    extradata: Vec<u8>,
+    extradata: &'a [u8],
+}
+
+#[inline]
+fn init_seg_hash(e: InitSegFields<'_>) -> u64 {
+    let mut buf = [0u8; 56];
+    buf[0..4].copy_from_slice(&e.uri_id.to_le_bytes());
+    buf[4..8].copy_from_slice(&e.version_id_idx.to_le_bytes());
+    buf[8..16].copy_from_slice(&e.etag_hint64.to_le_bytes());
+    buf[16..24].copy_from_slice(&e.ftyp_off.to_le_bytes());
+    buf[24..28].copy_from_slice(&e.ftyp_len.to_le_bytes());
+    buf[28..36].copy_from_slice(&e.moov_off.to_le_bytes());
+    buf[36..40].copy_from_slice(&e.moov_len.to_le_bytes());
+    buf[40..42].copy_from_slice(&e.width.to_le_bytes());
+    buf[42..44].copy_from_slice(&e.height.to_le_bytes());
+    buf[44..48].copy_from_slice(&e.timescale.to_le_bytes());
+    buf[48..52].copy_from_slice(&e.track_id.to_le_bytes());
+    buf[52..56].copy_from_slice(&(e.extradata.len() as u32).to_le_bytes());
+    let h1 = xxh3_64(&buf);
+    let h2 = xxh3_64(e.extradata);
+    h1.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ h2.rotate_left(17)
+}
+
+#[inline]
+fn init_seg_eq(a: &InitSegmentEntry, b: InitSegFields<'_>) -> bool {
+    a.uri_id == b.uri_id
+        && a.version_id_idx == b.version_id_idx
+        && a.etag_hint64 == b.etag_hint64
+        && a.ftyp_off == b.ftyp_off
+        && a.ftyp_len == b.ftyp_len
+        && a.moov_off == b.moov_off
+        && a.moov_len == b.moov_len
+        && a.width == b.width
+        && a.height == b.height
+        && a.timescale == b.timescale
+        && a.track_id == b.track_id
+        && a.extradata.as_slice() == b.extradata
+}
+
+enum IdBucket {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl IdBucket {
+    #[inline]
+    fn push_id(&mut self, id: u32) {
+        match self {
+            Self::One(first) => {
+                let f = *first;
+                *self = Self::Many(vec![f, id]);
+            }
+            Self::Many(v) => v.push(id),
+        }
+    }
 }
 
 /// Deduplicating merger for `BlobRefTables` across compacted chunks (remaps `uri_id`,
@@ -234,9 +392,13 @@ struct BlobRefTableMerger {
     ns_by_prefix: HashMap<String, u32>,
     reserved_ns_ids: HashSet<u32>,
     passthrough_ns_ids: HashSet<u32>,
-    uri_map: HashMap<(u32, String), u32>,
+    /// Borrowed-lookup index `(ns_id, xxh3_64(path)) -> uri_id bucket` (eliminates per-lookup
+    /// `String::clone` and duplicate URI string storage).
+    uri_map: HashMap<(u32, u64), IdBucket>,
     ver_map: HashMap<String, u32>,
-    init_map: HashMap<InitSegKey, u32>,
+    /// Borrowed-lookup index `init_seg_hash -> init_segment_id bucket` (eliminates per-lookup
+    /// `extradata.clone` and duplicate `InitSegmentEntry` storage).
+    init_map: HashMap<u64, IdBucket>,
 }
 
 impl BlobRefTableMerger {
@@ -275,14 +437,50 @@ impl BlobRefTableMerger {
         }
         // Rewrite existing uri_table + uri_map entries that belonged to the relocated local ns_id.
         // Because `old_id` was in `ns_by_id`, no prior passthrough URI could have used `old_id`.
-        let mut new_uri_map = HashMap::with_capacity(self.uri_map.len());
+        let mut new_uri_map: HashMap<(u32, u64), IdBucket> =
+            HashMap::with_capacity(self.tables.uri_table.len());
         for (idx, (ns_id, path)) in self.tables.uri_table.iter_mut().enumerate() {
             if *ns_id == old_id {
                 *ns_id = new_id;
             }
-            new_uri_map.insert((*ns_id, path.clone()), idx as u32);
+            let key = (*ns_id, xxh3_64(path.as_bytes()));
+            match new_uri_map.get_mut(&key) {
+                Some(bucket) => bucket.push_id(idx as u32),
+                None => {
+                    new_uri_map.insert(key, IdBucket::One(idx as u32));
+                }
+            }
         }
         self.uri_map = new_uri_map;
+    }
+
+    #[inline]
+    fn lookup_uri(&self, ns_id: u32, path: &str) -> Option<u32> {
+        let bucket = self.uri_map.get(&(ns_id, xxh3_64(path.as_bytes())))?;
+        match bucket {
+            IdBucket::One(id) => {
+                let (k_ns, k_path) = &self.tables.uri_table[*id as usize];
+                (*k_ns == ns_id && k_path == path).then_some(*id)
+            }
+            IdBucket::Many(ids) => ids.iter().copied().find(|&id| {
+                let (k_ns, k_path) = &self.tables.uri_table[id as usize];
+                *k_ns == ns_id && k_path == path
+            }),
+        }
+    }
+
+    #[inline]
+    fn lookup_init_seg(&self, cand: InitSegFields<'_>) -> Option<u32> {
+        let bucket = self.init_map.get(&init_seg_hash(cand))?;
+        match bucket {
+            IdBucket::One(id) => {
+                init_seg_eq(&self.tables.init_segment_table[*id as usize], cand).then_some(*id)
+            }
+            IdBucket::Many(ids) => ids
+                .iter()
+                .copied()
+                .find(|&id| init_seg_eq(&self.tables.init_segment_table[id as usize], cand)),
+        }
     }
 
     fn merge_table(&mut self, src: &BlobRefTables) -> Ldv2Result<(Vec<u32>, Vec<u32>, Vec<u32>)> {
@@ -342,13 +540,18 @@ impl BlobRefTableMerger {
         let mut uri_remap = Vec::with_capacity(src.uri_table.len());
         for (old_ns, path) in &src.uri_table {
             let new_ns = ns_remap.get(old_ns).copied().unwrap_or(*old_ns);
-            let key = (new_ns, path.clone());
-            let new_uid = if let Some(&id) = self.uri_map.get(&key) {
+            let new_uid = if let Some(id) = self.lookup_uri(new_ns, path) {
                 id
             } else {
                 let id = self.tables.uri_table.len() as u32;
+                let hash = xxh3_64(path.as_bytes());
                 self.tables.uri_table.push((new_ns, path.clone()));
-                self.uri_map.insert(key, id);
+                match self.uri_map.get_mut(&(new_ns, hash)) {
+                    Some(bucket) => bucket.push_id(id),
+                    None => {
+                        self.uri_map.insert((new_ns, hash), IdBucket::One(id));
+                    }
+                }
                 id
             };
             uri_remap.push(new_uid);
@@ -387,7 +590,7 @@ impl BlobRefTableMerger {
                     ))
                 })?
             };
-            let key = InitSegKey {
+            let fields = InitSegFields {
                 uri_id: new_uri,
                 version_id_idx: new_ver,
                 etag_hint64: e.etag_hint64,
@@ -399,27 +602,33 @@ impl BlobRefTableMerger {
                 height: e.height,
                 timescale: e.timescale,
                 track_id: e.track_id,
-                extradata: e.extradata.clone(),
+                extradata: e.extradata.as_slice(),
             };
-            let new_id = if let Some(&id) = self.init_map.get(&key) {
+            let new_id = if let Some(id) = self.lookup_init_seg(fields) {
                 id
             } else {
                 let id = self.tables.init_segment_table.len() as u32;
+                let hash = init_seg_hash(fields);
                 self.tables.init_segment_table.push(InitSegmentEntry {
-                    uri_id: new_uri,
-                    version_id_idx: new_ver,
-                    etag_hint64: e.etag_hint64,
-                    ftyp_off: e.ftyp_off,
-                    ftyp_len: e.ftyp_len,
-                    moov_off: e.moov_off,
-                    moov_len: e.moov_len,
-                    width: e.width,
-                    height: e.height,
-                    timescale: e.timescale,
-                    track_id: e.track_id,
+                    uri_id: fields.uri_id,
+                    version_id_idx: fields.version_id_idx,
+                    etag_hint64: fields.etag_hint64,
+                    ftyp_off: fields.ftyp_off,
+                    ftyp_len: fields.ftyp_len,
+                    moov_off: fields.moov_off,
+                    moov_len: fields.moov_len,
+                    width: fields.width,
+                    height: fields.height,
+                    timescale: fields.timescale,
+                    track_id: fields.track_id,
                     extradata: e.extradata.clone(),
                 });
-                self.init_map.insert(key, id);
+                match self.init_map.get_mut(&hash) {
+                    Some(bucket) => bucket.push_id(id),
+                    None => {
+                        self.init_map.insert(hash, IdBucket::One(id));
+                    }
+                }
                 id
             };
             init_remap.push(new_id);
@@ -1297,13 +1506,8 @@ pub fn execute_overlay_update(
                     if new_map.len() < n && !tgt.force_dense && !existing_is_dense {
                         if let Some(sr) = existing_sparse_reader {
                             let old_map = sr.sparse_row_map.as_ref().unwrap();
-                            let combined_card = {
-                                let mut u = old_map.clone();
-                                for &r in new_map.keys() {
-                                    u.insert(r);
-                                }
-                                u.len() as usize
-                            };
+                            let combined_card = old_map.len() as usize
+                                + new_map.keys().filter(|&&r| !old_map.contains(r)).count();
                             if should_use_sparse_overlay(combined_card, n, tgt.spec.logical_type_id)
                             {
                                 // Merge old sparse patch rows + new patch rows WITHOUT reading base!
@@ -1683,10 +1887,11 @@ pub fn execute_delete_dv(
                             cols.insert(pc.clone(), col);
                         }
                         let mask = evaluate_pred(pred, &cols, n)?;
+                        let mut del_cur = DelCursor::new(existing_bm);
                         for (i, &m) in mask.iter().enumerate() {
                             if m {
                                 let r = i as u32;
-                                if existing_bm.is_none_or(|bm| !bm.contains(r)) {
+                                if !del_cur.is_deleted(r) {
                                     newly_del.insert(r);
                                 }
                             }
@@ -2095,14 +2300,16 @@ pub fn execute_transform_chunks(
                 }
 
                 let mut live_mask = vec![true; n];
+                let mut del_in_bounds = 0usize;
                 if let Some(dbm) = existing_del {
                     for r in dbm.iter() {
                         if (r as usize) < n {
                             live_mask[r as usize] = false;
+                            del_in_bounds += 1;
                         }
                     }
                 }
-                let initial_live_count = live_mask.iter().filter(|&&b| b).count();
+                let initial_live_count = n - del_in_bounds;
 
                 let mut base_reader: Option<Arc<ChunkReaderV2>> = None;
                 let mut sidecar_readers: HashMap<String, Arc<ChunkReaderV2>> = HashMap::new();
@@ -2652,13 +2859,38 @@ pub fn execute_transform_chunks(
                     let Some(new_uuid) = new_uuid_opt else {
                         continue; // Chunk dropped!
                     };
+                    // Identity fast-path: since `keep_indices` is strictly increasing in `0..orig_n`,
+                    // `keep_indices[0] == 0 && keep_indices[len-1] == len-1` implies `keep_indices == 0..orig_n`
+                    // (no rows removed), so `old_r` maps 1:1 to `old_r` without any two-pointer merge!
+                    let keep_len = keep_indices.len();
+                    if keep_len > 0
+                        && keep_indices[0] == 0
+                        && keep_indices[keep_len - 1] == (keep_len - 1) as u32
+                    {
+                        page_selected += ch.bitmap.len();
+                        if let Some(ref ws) = ch.weights {
+                            page_weight_sum += ws.iter().map(|&w| w as f64).sum::<f64>();
+                        } else {
+                            page_weight_sum += ch.bitmap.len() as f64;
+                        }
+                        out_chunks.push(ChunkSelectionInput {
+                            chunk_uuid: *new_uuid,
+                            bitmap: ch.bitmap,
+                            weights: ch.weights,
+                        });
+                        continue;
+                    }
                     // Allocation-free two-pointer merge over sorted `ch.bitmap` and `keep_indices`
                     // (immune to i32 overflow and multi-GiB LUT allocations on large chunks).
                     let mut new_bm = RoaringBitmap::new();
-                    let mut new_ws: Option<Vec<f32>> =
-                        if has_weights { Some(Vec::new()) } else { None };
+                    let mut new_ws: Option<Vec<f32>> = if has_weights {
+                        Some(Vec::with_capacity(
+                            (ch.bitmap.len() as usize).min(keep_len),
+                        ))
+                    } else {
+                        None
+                    };
                     let mut keep_pos = 0usize;
-                    let keep_len = keep_indices.len();
                     for (pos, old_r) in ch.bitmap.iter().enumerate() {
                         while keep_pos < keep_len && keep_indices[keep_pos] < old_r {
                             keep_pos += 1;
@@ -3009,10 +3241,34 @@ pub fn execute_find_keys(
         HashMap::with_capacity(plan.target_keys.len());
     let mut int_targets: HashMap<i128, Vec<usize>> = HashMap::new();
     let mut bytes_targets: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    let mut f32_targets: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut f64_targets: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut bool_targets: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     for (idx, k) in plan.target_keys.iter().enumerate() {
         if let Some(hk) = scalar_to_hashable_for_type(k, key_tid, key_elem_tid) {
-            if let HashableKey::Int(iv) = hk {
-                int_targets.entry(iv).or_default().push(idx);
+            match &hk {
+                HashableKey::Int(iv) => {
+                    int_targets.entry(*iv).or_default().push(idx);
+                }
+                HashableKey::F64Bits(bits) => {
+                    f64_targets.entry(*bits).or_default().push(idx);
+                    if key_tid == TYPE_F32 {
+                        f32_targets
+                            .entry((f64::from_bits(*bits) as f32).to_bits())
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+                _ => {}
+            }
+            if key_tid == TYPE_BOOL {
+                if let HashableKey::Int(iv) = hk {
+                    if iv == 0 {
+                        bool_targets[0].push(idx);
+                    } else if iv == 1 {
+                        bool_targets[1].push(idx);
+                    }
+                }
             }
             target_map.entry(hk).or_default().push(idx);
         }
@@ -3029,6 +3285,61 @@ pub fn execute_find_keys(
     if target_map.is_empty() {
         return Ok(Vec::new());
     }
+
+    // Precompute bounds and single-key fast-path sentinels to skip hashing on 99.9% of rows.
+    let single_int = if int_targets.len() == 1 {
+        int_targets.iter().next().map(|(&k, v)| (k, v.as_slice()))
+    } else {
+        None
+    };
+    let int_bounds = if !int_targets.is_empty() {
+        let mut mn = i128::MAX;
+        let mut mx = i128::MIN;
+        for &k in int_targets.keys() {
+            if k < mn {
+                mn = k;
+            }
+            if k > mx {
+                mx = k;
+            }
+        }
+        Some((mn, mx))
+    } else {
+        None
+    };
+
+    let single_bytes = if bytes_targets.len() == 1 {
+        bytes_targets.iter().next().map(|(&k, v)| (k, v.as_slice()))
+    } else {
+        None
+    };
+    let bytes_len_bounds = if !bytes_targets.is_empty() {
+        let mut mn = usize::MAX;
+        let mut mx = 0usize;
+        for &k in bytes_targets.keys() {
+            let l = k.len();
+            if l < mn {
+                mn = l;
+            }
+            if l > mx {
+                mx = l;
+            }
+        }
+        Some((mn, mx))
+    } else {
+        None
+    };
+
+    let single_f32 = if f32_targets.len() == 1 {
+        f32_targets.iter().next().map(|(&k, v)| (k, v.as_slice()))
+    } else {
+        None
+    };
+    let single_f64 = if f64_targets.len() == 1 {
+        f64_targets.iter().next().map(|(&k, v)| (k, v.as_slice()))
+    } else {
+        None
+    };
 
     let unique_del_rels: HashSet<String> = plan
         .chunks
@@ -3082,8 +3393,9 @@ pub fn execute_find_keys(
 
                 let mut hits = Vec::new();
                 let validity = col.validity.as_deref();
+                let mut del_cur = DelCursor::new(del_bm);
 
-                // Zero-allocation fast paths for UTF8/Binary and integer key columns!
+                // Zero-allocation direct byte fast paths for UTF8/Binary, Bool, Int, and Float keys!
                 match &col.values {
                     DecodedValues::VarLen {
                         is_utf8,
@@ -3092,16 +3404,68 @@ pub fn execute_find_keys(
                     } if (*is_utf8 && key_tid == TYPE_UTF8)
                         || (!*is_utf8 && key_tid == TYPE_BINARY) =>
                     {
-                        for i in 0..n {
-                            let r = i as u32;
-                            if validity.is_some_and(|v| v[i] == 0)
-                                || del_bm.is_some_and(|bm| bm.contains(r))
-                            {
-                                continue;
+                        if let Some((target_slice, t_idxs)) = single_bytes {
+                            for i in 0..n {
+                                let r = i as u32;
+                                if validity.is_some_and(|v| v[i] == 0)
+                                    || del_cur.is_deleted(r)
+                                {
+                                    continue;
+                                }
+                                let lo = offsets[i] as usize;
+                                let hi = offsets[i + 1] as usize;
+                                if &data[lo..hi] == target_slice {
+                                    for &t_idx in t_idxs {
+                                        hits.push(KeyMatch {
+                                            page_idx: task.page_idx,
+                                            slot_idx: task.slot_idx,
+                                            local_row: r,
+                                            target_idx: t_idx,
+                                        });
+                                    }
+                                }
                             }
-                            let slice = &data[offsets[i] as usize..offsets[i + 1] as usize];
-                            if let Some(t_idxs) = bytes_targets.get(slice) {
-                                for &t_idx in t_idxs {
+                        } else if let Some((min_l, max_l)) = bytes_len_bounds {
+                            for i in 0..n {
+                                let r = i as u32;
+                                if validity.is_some_and(|v| v[i] == 0)
+                                    || del_cur.is_deleted(r)
+                                {
+                                    continue;
+                                }
+                                let lo = offsets[i] as usize;
+                                let hi = offsets[i + 1] as usize;
+                                let slen = hi - lo;
+                                if slen < min_l || slen > max_l {
+                                    continue;
+                                }
+                                if let Some(t_idxs) = bytes_targets.get(&data[lo..hi]) {
+                                    for &t_idx in t_idxs {
+                                        hits.push(KeyMatch {
+                                            page_idx: task.page_idx,
+                                            slot_idx: task.slot_idx,
+                                            local_row: r,
+                                            target_idx: t_idx,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(hits);
+                    }
+                    DecodedValues::Fixed { data, .. } if col.logical_type_id == TYPE_BOOL && key_tid == TYPE_BOOL => {
+                        let has0 = !bool_targets[0].is_empty();
+                        let has1 = !bool_targets[1].is_empty();
+                        if has0 || has1 {
+                            for i in 0..n {
+                                let r = i as u32;
+                                if validity.is_some_and(|v| v[i] == 0)
+                                    || del_cur.is_deleted(r)
+                                {
+                                    continue;
+                                }
+                                let b_idx = usize::from(data[i] != 0);
+                                for &t_idx in &bool_targets[b_idx] {
                                     hits.push(KeyMatch {
                                         page_idx: task.page_idx,
                                         slot_idx: task.slot_idx,
@@ -3128,26 +3492,56 @@ pub fn execute_find_keys(
                                 | TYPE_U64
                         ) && !matches!(key_tid, TYPE_F16 | TYPE_BF16 | TYPE_F32 | TYPE_F64) =>
                     {
+                        let Some((min_i, max_i)) = int_bounds else {
+                            return Ok(hits);
+                        };
                         macro_rules! scan_int_keys {
                             ($ty:ty, $w:expr) => {{
-                                for i in 0..n {
-                                    let r = i as u32;
-                                    if validity.is_some_and(|v| v[i] == 0)
-                                        || del_bm.is_some_and(|bm| bm.contains(r))
-                                    {
-                                        continue;
+                                if let Some((target_iv, t_idxs)) = single_int {
+                                    for i in 0..n {
+                                        let r = i as u32;
+                                        if validity.is_some_and(|v| v[i] == 0)
+                                            || del_cur.is_deleted(r)
+                                        {
+                                            continue;
+                                        }
+                                        let iv = <$ty>::from_le_bytes(
+                                            data[i * $w..(i + 1) * $w].try_into().unwrap(),
+                                        ) as i128;
+                                        if iv == target_iv {
+                                            for &t_idx in t_idxs {
+                                                hits.push(KeyMatch {
+                                                    page_idx: task.page_idx,
+                                                    slot_idx: task.slot_idx,
+                                                    local_row: r,
+                                                    target_idx: t_idx,
+                                                });
+                                            }
+                                        }
                                     }
-                                    let iv = <$ty>::from_le_bytes(
-                                        data[i * $w..(i + 1) * $w].try_into().unwrap(),
-                                    ) as i128;
-                                    if let Some(t_idxs) = int_targets.get(&iv) {
-                                        for &t_idx in t_idxs {
-                                            hits.push(KeyMatch {
-                                                page_idx: task.page_idx,
-                                                slot_idx: task.slot_idx,
-                                                local_row: r,
-                                                target_idx: t_idx,
-                                            });
+                                } else {
+                                    for i in 0..n {
+                                        let r = i as u32;
+                                        if validity.is_some_and(|v| v[i] == 0)
+                                            || del_cur.is_deleted(r)
+                                        {
+                                            continue;
+                                        }
+                                        let iv = <$ty>::from_le_bytes(
+                                            data[i * $w..(i + 1) * $w].try_into().unwrap(),
+                                        ) as i128;
+                                        if iv < min_i || iv > max_i {
+                                            continue;
+                                        }
+                                        if let Some(t_idxs) = int_targets.get(&iv) {
+                                            for &t_idx in t_idxs {
+                                                hits.push(KeyMatch {
+                                                    page_idx: task.page_idx,
+                                                    slot_idx: task.slot_idx,
+                                                    local_row: r,
+                                                    target_idx: t_idx,
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -3168,12 +3562,174 @@ pub fn execute_find_keys(
                         }
                         return Ok(hits);
                     }
+                    DecodedValues::Fixed { data, .. }
+                        if col.logical_type_id == TYPE_F32 && key_tid == TYPE_F32 =>
+                    {
+                        if let Some((target_bits, t_idxs)) = single_f32 {
+                            for i in 0..n {
+                                let r = i as u32;
+                                if validity.is_some_and(|v| v[i] == 0)
+                                    || del_cur.is_deleted(r)
+                                {
+                                    continue;
+                                }
+                                let raw = u32::from_le_bytes(
+                                    data[i * 4..(i + 1) * 4].try_into().unwrap(),
+                                );
+                                if (raw & 0x7FFF_FFFF) > 0x7F80_0000 {
+                                    continue;
+                                }
+                                let bits = if raw == 0x8000_0000 { 0 } else { raw };
+                                if bits == target_bits {
+                                    for &t_idx in t_idxs {
+                                        hits.push(KeyMatch {
+                                            page_idx: task.page_idx,
+                                            slot_idx: task.slot_idx,
+                                            local_row: r,
+                                            target_idx: t_idx,
+                                        });
+                                    }
+                                }
+                            }
+                        } else if !f32_targets.is_empty() {
+                            for i in 0..n {
+                                let r = i as u32;
+                                if validity.is_some_and(|v| v[i] == 0)
+                                    || del_cur.is_deleted(r)
+                                {
+                                    continue;
+                                }
+                                let raw = u32::from_le_bytes(
+                                    data[i * 4..(i + 1) * 4].try_into().unwrap(),
+                                );
+                                if (raw & 0x7FFF_FFFF) > 0x7F80_0000 {
+                                    continue;
+                                }
+                                let bits = if raw == 0x8000_0000 { 0 } else { raw };
+                                if let Some(t_idxs) = f32_targets.get(&bits) {
+                                    for &t_idx in t_idxs {
+                                        hits.push(KeyMatch {
+                                            page_idx: task.page_idx,
+                                            slot_idx: task.slot_idx,
+                                            local_row: r,
+                                            target_idx: t_idx,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(hits);
+                    }
+                    DecodedValues::Fixed { data, .. }
+                        if col.logical_type_id == TYPE_F64 && key_tid == TYPE_F64 =>
+                    {
+                        if let Some((target_bits, t_idxs)) = single_f64 {
+                            for i in 0..n {
+                                let r = i as u32;
+                                if validity.is_some_and(|v| v[i] == 0)
+                                    || del_cur.is_deleted(r)
+                                {
+                                    continue;
+                                }
+                                let raw = u64::from_le_bytes(
+                                    data[i * 8..(i + 1) * 8].try_into().unwrap(),
+                                );
+                                if (raw & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000 {
+                                    continue;
+                                }
+                                let bits = if raw == 0x8000_0000_0000_0000 {
+                                    0
+                                } else {
+                                    raw
+                                };
+                                if bits == target_bits {
+                                    for &t_idx in t_idxs {
+                                        hits.push(KeyMatch {
+                                            page_idx: task.page_idx,
+                                            slot_idx: task.slot_idx,
+                                            local_row: r,
+                                            target_idx: t_idx,
+                                        });
+                                    }
+                                }
+                            }
+                        } else if !f64_targets.is_empty() {
+                            for i in 0..n {
+                                let r = i as u32;
+                                if validity.is_some_and(|v| v[i] == 0)
+                                    || del_cur.is_deleted(r)
+                                {
+                                    continue;
+                                }
+                                let raw = u64::from_le_bytes(
+                                    data[i * 8..(i + 1) * 8].try_into().unwrap(),
+                                );
+                                if (raw & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000 {
+                                    continue;
+                                }
+                                let bits = if raw == 0x8000_0000_0000_0000 {
+                                    0
+                                } else {
+                                    raw
+                                };
+                                if let Some(t_idxs) = f64_targets.get(&bits) {
+                                    for &t_idx in t_idxs {
+                                        hits.push(KeyMatch {
+                                            page_idx: task.page_idx,
+                                            slot_idx: task.slot_idx,
+                                            local_row: r,
+                                            target_idx: t_idx,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(hits);
+                    }
+                    DecodedValues::Fixed { data, .. }
+                        if matches!(col.logical_type_id, TYPE_F16 | TYPE_BF16)
+                            && col.logical_type_id == key_tid
+                            && !f64_targets.is_empty() =>
+                    {
+                        let is_f16 = key_tid == TYPE_F16;
+                        for i in 0..n {
+                            let r = i as u32;
+                            if validity.is_some_and(|v| v[i] == 0)
+                                || del_cur.is_deleted(r)
+                            {
+                                continue;
+                            }
+                            let raw = u16::from_le_bytes(
+                                data[i * 2..(i + 1) * 2].try_into().unwrap(),
+                            );
+                            let f = if is_f16 {
+                                f16_to_f32(raw) as f64
+                            } else {
+                                bf16_to_f32(raw) as f64
+                            };
+                            if f.is_nan() {
+                                continue;
+                            }
+                            let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
+                            if let Some(t_idxs) = f64_targets.get(&bits) {
+                                for &t_idx in t_idxs {
+                                    hits.push(KeyMatch {
+                                        page_idx: task.page_idx,
+                                        slot_idx: task.slot_idx,
+                                        local_row: r,
+                                        target_idx: t_idx,
+                                    });
+                                }
+                            }
+                        }
+                        return Ok(hits);
+                    }
                     _ => {}
                 }
 
                 for i in 0..n {
                     let r = i as u32;
-                    if del_bm.is_some_and(|bm| bm.contains(r)) {
+                    if del_cur.is_deleted(r) {
                         continue;
                     }
                     let sv = read_cell_as_scalar(&col, i)?;
@@ -3354,14 +3910,37 @@ pub fn execute_compact(
             let bufs = store.get_many(&rels, 32)?;
             let mut out = HashMap::new();
             let mut any_weights = false;
-            for (rel, raw) in rels.iter().zip(bufs) {
-                verify_content_addressed_page(rel, &raw)?;
-                let dec = decode_ldsv_page(&raw, Some(&all_base_chunk_rows))?;
-                if (dec.header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0 {
-                    any_weights = true;
+            if rels.len() >= 4 {
+                let pages: Vec<(bool, Vec<crate::ldv2::manifest::ChunkSelectionInput>)> =
+                    ldv2_rayon_pool().install(|| {
+                        rels.par_iter()
+                            .zip(bufs.par_iter())
+                            .map(|(rel, raw)| -> Ldv2Result<_> {
+                                verify_content_addressed_page(rel, raw)?;
+                                let dec = decode_ldsv_page(raw, Some(&all_base_chunk_rows))?;
+                                let hw = (dec.header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0;
+                                Ok((hw, dec.chunks))
+                            })
+                            .collect::<Ldv2Result<Vec<_>>>()
+                    })?;
+                for (hw, chunks) in pages {
+                    if hw {
+                        any_weights = true;
+                    }
+                    for ch in chunks {
+                        out.insert(ch.chunk_uuid, (ch.bitmap, ch.weights));
+                    }
                 }
-                for ch in dec.chunks {
-                    out.insert(ch.chunk_uuid, (ch.bitmap, ch.weights));
+            } else {
+                for (rel, raw) in rels.iter().zip(bufs) {
+                    verify_content_addressed_page(rel, &raw)?;
+                    let dec = decode_ldsv_page(&raw, Some(&all_base_chunk_rows))?;
+                    if (dec.header.flags & LDSV_FLAG_HAS_WEIGHTS) != 0 {
+                        any_weights = true;
+                    }
+                    for ch in dec.chunks {
+                        out.insert(ch.chunk_uuid, (ch.bitmap, ch.weights));
+                    }
                 }
             }
             Ok((out, any_weights, true))
@@ -3419,10 +3998,25 @@ pub fn execute_compact(
                 });
                 continue;
             };
-            let rows: Vec<u32> = fbm
-                .iter()
-                .filter(|&r| del_bm.is_none_or(|db| !db.contains(r)))
-                .collect();
+            let rows: Vec<u32> = match del_bm {
+                Some(dbm) if !dbm.is_empty() => {
+                    let mut out = Vec::with_capacity(fbm.len() as usize);
+                    let mut d_iter = dbm.iter();
+                    let mut next_d = d_iter.next().unwrap_or(u32::MAX);
+                    for r in fbm.iter() {
+                        while next_d < r {
+                            next_d = d_iter.next().unwrap_or(u32::MAX);
+                        }
+                        if next_d != r {
+                            out.push(r);
+                        } else {
+                            next_d = d_iter.next().unwrap_or(u32::MAX);
+                        }
+                    }
+                    out
+                }
+                _ => fbm.iter().collect(),
+            };
             let lc = rows.len();
             live_infos.push(LiveInputInfo {
                 live_rows: if lc == n { None } else { Some(rows) },
@@ -3437,7 +4031,7 @@ pub fn execute_compact(
                     est_bytes_per_row: est_bpr,
                 });
             } else {
-                let rows: Vec<u32> = (0..ic.num_rows).filter(|r| !dbm.contains(*r)).collect();
+                let rows = surviving_rows_excluding(ic.num_rows, dbm);
                 let lc = rows.len();
                 live_infos.push(LiveInputInfo {
                     live_rows: Some(rows),
@@ -3795,8 +4389,115 @@ pub fn execute_compact(
                                         ow.resize(prev_len + added, 1.0f32);
                                     }
                                 }
-                            } else if let Some(ref idxs) = phys_indices {
+                            } else if info.live_rows.is_none() {
+                                // Contiguous physical range `live_start..live_end`: scan ONLY the
+                                // view rows inside that range directly (zero `contains()` / `rank()`!).
+                                let lo = sl.live_start as u32;
+                                let hi = sl.live_end as u32;
+                                let start_rank = vbm.range(0..lo).count();
+                                let mut rank = start_rank;
                                 if let Some(ref vw) = vweights {
+                                    if view_has_w {
+                                        let ow = out_view_weights
+                                            .entry(pv.view_name.clone())
+                                            .or_default();
+                                        if ow.len() < prev_len {
+                                            ow.resize(prev_len, 1.0f32);
+                                        }
+                                        for phys_r in vbm.range(lo..hi) {
+                                            out_r.push(out_row_offset + (phys_r - lo));
+                                            ow.push(vw[rank]);
+                                            rank += 1;
+                                        }
+                                    } else {
+                                        for phys_r in vbm.range(lo..hi) {
+                                            out_r.push(out_row_offset + (phys_r - lo));
+                                        }
+                                    }
+                                } else {
+                                    for phys_r in vbm.range(lo..hi) {
+                                        out_r.push(out_row_offset + (phys_r - lo));
+                                    }
+                                    let added = out_r.len() - prev_len;
+                                    if view_has_w && added > 0 {
+                                        out_view_weights
+                                            .entry(pv.view_name.clone())
+                                            .or_default()
+                                            .resize(prev_len + added, 1.0f32);
+                                    }
+                                }
+                            } else if let Some(ref idxs) = phys_indices {
+                                // Both `idxs` and `vbm` are strictly ascending: use linear two-pointer
+                                // scan when view cardinality is within 8x of slice size (eliminates
+                                // O(log V) `contains` + `rank` binary searches per row!).
+                                let use_two_pointer =
+                                    (vbm.len() as usize) <= idxs.len().saturating_mul(8).max(64);
+                                if use_two_pointer {
+                                    let mut v_iter = vbm.iter();
+                                    let mut cur_v = v_iter.next();
+                                    let mut rank = 0usize;
+                                    if let Some(ref vw) = vweights {
+                                        if view_has_w {
+                                            let ow = out_view_weights
+                                                .entry(pv.view_name.clone())
+                                                .or_default();
+                                            if ow.len() < prev_len {
+                                                ow.resize(prev_len, 1.0f32);
+                                            }
+                                            for (local_out, &phys_r) in idxs.iter().enumerate() {
+                                                while let Some(vr) = cur_v {
+                                                    if vr < phys_r {
+                                                        rank += 1;
+                                                        cur_v = v_iter.next();
+                                                    } else {
+                                                        break;
+                                                    }
+                                                }
+                                                if cur_v == Some(phys_r) {
+                                                    out_r.push(out_row_offset + local_out as u32);
+                                                    ow.push(vw[rank]);
+                                                    rank += 1;
+                                                    cur_v = v_iter.next();
+                                                }
+                                            }
+                                        } else {
+                                            for (local_out, &phys_r) in idxs.iter().enumerate() {
+                                                while let Some(vr) = cur_v {
+                                                    if vr < phys_r {
+                                                        cur_v = v_iter.next();
+                                                    } else {
+                                                        break;
+                                                    }
+                                                }
+                                                if cur_v == Some(phys_r) {
+                                                    out_r.push(out_row_offset + local_out as u32);
+                                                    cur_v = v_iter.next();
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for (local_out, &phys_r) in idxs.iter().enumerate() {
+                                            while let Some(vr) = cur_v {
+                                                if vr < phys_r {
+                                                    cur_v = v_iter.next();
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            if cur_v == Some(phys_r) {
+                                                out_r.push(out_row_offset + local_out as u32);
+                                                cur_v = v_iter.next();
+                                            }
+                                        }
+                                        let added = out_r.len() - prev_len;
+                                        if view_has_w && added > 0 {
+                                            out_view_weights
+                                                .entry(pv.view_name.clone())
+                                                .or_default()
+                                                .resize(prev_len + added, 1.0f32);
+                                        }
+                                    }
+                                } else if let Some(ref vw) = vweights {
                                     if view_has_w {
                                         let ow = out_view_weights
                                             .entry(pv.view_name.clone())
@@ -4539,5 +5240,371 @@ mod tests {
         assert!(scalar_to_hashable_for_type(&ScalarValue::F64(f64::NAN), TYPE_F64, 0).is_none());
         let fp8 = scalar_to_hashable_for_type(&ScalarValue::F64(1.0), TYPE_FP8_E4M3FN, 0).unwrap();
         assert_eq!(fp8, HashableKey::F64Bits(1.0f64.to_bits()));
+    }
+
+    #[test]
+    fn test_find_keys_fast_paths_float_bool_int_utf8_and_del_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            Ldv2Store::open(tmp.path().to_str().unwrap(), &HashMap::new(), true, None).unwrap();
+
+        let n = 64u32;
+        let mut i64_data = Vec::with_capacity(n as usize * 8);
+        let mut f32_data = Vec::with_capacity(n as usize * 4);
+        let mut f64_data = Vec::with_capacity(n as usize * 8);
+        let mut f16_data = Vec::with_capacity(n as usize * 2);
+        let mut bool_data = Vec::with_capacity(n as usize);
+        let mut str_offs = vec![0u64];
+        let mut str_data = Vec::new();
+
+        for i in 0..n {
+            i64_data.extend_from_slice(&((i as i64) * 10).to_le_bytes());
+            let f32_val = match i {
+                0 => 0.0f32,
+                1 => -0.0f32,
+                2 => f32::NAN,
+                _ => (i as f32) * 1.5,
+            };
+            f32_data.extend_from_slice(&f32_val.to_le_bytes());
+            let f64_val = match i {
+                0 => 0.0f64,
+                1 => -0.0f64,
+                2 => f64::NAN,
+                _ => (i as f64) * 2.25,
+            };
+            f64_data.extend_from_slice(&f64_val.to_le_bytes());
+            let f16_bits = f64_to_f16_rne((i % 8) as f64);
+            f16_data.extend_from_slice(&f16_bits.to_le_bytes());
+            bool_data.push(u8::from(i % 2 == 0));
+            let s = if i % 3 == 0 {
+                format!("key-hit-{i}")
+            } else {
+                format!("other-{i}")
+            };
+            str_data.extend_from_slice(s.as_bytes());
+            str_offs.push(str_data.len() as u64);
+        }
+
+        let base_uuid = generate_uuid_v4().unwrap();
+        let base_hex = uuid_to_hex(&base_uuid);
+        let base_rel = format!("chunks/{}/{base_hex}.ld2", &base_hex[0..2]);
+        let mut bopts = ChunkWriteOptions::default();
+        bopts.chunk_uuid = Some(base_uuid);
+        bopts.sync_file = false;
+        let mut written = write_chunk_to_vec(
+            n,
+            vec![
+                ColumnInput::scalar(0, "k_i64", TYPE_I64, i64_data),
+                ColumnInput::scalar(1, "k_f32", TYPE_F32, f32_data),
+                ColumnInput::scalar(2, "k_f64", TYPE_F64, f64_data),
+                ColumnInput::scalar(3, "k_f16", TYPE_F16, f16_data),
+                ColumnInput::scalar(4, "k_bool", TYPE_BOOL, bool_data),
+                ColumnInput {
+                    column_id: 5,
+                    name: "k_str".into(),
+                    payload: ColumnPayload::VarLen {
+                        is_utf8: true,
+                        offsets: str_offs,
+                        data: str_data,
+                    },
+                    validity: None,
+                    codec_id: CODEC_NONE,
+                    codec_param: 0,
+                    force_standalone: false,
+                    explicit_group_id: None,
+                    align_4k: false,
+                },
+            ],
+            &bopts,
+        )
+        .unwrap();
+        let _dir = build_base_chunk_dir_entry(&written).unwrap();
+        let chunk_bytes = written.bytes.len() as u64;
+        let footer_off = written.footer_off;
+        let footer_len = written.footer_len;
+        store.put(&base_rel, std::mem::take(&mut written.bytes), true).unwrap();
+
+        // Build a deletion page deleting rows 0, 3, 6, 10, 63!
+        let del_uuid = base_uuid;
+        let mut del_bm = RoaringBitmap::new();
+        for r in [0u32, 3, 6, 10, 63] {
+            del_bm.insert(r);
+        }
+        let (ldsv_bytes, ldsv_hash) = encode_ldsv_page_with_codec(
+            &[ChunkSelectionInput {
+                chunk_uuid: del_uuid,
+                bitmap: del_bm,
+                weights: None,
+            }],
+            false,
+            LDSV_WEIGHTS_F32,
+        )
+        .unwrap();
+        let del_rel = format!("deletions/{}.ldsv", hex_hash32(&ldsv_hash));
+        store.put(&del_rel, ldsv_bytes, true).unwrap();
+
+        let make_task = |flid: u32, with_del: bool| FindKeysChunkTask {
+            page_idx: 0,
+            slot_idx: flid as usize,
+            base_rel: base_rel.clone(),
+            base_uuid_hex: base_hex.clone(),
+            num_rows: n,
+            base_footer_auth_hex: None,
+            chunk_bytes,
+            footer_off,
+            footer_len,
+            spans: None,
+            del_page_rel: with_del.then(|| del_rel.clone()),
+            key_source: ColReadSource::Base {
+                file_local_column_id: flid,
+            },
+        };
+        let spec = |flid: u32, tid: u16| ColSchemaSpec {
+            name: format!("c{flid}"),
+            file_local_column_id: flid,
+            logical_type_id: tid,
+            elem_dtype_id: 0,
+            nullable: true,
+            codec_id: None,
+            codec_param: None,
+            default_val: None,
+            list_depth: 0,
+            shape: Vec::new(),
+        };
+
+        // 1. Single-key F32 with -0.0 == +0.0 (row 0 deleted, row 1 survives -> hits row 1!),
+        // plus colliding float32 target keys!
+        let res_f32_single = execute_find_keys(
+            &store,
+            FindKeysPlan {
+                chunks: vec![make_task(1, true)],
+                key_spec: spec(1, TYPE_F32),
+                target_keys: vec![ScalarValue::F64(0.0)],
+                max_workers: Some(2),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res_f32_single.len(), 1);
+        assert_eq!(res_f32_single[0].local_row, 1);
+        assert_eq!(res_f32_single[0].target_idx, 0);
+
+        // Multi-key F32 with NaN (must NOT match row 2!) and collision (1.0 vs 1.0 + 1e-12 -> same f32)
+        let res_f32_multi = execute_find_keys(
+            &store,
+            FindKeysPlan {
+                chunks: vec![make_task(1, false)],
+                key_spec: spec(1, TYPE_F32),
+                target_keys: vec![
+                    ScalarValue::F64(f64::NAN),
+                    ScalarValue::F64(3.0 * 1.5),
+                    ScalarValue::F64(3.0 * 1.5 + 1e-12),
+                ],
+                max_workers: Some(2),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        // Row 3 has value 3 * 1.5 = 4.5 -> must emit BOTH target_idx 1 and 2, and NEVER row 2 (NaN)!
+        assert_eq!(res_f32_multi.len(), 2, "got={res_f32_multi:?}");
+        assert!(
+            res_f32_multi
+                .iter()
+                .all(|m| m.local_row == 3 && (m.target_idx == 1 || m.target_idx == 2)),
+            "got={res_f32_multi:?}"
+        );
+
+        // 2. Multi-key F64 (-0.0 == +0.0, NaN rejected)
+        let res_f64 = execute_find_keys(
+            &store,
+            FindKeysPlan {
+                chunks: vec![make_task(2, true)],
+                key_spec: spec(2, TYPE_F64),
+                target_keys: vec![
+                    ScalarValue::F64(f64::NAN),
+                    ScalarValue::F64(0.0),
+                    ScalarValue::F64(5.0 * 2.25),
+                ],
+                max_workers: Some(2),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        let f64_pairs: Vec<(u32, usize)> = res_f64
+            .iter()
+            .map(|m| (m.local_row, m.target_idx))
+            .collect();
+        // Row 0 deleted, row 1 (-0.0 == 0.0) survives -> target 1; row 5 -> target 2.
+        assert_eq!(f64_pairs, vec![(1, 1), (5, 2)]);
+
+        // 3. F16 fast path
+        let res_f16 = execute_find_keys(
+            &store,
+            FindKeysPlan {
+                chunks: vec![make_task(3, true)],
+                key_spec: spec(3, TYPE_F16),
+                target_keys: vec![ScalarValue::F64(3.0)],
+                max_workers: Some(2),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        let f16_rows: Vec<u32> = res_f16.iter().map(|m| m.local_row).collect();
+        // Rows with i % 8 == 3 in 0..64 excluding deleted 0,3,6,10,63:
+        assert_eq!(f16_rows, vec![11, 19, 27, 35, 43, 51, 59]);
+
+        // 4. Bool fast path
+        let res_bool = execute_find_keys(
+            &store,
+            FindKeysPlan {
+                chunks: vec![make_task(4, true)],
+                key_spec: spec(4, TYPE_BOOL),
+                target_keys: vec![ScalarValue::Bool(true), ScalarValue::Bool(false)],
+                max_workers: Some(2),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res_bool.len(), (n - 5) as usize);
+
+        // 5. Single-key & multi-key I64 + UTF8
+        let res_i64 = execute_find_keys(
+            &store,
+            FindKeysPlan {
+                chunks: vec![make_task(0, true)],
+                key_spec: spec(0, TYPE_I64),
+                target_keys: vec![ScalarValue::I64(100), ScalarValue::I64(630)],
+                max_workers: Some(2),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        let i64_pairs: Vec<(u32, usize)> =
+            res_i64.iter().map(|m| (m.local_row, m.target_idx)).collect();
+        // Row 10 deleted, row 63 deleted -> empty!
+        assert!(i64_pairs.is_empty());
+
+        let res_str_single = execute_find_keys(
+            &store,
+            FindKeysPlan {
+                chunks: vec![make_task(5, true)],
+                key_spec: spec(5, TYPE_UTF8),
+                target_keys: vec![ScalarValue::Utf8("key-hit-9".into())],
+                max_workers: Some(2),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res_str_single.len(), 1);
+        assert_eq!(res_str_single[0].local_row, 9);
+    }
+
+    #[test]
+    fn test_blob_ref_table_merger_zero_clone_dedup_and_ns_relocation() {
+        let mut merger = BlobRefTableMerger::default();
+        let chunk1 = BlobRefTables {
+            ns_table: vec![(1, "s3://bucket-a/".into()), (2, "s3://bucket-b/".into())],
+            uri_table: vec![
+                (0, "https://standalone.example/a.bin".into()),
+                (1, "shard_001.tar".into()),
+                (2, "shard_002.tar".into()),
+            ],
+            version_id_table: vec!["v1".into(), "v2".into()],
+            init_segment_table: vec![InitSegmentEntry {
+                uri_id: 2,
+                version_id_idx: 0,
+                etag_hint64: 0xAA,
+                ftyp_off: 0,
+                ftyp_len: 32,
+                moov_off: 32,
+                moov_len: 128,
+                width: 1920,
+                height: 1080,
+                timescale: 90000,
+                track_id: 1,
+                extradata: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            }],
+        };
+        let (u1, v1, i1) = merger.merge_table(&chunk1).unwrap();
+        assert_eq!(u1, vec![0, 1, 2]);
+        assert_eq!(v1, vec![0, 1]);
+        assert_eq!(i1, vec![0]);
+
+        // Chunk 1b repeats exact URIs & init segment -> zero-clone deduplication to existing IDs!
+        let (u1b, v1b, i1b) = merger.merge_table(&chunk1).unwrap();
+        assert_eq!(u1b, u1);
+        assert_eq!(v1b, v1);
+        assert_eq!(i1b, i1);
+        assert_eq!(merger.tables.uri_table.len(), 3);
+        assert_eq!(merger.tables.init_segment_table.len(), 1);
+
+        // Chunk 2 introduces ns_id=1 as an immutable manifest-passthrough ns_id -> relocates local ns 1!
+        let chunk2 = BlobRefTables {
+            ns_table: vec![(2, "s3://bucket-b/".into())],
+            uri_table: vec![
+                (1, "passthrough/immutable.bin".into()),
+                (0, "https://standalone.example/a.bin".into()),
+                (2, "shard_002.tar".into()),
+            ],
+            version_id_table: vec!["v1".into(), "v3".into()],
+            init_segment_table: vec![InitSegmentEntry {
+                uri_id: 2,
+                version_id_idx: 0,
+                etag_hint64: 0xAA,
+                ftyp_off: 0,
+                ftyp_len: 32,
+                moov_off: 32,
+                moov_len: 128,
+                width: 1920,
+                height: 1080,
+                timescale: 90000,
+                track_id: 1,
+                extradata: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            }],
+        };
+        let (u2, v2, i2) = merger.merge_table(&chunk2).unwrap();
+        assert_eq!(v2, vec![0, 2]);
+        assert_eq!(u2[1], 0);
+        assert_eq!(u2[2], 2);
+        assert_eq!(i2, vec![0]);
+        let init0 = &merger.tables.init_segment_table[0];
+        let (init_ns, init_path) = &merger.tables.uri_table[init0.uri_id as usize];
+        assert_ne!(*init_ns, 1, "local bucket-a must have been relocated off ns_id 1");
+        assert_eq!(init_path, "shard_002.tar");
+        assert_eq!(
+            merger.tables.uri_table[u2[0] as usize],
+            (1, "passthrough/immutable.bin".into())
+        );
+    }
+
+    #[test]
+    fn test_surviving_rows_and_del_cursor_exact_parity() {
+        let mut bm = RoaringBitmap::new();
+        for r in [0u32, 1, 5, 6, 7, 15, 99] {
+            bm.insert(r);
+        }
+        let got = surviving_rows_excluding(20, &bm);
+        let expected: Vec<u32> = (0..20).filter(|r| !bm.contains(*r)).collect();
+        assert_eq!(got, expected);
+
+        // All deleted
+        let mut all_bm = RoaringBitmap::new();
+        for r in 0..10u32 {
+            all_bm.insert(r);
+        }
+        assert!(surviving_rows_excluding(10, &all_bm).is_empty());
+
+        // DelCursor exact parity on ascending scan
+        let mut cur = DelCursor::new(Some(&bm));
+        for r in 0..25u32 {
+            assert_eq!(cur.is_deleted(r), bm.contains(r), "row {r}");
+        }
     }
 }
